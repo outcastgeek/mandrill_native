@@ -316,7 +316,7 @@ impl PaginationProps {
     #[must_use]
     /// Builds attributes from component configuration and supplied attribute values.
     pub fn build_attributes(&self) -> BTreeMap<String, String> {
-        let mut attrs = self.normalize().attributes;
+        let mut attrs = self.attributes.clone();
         attrs
             .entry("data-smooth-preserve-scroll".to_string())
             .or_insert_with(|| "true".to_string());
@@ -324,58 +324,50 @@ impl PaginationProps {
     }
     #[must_use]
     /// Reports whether the component has prev for the current configuration.
-    pub fn has_prev(&self) -> bool {
-        self.normalize().current_page > 1
+    pub const fn has_prev(&self) -> bool {
+        normalized_pagination(self).current_page > 1
     }
     #[must_use]
     /// Reports whether the component has next for the current configuration.
-    pub fn has_next(&self) -> bool {
-        let props = self.normalize();
-        props.current_page < props.total_pages
+    pub const fn has_next(&self) -> bool {
+        let norm = normalized_pagination(self);
+        norm.current_page < norm.total_pages
     }
     #[must_use]
     /// Returns page range for the current component configuration.
     pub fn get_page_range(&self) -> Vec<i32> {
-        let props = self.normalize();
-        if props.total_pages <= props.max_visible {
-            return (1..=props.total_pages).collect();
-        }
-        let half = props.max_visible / 2;
-        // Clamp the starting position before adding the window width. All normalized
-        // values are positive and this branch has total_pages > max_visible.
-        let last_start = props.total_pages - props.max_visible + 1;
-        let start = (props.current_page - half).clamp(1, last_start);
-        let end = start + (props.max_visible - 1);
+        let (start, end) = page_range_bounds(normalized_pagination(self));
         (start..=end).collect()
     }
     #[must_use]
     /// Computes first visible page for the component's markup or client-side bindings.
     pub fn first_visible_page(&self) -> i32 {
-        self.get_page_range().first().copied().unwrap_or(0)
+        page_range_bounds(normalized_pagination(self)).0
     }
     #[must_use]
     /// Computes last visible page for the component's markup or client-side bindings.
     pub fn last_visible_page(&self) -> i32 {
-        self.get_page_range().last().copied().unwrap_or(0)
+        page_range_bounds(normalized_pagination(self)).1
     }
     #[must_use]
     /// Computes contains visible page for the component's markup or client-side bindings.
     pub fn contains_visible_page(&self, page: i32) -> bool {
-        self.get_page_range().contains(&page)
+        let (start, end) = page_range_bounds(normalized_pagination(self));
+        (start..=end).contains(&page)
     }
     #[must_use]
     /// Reports whether render first page link for the current configuration.
     pub fn should_render_first_page_link(&self) -> bool {
-        let props = self.normalize();
-        props.navigation.show_first && props.total_pages > 1 && !props.contains_visible_page(1)
+        let norm = normalized_pagination(self);
+        let (start, _) = page_range_bounds(norm);
+        norm.show_first && norm.total_pages > 1 && start > 1
     }
     #[must_use]
     /// Reports whether render last page link for the current configuration.
     pub fn should_render_last_page_link(&self) -> bool {
-        let props = self.normalize();
-        props.navigation.show_last
-            && props.total_pages > 1
-            && !props.contains_visible_page(props.total_pages)
+        let norm = normalized_pagination(self);
+        let (_, end) = page_range_bounds(norm);
+        norm.show_last && norm.total_pages > 1 && end < norm.total_pages
     }
 }
 
@@ -552,17 +544,177 @@ pub fn buildPageHref(base_href: &str, page: i32) -> String {
         .replace("%7bpage%7d", &page)
 }
 
+/// Normalized scalar fields of `PaginationProps` computed without cloning.
+#[derive(Clone, Copy)]
+struct NormalizedPagination {
+    /// Clamped current page (`>= 1`).
+    current_page: i32,
+    /// Clamped total page count (`>= 1`).
+    total_pages: i32,
+    /// Clamped maximum visible page count (`>= 1`).
+    max_visible: i32,
+    /// Normalized `show_first` flag.
+    show_first: bool,
+    /// Normalized `show_last` flag.
+    show_last: bool,
+    /// Normalized `show_prev_next` flag.
+    show_prev_next: bool,
+}
+
+/// Computes normalized scalar pagination configuration without cloning `PaginationProps`.
+const fn normalized_pagination(props: &PaginationProps) -> NormalizedPagination {
+    let current_page = if props.current_page <= 0 {
+        1
+    } else {
+        props.current_page
+    };
+    let total_pages = if props.total_pages <= 0 {
+        1
+    } else {
+        props.total_pages
+    };
+    let max_visible = if props.max_visible <= 0 {
+        5
+    } else {
+        props.max_visible
+    };
+    let all_hidden = !props.navigation.show_first
+        && !props.navigation.show_last
+        && !props.navigation.show_prev_next;
+    NormalizedPagination {
+        current_page,
+        total_pages,
+        max_visible,
+        show_first: all_hidden || props.navigation.show_first,
+        show_last: all_hidden || props.navigation.show_last,
+        show_prev_next: all_hidden || props.navigation.show_prev_next,
+    }
+}
+
+/// Computes the inclusive `(start, end)` page window without allocating a `Vec`.
+fn page_range_bounds(norm: NormalizedPagination) -> (i32, i32) {
+    if norm.total_pages <= norm.max_visible {
+        return (1, norm.total_pages);
+    }
+    let half = norm.max_visible / 2;
+    let last_start = norm.total_pages - norm.max_visible + 1;
+    let start = (norm.current_page - half).clamp(1, last_start);
+    let end = start + (norm.max_visible - 1);
+    (start, end)
+}
+
+/// Returns the static state classes for a pagination item.
+const fn pagination_item_state_classes(is_active: bool, is_disabled: bool) -> &'static str {
+    if is_active {
+        "bg-primary text-primary-foreground scale-105 shadow-[0_2px_8px_rgba(0,0,0,0.15)]"
+    } else if is_disabled {
+        "text-muted-foreground cursor-not-allowed opacity-40 pointer-events-none"
+    } else {
+        "hover:bg-accent hover:text-accent-foreground hover:-translate-y-px active:scale-[0.97] active:translate-y-0"
+    }
+}
+
+/// Returns the static class string for compact navigation controls.
+const fn compact_nav_class_str(disabled: bool) -> &'static str {
+    if disabled {
+        "inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-md border border-border min-h-[2.75rem] text-muted-foreground opacity-40 cursor-not-allowed pointer-events-none"
+    } else {
+        "inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-md border border-border min-h-[2.75rem] hover:bg-accent hover:text-accent-foreground hover:border-accent transition-all duration-150"
+    }
+}
+
+/// Returns the static class string for full pagination navigation controls.
+const fn full_nav_class_str(disabled: bool) -> &'static str {
+    if disabled {
+        "inline-flex items-center justify-center min-w-[2.5rem] h-10 px-2 text-sm font-medium text-muted-foreground opacity-40 cursor-not-allowed pointer-events-none"
+    } else {
+        "inline-flex items-center justify-center min-w-[2.5rem] h-10 px-2 text-sm font-medium rounded-md hover:bg-accent hover:text-accent-foreground hover:-translate-y-px active:scale-[0.97] active:translate-y-0 transition-all duration-150 pagination-page"
+    }
+}
+
+/// Formats a page link URL without allocating an intermediate `String`.
+struct PageHrefDisplay<'a> {
+    /// Base URL template with optional `{page}` placeholder.
+    base_href: &'a str,
+    /// Target page number.
+    page: i32,
+}
+
+impl std::fmt::Display for PageHrefDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.base_href.is_empty() {
+            return write!(f, "?page={}", self.page);
+        }
+        let mut rest = self.base_href;
+        while !rest.is_empty() {
+            if let Some(after) = rest
+                .strip_prefix(PAGE_TEMPLATE_TOKEN)
+                .or_else(|| rest.strip_prefix("%7Bpage%7D"))
+                .or_else(|| rest.strip_prefix("%7bpage%7d"))
+            {
+                write!(f, "{}", self.page)?;
+                rest = after;
+            } else if let Some(next_marker) = rest.find(['{', '%']) {
+                if next_marker == 0 {
+                    let mut chars = rest.chars();
+                    if let Some(ch) = chars.next() {
+                        write!(f, "{ch}")?;
+                    }
+                    rest = chars.as_str();
+                } else if let Some((prefix, tail)) = rest.split_at_checked(next_marker) {
+                    f.write_str(prefix)?;
+                    rest = tail;
+                } else {
+                    f.write_str(rest)?;
+                    break;
+                }
+            } else {
+                f.write_str(rest)?;
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[must_use]
-/// Renders pagination item markup.
-pub fn PaginationItem(props: &PaginationItemProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders a single numbered page link without allocating intermediate props.
+fn render_page_link(base_href: &str, page: i32, is_active: bool) -> Markup {
+    html! {
+        a
+            href=(maud::display(PageHrefDisplay { base_href, page }))
+            class=(shared::render_classes(&[
+                "inline-flex items-center justify-center min-w-[2.5rem] h-10 px-2 text-sm font-medium rounded-md border border-transparent select-none transition-all duration-150",
+                pagination_item_state_classes(is_active, false),
+            ]))
+            aria-current=[if is_active { Some("page") } else { None }]
+        {
+            (page)
+        }
+    }
+}
+
+#[must_use]
+/// Renders pagination item markup with optional extra classes appended.
+pub(crate) fn render_pagination_item_with_extra_class(
+    props: &PaginationItemProps,
+    extra_class: &str,
+) -> Markup {
+    let attrs = &props.attributes;
+    let class_parts = [
+        "inline-flex items-center justify-center min-w-[2.5rem] h-10 px-2 text-sm font-medium rounded-md border border-transparent select-none transition-all duration-150",
+        pagination_item_state_classes(props.is_active, props.is_disabled),
+        props.class.as_str(),
+        extra_class,
+    ];
+    let classes = shared::render_classes(&class_parts);
     if props.is_disabled {
         html! {
             span
-                class=(props.build_classes())
+                class=(classes)
                 aria-disabled="true"
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {
                 (props.page)
             }
@@ -571,10 +723,10 @@ pub fn PaginationItem(props: &PaginationItemProps) -> Markup {
         html! {
             a
                 href=(&props.href)
-                class=(props.build_classes())
+                class=(classes)
                 aria-current=[if props.is_active { Some("page") } else { None }]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {
                 (props.page)
             }
@@ -583,57 +735,118 @@ pub fn PaginationItem(props: &PaginationItemProps) -> Markup {
 }
 
 #[must_use]
-/// Renders pagination markup.
-pub fn Pagination(props: &PaginationProps) -> Markup {
-    paginationRoot(&props.normalize())
+/// Renders pagination item markup.
+pub fn PaginationItem(props: &PaginationItemProps) -> Markup {
+    render_pagination_item_with_extra_class(props, "")
 }
 
 #[must_use]
-/// Renders list pagination bar markup.
-pub fn ListPaginationBar(props: &PaginationProps) -> Markup {
-    listPaginationBarRoot(&props.normalize())
-}
-
-#[must_use]
-/// Computes pagination root for the component's markup or client-side bindings.
-pub fn paginationRoot(props: &PaginationProps) -> Markup {
-    if props.total_pages <= 1 {
+/// Renders pagination root markup without cloning `PaginationProps`.
+fn render_pagination_root(
+    props: &PaginationProps,
+    prefix_class: &str,
+    extra_class: &str,
+    normalize_props: bool,
+) -> Markup {
+    let norm = normalized_pagination(props);
+    let total_pages = if normalize_props {
+        norm.total_pages
+    } else {
+        props.total_pages
+    };
+    if total_pages <= 1 {
         return html! {};
     }
-    let attrs = props.build_attributes();
+    let current_page = if normalize_props {
+        norm.current_page
+    } else {
+        props.current_page
+    };
+    let show_prev_next = if normalize_props {
+        norm.show_prev_next
+    } else {
+        props.navigation.show_prev_next
+    };
+    let attrs = &props.attributes;
+    let preserve_scroll =
+        shared::attr_or_default(attrs, "data-smooth-preserve-scroll", Some("true"));
     if props.responsive {
         html! {
             nav
                 aria-label=(shared::default_strings().pagination_aria_label)
-                data-smooth-preserve-scroll=[shared::attr_value(&attrs, "data-smooth-preserve-scroll")]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                data-smooth-preserve-scroll=[preserve_scroll]
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {
-                div class=(format!("{} pagination-full", props.build_classes())) {
-                    (paginationFull(props))
+                div class=(shared::render_classes(&[
+                    "flex items-center gap-1",
+                    prefix_class,
+                    props.class.as_str(),
+                    extra_class,
+                    "pagination-full",
+                ])) {
+                    (render_pagination_full_parts(&props.base_href, current_page, total_pages, show_prev_next, norm))
                 }
-                div class=(format!("{} pagination-compact", props.build_classes())) {
-                    (paginationCompact(props))
+                div class=(shared::render_classes(&[
+                    "flex items-center gap-1",
+                    prefix_class,
+                    props.class.as_str(),
+                    extra_class,
+                    "pagination-compact",
+                ])) {
+                    (render_pagination_compact_parts(&props.base_href, current_page, total_pages, norm))
                 }
             }
         }
     } else {
         html! {
             nav
-                class=(props.build_classes())
+                class=(shared::render_classes(&[
+                    "flex items-center gap-1",
+                    prefix_class,
+                    props.class.as_str(),
+                    extra_class,
+                ]))
                 aria-label=(shared::default_strings().pagination_aria_label)
-                data-smooth-preserve-scroll=[shared::attr_value(&attrs, "data-smooth-preserve-scroll")]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                data-smooth-preserve-scroll=[preserve_scroll]
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {
                 @if props.compact {
-                    (paginationCompact(props))
+                    (render_pagination_compact_parts(&props.base_href, current_page, total_pages, norm))
                 } @else {
-                    (paginationFull(props))
+                    (render_pagination_full_parts(&props.base_href, current_page, total_pages, show_prev_next, norm))
                 }
             }
         }
     }
+}
+
+#[must_use]
+/// Renders pagination markup with optional extra classes appended.
+pub(crate) fn render_pagination_with_extra_class(
+    props: &PaginationProps,
+    extra_class: &str,
+) -> Markup {
+    render_pagination_root(props, "", extra_class, true)
+}
+
+#[must_use]
+/// Renders pagination markup.
+pub fn Pagination(props: &PaginationProps) -> Markup {
+    render_pagination_with_extra_class(props, "")
+}
+
+#[must_use]
+/// Renders list pagination bar markup.
+pub fn ListPaginationBar(props: &PaginationProps) -> Markup {
+    render_pagination_root(props, "justify-center lg:justify-end", "", true)
+}
+
+#[must_use]
+/// Computes pagination root for the component's markup or client-side bindings.
+pub fn paginationRoot(props: &PaginationProps) -> Markup {
+    render_pagination_root(props, "", "", false)
 }
 
 #[must_use]
@@ -642,48 +855,116 @@ pub fn listPaginationBarRoot(props: &PaginationProps) -> Markup {
     if props.total_pages <= 1 {
         html! {}
     } else {
-        let class = shared::build_classes(&["justify-center lg:justify-end", props.class.as_str()]);
-        paginationRoot(&props.clone().with_class(class).normalize())
+        render_pagination_root(props, "justify-center lg:justify-end", "", true)
     }
 }
 
 #[must_use]
-/// Computes pagination compact for the component's markup or client-side bindings.
-pub fn paginationCompact(props: &PaginationProps) -> Markup {
+/// Renders compact pagination controls without cloning `PaginationProps`.
+fn render_pagination_compact_parts(
+    base_href: &str,
+    current_page: i32,
+    total_pages: i32,
+    norm: NormalizedPagination,
+) -> Markup {
     let previous_label = shared::default_strings().pagination_previous;
     let next_label = shared::default_strings().pagination_next;
     html! {
-        @if props.has_prev() {
+        @if norm.current_page > 1 {
             a
-                href=(buildPageHref(&props.base_href, props.current_page - 1))
-                class=(compactNavClasses(false))
+                href=(maud::display(PageHrefDisplay { base_href, page: current_page - 1 }))
+                class=(compact_nav_class_str(false))
                 aria-label=(shared::default_strings().pagination_previous_page)
             {
                 (chevronLeft())
                 (previous_label)
             }
         } @else {
-            span class=(compactNavClasses(true)) {
+            span class=(compact_nav_class_str(true)) {
                 (chevronLeft())
                 (previous_label)
             }
         }
         span class="text-sm font-medium text-muted-foreground" {
-            (format!("Page {} of {}", props.current_page, props.total_pages))
+            "Page " (current_page) " of " (total_pages)
         }
-        @if props.has_next() {
+        @if norm.current_page < norm.total_pages {
             a
-                href=(buildPageHref(&props.base_href, props.current_page + 1))
-                class=(compactNavClasses(false))
+                href=(maud::display(PageHrefDisplay { base_href, page: current_page + 1 }))
+                class=(compact_nav_class_str(false))
                 aria-label=(shared::default_strings().pagination_next_page)
             {
                 (next_label)
                 (chevronRight())
             }
         } @else {
-            span class=(compactNavClasses(true)) {
+            span class=(compact_nav_class_str(true)) {
                 (next_label)
                 (chevronRight())
+            }
+        }
+    }
+}
+
+#[must_use]
+/// Computes pagination compact for the component's markup or client-side bindings.
+pub fn paginationCompact(props: &PaginationProps) -> Markup {
+    render_pagination_compact_parts(
+        &props.base_href,
+        props.current_page,
+        props.total_pages,
+        normalized_pagination(props),
+    )
+}
+
+#[must_use]
+/// Renders full pagination controls without cloning `PaginationProps`.
+fn render_pagination_full_parts(
+    base_href: &str,
+    current_page: i32,
+    total_pages: i32,
+    show_prev_next: bool,
+    norm: NormalizedPagination,
+) -> Markup {
+    let (range_start, range_end) = page_range_bounds(norm);
+    let show_first_link = norm.show_first && norm.total_pages > 1 && range_start > 1;
+    let show_last_link = norm.show_last && norm.total_pages > 1 && range_end < norm.total_pages;
+    html! {
+        @if show_prev_next {
+            @if norm.current_page > 1 {
+                a href=(maud::display(PageHrefDisplay { base_href, page: current_page - 1 })) class=(full_nav_class_str(false)) aria-label=(shared::default_strings().pagination_previous_page) {
+                    (chevronLeft())
+                }
+            } @else {
+                span class=(full_nav_class_str(true)) {
+                    (chevronLeft())
+                }
+            }
+        }
+        @if show_first_link {
+            (render_page_link(base_href, 1, false))
+            @if range_start > 2 {
+                span class="inline-flex items-center justify-center min-w-[2.5rem] h-10 text-sm text-muted-foreground tracking-wider" { "..." }
+            }
+        }
+        @for page in range_start..=range_end {
+            (render_page_link(base_href, page, page == current_page))
+        }
+        @if show_last_link {
+            @if range_end < total_pages - 1 {
+                span class="inline-flex items-center justify-center min-w-[2.5rem] h-10 text-sm text-muted-foreground tracking-wider" { "..." }
+            }
+            (render_page_link(base_href, total_pages, false))
+        }
+        @if show_prev_next {
+            @if norm.current_page < norm.total_pages {
+                a href=(maud::display(PageHrefDisplay { base_href, page: current_page + 1 })) class=(full_nav_class_str(false)) aria-label=(shared::default_strings().pagination_next_page) {
+                    (chevronRight())
+                }
+            } @else {
+                span class=(full_nav_class_str(true)) {
+                    (chevronRight())
+                }
             }
         }
     }
@@ -692,48 +973,13 @@ pub fn paginationCompact(props: &PaginationProps) -> Markup {
 #[must_use]
 /// Computes pagination full for the component's markup or client-side bindings.
 pub fn paginationFull(props: &PaginationProps) -> Markup {
-    html! {
-        @if props.navigation.show_prev_next {
-            @if props.has_prev() {
-                a href=(buildPageHref(&props.base_href, props.current_page - 1)) class=(fullNavClasses(false)) aria-label=(shared::default_strings().pagination_previous_page) {
-                    (chevronLeft())
-                }
-            } @else {
-                span class=(fullNavClasses(true)) {
-                    (chevronLeft())
-                }
-            }
-        }
-        @if props.should_render_first_page_link() {
-            (PaginationItem(&PaginationItemProps::default().with_page(1).with_href(buildPageHref(&props.base_href, 1))))
-            @if props.first_visible_page() > 2 {
-                span class="inline-flex items-center justify-center min-w-[2.5rem] h-10 text-sm text-muted-foreground tracking-wider" { "..." }
-            }
-        }
-        @for page in props.get_page_range() {
-            (PaginationItem(&PaginationItemProps::default()
-                .with_page(page)
-                .with_href(buildPageHref(&props.base_href, page))
-                .with_active(page == props.current_page)))
-        }
-        @if props.should_render_last_page_link() {
-            @if props.last_visible_page() < props.total_pages - 1 {
-                span class="inline-flex items-center justify-center min-w-[2.5rem] h-10 text-sm text-muted-foreground tracking-wider" { "..." }
-            }
-            (PaginationItem(&PaginationItemProps::default().with_page(props.total_pages).with_href(buildPageHref(&props.base_href, props.total_pages))))
-        }
-        @if props.navigation.show_prev_next {
-            @if props.has_next() {
-                a href=(buildPageHref(&props.base_href, props.current_page + 1)) class=(fullNavClasses(false)) aria-label=(shared::default_strings().pagination_next_page) {
-                    (chevronRight())
-                }
-            } @else {
-                span class=(fullNavClasses(true)) {
-                    (chevronRight())
-                }
-            }
-        }
-    }
+    render_pagination_full_parts(
+        &props.base_href,
+        props.current_page,
+        props.total_pages,
+        props.navigation.show_prev_next,
+        normalized_pagination(props),
+    )
 }
 
 /// Computes attr id for the component's markup or client-side bindings.
@@ -750,30 +996,37 @@ fn attr_on_click(attrs: &BTreeMap<String, String>) -> Option<&str> {
 }
 
 #[must_use]
-/// Renders simple pagination markup. Emits client-side event bindings for its controls.
-pub fn SimplePagination(props: &SimplePaginationProps) -> Markup {
+/// Renders simple pagination markup with optional extra classes appended.
+pub(crate) fn render_simple_pagination_with_extra_class(
+    props: &SimplePaginationProps,
+    extra_class: &str,
+) -> Markup {
     if props.total_pages <= 1 {
         return html! {};
     }
-    let attrs = props.build_attributes();
-    let prev_attrs = props.build_prev_attributes();
-    let next_attrs = props.build_next_attributes();
+    let attrs = &props.attributes;
+    let prev_attrs = &props.prev_attributes;
+    let next_attrs = &props.next_attributes;
     html! {
         nav
-            class=(props.build_classes())
+            class=(shared::render_classes(&[
+                "flex items-center justify-between gap-4",
+                props.class.as_str(),
+                extra_class,
+            ]))
             aria-label=(shared::default_strings().pagination_aria_label)
-            data-smooth-preserve-scroll=[shared::attr_value(&attrs, "data-smooth-preserve-scroll")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            data-smooth-preserve-scroll=[shared::attr_or_default(attrs, "data-smooth-preserve-scroll", Some("true"))]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if props.has_prev() {
                 @if !props.prev_href.trim().is_empty() {
                     a
                         href=(&props.prev_href)
                         class="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg hover:bg-accent hover:text-accent-foreground transition-all duration-150"
-                        id=[attr_id(&prev_attrs)]
-                        data-testid=[attr_testid(&prev_attrs)]
-                        data-on:click=[attr_on_click(&prev_attrs)]
+                        id=[attr_id(prev_attrs)]
+                        data-testid=[attr_testid(prev_attrs)]
+                        data-on:click=[attr_on_click(prev_attrs)]
                     {
                         (chevronLeft())
                         span class="pagination-label" { (shared::default_strings().pagination_previous) }
@@ -782,9 +1035,9 @@ pub fn SimplePagination(props: &SimplePaginationProps) -> Markup {
                     button
                         type="button"
                         class="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg hover:bg-accent hover:text-accent-foreground transition-all duration-150"
-                        id=[attr_id(&prev_attrs)]
-                        data-testid=[attr_testid(&prev_attrs)]
-                        data-on:click=[attr_on_click(&prev_attrs)]
+                        id=[attr_id(prev_attrs)]
+                        data-testid=[attr_testid(prev_attrs)]
+                        data-on:click=[attr_on_click(prev_attrs)]
                     {
                         (chevronLeft())
                         span class="pagination-label" { (shared::default_strings().pagination_previous) }
@@ -797,16 +1050,16 @@ pub fn SimplePagination(props: &SimplePaginationProps) -> Markup {
                 }
             }
             span class="text-sm text-muted-foreground whitespace-nowrap" {
-                (format!("Page {} of {}", props.current_page, props.total_pages))
+                "Page " (props.current_page) " of " (props.total_pages)
             }
             @if props.has_next() {
                 @if !props.next_href.trim().is_empty() {
                     a
                         href=(&props.next_href)
                         class="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg hover:bg-accent hover:text-accent-foreground transition-all duration-150"
-                        id=[attr_id(&next_attrs)]
-                        data-testid=[attr_testid(&next_attrs)]
-                        data-on:click=[attr_on_click(&next_attrs)]
+                        id=[attr_id(next_attrs)]
+                        data-testid=[attr_testid(next_attrs)]
+                        data-on:click=[attr_on_click(next_attrs)]
                     {
                         span class="pagination-label" { (shared::default_strings().pagination_next) }
                         (chevronRight())
@@ -815,9 +1068,9 @@ pub fn SimplePagination(props: &SimplePaginationProps) -> Markup {
                     button
                         type="button"
                         class="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg hover:bg-accent hover:text-accent-foreground transition-all duration-150"
-                        id=[attr_id(&next_attrs)]
-                        data-testid=[attr_testid(&next_attrs)]
-                        data-on:click=[attr_on_click(&next_attrs)]
+                        id=[attr_id(next_attrs)]
+                        data-testid=[attr_testid(next_attrs)]
+                        data-on:click=[attr_on_click(next_attrs)]
                     {
                         span class="pagination-label" { (shared::default_strings().pagination_next) }
                         (chevronRight())
@@ -831,6 +1084,12 @@ pub fn SimplePagination(props: &SimplePaginationProps) -> Markup {
             }
         }
     }
+}
+
+#[must_use]
+/// Renders simple pagination markup. Emits client-side event bindings for its controls.
+pub fn SimplePagination(props: &SimplePaginationProps) -> Markup {
+    render_simple_pagination_with_extra_class(props, "")
 }
 
 #[must_use]

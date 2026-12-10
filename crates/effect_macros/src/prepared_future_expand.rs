@@ -175,8 +175,14 @@ pub fn operation(name: &str, input: Input, path: &TokenStream) -> syn::Result<To
         None
     };
     let graph = quote!(#path::__private::prepared_graph);
+    let roles = OperationRoles {
+        selector: &selector,
+        cleanup: &cleanup,
+        capacity: &capacity,
+        mapper: &mapper,
+    };
     let (selected, domain, value, state_bound, operation) =
-        operation_tokens(&mode, candidate.as_ref(), &selector, &capacity, path)?;
+        operation_tokens(&mode, candidate.as_ref(), &roles, path)?;
     let mut input_types = vec![
         (selection, quote!(S)),
         ("cleanup", quote!(C)),
@@ -195,12 +201,20 @@ pub fn operation(name: &str, input: Input, path: &TokenStream) -> syn::Result<To
     fields.finish_inferred(generics, &input_types, quote!(impl #graph::Description<Value=#value,Error=E,Env=R>),
         quote!(#state_bound E: Send + 'static, R: Send + Sync + 'static, S: for<'a> FnOnce(&'a R)-> &'a #selected + Send + 'static, C: for<'a> FnOnce(&'a R)-> &'a #path::PreparedCleanupConfig<E> + Send + 'static, K: FnOnce(#path::memory::MemoryError)->E + Send + 'static, M: FnMut(#domain)->E + Send + 'static, #candidate_bound),
         quote!(#graph::native_future(move |environment: #graph::Environment<R>, context: #graph::FutureContext<E>| async move {
-            let target = match environment.with(|env| #path::PreparedExitMapper::admit((#cleanup)(env))) {
-                Ok(Ok(target)) => target, Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
-            };
-            let outcome = { #operation };
-            target.map(outcome, #mapper)
+            #operation
         })))
+}
+
+/// Shared native role tokens passed into prepared communication expansions.
+struct OperationRoles<'a> {
+    /// Capability selector callback borrowing the target queue, hub, or subscription.
+    selector: &'a TokenStream,
+    /// Cleanup configuration selector callback.
+    cleanup: &'a TokenStream,
+    /// Capacity-refusal error mapper callback.
+    capacity: &'a TokenStream,
+    /// Domain-error mapper callback.
+    mapper: &'a TokenStream,
 }
 
 /// Selected owner, domain, value, state bound and native operation token bundle.
@@ -212,55 +226,117 @@ type PreparedOperationTokens = (
     TokenStream,
 );
 
-/// Emit a prepared queue offer using the selected owner and capacity mapper.
+/// Emit a prepared queue offer using one environment lock and direct environment transfer.
 fn queue_offer_tokens(
     body: &TokenStream,
-    selector: &TokenStream,
-    capacity: &TokenStream,
+    roles: &OperationRoles<'_>,
     path: &TokenStream,
 ) -> PreparedOperationTokens {
+    let OperationRoles {
+        selector,
+        cleanup,
+        capacity,
+        mapper,
+    } = roles;
     (
         quote!(#path::PreparedQueue<T>),
         quote!(#path::QueueError),
         quote!(()),
         quote!(T: Send + 'static,),
         quote! {
-            let queue = match environment.with(|env| (#selector)(env).try_clone()) {
-                Ok(Ok(queue)) => queue, Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
+            let (target, queue) = match environment.with(|env| {
+                let target = #path::PreparedExitMapper::admit((#cleanup)(env))?;
+                let queue = (#selector)(env).try_clone()?;
+                ::core::result::Result::<_, #path::memory::MemoryError>::Ok((target, queue))
+            }) {
+                Ok(Ok(admitted)) => admitted,
+                Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)),
+                Err(defect) => return #path::Exit::Die(defect),
             };
-            let candidate_env = match environment.try_clone() { Ok(env) => env, Err(error) => return #path::Exit::Fail((#capacity)(error)) };
-            let factory = move || candidate_env.with(|env| (#body)(env));
-            let pending = match queue.offer_try_with_context(context, factory) { Ok(pending) => pending, Err((error, _context, _factory)) => return #path::Exit::Fail((#capacity)(error)) };
-            pending.await
+            let factory = move || environment.with(|env| (#body)(env));
+            let pending = match queue.offer_try_with_context(context, factory) {
+                Ok(pending) => pending,
+                Err((error, _context, _factory)) => return #path::Exit::Fail((#capacity)(error)),
+            };
+            let outcome = pending.await;
+            target.map(outcome, #mapper)
         },
     )
+}
+
+/// Emit a prepared take operation using one environment lock for cleanup and take admission.
+fn take_operation_tokens(roles: &OperationRoles<'_>, path: &TokenStream) -> TokenStream {
+    let OperationRoles {
+        selector,
+        cleanup,
+        capacity,
+        mapper,
+    } = roles;
+    quote! {
+        let (target, pending) = match environment.with(|env| {
+            let target = #path::PreparedExitMapper::admit((#cleanup)(env))?;
+            match (#selector)(env).take_with_context(context) {
+                Ok(pending) => ::core::result::Result::<_, #path::memory::MemoryError>::Ok((target, pending)),
+                Err((error, _context)) => Err(error),
+            }
+        }) {
+            Ok(Ok(admitted)) => admitted,
+            Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)),
+            Err(defect) => return #path::Exit::Die(defect),
+        };
+        let outcome = pending.await;
+        target.map(outcome, #mapper)
+    }
+}
+
+/// Emit a prepared publication operation using one environment lock and direct environment transfer.
+fn publish_operation_tokens(
+    body: &TokenStream,
+    admit_method: &TokenStream,
+    roles: &OperationRoles<'_>,
+    path: &TokenStream,
+) -> TokenStream {
+    let OperationRoles {
+        selector,
+        cleanup,
+        capacity,
+        mapper,
+    } = roles;
+    quote! {
+        let (target, publication) = match environment.with(|env| {
+            let target = #path::PreparedExitMapper::admit((#cleanup)(env))?;
+            let publication = (#selector)(env).#admit_method()?;
+            ::core::result::Result::<_, #path::memory::MemoryError>::Ok((target, publication))
+        }) {
+            Ok(Ok(admitted)) => admitted,
+            Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)),
+            Err(defect) => return #path::Exit::Die(defect),
+        };
+        let factory = move || environment.with(|env| (#body)(env)).map_err(#path::PreparedCandidateFailure::Defect);
+        let outcome = publication.run_candidate_with_context(context, factory).await;
+        target.map(outcome, #mapper)
+    }
 }
 
 /// Select the owner and typed operation tokens for a prepared communication mode.
 fn operation_tokens(
     mode: &str,
     candidate: Option<&TokenStream>,
-    selector: &TokenStream,
-    capacity: &TokenStream,
+    roles: &OperationRoles<'_>,
     path: &TokenStream,
 ) -> syn::Result<PreparedOperationTokens> {
     Ok(match mode {
         "prepared_queue_offer" => {
             let body = candidate
                 .ok_or_else(|| syn::Error::new(proc_macro2::Span::call_site(), "missing body"))?;
-            queue_offer_tokens(body, selector, capacity, path)
+            queue_offer_tokens(body, roles, path)
         }
         "prepared_queue_take" => (
             quote!(#path::PreparedQueue<T>),
             quote!(#path::QueueError),
             quote!(#path::PreparedQueueItem<T>),
             quote!(T: Send + 'static,),
-            quote! {
-                let pending = match environment.with(|env| (#selector)(env).take_with_context(context)) {
-                    Ok(Ok(pending)) => pending, Ok(Err((error, _context))) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
-                };
-                pending.await
-            },
+            take_operation_tokens(roles, path),
         ),
         "prepared_pubsub_publish" => {
             let body = candidate
@@ -270,14 +346,7 @@ fn operation_tokens(
                 quote!(#path::PreparedPubSubError),
                 quote!(#path::PublishReport),
                 quote!(T: Send + Sync + 'static,),
-                quote! {
-                    let publication = match environment.with(|env| (#selector)(env).admit_publication()) {
-                        Ok(Ok(publication)) => publication, Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
-                    };
-                    let candidate_env = match environment.try_clone() { Ok(env) => env, Err(error) => return #path::Exit::Fail((#capacity)(error)) };
-                    let factory = move || candidate_env.with(|env| (#body)(env)).map_err(#path::PreparedCandidateFailure::Defect);
-                    publication.run_candidate_with_context(context, factory).await
-                },
+                publish_operation_tokens(body, &quote!(admit_publication), roles, path),
             )
         }
         "prepared_subscription_take" => (
@@ -285,12 +354,7 @@ fn operation_tokens(
             quote!(#path::PubSubError),
             quote!(#path::PreparedSubscriptionEvent<T>),
             quote!(T: Send + Sync + 'static,),
-            quote! {
-                let pending = match environment.with(|env| (#selector)(env).take_with_context(context)) {
-                    Ok(Ok(pending)) => pending, Ok(Err((error, _context))) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
-                };
-                pending.await
-            },
+            take_operation_tokens(roles, path),
         ),
         "prepared_subscription_set" => {
             let body = candidate
@@ -300,14 +364,7 @@ fn operation_tokens(
                 quote!(#path::PreparedPubSubError),
                 quote!(#path::PublishReport),
                 quote!(T: Send + Sync + 'static,),
-                quote! {
-                    let publication = match environment.with(|env| (#selector)(env).admit_set()) {
-                        Ok(Ok(publication)) => publication, Ok(Err(error)) => return #path::Exit::Fail((#capacity)(error)), Err(defect) => return #path::Exit::Die(defect),
-                    };
-                    let candidate_env = match environment.try_clone() { Ok(env) => env, Err(error) => return #path::Exit::Fail((#capacity)(error)) };
-                    let factory = move || candidate_env.with(|env| (#body)(env)).map_err(#path::PreparedCandidateFailure::Defect);
-                    publication.run_candidate_with_context(context, factory).await
-                },
+                publish_operation_tokens(body, &quote!(admit_set), roles, path),
             )
         }
         _ => {

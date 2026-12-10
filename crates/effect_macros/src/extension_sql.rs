@@ -498,12 +498,20 @@ enum Entry {
     /// Pure local bindings stay in the inert description's ordinary Rust block.
     Local(#[doc = "Native local declaration retained in the description block."] Box<Stmt>),
     /// Named configuration is evaluated once at its declared position.
-    Field(#[doc = "Configuration field name with its original diagnostic span."] Ident, #[doc = "Selected field expression evaluated at this position."] Box<Expr>),
+    Field(
+        #[doc = "Configuration field name with its original diagnostic span."] Ident,
+        #[doc = "Selected field expression evaluated at this position."] Box<Expr>,
+    ),
     /// Ordered call-shaped operation with native typed expressions.
-    Call(#[doc = "Operation name with its original diagnostic span."] Ident, #[doc = "Ordered native arguments supplied to the operation."] Vec<Expr>),
+    Call(
+        #[doc = "Operation name with its original diagnostic span."] Ident,
+        #[doc = "Ordered native arguments supplied to the operation."] Vec<Expr>,
+    ),
 }
 /// Parsed statement/mutation configuration; effectful construction is never inferred.
-struct Description(#[doc = "Configuration and operation entries in source evaluation order."] Vec<Entry>);
+struct Description(
+    #[doc = "Configuration and operation entries in source evaluation order."] Vec<Entry>,
+);
 impl Parse for Description {
     /// Parse only known descriptor shapes; semantic diagnostics retain original field spans.
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
@@ -559,11 +567,31 @@ fn literal_identifier(value: &Expr) -> syn::Result<()> {
     }
     Ok(())
 }
+/// Extract a string literal's text when an expression is a direct string literal.
+fn literal_str(value: &Expr) -> Option<String> {
+    if let Expr::Lit(literal) = value
+        && let syn::Lit::Str(text) = &literal.lit
+    {
+        Some(text.value())
+    } else {
+        None
+    }
+}
+/// Compute the exact UTF-8 byte length of a statically known double-quoted identifier.
+fn quoted_identifier_bytes(text: &str) -> usize {
+    text.split('.').fold(text.len(), |total, part| {
+        total
+            .saturating_add(part.matches('"').count())
+            .saturating_add(2)
+    })
+}
 /// Lower D02 with a first-error builder, moving native bindings without cloning application payloads.
 fn statement(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
     let Description(entries) = syn::parse2(input)?;
     let mut body = Vec::new();
     let mut predicate = false;
+    let mut sql_bytes: usize = 0;
+    let mut params: usize = 0;
     let builder = Ident::new("__sql_builder", Span::mixed_site());
     for entry in entries {
         match entry {
@@ -575,7 +603,15 @@ fn statement(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
                         "SQL named configuration supports `text:`; use ordered calls for identifier/fragment/where/param",
                     ));
                 }
-                body.push(quote!(let #builder = #builder.text(#value);));
+                match literal_str(&value) {
+                    Some(text) => {
+                        sql_bytes = sql_bytes.saturating_add(text.len());
+                        let operation =
+                            Ident::new("text_str", name.span().resolved_at(Span::mixed_site()));
+                        body.push(quote!(let #builder = #builder.#operation(#value);));
+                    }
+                    None => body.push(quote!(let #builder = #builder.text(#value);)),
+                }
             }
             Entry::Call(name, values) => {
                 arity(&name, &values, 1)?;
@@ -583,15 +619,28 @@ fn statement(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
                     return Err(syn::Error::new(name.span(), "expected one argument"));
                 };
                 let operation = match name.to_string().as_str() {
-                    "text" => Ident::new("text", name.span().resolved_at(Span::mixed_site())),
+                    "text" => literal_str(value).map_or_else(
+                        || Ident::new("text", name.span().resolved_at(Span::mixed_site())),
+                        |text| {
+                            sql_bytes = sql_bytes.saturating_add(text.len());
+                            Ident::new("text_str", name.span().resolved_at(Span::mixed_site()))
+                        },
+                    ),
                     "identifier" => {
                         literal_identifier(value)?;
+                        if let Some(text) = literal_str(value) {
+                            sql_bytes = sql_bytes.saturating_add(quoted_identifier_bytes(&text));
+                        }
                         Ident::new("identifier", name.span().resolved_at(Span::mixed_site()))
                     }
                     "fragment" => {
                         Ident::new("fragment", name.span().resolved_at(Span::mixed_site()))
                     }
-                    "param" => Ident::new("param", name.span().resolved_at(Span::mixed_site())),
+                    "param" => {
+                        sql_bytes = sql_bytes.saturating_add(1);
+                        params = params.saturating_add(1);
+                        Ident::new("param", name.span().resolved_at(Span::mixed_site()))
+                    }
                     "where" => {
                         if predicate {
                             return Err(syn::Error::new(
@@ -600,6 +649,7 @@ fn statement(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
                             ));
                         }
                         predicate = true;
+                        sql_bytes = sql_bytes.saturating_add(" WHERE ".len());
                         Ident::new("predicate", name.span().resolved_at(Span::mixed_site()))
                     }
                     _ => {
@@ -613,7 +663,9 @@ fn statement(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
             }
         }
     }
-    Ok(quote!({ let #builder = #path::SqlStatement::builder(); #(#body)* #builder.finish() }))
+    Ok(
+        quote!({ let #builder = #path::StatementBuilder::with_capacity(#sql_bytes, #params); #(#body)* #builder.finish() }),
+    )
 }
 /// Lower D03/D04 with nonempty assignments, literal duplicate diagnostics and exactly one guard.
 fn mutation(input: TokenStream, path: &TokenStream, update: bool) -> syn::Result<TokenStream> {
@@ -1487,6 +1539,37 @@ mod row_step_tests {
                 .contains("move | value | unrelated :: validate (value)")
         );
         assert!(!output.to_string().contains("__private :: unrelated"));
+        Ok(())
+    }
+    /// Verify `sql!` pre-sizes capacity and uses `text_str` for literals while preserving `text` for dynamic expressions.
+    #[test]
+    fn statement_pre_sizes_capacity_and_uses_text_str_for_literals() -> syn::Result<()> {
+        let output = statement(
+            quote!(
+                text("SELECT drink FROM ");
+                identifier("orders");
+                text(" WHERE id=");
+                param(1_i64);
+            ),
+            &quote!(sql_api),
+        )?
+        .to_string();
+        assert!(output.contains("sql_api :: StatementBuilder :: with_capacity (37usize , 1usize)"));
+        assert!(output.contains("text_str (\"SELECT drink FROM \")"));
+        assert!(output.contains("text_str (\" WHERE id=\")"));
+        assert!(!output.contains("text (\""));
+
+        let field_literal = statement(quote!(text: "SELECT 1",), &quote!(sql_api))?.to_string();
+        assert!(
+            field_literal
+                .contains("sql_api :: StatementBuilder :: with_capacity (8usize , 0usize)")
+        );
+        assert!(field_literal.contains("text_str (\"SELECT 1\")"));
+
+        let dynamic = statement(quote!(text: dynamic_sql,), &quote!(sql_api))?.to_string();
+        assert!(dynamic.contains("sql_api :: StatementBuilder :: with_capacity (0usize , 0usize)"));
+        assert!(dynamic.contains("text (dynamic_sql)"));
+        assert!(!dynamic.contains("text_str"));
         Ok(())
     }
 }

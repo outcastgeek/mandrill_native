@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::chatmessage as base;
 use maud::Markup;
 
@@ -48,48 +47,21 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addMessageNeomorphClasses(props: &ChatMessageProps) -> ChatMessageProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `ChatMessage` using the base markup with this family's styling applied.
 pub fn ChatMessage(props: &ChatMessageProps) -> Markup {
-    let neo_props = addMessageNeomorphClasses(props);
-    base::ChatMessage(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addInputNeomorphClasses(props: &ChatInputProps) -> ChatInputProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_chat_message_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `ChatInput` using the base markup with this family's styling applied.
 pub fn ChatInput(props: &ChatInputProps) -> Markup {
-    let neo_props = addInputNeomorphClasses(props);
-    base::ChatInput(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addTypingNeomorphClasses(props: &TypingIndicatorProps) -> TypingIndicatorProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_chat_input_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `TypingIndicator` using the base markup with this family's styling applied.
 pub fn TypingIndicator(props: &TypingIndicatorProps) -> Markup {
-    let neo_props = addTypingNeomorphClasses(props);
-    base::TypingIndicator(&neo_props)
+    base::render_typing_indicator_with_extra_class(props, "neomorph-flat")
 }
 
 #[cfg(test)]

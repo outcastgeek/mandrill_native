@@ -1232,11 +1232,17 @@ where
 /// Failures from the transaction-to-reactivity bridge and its visibility assertions.
 pub enum TransactionReactiveError {
     /// Transactional subscription setup or observation failed.
-    Subscription(/** The subscription failure returned by the transaction provider. */ TxSubscriptionError),
+    Subscription(
+        /** The subscription failure returned by the transaction provider. */ TxSubscriptionError,
+    ),
     /// Atomic transaction execution failed.
-    Transaction(/** The typed transaction failure before invalidation publication. */ TransactionError<()>),
+    Transaction(
+        /** The typed transaction failure before invalidation publication. */ TransactionError<()>,
+    ),
     /// Committed invalidation publication failed.
-    Invalidation(/** The publication error returned by the invalidation store. */ InvalidationError),
+    Invalidation(
+        /** The publication error returned by the invalidation store. */ InvalidationError,
+    ),
     /// An aborted transaction became externally visible.
     AbortInvariant,
     /// Failed notification was incorrectly reported as published.
@@ -1415,7 +1421,10 @@ where
 }
 
 /// Consumer cluster executor that dispatches accepted delivery work through its CPU provider.
-pub struct CpuClusterExecutor<R>(/** Associates the executor with the environment type without owning a provider. */ PhantomData<fn() -> R>);
+pub struct CpuClusterExecutor<R>(
+    /** Associates the executor with the environment type without owning a provider. */
+    PhantomData<fn() -> R>,
+);
 
 impl<R> CpuClusterExecutor<R> {
     #[must_use]

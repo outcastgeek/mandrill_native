@@ -1220,12 +1220,19 @@ pub fn gamificationIcon(value: &str, class: &str, _size: &str) -> Markup {
     }
 }
 
-#[must_use]
-/// Renders score badge markup.
-pub fn ScoreBadge(props: &ScoreBadgeProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders score badge markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_score_badge_with_extra_class(
+    props: &ScoreBadgeProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-sm font-semibold",
+        shared::badge_variant_classes(props.variant),
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
-        span class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        span class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             (props.score)
             @if props.show_max {
                 span class="opacity-70" { "/" (props.max_score) }
@@ -1235,13 +1242,26 @@ pub fn ScoreBadge(props: &ScoreBadgeProps) -> Markup {
 }
 
 #[must_use]
-/// Renders status badge markup.
-pub fn StatusBadge(props: &StatusBadgeProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders score badge markup.
+pub fn ScoreBadge(props: &ScoreBadgeProps) -> Markup {
+    render_score_badge_with_extra_class(props, "")
+}
+
+/// Renders status badge markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_status_badge_with_extra_class(
+    props: &StatusBadgeProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "inline-flex items-center gap-2 px-2 py-0.5 rounded-full text-xs font-medium",
+        props.class.as_str(),
+        extra_class,
+    ];
+    let dot_classes = ["w-2 h-2 rounded-full", props.get_dot_color()];
     html! {
-        span class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        span class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             @if props.show_dot {
-                span class=(shared::build_classes(&["w-2 h-2 rounded-full", props.get_dot_color()])) {}
+                span class=(shared::render_classes(&dot_classes)) {}
             }
             @if props.label.is_empty() { (&props.status) } @else { (&props.label) }
         }
@@ -1249,17 +1269,43 @@ pub fn StatusBadge(props: &StatusBadgeProps) -> Markup {
 }
 
 #[must_use]
-/// Renders difficulty badge markup.
-pub fn DifficultyBadge(props: &DifficultyBadgeProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders status badge markup.
+pub fn StatusBadge(props: &StatusBadgeProps) -> Markup {
+    render_status_badge_with_extra_class(props, "")
+}
+
+/// Renders difficulty badge markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_difficulty_badge_with_extra_class(
+    props: &DifficultyBadgeProps,
+    extra_class: &str,
+) -> Markup {
+    let color = match props.level.as_str() {
+        "easy" => "bg-success/10 text-success",
+        "medium" => "bg-warning/10 text-warning",
+        "hard" => "bg-destructive/10 text-destructive",
+        "expert" => "bg-primary/10 text-primary",
+        _ => "bg-muted text-muted-foreground",
+    };
+    let class_parts = [
+        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium",
+        color,
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
-        span class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        span class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             @if props.show_icon {
                 (gamificationIcon(props.get_icon(), "h-3.5 w-3.5", shared::SIZE_SM))
             }
             span class="capitalize" { (&props.level) }
         }
     }
+}
+
+#[must_use]
+/// Renders difficulty badge markup.
+pub fn DifficultyBadge(props: &DifficultyBadgeProps) -> Markup {
+    render_difficulty_badge_with_extra_class(props, "")
 }
 
 #[must_use]
@@ -1290,17 +1336,36 @@ pub fn SimpleDifficultyBadge(level: &str, class: &str) -> Markup {
     )
 }
 
-#[must_use]
-/// Renders gradient stat card markup.
-pub fn GradientStatCard(props: &GradientStatCardProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders gradient stat card markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_gradient_stat_card_with_extra_class(
+    props: &GradientStatCardProps,
+    extra_class: &str,
+) -> Markup {
+    let gradient: std::borrow::Cow<'_, str> = if !props.gradient_class.is_empty() {
+        std::borrow::Cow::Borrowed(&props.gradient_class)
+    } else if !props.gradient_from.is_empty() && !props.gradient_to.is_empty() {
+        std::borrow::Cow::Owned(format!(
+            "bg-gradient-to-r from-{} to-{}",
+            props.gradient_from, props.gradient_to
+        ))
+    } else {
+        std::borrow::Cow::Borrowed("bg-gradient-to-r from-primary to-primary/80")
+    };
+    let container_classes = [
+        "rounded-xl border-0 interactive-card",
+        gradient.as_ref(),
+        props.class.as_str(),
+        extra_class,
+    ];
+    let value_classes = ["text-4xl font-bold tabular-nums", props.text_class.as_str()];
+    let label_classes = ["text-sm opacity-90", props.text_class.as_str()];
     html! {
-        div class=(props.build_container_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&container_classes)) data-testid=[attr(&props.attributes, "data-testid")] {
             div class="p-6" {
                 div class="flex items-center justify-between" {
                     div class="flex flex-col gap-1" {
-                        span class=(props.build_value_classes()) { (&props.value) }
-                        span class=(props.build_label_classes()) { (&props.label) }
+                        span class=(shared::render_classes(&value_classes)) { (&props.value) }
+                        span class=(shared::render_classes(&label_classes)) { (&props.label) }
                     }
                     @if !props.icon.is_empty() {
                         (gamificationIcon(&props.icon, &props.build_icon_classes(), shared::SIZE_XL))
@@ -1309,6 +1374,12 @@ pub fn GradientStatCard(props: &GradientStatCardProps) -> Markup {
             }
         }
     }
+}
+
+#[must_use]
+/// Renders gradient stat card markup.
+pub fn GradientStatCard(props: &GradientStatCardProps) -> Markup {
+    render_gradient_stat_card_with_extra_class(props, "")
 }
 
 #[must_use]
@@ -1375,12 +1446,23 @@ pub fn itemProgressBarClass(progress: i32) -> String {
     shared::build_classes(&["h-full rounded-full transition-all duration-300", color])
 }
 
-#[must_use]
-/// Renders item card markup.
-pub fn ItemCard(props: &ItemCardProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders item card markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_item_card_with_extra_class(
+    props: &ItemCardProps,
+    extra_class: &str,
+) -> Markup {
+    let card_classes = [
+        "rounded-xl border border-border bg-card interactive-card",
+        if props.is_locked() {
+            "bg-muted/50 opacity-75"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
-        div class=(props.build_card_class()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&card_classes)) data-testid=[attr(&props.attributes, "data-testid")] {
             div class="p-6" {
                 div class="flex items-start gap-4" {
                     @if props.show_icon && !props.icon.is_empty() {
@@ -1402,7 +1484,7 @@ pub fn ItemCard(props: &ItemCardProps) -> Markup {
                         @if props.progress > 0 && !props.is_earned() {
                             div class="mt-2" {
                                 div class="h-2 bg-muted rounded-full overflow-hidden" {
-                                    div class=(itemProgressBarClass(props.progress)) style=(format!("width: {}%", props.progress)) {}
+                                    div class=(itemProgressBarClass(props.progress)) style=(maud::display(format_args!("width: {}%", props.progress))) {}
                                 }
                                 span class="text-xs text-muted-foreground mt-1" { (props.progress) "% complete" }
                             }
@@ -1415,6 +1497,12 @@ pub fn ItemCard(props: &ItemCardProps) -> Markup {
             }
         }
     }
+}
+
+#[must_use]
+/// Renders item card markup.
+pub fn ItemCard(props: &ItemCardProps) -> Markup {
+    render_item_card_with_extra_class(props, "")
 }
 
 #[must_use]
@@ -1457,12 +1545,18 @@ pub fn EarnedItemCard(
     )
 }
 
-#[must_use]
-/// Renders locked item card markup.
-pub fn LockedItemCard(props: &LockedItemCardProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders locked item card markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_locked_item_card_with_extra_class(
+    props: &LockedItemCardProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "rounded-xl border border-border bg-card",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
-        div class=(shared::build_classes(&["rounded-xl border border-border bg-card", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             div class="p-6" {
                 div class="flex items-center justify-between" {
                     span class="w-12 h-12 bg-muted rounded-full inline-flex items-center justify-center" {
@@ -1484,6 +1578,12 @@ pub fn LockedItemCard(props: &LockedItemCardProps) -> Markup {
 }
 
 #[must_use]
+/// Renders locked item card markup.
+pub fn LockedItemCard(props: &LockedItemCardProps) -> Markup {
+    render_locked_item_card_with_extra_class(props, "")
+}
+
+#[must_use]
 /// Renders simple locked item card markup.
 pub fn SimpleLockedItemCard(
     title: &str,
@@ -1500,16 +1600,25 @@ pub fn SimpleLockedItemCard(
     )
 }
 
-#[must_use]
-/// Renders action item card markup.
-pub fn ActionItemCard(
+/// Renders action item card markup with an extra trailing class appended to `props.item.class` without cloning `props`.
+pub(crate) fn render_action_item_card_with_extra_class(
     props: &ActionItemCardProps,
+    extra_class: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.item.build_attributes();
+    let card_classes = [
+        "rounded-xl border border-border bg-card interactive-card",
+        if props.item.is_locked() {
+            "bg-muted/50 opacity-75"
+        } else {
+            ""
+        },
+        props.item.class.as_str(),
+        extra_class,
+    ];
     html! {
-        div class=(props.item.build_card_class()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&card_classes)) data-testid=[attr(&props.item.attributes, "data-testid")] {
             div class="p-6" {
                 div class="flex flex-col gap-4" {
                     div class="flex items-start gap-4" {
@@ -1530,16 +1639,33 @@ pub fn ActionItemCard(
 }
 
 #[must_use]
-/// Renders star rating markup.
-pub fn StarRating(props: &StarRatingProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders action item card markup.
+pub fn ActionItemCard(
+    props: &ActionItemCardProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    render_action_item_card_with_extra_class(props, "", children)
+}
+
+/// Renders star rating markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_star_rating_with_extra_class(
+    props: &StarRatingProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = ["text-warning", props.class.as_str(), extra_class];
     html! {
-        span class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        span class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             @for i in 0..props.max_stars {
                 @if i < props.stars { (&props.filled_char) } @else { (&props.empty_char) }
             }
         }
     }
+}
+
+#[must_use]
+/// Renders star rating markup.
+pub fn StarRating(props: &StarRatingProps) -> Markup {
+    render_star_rating_with_extra_class(props, "")
 }
 
 #[must_use]
@@ -1554,20 +1680,37 @@ pub fn SimpleStarRating(stars: i32, class: &str) -> Markup {
 #[must_use]
 /// Renders star rating with label markup.
 pub fn StarRatingWithLabel(stars: i32, label: &str, class: &str) -> Markup {
-    html! { div class=(shared::build_classes(&["inline-flex items-center gap-2", class])) { (SimpleStarRating(stars, "")) @if !label.is_empty() { span class="text-sm text-muted-foreground" { (label) } } } }
+    let class_parts = ["inline-flex items-center gap-2", class];
+    html! { div class=(shared::render_classes(&class_parts)) { (SimpleStarRating(stars, "")) @if !label.is_empty() { span class="text-sm text-muted-foreground" { (label) } } } }
+}
+
+/// Renders file item card markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_file_item_card_with_extra_class(
+    props: &FileItemCardProps,
+    extra_class: &str,
+) -> Markup {
+    render_file_item_card(props, extra_class, None)
 }
 
 #[must_use]
 /// Renders file item card markup.
 pub fn FileItemCard(props: &FileItemCardProps) -> Markup {
-    render_file_item_card(props, None)
+    render_file_item_card(props, "", None)
 }
 
 /// Render file item card for the component's rendered output.
-fn render_file_item_card(props: &FileItemCardProps, action: Option<Markup>) -> Markup {
-    let attrs = props.build_attributes();
+fn render_file_item_card(
+    props: &FileItemCardProps,
+    extra_class: &str,
+    action: Option<Markup>,
+) -> Markup {
+    let class_parts = [
+        "rounded-xl border border-border bg-card",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
-        div class=(shared::build_classes(&["rounded-xl border border-border bg-card", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             div class="p-6" {
                 div class="flex items-start justify-between gap-4" {
                     div class=(if action.is_some() { "flex items-start gap-4 flex-1" } else { "flex items-start gap-4" }) {
@@ -1586,7 +1729,7 @@ fn render_file_item_card(props: &FileItemCardProps, action: Option<Markup>) -> M
                                         span class="font-medium" { (props.progress) "%" }
                                     }
                                     div class="w-full h-2 bg-muted rounded-full overflow-hidden" {
-                                        div class=(itemProgressBarClass(props.progress)) style=(format!("width: {}%", props.progress)) {}
+                                        div class=(itemProgressBarClass(props.progress)) style=(maud::display(format_args!("width: {}%", props.progress))) {}
                                     }
                                 }
                             }
@@ -1595,7 +1738,7 @@ fn render_file_item_card(props: &FileItemCardProps, action: Option<Markup>) -> M
                     @if action.is_none() && (props.progress > 0 || !props.progress_label.is_empty()) {
                         div class="flex flex-col items-end gap-1 text-right" {
                             span class="text-sm text-muted-foreground" { (&props.progress_label) }
-                            div class="w-32 h-2 bg-muted rounded-full overflow-hidden" { div class=(itemProgressBarClass(props.progress)) style=(format!("width: {}%", props.progress)) {} }
+                            div class="w-32 h-2 bg-muted rounded-full overflow-hidden" { div class=(itemProgressBarClass(props.progress)) style=(maud::display(format_args!("width: {}%", props.progress))) {} }
                             span class="text-sm font-medium" { (props.progress) "%" }
                         }
                     }
@@ -1628,19 +1771,26 @@ pub fn SimpleFileItemCard(
     )
 }
 
-#[must_use]
-/// Renders notification pill markup.
-pub fn NotificationPill(props: &NotificationPillProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders notification pill markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_notification_pill_with_extra_class(
+    props: &NotificationPillProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "notification-pill flex items-center font-bold text-sm px-4 py-2 rounded-full shadow-lg",
+        props.color_class.as_str(),
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         div
             id=[shared::optional_attr(&props.id)]
-            class=(props.build_classes())
-            role=[attr(&attrs, "role")]
-            aria-live=[attr(&attrs, "aria-live")]
-            data-testid=[attr(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            role="status"
+            aria-live="polite"
+            data-testid=[attr(&props.attributes, "data-testid")]
         {
-            @if let Some(icon) = props.icon_svg.clone() {
+            @if let Some(icon) = &props.icon_svg {
                 span class="mr-1.5" { (icon) }
             } @else if !props.icon_emoji.is_empty() {
                 span class="mr-1.5 text-base" { (&props.icon_emoji) }
@@ -1651,13 +1801,23 @@ pub fn NotificationPill(props: &NotificationPillProps) -> Markup {
 }
 
 #[must_use]
+/// Renders notification pill markup.
+pub fn NotificationPill(props: &NotificationPillProps) -> Markup {
+    render_notification_pill_with_extra_class(props, "")
+}
+
+#[must_use]
 /// Renders notification pill container markup.
 pub fn NotificationPillContainer(
     class: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    html! { div class=(shared::build_classes(&["fixed top-4 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 pointer-events-none", class])) { (children) } }
+    let class_parts = [
+        "fixed top-4 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 pointer-events-none",
+        class,
+    ];
+    html! { div class=(shared::render_classes(&class_parts)) { (children) } }
 }
 
 #[must_use]
@@ -1670,28 +1830,37 @@ pub fn levelUpOverlayTitle(props: &LevelUpOverlayProps) -> String {
     }
 }
 
-#[must_use]
-/// Renders level up overlay markup.
-pub fn LevelUpOverlay(
+/// Renders level up overlay markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_level_up_overlay_with_extra_class(
     props: &LevelUpOverlayProps,
+    extra_class: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "fixed inset-0 z-50 flex items-center justify-center",
+        props.class.as_str(),
+        extra_class,
+    ];
+    let title = if props.title.is_empty() {
+        "Level Up!"
+    } else {
+        props.title.as_str()
+    };
     html! {
         div
             id=[shared::optional_attr(&props.id)]
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             style="background: var(--overlay-bg); backdrop-filter: blur(4px);"
-            role=[attr(&attrs, "role")]
-            aria-label=[attr(&attrs, "aria-label")]
-            data-testid=[attr(&attrs, "data-testid")]
+            role="dialog"
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.title)]
+            data-testid=[attr(&props.attributes, "data-testid")]
         {
             div class="relative p-8 rounded-2xl shadow-xl text-center flex flex-col items-center max-w-sm mx-4 bg-stat-level text-stat-level-foreground" {
                 div class="starburst" {}
                 div class="starburst" style="animation-delay: 0.15s;" {}
                 div class="starburst" style="animation-delay: 0.3s;" {}
-                p class="text-sm font-semibold uppercase tracking-widest opacity-80 relative z-10" { (levelUpOverlayTitle(props)) }
+                p class="text-sm font-semibold uppercase tracking-widest opacity-80 relative z-10" { (title) }
                 h3 class="text-3xl font-heading font-bold mt-1 relative z-10" { (&props.level) }
                 @if !props.subtitle.is_empty() { p class="text-sm opacity-80 mt-2 relative z-10" { (&props.subtitle) } }
                 (children)
@@ -1701,9 +1870,27 @@ pub fn LevelUpOverlay(
 }
 
 #[must_use]
+/// Renders level up overlay markup.
+pub fn LevelUpOverlay(
+    props: &LevelUpOverlayProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    render_level_up_overlay_with_extra_class(props, "", children)
+}
+
+/// Renders file item card with action markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_file_item_card_with_action_with_extra_class(
+    props: &FileItemCardProps,
+    extra_class: &str,
+    children: Markup,
+) -> Markup {
+    render_file_item_card(props, extra_class, Some(children))
+}
+
+#[must_use]
 /// Renders file item card with action markup.
 pub fn FileItemCardWithAction(props: &FileItemCardProps, children: Markup) -> Markup {
-    render_file_item_card(props, Some(children))
+    render_file_item_card(props, "", Some(children))
 }
 
 #[cfg(test)]

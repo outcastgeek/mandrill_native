@@ -4,7 +4,7 @@ use super::{
     render_contracts::{ResourcePageShellOptions, ResourceRenderContext},
     render_helpers::{
         resource_dashboard_action_variant, resource_dashboard_section_has_content,
-        resource_delete_button_attrs, resource_first_href, shared_values, text,
+        resource_delete_button_attrs, resource_first_href, text, with_shared,
     },
     render_list::{resource_action_label, resource_delete_action_attributes, resource_pagination},
 };
@@ -36,7 +36,38 @@ pub fn resource_dashboard_search_form(
     c: ResourceRenderContext<'_>,
     search: &DashboardSearchVM,
 ) -> Markup {
-    html! {@if dashboard_search_enabled(search){(form::Form(&form::FormProps{method:"GET".into(),action:search.action.clone(),class:"max-w-xl".into(),attributes:[("role".into(),"search".into()),("aria-label".into(),dashboard_search_aria_label(search,&c.t("common.search")))].into(),..Default::default()},input::CommandSearchInput(&input::CommandSearchInputProps{id:search.id.clone(),name:dashboard_search_name(search),value:text(&search.value),placeholder:dashboard_search_placeholder(search,&c.t("common.search")),aria_label:dashboard_search_aria_label(search,&c.t("common.search")),size:shared::SIZE_MD,shortcut_label:dashboard_search_shortcut_label(search,&c.t("common.search_shortcut")),enable_global_shortcut:true,full_width:true,..Default::default()})))}}
+    if !dashboard_search_enabled(search) {
+        return Markup::default();
+    }
+    let search_label = c.t("common.search");
+    let aria_label = dashboard_search_aria_label(search, &search_label);
+    let placeholder = dashboard_search_placeholder(search, &search_label);
+    let shortcut_label = dashboard_search_shortcut_label(search, &c.t("common.search_shortcut"));
+    form::Form(
+        &form::FormProps {
+            method: "GET".into(),
+            action: search.action.clone(),
+            class: "max-w-xl".into(),
+            attributes: [
+                ("role".into(), "search".into()),
+                ("aria-label".into(), aria_label.clone()),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        input::CommandSearchInput(&input::CommandSearchInputProps {
+            id: search.id.clone(),
+            name: dashboard_search_name(search),
+            value: text(&search.value),
+            placeholder,
+            aria_label,
+            size: shared::SIZE_MD,
+            shortcut_label,
+            enable_global_shortcut: true,
+            full_width: true,
+            ..Default::default()
+        }),
+    )
 }
 #[must_use]
 /// Render media search, count/filter chips, and recent rows with pagination or the configured empty state.
@@ -46,18 +77,15 @@ pub fn media_dashboard_workbench(
     token: &str,
     field: &str,
 ) -> Markup {
-    let stats = shared_values(p.stats.as_ref());
-    let filters = shared_values(p.filters.as_ref());
-    let rows = shared_values(p.primary_section.rows.as_ref());
     html! {div class="space-y-5" {
         (resourceui::Toolbar(&resourceui::ToolbarProps::default(),html!{
-            (resourceui::Split(&resourceui::SplitProps::default(),html!{div class="min-w-0 flex-1" {(resource_dashboard_search_form(c,&p.search))}@if !stats.is_empty(){(resourceui::StatGroup(&resourceui::StatGroupProps::default(),html!{@for stat in &stats {(media_dashboard_stat_chip(stat))}}))}}))
-            @if !filters.is_empty(){(resourceui::FilterGroup(&resourceui::FilterGroupProps{aria_label:c.t("common.filter"),class:"mt-4 border-t border-border pt-4".into(),..Default::default()},html!{@for filter in &filters {(media_dashboard_filter_chip(filter))}}))}
+            (resourceui::Split(&resourceui::SplitProps::default(),html!{div class="min-w-0 flex-1" {(resource_dashboard_search_form(c,&p.search))}(with_shared(p.stats.as_ref(), |stats| html! {@if !stats.is_empty(){(resourceui::StatGroup(&resourceui::StatGroupProps::default(),html!{@for stat in stats {(media_dashboard_stat_chip(stat))}}))}}))}))
+            (with_shared(p.filters.as_ref(), |filters| html! {@if !filters.is_empty(){(resourceui::FilterGroup(&resourceui::FilterGroupProps{aria_label:c.t("common.filter"),class:"mt-4 border-t border-border pt-4".into(),..Default::default()},html!{@for filter in filters {(media_dashboard_filter_chip(filter))}}))}}))
         }))
-        (resourceui::Panel(&resourceui::PanelProps{title:p.primary_section.title.clone(),description:media_dashboard_result_description(c,&p.search),no_padding:true,..Default::default()},html!{
+        (resourceui::Panel(&resourceui::PanelProps{title:p.primary_section.title.clone(),description:media_dashboard_result_description(c,&p.search),no_padding:true,..Default::default()},with_shared(p.primary_section.rows.as_ref(), |rows| html!{
             @if rows.is_empty(){div class="p-8" {(emptystate::EmptyState(&emptystate::EmptyStateProps{title:p.primary_section.empty_title.clone(),description:p.primary_section.empty_description.clone(),..Default::default()},Markup::default()))}}
-            @else {(resourceui::ResultList(&resourceui::ResultListProps::default(),html!{@for row in &rows {(media_dashboard_workbench_row(c,row,token,field))}}))(media_dashboard_pagination(c,&p.primary_section.pagination))}
-        }))
+            @else {(resourceui::ResultList(&resourceui::ResultListProps::default(),html!{@for row in rows {(media_dashboard_workbench_row(c,row,token,field))}}))(media_dashboard_pagination(c,&p.primary_section.pagination))}
+        })))
     }}
 }
 #[must_use]
@@ -131,8 +159,9 @@ pub fn media_dashboard_badge(b: &DashboardRowBadgeVM) -> Markup {
 #[must_use]
 /// Render the row's shared badge collection when it contains entries.
 pub fn media_dashboard_badges(row: &DashboardRowVM) -> Markup {
-    let badges = shared_values(row.badges.as_ref());
-    html! {@if !badges.is_empty(){div class="mt-3 flex flex-wrap gap-2" {@for badge in &badges {(media_dashboard_badge(badge))}}}}
+    with_shared(row.badges.as_ref(), |badges| {
+        html! {@if !badges.is_empty(){div class="mt-3 flex flex-wrap gap-2" {@for badge in badges {(media_dashboard_badge(badge))}}}}
+    })
 }
 #[must_use]
 /// Render row actions with the row title included in accessible action labels.
@@ -144,7 +173,9 @@ pub fn media_dashboard_row_actions(
 ) -> Markup {
     resourceui::ActionGroup(
         &resourceui::ActionGroupProps::default(),
-        html! {@for a in shared_values(row.actions.as_ref()){(media_dashboard_row_action_with_title(c,&a,&row.title,token,field))}},
+        with_shared(row.actions.as_ref(), |actions| {
+            html! {@for a in actions {(media_dashboard_row_action_with_title(c,a,&row.title,token,field))}}
+        }),
     )
 }
 #[must_use]
@@ -308,7 +339,7 @@ pub fn resource_dashboard_page_body(
     p: &ResourceDashboardPageVM,
     o: &ResourcePageShellOptions,
 ) -> Markup {
-    html! {(resource_dashboard_search_form(c,&p.search))@for s in shared_values(p.sections.as_ref()){@if resource_dashboard_section_has_content(&s){(resource_dashboard_section_view(c,&s,&o.csrf_token,&o.csrf_field_name))}}}
+    html! {(resource_dashboard_search_form(c,&p.search))(with_shared(p.sections.as_ref(), |sections| html! {@for s in sections {@if resource_dashboard_section_has_content(s){(resource_dashboard_section_view(c,s,&o.csrf_token,&o.csrf_field_name))}}}))}
 }
 #[must_use]
 /// Render section headings, metrics, resource rows, actions, and list pagination in one card.
@@ -318,9 +349,6 @@ pub fn resource_dashboard_section_view(
     token: &str,
     field: &str,
 ) -> Markup {
-    let metrics = shared_values(s.metrics.as_ref());
-    let items = shared_values(s.items.as_ref());
-    let actions = shared_values(s.actions.as_ref());
     card::Card(
         &card::CardProps {
             class: "rounded-xl border border-border shadow-sm".into(),
@@ -333,9 +361,9 @@ pub fn resource_dashboard_section_view(
             },
             html! {
                 @if !s.title.trim().is_empty(){div class="space-y-1" {(heading::H2("lg",false,"font-semibold",html!{(&s.title)}))@if !s.description.trim().is_empty(){p class="text-sm text-muted-foreground" {(&s.description)}}}}
-                @if !metrics.is_empty(){div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" {@for m in &metrics {div class="rounded-xl border border-border bg-card p-4" {p class="text-sm text-muted-foreground" {(&m.label)}p class="mt-2 text-3xl font-semibold text-foreground" {(&m.value)}@if !m.description.trim().is_empty(){p class="mt-2 text-sm text-muted-foreground" {(&m.description)}}}}}}
-                @if !items.is_empty(){div class="space-y-4" {@for i in &items {(resource_dashboard_item(c,i,token,field))}}}
-                @if !actions.is_empty(){div class="flex flex-wrap gap-3" {@for a in &actions {(button::Button(&button::ButtonProps{as_element:shared::ELEMENT_A,href:a.href.clone(),variant:shared::VARIANT_OUTLINE,size:shared::SIZE_SM,..Default::default()},html!{(&a.label)}))}}}
+                (with_shared(s.metrics.as_ref(), |metrics| html! {@if !metrics.is_empty(){div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" {@for m in metrics {div class="rounded-xl border border-border bg-card p-4" {p class="text-sm text-muted-foreground" {(&m.label)}p class="mt-2 text-3xl font-semibold text-foreground" {(&m.value)}@if !m.description.trim().is_empty(){p class="mt-2 text-sm text-muted-foreground" {(&m.description)}}}}}}}))
+                (with_shared(s.items.as_ref(), |items| html! {@if !items.is_empty(){div class="space-y-4" {@for i in items {(resource_dashboard_item(c,i,token,field))}}}}))
+                (with_shared(s.actions.as_ref(), |actions| html! {@if !actions.is_empty(){div class="flex flex-wrap gap-3" {@for a in actions {(button::Button(&button::ButtonProps{as_element:shared::ELEMENT_A,href:a.href.clone(),variant:shared::VARIANT_OUTLINE,size:shared::SIZE_SM,..Default::default()},html!{(&a.label)}))}}}}))
                 (resource_pagination(c,&s.pagination))
             },
         ),
@@ -354,10 +382,10 @@ pub fn resource_dashboard_item(
     html! {div class="rounded-xl border border-border bg-card p-4" {div class="flex flex-wrap items-start justify-between gap-3" {
         div class="min-w-0 space-y-1" {@if !href.is_empty(){a href=(href) class="break-words text-base font-semibold text-foreground [overflow-wrap:anywhere] hover:text-primary" {(title)}}@else{p class="break-words text-base font-semibold text-foreground [overflow-wrap:anywhere]" {(title)}}
             @if !i.summary.trim().is_empty(){p class="break-words text-sm text-muted-foreground [overflow-wrap:anywhere]" {(text(&i.summary))}}
-            @if !shared_values(i.meta.as_ref()).is_empty(){div class="flex flex-wrap gap-x-3 gap-y-1 text-sm text-muted-foreground" {@for m in &shared_values(i.meta.as_ref()) {div class="break-words [overflow-wrap:anywhere]" {@if let Some(component)=&m.component {(component)}@else{(&m.value)}}}}}
+            (with_shared(i.meta.as_ref(), |meta| html! {@if !meta.is_empty(){div class="flex flex-wrap gap-x-3 gap-y-1 text-sm text-muted-foreground" {@for m in meta {div class="break-words [overflow-wrap:anywhere]" {@if let Some(component)=&m.component {(component)}@else{(&m.value)}}}}}}))
         }
         div class="flex flex-wrap items-center gap-2" {@if !i.status.trim().is_empty(){(badge::Badge(&badge::BadgeProps{variant:shared::VARIANT_OUTLINE,size:shared::SIZE_SM,pill:true,..Default::default()},html!{(&i.status)}))}
-            @for a in &shared_values(i.actions.as_ref()) {@if a.kind.as_str()==RESOURCE_ITEM_ACTION_KIND_DELETE {(form::FormWithCSRF(&form::FormProps{method:"POST".into(),action:a.href.clone(),class:"inline".into(),..Default::default()},token,field,button::Button(&button::ButtonProps{button_type:"submit",variant:shared::VARIANT_DESTRUCTIVE,size:shared::SIZE_SM,attributes:resource_delete_button_attrs(&a.confirm_message),..Default::default()},html!{(&a.label)})))}@else{(button::Button(&button::ButtonProps{as_element:shared::ELEMENT_A,href:a.href.clone(),variant:shared::VARIANT_GHOST,size:shared::SIZE_SM,..Default::default()},html!{(&a.label)}))}}
+            (with_shared(i.actions.as_ref(), |actions| html! {@for a in actions {@if a.kind.as_str()==RESOURCE_ITEM_ACTION_KIND_DELETE {(form::FormWithCSRF(&form::FormProps{method:"POST".into(),action:a.href.clone(),class:"inline".into(),..Default::default()},token,field,button::Button(&button::ButtonProps{button_type:"submit",variant:shared::VARIANT_DESTRUCTIVE,size:shared::SIZE_SM,attributes:resource_delete_button_attrs(&a.confirm_message),..Default::default()},html!{(&a.label)})))}@else{(button::Button(&button::ButtonProps{as_element:shared::ELEMENT_A,href:a.href.clone(),variant:shared::VARIANT_GHOST,size:shared::SIZE_SM,..Default::default()},html!{(&a.label)}))}}}))
         }
     }}}
 }

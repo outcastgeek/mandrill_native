@@ -49,27 +49,23 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &CheckboxProps) -> CheckboxProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[
+/// Returns the neomorphic class prefixes for a checkbox's validation state.
+const fn neomorph_checkbox_prefixes(props: &CheckboxProps) -> (&'static str, &'static str) {
+    (
         "neomorph-concave-sm checked:neomorph-flat-sm",
         if props.validation.error {
             "border-destructive"
         } else {
             ""
         },
-        props.class.as_str(),
-    ]);
-    props
+    )
 }
 
 #[must_use]
 /// Renders `Checkbox` using the base markup with this family's styling applied.
 pub fn Checkbox(props: &CheckboxProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Checkbox(&neo_props)
+    let (prefix_a, prefix_b) = neomorph_checkbox_prefixes(props);
+    base::render_checkbox_with_prefixes(props, prefix_a, prefix_b)
 }
 
 #[must_use]
@@ -79,8 +75,8 @@ pub fn CheckboxWithLabel(
     label: impl Into<String>,
     helper_text: impl Into<String>,
 ) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::CheckboxWithLabel(&neo_props, label, helper_text)
+    let (prefix_a, prefix_b) = neomorph_checkbox_prefixes(props);
+    base::render_checkbox_with_label_prefixes(props, prefix_a, prefix_b, label, helper_text)
 }
 
 #[must_use]
@@ -110,8 +106,8 @@ pub fn CheckboxCard(
     title: impl Into<String>,
     description: impl Into<String>,
 ) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::CheckboxCard(&neo_props, title, description)
+    let (prefix_a, prefix_b) = neomorph_checkbox_prefixes(props);
+    base::render_checkbox_card_prefixes(props, prefix_a, prefix_b, title, description)
 }
 
 #[must_use]

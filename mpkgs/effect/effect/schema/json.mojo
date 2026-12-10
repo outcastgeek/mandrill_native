@@ -19,6 +19,7 @@ from ..memory.storage import (
     MemoryPlan,
     Partition,
 )
+from std.memory import unsafe_memcpy
 from std.sys import size_of, align_of
 from std.collections.string import StringSpan
 from std.math import isfinite
@@ -209,17 +210,29 @@ struct _Document(Movable):
         var grown = needed
         if capacity <= Int.max // 2:
             grown = max(grown, capacity * 2)
-        var replacement = self._growing.value().allocate_bytes(
-            _checked_mul(grown, size_of[_Node]()), align_of[_Node]()
-        )
+        var replacement: BufferLease
+        try:
+            replacement = self._growing.value().allocate_bytes(
+                _checked_mul(grown, size_of[_Node]()), align_of[_Node]()
+            )
+        except error:
+            if grown > needed:
+                replacement = self._growing.value().allocate_bytes(
+                    _checked_mul(needed, size_of[_Node]()), align_of[_Node]()
+                )
+            else:
+                raise error^
         var target = Pointer[_Node, MutUntrackedOrigin](
             unsafe_from_address=replacement.address()
         )
         # SAFETY: only the initialized scalar-node prefix is copied. Both
         # backing owners remain alive until the complete copy is installed.
-        for index in range(self.used):
-            target.unsafe_offset(index).unsafe_write(self._unsafe_node(index)[])
-        _ = replacement
+        if self.used > 0:
+            unsafe_memcpy(
+                dest=target, src=self._unsafe_node(0), count=self.used
+            )
+            _ = self.nodes.address()
+            _ = replacement.address()
         self.nodes = replacement^
 
     def reserve_text(mut self, needed: Int) raises MemoryError:
@@ -231,9 +244,15 @@ struct _Document(Movable):
         var grown = needed
         if capacity <= Int.max // 2:
             grown = max(grown, capacity * 2)
-        var replacement = ByteBuffer(
-            self._growing.value().allocate_bytes(grown)
-        )
+        var storage: BufferLease
+        try:
+            storage = self._growing.value().allocate_bytes(grown)
+        except error:
+            if grown > needed:
+                storage = self._growing.value().allocate_bytes(needed)
+            else:
+                raise error^
+        var replacement = ByteBuffer(storage^)
         replacement.extend(self.text.as_span())
         self.text = replacement^
 
@@ -248,19 +267,28 @@ struct _Document(Movable):
         var grown = needed
         if capacity <= Int.max // 2:
             grown = max(grown, capacity * 2)
-        var replacement = self._growing.value().allocate_bytes(
-            _checked_mul(grown, size_of[_Frame]()), align_of[_Frame]()
-        )
+        var replacement: BufferLease
+        try:
+            replacement = self._growing.value().allocate_bytes(
+                _checked_mul(grown, size_of[_Frame]()), align_of[_Frame]()
+            )
+        except error:
+            if grown > needed:
+                replacement = self._growing.value().allocate_bytes(
+                    _checked_mul(needed, size_of[_Frame]()), align_of[_Frame]()
+                )
+            else:
+                raise error^
         var previous = Pointer[_Frame, MutUntrackedOrigin](
             unsafe_from_address=self.stack.address()
         )
         var target = Pointer[_Frame, MutUntrackedOrigin](
             unsafe_from_address=replacement.address()
         )
-        for index in range(initialized):
-            target.unsafe_offset(index).unsafe_write(
-                previous.unsafe_offset(index)[]
-            )
+        if initialized > 0:
+            unsafe_memcpy(dest=target, src=previous, count=initialized)
+            _ = self.stack.address()
+            _ = replacement.address()
         self.stack = replacement^
 
     def _unsafe_node(self, index: Int) -> Pointer[_Node, MutUntrackedOrigin]:
@@ -648,6 +676,55 @@ struct PreparedJsonValue[origin: ImmOrigin](ImplicitlyCopyable, Sized):
             return None
         return self._text(node.key_start, node.key_length)
 
+    def member_name(
+        self,
+    ) raises SchemaIssue -> Span[mut=False, UInt8, Self.origin]:
+        var node = self._document[].read(self._index)
+        if node.key_start < 0:
+            raise SchemaIssue(SchemaIssueKind.type_mismatch)
+        var bytes = self._document[].text_span(node.key_start, node.key_length)
+        return Span(
+            unsafe_ptr=Pointer[UInt8, Self.origin](
+                unsafe_from_address=Int(bytes.unsafe_ptr())
+            ),
+            length=len(bytes),
+        )
+
+    def text(
+        self,
+    ) raises SchemaIssue -> Span[mut=False, UInt8, Self.origin]:
+        var node = self._document[].read(self._index)
+        if node.kind != ValueKind.string and node.kind != ValueKind.number:
+            raise SchemaIssue(
+                SchemaIssueKind.type_mismatch, 0, ValueKind.string, node.kind
+            )
+        var bytes = self._document[].text_span(node.start, node.length)
+        return Span(
+            unsafe_ptr=Pointer[UInt8, Self.origin](
+                unsafe_from_address=Int(bytes.unsafe_ptr())
+            ),
+            length=len(bytes),
+        )
+
+    def as_u64(self) raises SchemaIssue -> UInt64:
+        var node = self._document[].read(self._index)
+        if node.kind != ValueKind.number:
+            raise SchemaIssue(
+                SchemaIssueKind.type_mismatch, 0, ValueKind.number, node.kind
+            )
+        var text = self._document[].text_span(node.start, node.length)
+        var value = UInt64(0)
+        for byte in text:
+            var digit = Int(byte) - 48
+            if (
+                digit < 0
+                or digit > 9
+                or value > (UInt64.max - UInt64(digit)) // 10
+            ):
+                raise SchemaIssue(SchemaIssueKind.integer_range)
+            value = value * 10 + UInt64(digit)
+        return value
+
     def first_child(self) raises SchemaIssue -> Optional[Self]:
         var next = self._document[].read(self._index).first
         if next < 0:
@@ -716,6 +793,37 @@ struct JsonValue(Movable, Sized):
             ),
             unsafe_index=self._index,
         )
+
+    def _view_at(self, index: Int) -> PreparedJsonValue[origin_of(self)]:
+        return PreparedJsonValue(
+            unsafe_document=Pointer[_Document, origin_of(self)](
+                unsafe_from_address=Int(
+                    Pointer(to=self._unsafe_owner.value().value())
+                )
+            ),
+            unsafe_index=index,
+        )
+
+    def _materialize[
+        origin: ImmOrigin
+    ](self, selected: PreparedJsonValue[origin]) raises SchemaIssue -> Self:
+        try:
+            return Self(
+                unsafe_owner=self._unsafe_owner.try_clone(),
+                index=selected._index,
+            )
+        except error:
+            raise SchemaIssue.backing(error)
+
+    def _at_node(self, index: Int) raises SchemaIssue -> Self:
+        _ = self._unsafe_owner.value().value().read(index)
+        try:
+            return Self(
+                unsafe_owner=self._unsafe_owner.try_clone(),
+                index=index,
+            )
+        except error:
+            raise SchemaIssue.backing(error)
 
     def __len__(self) -> Int:
         return len(self.view())
@@ -1076,6 +1184,36 @@ struct _Parser[origin: ImmOrigin](Movable):
         except error:
             raise SchemaIssue.backing(error)
 
+    def _write_span(
+        mut self, bytes: Span[mut=False, UInt8, _]
+    ) raises SchemaIssue:
+        var count = len(bytes)
+        if count == 0:
+            return
+        if self._matching:
+            if self._matched:
+                if count > len(self._match_bytes) - self._match_position:
+                    self._matched = False
+                else:
+                    for index in range(count):
+                        if (
+                            self._match_bytes[self._match_position + index]
+                            != bytes[index]
+                        ):
+                            self._matched = False
+                            break
+            self._match_position += count
+            return
+        if self._discard:
+            return
+        try:
+            self._unsafe_document[].reserve_text(
+                _checked_add(len(self._unsafe_document[].text), count)
+            )
+            self._unsafe_document[].text.extend(bytes)
+        except error:
+            raise SchemaIssue.backing(error)
+
     def _hex(mut self) raises SchemaIssue -> Int:
         var result = 0
         for _ in range(4):
@@ -1111,7 +1249,23 @@ struct _Parser[origin: ImmOrigin](Movable):
             raise self._syntax()
         var wire_start = self._position
         var start = len(self._unsafe_document[].text)
+        var input_len = len(self._input)
         while True:
+            var run_start = self._position
+            while self._position < input_len:
+                var byte = self._input[self._position]
+                if byte == UInt8(34) or byte == UInt8(92) or byte < UInt8(32):
+                    break
+                self._position += 1
+            if self._position > run_start:
+                self._write_span(
+                    Span(
+                        unsafe_ptr=self._input.unsafe_ptr().unsafe_offset(
+                            run_start
+                        ),
+                        length=self._position - run_start,
+                    )
+                )
             var byte = self._read()
             if byte == UInt8(34):
                 var raw = Span(
@@ -1130,9 +1284,6 @@ struct _Parser[origin: ImmOrigin](Movable):
                 return start, len(self._unsafe_document[].text) - start
             if byte < UInt8(32):
                 raise self._syntax()
-            if byte != UInt8(92):
-                self._write(byte)
-                continue
             var escaped = self._read()
             if (
                 escaped == UInt8(34)
@@ -1208,8 +1359,12 @@ struct _Parser[origin: ImmOrigin](Movable):
             if begin == self._position:
                 raise self._syntax()
         var start = len(self._unsafe_document[].text)
-        for index in range(first, self._position):
-            self._write(self._input[index])
+        self._write_span(
+            Span(
+                unsafe_ptr=self._input.unsafe_ptr().unsafe_offset(first),
+                length=self._position - first,
+            )
+        )
         return start, self._position - first
 
     def _digits(mut self):

@@ -4,6 +4,27 @@ from ..memory.buffer import PreparedValues
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 
 
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T], memory: PreparedMemory, required: Int
+) raises MemoryError:
+    if required < 0:
+        raise MemoryError(MemoryError.InvalidRange)
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var doubled = cap * 2 if cap <= Int.max // 2 else required
+    var target = max(required, doubled)
+    if target > required:
+        try:
+            values.reserve_capacity(memory, target)
+            return
+        except:
+            pass
+    values.reserve_capacity(memory, required)
+
+
 struct _ProjectionTable[T: Movable & Deinitable, capacity: Int](
     Movable, Sized, UnsafeAuditedCapture
 ):
@@ -69,8 +90,8 @@ struct _ProjectionTable[T: Movable & Deinitable, capacity: Int](
             raise MemoryError(MemoryError.NoSlot)
         else:
             var index = len(self.ordinary)
-            self.ordinary.reserve_capacity(
-                self.memory.value(), _checked_add(index, 1)
+            _reserve_geometric(
+                self.ordinary, self.memory.value(), _checked_add(index, 1)
             )
             self.ordinary.append(None)
             return index

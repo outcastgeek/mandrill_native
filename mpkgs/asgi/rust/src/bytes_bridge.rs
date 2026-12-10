@@ -8,6 +8,7 @@ use effect::memory::{MemoryError, PreparedMemory, RegionAllocator};
 use std::alloc::{Allocator, Layout};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
 /// Regional single-owner node stored directly inside a consumer-assigned Rust partition.
 #[repr(C)]
@@ -25,12 +26,12 @@ pub fn regional_into_raw<T>(
     allocator: RegionAllocator<'static>,
 ) -> Result<*mut c_void, MemoryError> {
     let layout = Layout::new::<RegionalNode<T>>();
-    let block = allocator.allocate(layout).map_err(|_| {
-        MemoryError::Exhausted {
+    let block = allocator
+        .allocate(layout)
+        .map_err(|_| MemoryError::Exhausted {
             region: REGION_BRIDGE,
             requested: effect::memory::Bytes::new(layout.size()),
-        }
-    })?;
+        })?;
     let ptr = block.cast::<RegionalNode<T>>();
     // SAFETY: `block` is freshly allocated with `Layout::new::<RegionalNode<T>>()`.
     unsafe {
@@ -145,6 +146,75 @@ pub const unsafe fn mojo_static_to_bytes(slice: AsgiSlice) -> Result<Bytes, Asgi
     Ok(Bytes::from_static(bytes))
 }
 
+/// Lease a Rust `Bytes` buffer to Mojo using a pre-resolved `asgi.bridge` `RegionAllocator`,
+/// avoiding per-chunk `REGION_BRIDGE` partition lookups.
+///
+/// # Errors
+/// Returns `AsgiStatus::MemoryBudget` if the consumer's `asgi.bridge` partition cannot fit the lease.
+pub fn lease_foreign_bytes_with_allocator(
+    allocator: &RegionAllocator<'static>,
+    bytes: Bytes,
+) -> Result<AsgiForeignBytes, AsgiStatus> {
+    if bytes.is_empty() {
+        return Ok(AsgiForeignBytes::empty());
+    }
+    let data = bytes.as_ptr();
+    let len = bytes.len();
+    let cloned = allocator.try_clone().map_err(AsgiStatus::from_memory)?;
+    let handle = regional_into_raw(bytes, cloned).map_err(AsgiStatus::from_memory)?;
+    Ok(AsgiForeignBytes {
+        data,
+        len,
+        lease_handle: handle,
+    })
+}
+
+/// Lazily cached `asgi.bridge` `RegionAllocator` handle avoiding repeated `REGION_BRIDGE`
+/// lookups across streaming HTTP chunks and WebSocket frames.
+pub struct BridgeAllocatorCache {
+    allocator: OnceLock<RegionAllocator<'static>>,
+}
+
+impl BridgeAllocatorCache {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            allocator: OnceLock::new(),
+        }
+    }
+
+    /// Lease a Rust `Bytes` buffer via the cached `asgi.bridge` allocator, resolving it once on first use.
+    ///
+    /// # Errors
+    /// Returns `AsgiStatus` if `REGION_BRIDGE` lookup fails or the partition cannot fit the lease.
+    pub fn lease(
+        &self,
+        memory: &PreparedMemory<'static>,
+        bytes: Bytes,
+    ) -> Result<AsgiForeignBytes, AsgiStatus> {
+        if bytes.is_empty() {
+            return Ok(AsgiForeignBytes::empty());
+        }
+        if let Some(allocator) = self.allocator.get() {
+            return lease_foreign_bytes_with_allocator(allocator, bytes);
+        }
+        let allocator = memory
+            .allocator(REGION_BRIDGE)
+            .map_err(AsgiStatus::from_memory)?;
+        let _ = self.allocator.set(allocator);
+        let Some(cached) = self.allocator.get() else {
+            return lease_foreign_bytes(memory, bytes);
+        };
+        lease_foreign_bytes_with_allocator(cached, bytes)
+    }
+}
+
+impl Default for BridgeAllocatorCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Lease a Rust `Bytes` buffer to Mojo without copying, storing the lease handle inside `asgi.bridge`.
 ///
 /// # Errors
@@ -184,8 +254,8 @@ pub unsafe fn take_foreign_bytes(foreign: AsgiForeignBytes) -> Result<Bytes, Asg
         return Err(AsgiStatus::Invalid);
     }
     // SAFETY: caller transfers sole ownership of the regional `Bytes` handle.
-    let bytes = unsafe { regional_from_raw::<Bytes>(foreign.lease_handle) }
-        .ok_or(AsgiStatus::Invalid)?;
+    let bytes =
+        unsafe { regional_from_raw::<Bytes>(foreign.lease_handle) }.ok_or(AsgiStatus::Invalid)?;
     Ok(bytes)
 }
 

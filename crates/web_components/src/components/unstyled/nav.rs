@@ -255,15 +255,20 @@ impl NavItemProps {
 /// Renders nav markup.
 pub fn Nav(props: &NavProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let orientation = if props.orientation == "vertical" {
+        "flex-col space-y-1"
+    } else {
+        "flex-row space-x-1 items-center"
+    };
+    let class_parts = ["flex", orientation, props.class.as_str()];
     html! {
         nav
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             role="navigation"
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            aria-describedby=[shared::attr_or(&props.attributes, "aria-describedby", &props.aria_described_by)]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             (children)
         }
@@ -276,7 +281,7 @@ fn nav_item_content(props: &NavItemProps, children: impl std::borrow::Borrow<Mar
     html! {
         @if let Some(icon) = &props.icon {
             span class="nav-item-icon" {
-                (icon.clone())
+                (icon)
             }
         }
         span class="nav-item-content" {
@@ -285,19 +290,46 @@ fn nav_item_content(props: &NavItemProps, children: impl std::borrow::Borrow<Mar
     }
 }
 
-#[must_use]
-/// Renders nav item markup.
-pub fn NavItem(props: &NavItemProps, children: Markup) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders nav item markup with an extra class inserted before `props.class` without cloning `props`.
+pub(crate) fn render_nav_item_with_prefix_class(
+    props: &NavItemProps,
+    prefix_class: &str,
+    children: Markup,
+) -> Markup {
+    let state = if props.active {
+        "bg-accent text-accent-foreground"
+    } else if props.disabled {
+        "pointer-events-none opacity-50 cursor-not-allowed"
+    } else {
+        "hover:bg-accent hover:text-accent-foreground"
+    };
+    let class_parts = [
+        "inline-flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-md transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+        state,
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let aria_label = shared::attr_or(&props.attributes, "aria-label", &props.aria_label);
+    let aria_current = if props.active {
+        Some(if props.aria_current.is_empty() {
+            "page"
+        } else {
+            props.aria_current.as_str()
+        })
+    } else {
+        shared::attr_value(&props.attributes, "aria-current")
+    };
+    let id = shared::attr_value(&props.attributes, "id");
+    let data_testid = shared::attr_value(&props.attributes, "data-testid");
     if props.disabled {
         html! {
             span
-                class=(props.build_classes())
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-current=[shared::attr_value(&attrs, "aria-current")]
-                aria-disabled=[shared::attr_value(&attrs, "aria-disabled")]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                class=(shared::render_classes(&class_parts))
+                aria-label=[aria_label]
+                aria-current=[aria_current]
+                aria-disabled="true"
+                id=[id]
+                data-testid=[data_testid]
             {
                 (nav_item_content(props, children))
             }
@@ -306,16 +338,22 @@ pub fn NavItem(props: &NavItemProps, children: Markup) -> Markup {
         html! {
             a
                 href=(&props.href)
-                class=(props.build_classes())
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-current=[shared::attr_value(&attrs, "aria-current")]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                class=(shared::render_classes(&class_parts))
+                aria-label=[aria_label]
+                aria-current=[aria_current]
+                id=[id]
+                data-testid=[data_testid]
             {
                 (nav_item_content(props, children))
             }
         }
     }
+}
+
+#[must_use]
+/// Renders nav item markup.
+pub fn NavItem(props: &NavItemProps, children: Markup) -> Markup {
+    render_nav_item_with_prefix_class(props, "", children)
 }
 
 #[must_use]

@@ -110,7 +110,7 @@ impl Timer {
     /// Consume a published tick or replace the pending waiter's waker.
     fn poll_tick(
         &self,
-        wake: &mut Option<Waker>,
+        waker: &Waker,
     ) -> (
         Poll<Result<PreparedClockTick, PreparedClockError>>,
         Option<Waker>,
@@ -119,10 +119,16 @@ impl Timer {
         match std::mem::replace(&mut state.phase, TimerPhase::Closed) {
             TimerPhase::Waiting => {
                 state.phase = TimerPhase::Waiting;
-                (
-                    Poll::Pending,
-                    std::mem::replace(&mut state.wake, wake.take()),
-                )
+                let retired = if state
+                    .wake
+                    .as_ref()
+                    .is_some_and(|existing| existing.will_wake(waker))
+                {
+                    None
+                } else {
+                    state.wake.replace(waker.clone())
+                };
+                (Poll::Pending, retired)
             }
             TimerPhase::Elapsed(tick) => (Poll::Ready(Ok(tick)), state.wake.take()),
             TimerPhase::Closed => (
@@ -169,10 +175,19 @@ struct Advance(Mutex<AdvanceState>);
 impl Advance {
     /// Replace the advancement waker and report whether its tick has settled.
     fn register(&self, cx: &Context<'_>) -> bool {
-        let replacement = cx.waker().clone();
+        let waker = cx.waker();
         let (settled, retired) = {
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            (state.settled, state.wake.replace(replacement))
+            let retired = if state
+                .wake
+                .as_ref()
+                .is_some_and(|existing| existing.will_wake(waker))
+            {
+                None
+            } else {
+                state.wake.replace(waker.clone())
+            };
+            (state.settled, retired)
         };
         drop(retired);
         settled
@@ -216,7 +231,7 @@ fn invoke_wake(wake: Option<Waker>) -> Result<(), ClockError> {
 struct State {
     /// Current virtual time published by the active advancement.
     now: Duration,
-    /// Pending timers ordered by deadline and registration order.
+    /// Pending timers ordered descending by deadline (earliest due at back; equal deadlines pop in registration order).
     timers: FixedVector<'static, Scheduled>,
     /// Advancements in the order they were admitted.
     advances: FixedVector<'static, AdvanceRef>,
@@ -291,7 +306,7 @@ impl PreparedTestClock {
                 state: Some(Wait::Immediate),
             });
         }
-        let mut timer = self.0.timers.try_checkout()?;
+        let mut timer = self.0.timers.checkout()?;
         *timer = Timer::new();
         let timer = timer.share();
         let queue = timer.try_clone()?;
@@ -303,7 +318,7 @@ impl PreparedTestClock {
         let index = state
             .timers
             .as_slice()
-            .partition_point(|timer| timer.deadline <= deadline);
+            .partition_point(|timer| timer.deadline > deadline);
         state
             .timers
             .push(Scheduled {
@@ -332,7 +347,7 @@ impl PreparedTestClock {
     /// # Errors
     /// Returns a memory error if the advance state, retained queue owner or queue capacity cannot be admitted.
     pub fn advance(&self, duration: Duration) -> Result<PreparedClockAdvance, PreparedClockError> {
-        let mut entry = self.0.advances.try_checkout()?;
+        let mut entry = self.0.advances.checkout()?;
         *entry = Advance::default();
         let entry = entry.share();
         let queue = entry.try_clone()?;
@@ -419,14 +434,11 @@ impl PreparedTestClock {
         if state
             .timers
             .as_slice()
-            .first()
+            .last()
             .is_some_and(|scheduled| scheduled.deadline <= cutoff)
         {
             let settlement = active.try_clone()?;
-            let scheduled = state
-                .timers
-                .remove_first()
-                .ok_or(MemoryError::InvalidRange)?;
+            let scheduled = state.timers.pop().ok_or(MemoryError::InvalidRange)?;
             active.arm();
             state.now = scheduled.deadline;
             let (wake, abandoned) = scheduled.timer.fire(PreparedClockTick(Some(settlement)));
@@ -560,10 +572,9 @@ impl Future for PreparedClockWait {
         let poll = match this.state.as_ref() {
             Some(Wait::Immediate) => Poll::Ready(Ok(PreparedClockTick(None))),
             Some(Wait::Timed { clock, timer }) => {
-                let mut wake = Some(cx.waker().clone());
                 let (poll, retired) = {
                     let _gate = clock.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    timer.poll_tick(&mut wake)
+                    timer.poll_tick(cx.waker())
                 };
                 drop(retired);
                 poll

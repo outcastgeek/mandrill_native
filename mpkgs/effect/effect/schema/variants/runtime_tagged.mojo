@@ -26,6 +26,7 @@ from ...memory.storage import (
     SharedSlot,
     SharedErasedLease,
     MemoryError,
+    _checked_add,
 )
 from ...memory.buffer import PreparedValues
 from std.builtin.rebind import rebind_var
@@ -475,7 +476,19 @@ struct TaggedEnumBuilder[T: Movable & Deinitable](Movable):
             if _equal(self.rows.as_span()[index].tag.as_span(), tag.as_span()):
                 raise SchemaIssue(SchemaIssueKind.invalid_definition)
         try:
-            self.rows.reserve_capacity(self.memory, len(self.rows) + 1)
+            var required = _checked_add(len(self.rows), 1)
+            var cap = self.rows.capacity()
+            if required > cap:
+                var grown = required
+                if cap <= Int.max // 2:
+                    grown = max(required, cap * 2)
+                try:
+                    self.rows.reserve_capacity(self.memory, grown)
+                except error:
+                    if grown > required:
+                        self.rows.reserve_capacity(self.memory, required)
+                    else:
+                        raise error^
             var projection = (
                 self.memory.reserve[P]().initialize(project^).share()
             )

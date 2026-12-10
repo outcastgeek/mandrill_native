@@ -183,8 +183,14 @@ impl PreparedSemaphore {
             .ok_or(SemaphoreError::CapacityExceeded)?;
         state.issued = issued;
         state.available += count.get();
+        let notify = state
+            .waiters
+            .front()
+            .is_some_and(|waiter| waiter.count.get() <= state.available);
         drop(state);
-        self.state.changed.notify_all();
+        if notify {
+            self.state.changed.notify_all();
+        }
         Ok(())
     }
     /// Close admission and notify all queued waiters.
@@ -330,7 +336,7 @@ impl Future for PreparedSemaphoreAcquire {
             }
             return Poll::Ready(Err(SemaphoreError::Closed));
         }
-        let granted_from_queue = if !this.granted
+        let notify_next = if !this.granted
             && state
                 .waiters
                 .front()
@@ -340,7 +346,7 @@ impl Future for PreparedSemaphoreAcquire {
             this.position = None;
             state.available -= this.count.get();
             this.granted = true;
-            true
+            state.waiters.front().is_some()
         } else {
             false
         };
@@ -357,7 +363,7 @@ impl Future for PreparedSemaphoreAcquire {
         };
         let listener = this.listener.take();
         drop(listener);
-        if granted_from_queue && let Some(owner) = &permit.state {
+        if notify_next && let Some(owner) = &permit.state {
             owner.changed.notify_all();
         }
         Poll::Ready(Ok(permit))
@@ -423,8 +429,13 @@ impl Drop for PreparedSemaphoreAcquire {
         } else {
             false
         };
+        let notify = changed
+            && state
+                .waiters
+                .front()
+                .is_some_and(|waiter| waiter.count.get() <= state.available);
         drop(state);
-        if changed
+        if notify
             && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 owner.changed.notify_all();
             }))
@@ -450,11 +461,16 @@ impl PreparedSemaphorePermit {
             .filter(|n| *n <= state.issued)
             .ok_or(SemaphoreError::PermitAccountingViolation)?;
         state.available = available;
+        let notify = state
+            .waiters
+            .front()
+            .is_some_and(|waiter| waiter.count.get() <= state.available);
         drop(state);
         let owner = self.state.take();
-        if let Some(owner) = owner {
+        if notify && let Some(owner) = &owner {
             owner.changed.notify_all();
         }
+        drop(owner);
         Ok(true)
     }
 }

@@ -161,25 +161,38 @@ impl BadgeProps {
     }
 }
 
-#[must_use]
-/// Renders badge markup. Emits client-side event bindings for its controls.
-pub fn Badge(props: &BadgeProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders `Badge` with an optional prefix class before `props.class` without cloning props or attributes.
+pub(crate) fn render_badge_with_prefix(
+    props: &BadgeProps,
+    prefix_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let classes = props.build_classes();
-    let attrs = props.build_attributes();
-    let remove_attrs = props.get_remove_attributes();
+    let class_parts = [
+        "inline-flex items-center justify-center gap-1 font-medium transition-all duration-150 border hover:brightness-95",
+        shared::badge_variant_classes(props.variant),
+        shared::badge_size_classes(props.size),
+        if props.pill {
+            "rounded-full"
+        } else {
+            "rounded-md"
+        },
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let attrs = &props.attributes;
     html! {
         span
-            class=(classes)
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            title=[shared::attr_value(&attrs, "title")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            data-on:change=[shared::attr_value(&attrs, "data-on:change")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            data-text=[shared::attr_value(&attrs, "data-text")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
-            data-class:active=[shared::attr_value(&attrs, "data-class:active")]
+            class=(shared::render_classes(&class_parts))
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            title=[shared::attr_value(attrs, "title")]
+            id=[shared::attr_value(attrs, "id")]
+            data-on:click=[shared::attr_value(attrs, "data-on:click")]
+            data-on:change=[shared::attr_value(attrs, "data-on:change")]
+            data-show=[shared::attr_value(attrs, "data-show")]
+            data-text=[shared::attr_value(attrs, "data-text")]
+            data-bind=[shared::attr_value(attrs, "data-bind")]
+            data-class:active=[shared::attr_value(attrs, "data-class:active")]
         {
             (children)
             @if props.removable {
@@ -187,8 +200,7 @@ pub fn Badge(props: &BadgeProps, children: impl std::borrow::Borrow<Markup>) -> 
                     type="button"
                     class="ml-1 inline-flex items-center justify-center hover:opacity-70 hover:scale-[1.2] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 rounded-full"
                     aria-label="Remove"
-                    onclick=[shared::attr_value(&remove_attrs, "onclick")]
-                    data-on:click=[shared::attr_value(&remove_attrs, "data-on:click")]
+                    onclick=[shared::optional_attr(&props.on_remove)]
                 {
                     svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" {
                         path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" {}
@@ -200,25 +212,51 @@ pub fn Badge(props: &BadgeProps, children: impl std::borrow::Borrow<Markup>) -> 
 }
 
 #[must_use]
-/// Renders badge with icon markup. Emits client-side event bindings for its controls.
-pub fn BadgeWithIcon(props: &BadgeProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders badge markup. Emits client-side event bindings for its controls.
+pub fn Badge(props: &BadgeProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_badge_with_prefix(props, "", children)
+}
+
+/// Renders `BadgeWithIcon` with an optional prefix class before `props.class` without cloning props or attributes.
+pub(crate) fn render_badge_with_icon_and_prefix(
+    props: &BadgeProps,
+    prefix_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let classes = props.build_classes();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "inline-flex items-center justify-center gap-1 font-medium transition-all duration-150 border hover:brightness-95",
+        shared::badge_variant_classes(props.variant),
+        shared::badge_size_classes(props.size),
+        if props.pill {
+            "rounded-full"
+        } else {
+            "rounded-md"
+        },
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let attrs = &props.attributes;
     html! {
         span
-            class=(classes)
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            title=[shared::attr_value(&attrs, "title")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            data-text=[shared::attr_value(&attrs, "data-text")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
+            class=(shared::render_classes(&class_parts))
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            title=[shared::attr_value(attrs, "title")]
+            id=[shared::attr_value(attrs, "id")]
+            data-on:click=[shared::attr_value(attrs, "data-on:click")]
+            data-show=[shared::attr_value(attrs, "data-show")]
+            data-text=[shared::attr_value(attrs, "data-text")]
+            data-bind=[shared::attr_value(attrs, "data-bind")]
         {
             span class="badge-icon" { (children) }
         }
     }
+}
+
+#[must_use]
+/// Renders badge with icon markup. Emits client-side event bindings for its controls.
+pub fn BadgeWithIcon(props: &BadgeProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_badge_with_icon_and_prefix(props, "", children)
 }
 
 #[must_use]

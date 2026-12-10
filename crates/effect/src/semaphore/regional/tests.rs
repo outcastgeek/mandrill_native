@@ -155,9 +155,16 @@ impl Wake for CancelOnWake {
 /// Capture the stage and observation that prevented a grant-race check from completing.
 enum RaceStage {
     /// Unexpected semaphore operation failure.
-    Failure(/** Stage that produced the failure. */ &'static str, /** Typed failure returned by the semaphore. */ SemaphoreError),
+    Failure(
+        /** Stage that produced the failure. */ &'static str,
+        /** Typed failure returned by the semaphore. */ SemaphoreError,
+    ),
     /// Acquisition settled with a terminal outcome different from the expected one.
-    UnexpectedExit(/** Stage at which acquisition settled. */ &'static str, /** Actual terminal outcome, including any returned permit. */ Exit<SemaphorePermit, SemaphoreError>),
+    UnexpectedExit(
+        /** Stage at which acquisition settled. */ &'static str,
+        /** Actual terminal outcome, including any returned permit. */
+        Exit<SemaphorePermit, SemaphoreError>,
+    ),
     /// Follower remained pending after the refund should have made permits available.
     FollowerPending,
     /// First acquisition did not settle after its grant and cancellation were delivered.

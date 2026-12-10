@@ -1,5 +1,10 @@
 //! Checked query macros for sqlx-turso
 
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
+
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Group, Span, TokenStream as TokenStream2, TokenTree};
@@ -137,30 +142,82 @@ struct FacadePaths {
     turso: TokenStream2,
 }
 
-/// Resolve facade package names from Cargo dependencies, including renamed imports and in-crate use.
-fn facade_crate_paths() -> syn::Result<FacadePaths> {
-    if let Ok(found) = crate_name("sqlx-turso-sqlx") {
-        let path = found_crate_path(found, "sqlx");
-        return Ok(FacadePaths {
-            sqlx: path.clone(),
-            turso: path,
-        });
-    }
+/// Process-local cached crate root name, independent of non-`Send` token streams.
+#[derive(Clone)]
+enum ResolvedFacade {
+    /// Resolved directly through `sqlx-turso-sqlx` so both roots share one crate identifier.
+    Sqlx(
+        /// Resolved Rust crate identifier for `sqlx-turso-sqlx`.
+        String,
+    ),
+    /// Resolved through the `sqlx-turso` facade where `sqlx` is re-exported beneath it.
+    Turso(
+        /// Resolved Rust crate identifier for `sqlx-turso`.
+        String,
+    ),
+}
 
-    match crate_name("sqlx-turso") {
-        Ok(found) => {
-            let turso = found_crate_path(found, "sqlx_turso");
+/// Process-local cache of resolved facade crate roots keyed by `(CARGO_MANIFEST_DIR, CARGO_PKG_NAME)`.
+static FACADE_CACHE: OnceLock<Mutex<HashMap<(String, String), ResolvedFacade>>> = OnceLock::new();
+
+/// Resolve facade package names from Cargo dependencies, caching lookups per manifest and package.
+fn facade_crate_paths() -> syn::Result<FacadePaths> {
+    match resolve_facade()? {
+        ResolvedFacade::Sqlx(name) => {
+            let ident = format_ident!("{name}");
+            let path = quote!(::#ident);
+            Ok(FacadePaths {
+                sqlx: path.clone(),
+                turso: path,
+            })
+        }
+        ResolvedFacade::Turso(name) => {
+            let ident = format_ident!("{name}");
+            let turso = quote!(::#ident);
             Ok(FacadePaths {
                 sqlx: quote!(#turso::sqlx),
                 turso,
             })
         }
-        Err(_) if std::env::var("CARGO_PKG_NAME").is_ok_and(|name| name == "sqlx_turso") => {
-            Ok(FacadePaths {
-                sqlx: quote!(::sqlx_turso::sqlx),
-                turso: quote!(::sqlx_turso),
-            })
-        }
+    }
+}
+
+/// Lookup or populate the cached facade resolution for the current compilation unit.
+fn resolve_facade() -> syn::Result<ResolvedFacade> {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let pkg_name = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
+    let key = (manifest_dir, pkg_name);
+
+    let cache = FACADE_CACHE.get_or_init(Mutex::default);
+    let cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+
+    let resolved = resolve_facade_uncached(&key.1)?;
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, resolved.clone());
+    Ok(resolved)
+}
+
+/// Inspect Cargo dependencies via `proc-macro-crate` without consulting the process cache.
+fn resolve_facade_uncached(pkg_name: &str) -> syn::Result<ResolvedFacade> {
+    if let Ok(found) = crate_name("sqlx-turso-sqlx") {
+        return Ok(ResolvedFacade::Sqlx(found_crate_ident_name(found, "sqlx")));
+    }
+
+    match crate_name("sqlx-turso") {
+        Ok(found) => Ok(ResolvedFacade::Turso(found_crate_ident_name(
+            found,
+            "sqlx_turso",
+        ))),
+        Err(_) if pkg_name == "sqlx_turso" => Ok(ResolvedFacade::Turso("sqlx_turso".to_owned())),
         Err(error) => Err(syn::Error::new(
             Span::call_site(),
             format!(
@@ -170,17 +227,11 @@ fn facade_crate_paths() -> syn::Result<FacadePaths> {
     }
 }
 
-/// Render an absolute Rust crate path for the dependency name returned by proc-macro-crate.
-fn found_crate_path(found: FoundCrate, itself: &str) -> TokenStream2 {
+/// Extract the Rust identifier string for the dependency name returned by `proc-macro-crate`.
+fn found_crate_ident_name(found: FoundCrate, itself: &str) -> String {
     match found {
-        FoundCrate::Itself => {
-            let ident = format_ident!("{itself}");
-            quote!(::#ident)
-        }
-        FoundCrate::Name(name) => {
-            let ident = format_ident!("{name}");
-            quote!(::#ident)
-        }
+        FoundCrate::Itself => itself.to_owned(),
+        FoundCrate::Name(name) => name,
     }
 }
 

@@ -286,32 +286,75 @@ fn close_expr(props: &ConfirmDialogProps) -> String {
 }
 
 /// Render shell for the component's rendered output.
-fn render_shell(props: &ConfirmDialogProps, body: impl std::borrow::Borrow<Markup>) -> Markup {
+fn render_shell(
+    props: &ConfirmDialogProps,
+    extra_class: &str,
+    body: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let body = body.borrow();
-    let attrs = props.build_attributes();
+    let role = if props.role.is_empty() {
+        "alertdialog"
+    } else {
+        props.role.as_str()
+    };
+    let signal_name: std::borrow::Cow<'static, str> = if props.id.is_empty() {
+        std::borrow::Cow::Borrowed("confirmDialogOpen")
+    } else {
+        std::borrow::Cow::Owned(format!("{}Open", props.id))
+    };
+    let title_id: std::borrow::Cow<'static, str> = if props.id.is_empty() {
+        std::borrow::Cow::Borrowed("confirmDialogTitle")
+    } else {
+        std::borrow::Cow::Owned(format!("{}Title", props.id))
+    };
+    let description_id: std::borrow::Cow<'static, str> = if props.id.is_empty() {
+        std::borrow::Cow::Borrowed("confirmDialogDescription")
+    } else {
+        std::borrow::Cow::Owned(format!("{}Description", props.id))
+    };
+    let aria_described_by = if !props.aria_described_by.is_empty() {
+        Some(props.aria_described_by.as_str())
+    } else if !props.message.is_empty() {
+        Some(description_id.as_ref())
+    } else {
+        attr(&props.attributes, "aria-describedby")
+    };
+    let aria_labelled_by = if !props.aria_labelled_by.is_empty() {
+        Some(props.aria_labelled_by.as_str())
+    } else if !props.title.is_empty() {
+        Some(title_id.as_ref())
+    } else {
+        attr(&props.attributes, "aria-labelledby")
+    };
+    let dialog_classes = [
+        "relative bg-background rounded-lg shadow-lg p-6 max-w-md w-full mx-4 z-10",
+        props.class.as_str(),
+        extra_class,
+    ];
+    let signal = signal_name.as_ref();
     html! {
         div
             class=(props.build_container_classes())
-            data-show=(format!("${}", props.get_signal_name()))
+            data-show=(maud::display(format_args!("${signal}")))
             style="display: none"
-            role=[attr(&attrs, "role")]
-            aria-modal=[attr(&attrs, "aria-modal")]
-            aria-label=[attr(&attrs, "aria-label")]
-            aria-describedby=[attr(&attrs, "aria-describedby")]
-            aria-labelledby=[attr(&attrs, "aria-labelledby")]
-            data-testid=[attr(&attrs, "data-testid")]
+            role=(role)
+            aria-modal="true"
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            aria-describedby=[aria_described_by]
+            aria-labelledby=[aria_labelled_by]
+            data-testid=[attr(&props.attributes, "data-testid")]
         {
-            div class=(props.build_overlay_classes()) data-on:click=(close_expr(props)) {}
-            div class=(props.build_classes()) {
+            div class=(props.build_overlay_classes()) data-on:click=(maud::display(format_args!("${signal} = false"))) {}
+            div class=(shared::render_classes(&dialog_classes)) {
                 @if !props.title.is_empty() {
-                    h3 id=(props.get_title_id()) class="text-lg font-semibold text-foreground mb-2" { (&props.title) }
+                    h3 id=(title_id.as_ref()) class="text-lg font-semibold text-foreground mb-2" { (&props.title) }
                 }
                 @if !props.message.is_empty() {
-                    p id=(props.get_description_id()) class="text-muted-foreground mb-6" { (&props.message) }
+                    p id=(description_id.as_ref()) class="text-muted-foreground mb-6" { (&props.message) }
                 }
                 div class="flex justify-end gap-3" {
-                    button type="button" class=(props.get_cancel_button_classes()) data-on:click=(close_expr(props)) {
-                        (props.get_cancel_text())
+                    button type="button" class=(props.get_cancel_button_classes()) data-on:click=(maud::display(format_args!("${signal} = false"))) {
+                        (&props.cancel_text)
                     }
                     (body)
                 }
@@ -320,10 +363,19 @@ fn render_shell(props: &ConfirmDialogProps, body: impl std::borrow::Borrow<Marku
     }
 }
 
+/// Renders confirm dialog markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_confirm_dialog_with_extra_class(
+    props: &ConfirmDialogProps,
+    extra_class: &str,
+    children: Markup,
+) -> Markup {
+    render_shell(props, extra_class, children)
+}
+
 #[must_use]
 /// Renders confirm dialog markup.
 pub fn ConfirmDialog(props: &ConfirmDialogProps, children: Markup) -> Markup {
-    render_shell(props, children)
+    render_shell(props, "", children)
 }
 
 #[must_use]
@@ -334,13 +386,23 @@ pub fn ConfirmDialogWithForm(
     csrf_token: &str,
     csrf_field_name: &str,
 ) -> Markup {
+    let variant = if props.confirm_variant.is_empty() {
+        shared::VARIANT_DESTRUCTIVE
+    } else {
+        props.confirm_variant
+    };
+    let confirm_classes = [
+        "px-4 py-2 rounded-md font-medium transition-colors duration-150",
+        shared::button_variant_classes(variant),
+    ];
     render_shell(
         props,
+        "",
         html! {
             form method="POST" action=(form_action) class="inline" {
                 input type="hidden" name=(csrf_field_name) value=(csrf_token) {}
-                button type="submit" class=(props.get_confirm_button_classes()) {
-                    (props.get_confirm_text())
+                button type="submit" class=(shared::render_classes(&confirm_classes)) {
+                    (&props.confirm_text)
                 }
             }
         },
@@ -354,13 +416,23 @@ pub fn ConfirmDialogWithDynamicForm(
     csrf_token: &str,
     csrf_field_name: &str,
 ) -> Markup {
+    let variant = if props.confirm_variant.is_empty() {
+        shared::VARIANT_DESTRUCTIVE
+    } else {
+        props.confirm_variant
+    };
+    let confirm_classes = [
+        "px-4 py-2 rounded-md font-medium transition-colors duration-150",
+        shared::button_variant_classes(variant),
+    ];
     render_shell(
         props,
+        "",
         html! {
             form method="POST" class="inline" data-attr:action=(format!("${}", props.get_action_signal_name())) {
                 input type="hidden" name=(csrf_field_name) value=(csrf_token) {}
-                button type="submit" class=(props.get_confirm_button_classes()) data-on:click=(close_expr(props)) {
-                    (props.get_confirm_text())
+                button type="submit" class=(shared::render_classes(&confirm_classes)) data-on:click=(close_expr(props)) {
+                    (&props.confirm_text)
                 }
             }
         },

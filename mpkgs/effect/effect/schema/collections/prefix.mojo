@@ -625,12 +625,19 @@ struct JsonPrefixCodec[
             )
         except error:
             raise SchemaIssue.backing(error)
+        var cursor = input.view().first_child()
         for index in range(self.prefix.count()):
             var value: Optional[Self.P.A] = None
             if index < count:
                 var selected = child_at(context, index)
                 try:
-                    var child = input.child(index)
+                    if not cursor:
+                        raise SchemaIssue(
+                            SchemaIssueKind.collection_limit, 0, count, index
+                        )
+                    var item = cursor.value()
+                    cursor = item.next_sibling()
+                    var child = input._materialize(item)
                     value = self.prefix.decode_optional(index, child, selected)
                 except issue:
                     raise at_index(issue^, index, self.memory, context)
@@ -650,7 +657,13 @@ struct JsonPrefixCodec[
             else:
                 var selected = child_at(context, index)
                 try:
-                    var child = input.child(index)
+                    if not cursor:
+                        raise SchemaIssue(
+                            SchemaIssueKind.collection_limit, 0, count, index
+                        )
+                    var item = cursor.value()
+                    cursor = item.next_sibling()
+                    var child = input._materialize(item)
                     var decoded = self.rest.value().decode_in_ref(
                         rebind_var[Self.R.Encoded](child^), selected
                     )

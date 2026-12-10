@@ -236,20 +236,60 @@ fn moon_icon(props: &ThemeToggleButtonProps) -> Markup {
     }
 }
 
+/// Returns the resolved ARIA label as a borrowed string without allocating.
+fn aria_label_str(props: &ThemeToggleButtonProps) -> &str {
+    match props.current_theme.as_str() {
+        "dark" => {
+            if props.label_switch_light.is_empty() {
+                "Switch to light mode"
+            } else {
+                props.label_switch_light.as_str()
+            }
+        }
+        "light" => {
+            if props.label_switch_dark.is_empty() {
+                "Switch to dark mode"
+            } else {
+                props.label_switch_dark.as_str()
+            }
+        }
+        _ => {
+            if props.label_toggle.is_empty() {
+                "Toggle theme"
+            } else {
+                props.label_toggle.as_str()
+            }
+        }
+    }
+}
+
 #[must_use]
-/// Renders theme toggle button markup. Emits client-side event bindings for its controls.
-pub fn ThemeToggleButton(props: &ThemeToggleButtonProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders theme toggle button markup with optional extra classes appended.
+pub(crate) fn render_theme_toggle_button_with_extra_class(
+    props: &ThemeToggleButtonProps,
+    extra_class: &str,
+) -> Markup {
+    let attrs = &props.attributes;
+    let size_class = match props.size {
+        shared::SIZE_SM => "h-8 w-8",
+        shared::SIZE_LG => "h-12 w-12",
+        _ => "h-10 w-10",
+    };
     html! {
         button
             type="button"
-            class=(props.build_classes())
-            aria-label=(resolveAriaLabel(props))
+            class=(shared::render_classes(&[
+                "inline-flex items-center justify-center rounded-md transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                size_class,
+                props.class.as_str(),
+                extra_class,
+            ]))
+            aria-label=(aria_label_str(props))
             data-theme-toggle=""
             data-current-theme=(&props.current_theme)
             data-on:click=(TOGGLE_SCRIPT)
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (sun_icon(props))
             (moon_icon(props))
@@ -260,6 +300,12 @@ pub fn ThemeToggleButton(props: &ThemeToggleButtonProps) -> Markup {
             }
         }
     }
+}
+
+#[must_use]
+/// Renders theme toggle button markup. Emits client-side event bindings for its controls.
+pub fn ThemeToggleButton(props: &ThemeToggleButtonProps) -> Markup {
+    render_theme_toggle_button_with_extra_class(props, "")
 }
 
 #[must_use]

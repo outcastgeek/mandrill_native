@@ -19,7 +19,9 @@ pub enum WorkList<T: Send + 'static> {
     /// Ordinary storage owned by this operation.
     Ordinary(#[doc = "Growable queue owned by this work list."] VecDeque<T>),
     /// Representation backed by explicitly prepared storage.
-    Prepared(#[doc = "Fixed-capacity queue borrowed from the prepared slot pool."] PreparedIndexLoan<T>),
+    Prepared(
+        #[doc = "Fixed-capacity queue borrowed from the prepared slot pool."] PreparedIndexLoan<T>,
+    ),
 }
 impl<T: Send + 'static> Default for WorkList<T> {
     /// Create an empty queue using ordinary storage.
@@ -32,7 +34,7 @@ impl<T: Send + 'static> WorkList<T> {
     pub(crate) fn checkout(
         slots: &SlotPool<'static, FixedVector<'static, T>>,
     ) -> Result<Self, MemoryError> {
-        Ok(Self::Prepared(PreparedIndexLoan(slots.try_checkout()?)))
+        Ok(Self::Prepared(PreparedIndexLoan(slots.checkout()?)))
     }
 
     /// Return the current number of retained entries.

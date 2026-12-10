@@ -33,6 +33,27 @@ from ...runtime.poll import PendingOperation, RunContext
 from ...time.duration import UtcMillis
 
 
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T], memory: PreparedMemory, required: Int
+) raises MemoryError:
+    if required < 0:
+        raise MemoryError(MemoryError.InvalidRange)
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var doubled = cap * 2 if cap <= Int.max // 2 else required
+    var target = max(required, doubled)
+    if target > required:
+        try:
+            values.reserve_capacity(memory, target)
+            return
+        except:
+            pass
+    values.reserve_capacity(memory, required)
+
+
 @fieldwise_init
 struct _Record(Movable):
     var key: SharedPreparedBytes
@@ -227,8 +248,8 @@ struct MemoryKeyValueStore(ConditionalKeyValueStore, UnsafeAuditedCapture):
         if not state.fits(index):
             raise MemoryStoreError.capacity_exceeded()
         var revision = state.next_revision()
-        state.rows.reserve_capacity(
-            state.memory, len(state.rows) + Int(index < 0)
+        _reserve_geometric(
+            state.rows, state.memory, len(state.rows) + Int(index < 0)
         )
         retired.reserve_capacity(state.memory, Int(index >= 0))
         if index >= 0:
@@ -278,8 +299,8 @@ struct MemoryKeyValueStore(ConditionalKeyValueStore, UnsafeAuditedCapture):
             raise MemoryStoreError.capacity_exceeded()
         var revision = state.next_revision()
         if replacement:
-            state.rows.reserve_capacity(
-                state.memory, len(state.rows) + Int(index < 0)
+            _reserve_geometric(
+                state.rows, state.memory, len(state.rows) + Int(index < 0)
             )
         retired.reserve_capacity(state.memory, Int(index >= 0))
         if index >= 0:

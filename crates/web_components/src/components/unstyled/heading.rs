@@ -222,33 +222,74 @@ impl HeadingProps {
     }
 }
 
-/// Render heading tag for the component's rendered output.
-fn render_heading_tag(
-    tag: &str,
+/// Render heading tag with an optional prefix class before `props.class` without cloning props or attributes.
+pub(crate) fn render_heading_with_prefix(
     props: &HeadingProps,
+    prefix_class: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
-    let class = props.build_classes();
-    match tag {
+    let attrs = &props.attributes;
+    let size_class = match props.size {
+        shared::SIZE_XS => "text-xs",
+        shared::SIZE_SM => "text-sm",
+        shared::SIZE_MD => "text-base",
+        shared::SIZE_LG => "text-lg",
+        shared::SIZE_XL => "text-xl",
+        "3xl" => "text-3xl",
+        "4xl" => "text-4xl",
+        "5xl" => "text-5xl",
+        "6xl" => "text-6xl",
+        "7xl" => "text-7xl",
+        "8xl" => "text-8xl",
+        "9xl" => "text-9xl",
+        _ => "text-2xl",
+    };
+    let weight_class = match props.weight {
+        shared::TEXT_WEIGHT_NORMAL => "font-normal",
+        shared::TEXT_WEIGHT_MEDIUM => "font-medium",
+        shared::TEXT_WEIGHT_SEMIBOLD => "font-semibold",
+        shared::TEXT_WEIGHT_BOLD => "font-bold",
+        "extrabold" => "font-extrabold",
+        "black" => "font-black",
+        _ => "font-bold",
+    };
+    let align_class = match props.align {
+        "left" => "text-left",
+        "center" => "text-center",
+        "right" => "text-right",
+        "justify" => "text-justify",
+        _ => "",
+    };
+    let class_parts = [
+        "heading",
+        size_class,
+        weight_class,
+        align_class,
+        if props.gradient { "text-gradient" } else { "" },
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let class = shared::render_classes(&class_parts);
+    let aria_label = shared::attr_or(attrs, "aria-label", &props.aria_label);
+    match props.get_tag() {
         "h2" => {
-            html! { h2 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] aria-label=[shared::attr_value(&attrs, "aria-label")] data-show=[shared::attr_value(&attrs, "data-show")] { (children) } }
+            html! { h2 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] aria-label=[aria_label] data-show=[shared::attr_value(attrs, "data-show")] { (children) } }
         }
         "h3" => {
-            html! { h3 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] aria-label=[shared::attr_value(&attrs, "aria-label")] data-show=[shared::attr_value(&attrs, "data-show")] { (children) } }
+            html! { h3 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] aria-label=[aria_label] data-show=[shared::attr_value(attrs, "data-show")] { (children) } }
         }
         "h4" => {
-            html! { h4 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] aria-label=[shared::attr_value(&attrs, "aria-label")] data-show=[shared::attr_value(&attrs, "data-show")] { (children) } }
+            html! { h4 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] aria-label=[aria_label] data-show=[shared::attr_value(attrs, "data-show")] { (children) } }
         }
         "h5" => {
-            html! { h5 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] aria-label=[shared::attr_value(&attrs, "aria-label")] data-show=[shared::attr_value(&attrs, "data-show")] { (children) } }
+            html! { h5 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] aria-label=[aria_label] data-show=[shared::attr_value(attrs, "data-show")] { (children) } }
         }
         "h6" => {
-            html! { h6 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] aria-label=[shared::attr_value(&attrs, "aria-label")] data-show=[shared::attr_value(&attrs, "data-show")] { (children) } }
+            html! { h6 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] aria-label=[aria_label] data-show=[shared::attr_value(attrs, "data-show")] { (children) } }
         }
         _ => {
-            html! { h1 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] aria-label=[shared::attr_value(&attrs, "aria-label")] data-show=[shared::attr_value(&attrs, "data-show")] { (children) } }
+            html! { h1 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] aria-label=[aria_label] data-show=[shared::attr_value(attrs, "data-show")] { (children) } }
         }
     }
 }
@@ -256,7 +297,7 @@ fn render_heading_tag(
 #[must_use]
 /// Renders heading markup.
 pub fn Heading(props: &HeadingProps, children: Markup) -> Markup {
-    render_heading_tag(props.get_tag(), props, children)
+    render_heading_with_prefix(props, "", children)
 }
 
 #[must_use]

@@ -69,34 +69,33 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &TextareaProps) -> TextareaProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[
-        "neomorph-textarea",
-        if props.validation.error {
-            "border-destructive"
-        } else {
-            ""
-        },
-        props.class.as_str(),
-    ]);
-    props
+/// Returns the optional error border class for neomorphism textarea inputs.
+const fn neomorph_error_class(props: &TextareaProps) -> &'static str {
+    if props.validation.error {
+        "border-destructive"
+    } else {
+        ""
+    }
 }
 
 #[must_use]
 /// Renders `Textarea` using the base markup with this family's styling applied.
 pub fn Textarea(props: &TextareaProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Textarea(&neo_props)
+    base::render_textarea_with_prefix_classes(
+        props,
+        "neomorph-textarea",
+        neomorph_error_class(props),
+    )
 }
 
 #[must_use]
 /// Renders `AutoGrowTextarea` using the base markup with this family's styling applied.
 pub fn AutoGrowTextarea(props: &TextareaProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::AutoGrowTextarea(&neo_props)
+    base::render_auto_grow_textarea_with_prefix_classes(
+        props,
+        "neomorph-textarea",
+        neomorph_error_class(props),
+    )
 }
 
 #[must_use]
@@ -106,15 +105,24 @@ pub fn TextareaWithLabel(
     label: impl Into<String>,
     helper_text: impl Into<String>,
 ) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::TextareaWithLabel(&neo_props, label, helper_text)
+    base::render_textarea_with_label_with_prefix_classes(
+        props,
+        "neomorph-textarea",
+        neomorph_error_class(props),
+        &label.into(),
+        &helper_text.into(),
+    )
 }
 
 #[must_use]
 /// Renders `TextareaWithCharCount` using the base markup with this family's styling applied.
 pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::TextareaWithCharCount(&neo_props, label)
+    base::render_textarea_with_char_count_with_prefix_classes(
+        props,
+        "neomorph-textarea",
+        neomorph_error_class(props),
+        &label.into(),
+    )
 }
 
 #[must_use]
@@ -124,8 +132,13 @@ pub fn RichTextarea(
     label: impl Into<String>,
     toolbar_actions: Option<Markup>,
 ) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::RichTextarea(&neo_props, label, toolbar_actions)
+    base::render_rich_textarea_with_prefix_classes(
+        props,
+        "neomorph-textarea",
+        neomorph_error_class(props),
+        &label.into(),
+        toolbar_actions,
+    )
 }
 
 #[must_use]

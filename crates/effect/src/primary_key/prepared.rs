@@ -99,7 +99,7 @@ impl PreparedKeyPool {
     ) -> Result<PreparedStableKey<D>, PreparedKeyError> {
         let count = segments.len();
         let required = StableKey::<D>::encoded_size(namespace, count, segments.iter().copied())?;
-        let mut output = self.keys.try_checkout()?;
+        let mut output = self.keys.checkout()?;
         let requested = Bytes::new(required);
         if requested > output.capacity() {
             return Err(MemoryError::ValueTooLarge {

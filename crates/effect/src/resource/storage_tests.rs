@@ -13,7 +13,9 @@ use std::task::{Context as PollContext, Poll, Waker};
 
 #[derive(Debug)]
 /// Move-only domain error for checking that cleanup does not require shared error payloads.
-struct Error(/** Distinct marker for a capacity refusal, primary error, or release error. */ Cell<u8>); // Deliberately neither Clone nor Sync.
+struct Error(
+    /** Distinct marker for a capacity refusal, primary error, or release error. */ Cell<u8>,
+); // Deliberately neither Clone nor Sync.
 /// Tags an ordinary storage admission refusal in the fixture.
 fn capacity(_: MemoryError) -> Error {
     Error(Cell::new(90))

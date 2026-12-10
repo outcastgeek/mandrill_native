@@ -288,13 +288,10 @@ impl ReportSignals {
         }
     }
 
-    /// Update the matching named probe report without adding unregistered signal names.
-    fn record(&self, name: &str, state: SignalState) {
+    /// Update the indexed probe report directly in O(1) without scanning signal names.
+    fn record(&self, index: usize, state: SignalState) {
         let update = |signals: &mut [SignalReport]| {
-            if let Some(report) = signals
-                .iter_mut()
-                .find(|report| report.name.as_ref() == name)
-            {
+            if let Some(report) = signals.get_mut(index) {
                 report.state = state;
             }
         };
@@ -399,6 +396,9 @@ pub struct AvailabilityScopes<E: Send + 'static, R: Send + Sync + 'static> {
     pub probe_execution: effect::PreparedScopedExecution<ProbeFailure<E>>,
 }
 
+/// Ordered probes for one operational responsibility paired with their report slot indices.
+type IndexedProbeList<E, R> = Arc<[(usize, Probe<E, R>)]>;
+
 /// Inert complete operational policy; nonempty readiness is mandatory.
 #[must_use]
 pub struct Availability<E: Send + 'static, R: Send + Sync + 'static> {
@@ -406,8 +406,8 @@ pub struct Availability<E: Send + 'static, R: Send + Sync + 'static> {
     scopes: Result<effect::memory::SharedFrameValue<AvailabilityScopes<E, R>>, MemoryError>,
     /// Prepared service identity shown by safe writers/application renderers.
     service: Arc<str>,
-    /// Startup partitions keep the declaration order for each responsibility.
-    probes: [Arc<[Probe<E, R>]>; 3],
+    /// Startup partitions keep the declaration order and report slot index for each responsibility.
+    probes: [IndexedProbeList<E, R>; 3],
     /// Caller-supplied elapsed per-signal/overall bounds.
     deadlines: ProbeDeadlines,
     /// Positive bounded concurrent probe count.
@@ -456,52 +456,67 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
         traffic_ready: Option<Effect<bool, E, R>>,
     ) -> Result<Self, AvailabilityError> {
         let service = service.into();
-        if service.is_empty()
-            || service.chars().any(char::is_control)
-            || !probes
-                .iter()
-                .any(|probe| probe.role == ProbeRole::Readiness)
-        {
+        if service.is_empty() || service.chars().any(char::is_control) {
             return Err(AvailabilityError::Definition(
                 "service/nonempty readiness".into(),
             ));
         }
         let mut names = std::collections::BTreeSet::new();
-        for probe in &probes {
+        let (mut health, mut readiness, mut liveness) = (Vec::new(), Vec::new(), Vec::new());
+        let mut first_probe_error: Option<&'static str> = None;
+        let mut reserved_traffic = false;
+        for probe in probes {
             if probe.name.is_empty() || probe.name.chars().any(char::is_control) {
-                return Err(AvailabilityError::Definition("probe identity".into()));
+                first_probe_error.get_or_insert("probe identity");
+            } else if !names.insert((probe.role as u8, probe.name.clone())) {
+                first_probe_error.get_or_insert("duplicate probe identity");
             }
-            if !names.insert((probe.role as u8, probe.name.clone())) {
-                return Err(AvailabilityError::Definition(
-                    "duplicate probe identity".into(),
-                ));
+            if traffic_ready.is_some()
+                && probe.role == ProbeRole::Readiness
+                && probe.name.as_ref() == "traffic readiness"
+            {
+                reserved_traffic = true;
+            }
+            match probe.role {
+                ProbeRole::Health => {
+                    let index = health.len();
+                    health.push((index, probe));
+                }
+                ProbeRole::Readiness => {
+                    let index = readiness.len();
+                    readiness.push((index, probe));
+                }
+                ProbeRole::Liveness => {
+                    let index = liveness.len();
+                    liveness.push((index, probe));
+                }
             }
         }
-        if traffic_ready.is_some()
-            && probes.iter().any(|probe| {
-                probe.role == ProbeRole::Readiness && probe.name.as_ref() == "traffic readiness"
-            })
-        {
+        if readiness.is_empty() {
+            return Err(AvailabilityError::Definition(
+                "service/nonempty readiness".into(),
+            ));
+        }
+        if let Some(error) = first_probe_error {
+            return Err(AvailabilityError::Definition(error.into()));
+        }
+        if reserved_traffic {
             return Err(AvailabilityError::Definition(
                 "traffic readiness probe identity is reserved when selected".into(),
             ));
         }
         let deadlines = deadlines.validate()?;
-        let (mut health, mut readiness, mut liveness) = (Vec::new(), Vec::new(), Vec::new());
-        for probe in probes {
-            match probe.role {
-                ProbeRole::Health => health.push(probe),
-                ProbeRole::Readiness => readiness.push(probe),
-                ProbeRole::Liveness => liveness.push(probe),
-            }
-        }
         if let Some(sample) = traffic_ready {
-            readiness.push(Probe {
-                name: Arc::from("traffic readiness"),
-                role: ProbeRole::Readiness,
-                required: true,
-                sample,
-            });
+            let index = readiness.len();
+            readiness.push((
+                index,
+                Probe {
+                    name: Arc::from("traffic readiness"),
+                    role: ProbeRole::Readiness,
+                    required: true,
+                    sample,
+                },
+            ));
         }
         let storage = scopes
             .collection_storage
@@ -633,7 +648,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                             definition.parallelism,
                             CollectionFailure::Memory,
                             move |index| {
-                                let Some(probe) = probes.get(index) else {
+                                let Some((slot_index, probe)) = probes.get(index) else {
                                     return effect_die! { defect: Defect::from(LibraryDefect::ParallelResultMissing), };
                                 };
                                 let reports = match shared_reports.try_clone() {
@@ -641,7 +656,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                                     Err(error) => return Effect::construction_refused(&collection_storage, error),
                                 };
                                 effect_map_error! {
-                                    program: observer.observe_probe(probe, reports),
+                                    program: observer.observe_probe(*slot_index, probe, reports),
                                     map: CollectionFailure::Domain,
                                 }
                             },
@@ -654,13 +669,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                                 execution: &scopes.collection_execution,
                                 concurrency: definition.parallelism,
                                 values: probes,
-                                body: move |probe| {
+                                body: move |entry| {
                                     let reports = match shared_reports.try_clone() {
                                         Ok(reports) => reports,
                                         Err(error) => return Effect::construction_refused(&collection_storage, error),
                                     };
                                     effect_map_error! {
-                                        program: observer.observe_probe(probe, reports),
+                                        program: observer.observe_probe(entry.0, &entry.1, reports),
                                         map: CollectionFailure::Domain,
                                     }
                                 },
@@ -685,12 +700,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                                 .map_error(|error| error.into_error(&*definition.errors));
                         }
                     }
-                    let (accepting_traffic, degraded) = reports.with(|signals| {
-                        (
-                            signals.iter().all(|signal| !signal.required || signal.state == SignalState::Available),
-                            signals.iter().any(|signal| signal.state != SignalState::Available),
-                        )
-                    });
+                    let (accepting_traffic, degraded) = reports.with(summarize_signals);
                     Exit::Success(CollectedReport {
                         service: definition.service.clone(), role, accepting_traffic, degraded, signals: reports,
                     })
@@ -700,8 +710,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
     }
 
     /// Reserve the finite report list before individual probe execution.
-    fn reserve_reports(&self, probes: &[Probe<E, R>]) -> Result<ReportSignals, MemoryError> {
-        let reports = probes.iter().map(|probe| SignalReport {
+    fn reserve_reports(
+        &self,
+        probes: &[(usize, Probe<E, R>)],
+    ) -> Result<ReportSignals, MemoryError> {
+        let reports = probes.iter().map(|(_, probe)| SignalReport {
             name: probe.name.clone(),
             required: probe.required,
             state: SignalState::TimedOut,
@@ -711,7 +724,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                 reports.collect(),
             ))));
         };
-        let mut slot = workspace.reports.try_checkout()?;
+        let mut slot = workspace.reports.checkout()?;
         let table = slot
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -729,8 +742,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
         ))))
     }
 
-    /// Execute one probe and record its named health state in the already reserved report set.
-    fn observe_probe(&self, probe: &Probe<E, R>, reports: ReportSignals) -> Effect<(), E, R>
+    /// Execute one probe and record its indexed health state in the already reserved report set.
+    fn observe_probe(
+        &self,
+        index: usize,
+        probe: &Probe<E, R>,
+        reports: ReportSignals,
+    ) -> Effect<(), E, R>
     where
         R: HasClock + HasTaskSpawner,
     {
@@ -740,8 +758,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                 return effect::effect_from_result! { once; result: Err((self.errors)(AvailabilityError::Memory(*error))), };
             }
         };
-        let name = probe.name.clone();
-        let deadline_name = name.clone();
+        let deadline_name = probe.name.clone();
         let errors = self.errors.clone();
         let program = effect_timeout! {
             storage: &scopes.probe_storage,
@@ -772,7 +789,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                         );
                     }
                 };
-                reports.record(&name, state);
+                reports.record(index, state);
                 effect_sync! { body { () }, }
             },
         }
@@ -794,7 +811,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                 let collection = collection.clone();
                 async move {
                     let output = match output {
-                        Some(pool) => match pool.try_checkout() {
+                        Some(pool) => match pool.checkout() {
                             Ok(mut buffer) => {
                                 buffer.clear();
                                 ProbeOutput::Prepared { buffer, failure: None }
@@ -817,6 +834,21 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
             },
         }
     }
+}
+
+/// Summarize traffic acceptance and degradation across collected signals in a single pass.
+fn summarize_signals(signals: &[SignalReport]) -> (bool, bool) {
+    let mut accepting_traffic = true;
+    let mut degraded = false;
+    for signal in signals {
+        if signal.state != SignalState::Available {
+            degraded = true;
+            if signal.required {
+                accepting_traffic = false;
+            }
+        }
+    }
+    (accepting_traffic, degraded)
 }
 
 /// Ordinary or prepared finite response encoder destination.
@@ -891,6 +923,20 @@ fn format_report<E: Send + 'static, R: Send + Sync + 'static>(
     })
 }
 
+/// Write a JSON-quoted string directly when no byte requires escaping, falling back to `serde_json`.
+fn write_json_string(value: &str, output: &mut impl Write) -> io::Result<()> {
+    let bytes = value.as_bytes();
+    if !bytes
+        .iter()
+        .any(|&byte| byte < 0x20 || byte == b'"' || byte == b'\\')
+    {
+        output.write_all(b"\"")?;
+        output.write_all(bytes)?;
+        return output.write_all(b"\"");
+    }
+    serde_json::to_writer(&mut *output, value).map_err(io::Error::other)
+}
+
 /// Encode safe finite report metadata and signal states into the supplied writer.
 fn write_report(
     report: &CollectedReport,
@@ -898,39 +944,33 @@ fn write_report(
     output: &mut impl Write,
 ) -> io::Result<()> {
     output.write_all(b"{\"service\":")?;
-    serde_json::to_writer(&mut *output, report.service.as_ref()).map_err(io::Error::other)?;
-    output.write_all(b",\"role\":")?;
-    let role = match report.role {
-        ProbeRole::Health => "health",
-        ProbeRole::Readiness => "readiness",
-        ProbeRole::Liveness => "liveness",
-    };
-    serde_json::to_writer(&mut *output, role).map_err(io::Error::other)?;
-    output.write_all(b",\"acceptingTraffic\":")?;
-    output.write_all(if report.accepting_traffic {
-        b"true"
-    } else {
-        b"false"
+    write_json_string(report.service.as_ref(), output)?;
+    output.write_all(match report.role {
+        ProbeRole::Health => b",\"role\":\"health\",\"acceptingTraffic\":",
+        ProbeRole::Readiness => b",\"role\":\"readiness\",\"acceptingTraffic\":",
+        ProbeRole::Liveness => b",\"role\":\"liveness\",\"acceptingTraffic\":",
     })?;
-    output.write_all(b",\"degraded\":")?;
-    output.write_all(if report.degraded { b"true" } else { b"false" })?;
-    output.write_all(b",\"signals\":[")?;
+    output.write_all(match (report.accepting_traffic, report.degraded) {
+        (true, true) => b"true,\"degraded\":true,\"signals\":[",
+        (true, false) => b"true,\"degraded\":false,\"signals\":[",
+        (false, true) => b"false,\"degraded\":true,\"signals\":[",
+        (false, false) => b"false,\"degraded\":false,\"signals\":[",
+    })?;
     for (index, signal) in signals.iter().enumerate() {
-        if index != 0 {
-            output.write_all(b",")?;
-        }
-        output.write_all(b"{\"name\":")?;
-        serde_json::to_writer(&mut *output, signal.name.as_ref()).map_err(io::Error::other)?;
-        output.write_all(b",\"required\":")?;
-        output.write_all(if signal.required { b"true" } else { b"false" })?;
-        output.write_all(b",\"state\":")?;
-        let state = match signal.state {
-            SignalState::Available => "available",
-            SignalState::Unavailable => "unavailable",
-            SignalState::TimedOut => "timedOut",
-        };
-        serde_json::to_writer(&mut *output, state).map_err(io::Error::other)?;
-        output.write_all(b"}")?;
+        output.write_all(if index == 0 {
+            b"{\"name\":"
+        } else {
+            b",{\"name\":"
+        })?;
+        write_json_string(signal.name.as_ref(), output)?;
+        output.write_all(match (signal.required, signal.state) {
+            (true, SignalState::Available) => b",\"required\":true,\"state\":\"available\"}",
+            (true, SignalState::Unavailable) => b",\"required\":true,\"state\":\"unavailable\"}",
+            (true, SignalState::TimedOut) => b",\"required\":true,\"state\":\"timedOut\"}",
+            (false, SignalState::Available) => b",\"required\":false,\"state\":\"available\"}",
+            (false, SignalState::Unavailable) => b",\"required\":false,\"state\":\"unavailable\"}",
+            (false, SignalState::TimedOut) => b",\"required\":false,\"state\":\"timedOut\"}",
+        })?;
     }
     output.write_all(b"]}")
 }

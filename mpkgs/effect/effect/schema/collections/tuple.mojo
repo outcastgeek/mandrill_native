@@ -177,9 +177,15 @@ struct JsonTuple2Codec[
             )
         var left: Self.L.A
         var right: Self.R.A
+        var view = value.view()
+        var second_view: Optional[type_of(view)] = None
         var selected = child_at(context, 0)
         try:
-            var input = value.child(0)
+            var first_view = view.first_child()
+            if not first_view:
+                raise SchemaIssue(SchemaIssueKind.collection_limit, 0, 2, 0)
+            second_view = first_view.value().next_sibling()
+            var input = value._materialize(first_view.value())
             left = self.first.decode_in_ref(
                 rebind[Self.L.Encoded](input), selected
             )
@@ -187,7 +193,9 @@ struct JsonTuple2Codec[
             raise at_index(issue^, 0, self.memory, context)
         var second_context = child_at(context, 1)
         try:
-            var input = value.child(1)
+            if not second_view:
+                raise SchemaIssue(SchemaIssueKind.collection_limit, 0, 2, 1)
+            var input = value._materialize(second_view.value())
             right = self.second.decode_in_ref(
                 rebind[Self.R.Encoded](input), second_context
             )

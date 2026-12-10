@@ -309,14 +309,13 @@ impl PartialEq for AuthoringTranslationInput {
         self.scope == other.scope
             && self.source_language == other.source_language
             && self.target_language == other.target_language
-            && self.fields.to_vec() == other.fields.to_vec()
+            && self.fields.eq_contents(&other.fields)
     }
 }
 impl Eq for AuthoringTranslationInput {}
 impl PartialEq for AuthoringTranslationResult {
     fn eq(&self, other: &Self) -> bool {
-        self.target_language == other.target_language
-            && self.fields.with(Clone::clone) == other.fields.with(Clone::clone)
+        self.target_language == other.target_language && self.fields.eq_contents(&other.fields)
     }
 }
 impl Eq for AuthoringTranslationResult {}

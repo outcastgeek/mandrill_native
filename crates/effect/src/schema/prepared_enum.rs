@@ -148,12 +148,14 @@ impl<T: Send + 'static> PreparedTaggedEnumBuilder<T> {
     /// # Errors
     /// Returns `InvalidDefinition` if the enum fields, variants or policy bounds cannot form this codec.
     pub fn finish(
-        self,
+        mut self,
         policy: ParsePolicy,
         output: Arc<PreparedJsonParserPool>,
         validation: Arc<PreparedJsonValidationPool>,
     ) -> Result<PureCodec<T, SharedPreparedJsonValue>, SchemaIssue> {
         let ast = self.prepare_ast(policy)?;
+        self.variants
+            .sort_unstable_by(|left, right| left.tag.cmp(&right.tag));
         let variants = Arc::new(self.variants);
         let dec = Arc::clone(&variants);
         let valid = Arc::clone(&variants);
@@ -290,13 +292,17 @@ fn decode_prepared_variant<T: Send + 'static>(
             Err(issue) => issue,
         }
     })?;
-    let variant = dec.iter().find(|v| v.tag.as_ref() == tag).ok_or_else(|| {
-        super::prepared_issue_at(
-            context,
-            SchemaIssue::new(SchemaIssueKind::InvalidTag),
-            IssueSegment::Field(Arc::clone(dt)),
-        )
-    })?;
+    let variant = dec
+        .binary_search_by(|variant| variant.tag.as_ref().cmp(tag))
+        .ok()
+        .and_then(|index| dec.get(index))
+        .ok_or_else(|| {
+            super::prepared_issue_at(
+                context,
+                SchemaIssue::new(SchemaIssueKind::InvalidTag),
+                IssueSegment::Field(Arc::clone(dt)),
+            )
+        })?;
     let payload = input
         .try_get(dc)
         .map_err(|e| SchemaIssue::new(SchemaIssueKind::Memory(e)))?

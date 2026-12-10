@@ -14,12 +14,12 @@ pub(super) enum Shape {
     /// Recognized envelope member has the wrong shape.
     Invalid(
         /// Explanation identifying the malformed member.
-        &'static str
+        &'static str,
     ),
     /// Prepared text buffer refused a decoded string.
     Memory(
         /// Original error reported by the prepared buffer.
-        MemoryError
+        MemoryError,
     ),
 }
 #[derive(Clone, Copy)]

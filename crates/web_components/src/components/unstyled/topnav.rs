@@ -237,19 +237,42 @@ fn search_button() -> Markup {
 }
 
 #[must_use]
-/// Renders top nav link markup.
-pub fn TopNavLink(props: &TopNavLinkProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders top nav link markup with optional extra classes appended.
+pub(crate) fn render_top_nav_link_with_extra_class(
+    props: &TopNavLinkProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let target = if props.is_external {
+        Some("_blank")
+    } else {
+        shared::attr_value(attrs, "target")
+    };
+    let rel = if props.is_external {
+        Some("noopener noreferrer")
+    } else {
+        shared::attr_value(attrs, "rel")
+    };
     html! {
         a
             href=(&props.href)
-            class=(props.build_classes())
+            class=(shared::render_classes(&[
+                "inline-flex items-center gap-1 px-3 py-2 text-sm font-medium transition-colors duration-150 rounded-md",
+                if props.is_active {
+                    "bg-accent text-accent-foreground"
+                } else {
+                    "text-muted-foreground hover:text-foreground hover:bg-accent/50"
+                },
+                props.class.as_str(),
+                extra_class,
+            ]))
             aria-current=[if props.is_active { Some("page") } else { None }]
-            target=[shared::attr_value(&attrs, "target")]
-            rel=[shared::attr_value(&attrs, "rel")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            target=[target]
+            rel=[rel]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if props.label.is_empty() {
                 (children)
@@ -264,15 +287,29 @@ pub fn TopNavLink(props: &TopNavLinkProps, children: impl std::borrow::Borrow<Ma
 }
 
 #[must_use]
-/// Renders top nav markup.
-pub fn TopNav(props: &TopNavProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders top nav link markup.
+pub fn TopNavLink(props: &TopNavLinkProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_top_nav_link_with_extra_class(props, children, "")
+}
+
+#[must_use]
+/// Renders top nav markup with optional extra classes appended.
+pub(crate) fn render_top_nav_with_extra_class(
+    props: &TopNavProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         header
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "sticky top-0 z-40 w-full border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60",
+                props.class.as_str(),
+                extra_class,
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             div class="container flex h-14 items-center" {
                 div class="mr-4 flex" {
@@ -299,6 +336,12 @@ pub fn TopNav(props: &TopNavProps, children: impl std::borrow::Borrow<Markup>) -
             }
         }
     }
+}
+
+#[must_use]
+/// Renders top nav markup.
+pub fn TopNav(props: &TopNavProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_top_nav_with_extra_class(props, children, "")
 }
 
 #[must_use]

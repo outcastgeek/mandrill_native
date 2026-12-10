@@ -232,7 +232,7 @@ impl PreparedMergedForms {
 
     /// Claim a snapshot slot and decode only URI query pairs under the startup segment bound.
     pub(crate) fn read_query(&self, request: &Request) -> Result<PreparedMergedForm, ServerError> {
-        let mut cell = self.slots.try_checkout().map_err(ServerError::Memory)?;
+        let mut cell = self.slots.checkout().map_err(ServerError::Memory)?;
         cell.pairs.clear();
         cell.bytes.clear();
         let query = request.uri().query().unwrap_or_default().as_bytes();
@@ -350,7 +350,7 @@ impl PreparedMergedForms {
             ),
             ReadMode::Validate(policy) => (policy, None, true),
         };
-        let mut cell = self.slots.try_checkout().map_err(ServerError::Memory)?;
+        let mut cell = self.slots.checkout().map_err(ServerError::Memory)?;
         cell.pairs.clear();
         cell.bytes.clear();
         let query = request.uri().query().unwrap_or_default().as_bytes();

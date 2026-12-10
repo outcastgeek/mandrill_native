@@ -139,18 +139,31 @@ impl CheckmarkItemProps {
 }
 
 #[must_use]
-/// Renders checkmark item markup.
-pub fn CheckmarkItem(props: &CheckmarkItemProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders checkmark item markup with explicit icon color and style overrides.
+pub(crate) fn render_checkmark_item(
+    props: &CheckmarkItemProps,
+    icon_color: &str,
+    icon_style: &str,
+) -> Markup {
+    let attrs = &props.attributes;
+    let shape_class = match icon_style {
+        "circle" => "rounded-full",
+        "square" => "rounded",
+        _ => "",
+    };
     html! {
         li
-            class=(format!("flex items-start gap-3 {}", props.class))
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(maud::display(format_args!("flex items-start gap-3 {}", props.class)))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
-            @if props.icon_style != "none" {
-                div class=(props.build_icon_classes()) {
+            @if icon_style != "none" {
+                div class=(maud::display(format_args!(
+                    "flex items-center justify-center flex-shrink-0 mt-1 w-6 h-6{}{} bg-{icon_color}",
+                    if shape_class.is_empty() { "" } else { " " },
+                    shape_class,
+                ))) {
                     svg class="w-4 h-4 text-success-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" {
                         path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" {}
                     }
@@ -173,6 +186,12 @@ pub fn CheckmarkItem(props: &CheckmarkItemProps) -> Markup {
             }
         }
     }
+}
+
+#[must_use]
+/// Renders checkmark item markup.
+pub fn CheckmarkItem(props: &CheckmarkItemProps) -> Markup {
+    render_checkmark_item(props, props.icon_color.as_str(), props.icon_style)
 }
 
 #[must_use]

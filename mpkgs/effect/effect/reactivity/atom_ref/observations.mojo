@@ -8,6 +8,27 @@ from ...memory.storage import PreparedMemory, MemoryError, SharedSlot
 from ...core.capture import UnsafeAuditedCapture, require_owned_capture
 
 
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T], memory: PreparedMemory, required: Int
+) raises MemoryError:
+    if required < 0:
+        raise MemoryError(MemoryError.InvalidRange)
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var doubled = cap * 2 if cap <= Int.max // 2 else required
+    var target = max(required, doubled)
+    if target > required:
+        try:
+            values.reserve_capacity(memory, target)
+            return
+        except:
+            pass
+    values.reserve_capacity(memory, required)
+
+
 @fieldwise_init
 struct AtomObservation(Movable):
     var id: AtomId
@@ -127,12 +148,15 @@ struct AtomReadContext(Movable, UnsafeAuditedCapture):
                 if observation.id.less(id):
                     position += 1
             if not state[].bounded:
-                state[].dependencies.reserve_capacity(
-                    state[].controls, len(state[].dependencies) + 1
+                var required = len(state[].dependencies) + 1
+                _reserve_geometric(
+                    state[].dependencies, state[].controls, required
                 )
                 if state[].snapshot:
-                    state[].snapshot.value()._values.reserve_capacity(
-                        state[].controls, len(state[].dependencies) + 1
+                    _reserve_geometric(
+                        state[].snapshot.value()._values,
+                        state[].controls,
+                        required,
                     )
             if len(state[].dependencies) == state[].dependencies.capacity():
                 raise MemoryError(MemoryError.NoSlot)

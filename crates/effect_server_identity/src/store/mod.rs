@@ -100,7 +100,7 @@ impl SqlxIdentityStore {
         Ok(Self {
             kernel,
             policy,
-            identity: Arc::new(StorageIdentity),
+            identity: Arc::new(StorageIdentity::tracked()),
             invocation: None,
             invocations: None,
             security: None,

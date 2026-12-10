@@ -6,27 +6,48 @@ use crate::{
     commands::InputBytes,
     form_media::{InitializeForm, MergedFormPolicy, initialize_merged_form_inner},
 };
-use effect::{Effect, effect_future, effect_map};
+use effect::{Effect, effect_future, effect_sync};
 use effect_server::{ByteFormData, Request};
 use std::{collections::BTreeMap, sync::Arc};
-/// Reuse a supplied decoded snapshot or initialize one, returning empty fields when request/form initialization is unavailable.
-fn form_values<E: Send + 'static, R: Send + Sync + 'static>(
+/// Project from a supplied decoded snapshot synchronously or initialize one asynchronously,
+/// using empty fields when request/form initialization is unavailable.
+fn with_form_values<A, E, R, F>(
     request: Option<&Request>,
     form: Option<Arc<ByteFormData>>,
     policy: MergedFormPolicy,
-) -> Effect<ByteFormData, E, R> {
-    let request = match request.map(Request::try_clone).transpose() {
+    project: F,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Fn(&ByteFormData) -> A + Send + Sync + 'static,
+{
+    if let Some(form) = form {
+        return effect_sync! { body: move || project(&form) };
+    }
+    let Some(request) = request else {
+        return effect_sync! { body: move || project(&ByteFormData { values: BTreeMap::new() }) };
+    };
+    let request = match request.try_clone() {
         Ok(request) => request,
         Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
     };
+    let project = Arc::new(project);
     effect_future! { exit_with_context; body: move |_, _| {
-        let request = request.as_ref().map(Request::try_clone).transpose();
-        let form = form.clone();
+        let request = request.try_clone();
+        let project = Arc::clone(&project);
         async move {
-            let request = match request { Ok(request) => request, Err(error) => return effect::Exit::Die(effect::Defect::from(error)) };
-            if let Some(form) = form { return effect::Exit::Success(ByteFormData { values: form.values.clone() }); }
-            if let Some(request) = request && let Ok((form, _)) = initialize_merged_form_inner(&request, policy, InitializeForm::FormValue).await { return effect::Exit::Success(form); }
-            effect::Exit::Success(ByteFormData { values: BTreeMap::new() })
+            let request = match request {
+                Ok(request) => request,
+                Err(error) => return effect::Exit::Die(effect::Defect::from(error)),
+            };
+            if let Ok((form, _)) =
+                initialize_merged_form_inner(&request, policy, InitializeForm::FormValue).await
+            {
+                return effect::Exit::Success(project(&form));
+            }
+            effect::Exit::Success(project(&ByteFormData { values: BTreeMap::new() }))
         }
     } }
 }
@@ -34,10 +55,8 @@ fn form_values<E: Send + 'static, R: Send + Sync + 'static>(
 fn first(form: &ByteFormData, key: &[u8]) -> InputBytes {
     form.values
         .get(key)
-        .and_then(|v| v.first())
-        .cloned()
-        .map_or_default(InputBytes::from)
-        .trim()
+        .and_then(|values| values.first())
+        .map_or_default(|value| InputBytes::from(crate::validation::trim_unicode_whitespace(value)))
 }
 /// Read a trimmed field, falling back to the trimmed supplied value when the field is empty.
 pub fn requested_form_value<E: Send + 'static, R: Send + Sync + 'static>(
@@ -49,7 +68,14 @@ pub fn requested_form_value<E: Send + 'static, R: Send + Sync + 'static>(
 ) -> Effect<InputBytes, E, R> {
     let name = name.into();
     let fallback = fallback.into();
-    effect_map! {program:form_values(request,form,policy),map:move |form|{let value=first(&form,name.as_bytes());if value.is_empty(){fallback.trim()}else{value}}}
+    with_form_values(request, form, policy, move |form| {
+        let value = first(form, name.as_bytes());
+        if value.is_empty() {
+            fallback.trim()
+        } else {
+            value
+        }
+    })
 }
 /// Select draft/published from submit action, then recognized status, then the normalized fallback.
 pub fn requested_content_status<E: Send + 'static, R: Send + Sync + 'static>(
@@ -59,14 +85,27 @@ pub fn requested_content_status<E: Send + 'static, R: Send + Sync + 'static>(
     policy: MergedFormPolicy,
 ) -> Effect<String, E, R> {
     let fallback = fallback.to_owned();
-    effect_map! {program:form_values(request,form,policy),map:move |form|{
-        let action=first(&form,FORM_SUBMIT_ACTION_FIELD_NAME.as_bytes());
-        if action==FORM_SUBMIT_ACTION_VALUE_DRAFT{return "draft".to_owned()}
-        if action==FORM_SUBMIT_ACTION_VALUE_PUBLISH{return "published".to_owned()}
-        let status=first(&form,b"status");if status=="published"{return "published".to_owned()}
-        if status=="draft"{return "draft".to_owned()}
-        if fallback.trim()=="published"{"published".to_owned()}else{"draft".to_owned()}
-    }}
+    with_form_values(request, form, policy, move |form| {
+        let action = first(form, FORM_SUBMIT_ACTION_FIELD_NAME.as_bytes());
+        if action == FORM_SUBMIT_ACTION_VALUE_DRAFT {
+            return "draft".to_owned();
+        }
+        if action == FORM_SUBMIT_ACTION_VALUE_PUBLISH {
+            return "published".to_owned();
+        }
+        let status = first(form, b"status");
+        if status == "published" {
+            return "published".to_owned();
+        }
+        if status == "draft" {
+            return "draft".to_owned();
+        }
+        if fallback.trim() == "published" {
+            "published".to_owned()
+        } else {
+            "draft".to_owned()
+        }
+    })
 }
 /// Consumer transformation of byte-preserving proposed slug input.
 pub type ResourceSlugifier = Arc<dyn Fn(&InputBytes) -> InputBytes + Send + Sync>;
@@ -79,7 +118,23 @@ pub fn requested_slug<E: Send + 'static, R: Send + Sync + 'static>(
     form: Option<Arc<ByteFormData>>,
     policy: MergedFormPolicy,
 ) -> Effect<InputBytes, E, R> {
-    effect_map! {program:requested_form_value(request,"slug",fallback,form,policy),map:move |value|{let raw=if value.trim().is_empty(){title.trim()}else{value.trim()};slugify.as_ref().map(|f|f(&raw)).unwrap_or(raw)}}
+    with_form_values(request, form, policy, move |form| {
+        let value = first(form, b"slug");
+        let selected = if value.is_empty() {
+            fallback.trim()
+        } else {
+            value
+        };
+        let raw = if selected.is_empty() {
+            title.trim()
+        } else {
+            selected
+        };
+        match slugify.as_ref() {
+            Some(slugify) => slugify(&raw),
+            None => raw,
+        }
+    })
 }
 /// Update supplied initialized views; an absent merged view makes this a no-op.
 pub fn set_request_form_value(

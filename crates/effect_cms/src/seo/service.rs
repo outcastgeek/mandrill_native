@@ -177,6 +177,34 @@ where
         Self { resources, options }
     }
 
+    /// Synchronously produce the page SEO value for a request, kind and surface.
+    pub(crate) fn compute_page(
+        &self,
+        request: &Request,
+        kind: &ResourceKind,
+        mode: &ResourceViewMode,
+    ) -> Result<SEOVM, SEOError<E>> {
+        let mut value = None;
+        self.resources
+            .visit_definition(kind, &mut |definition| {
+                value = Some(page_view_model(
+                    definition,
+                    kind,
+                    mode,
+                    request,
+                    &self.options,
+                ));
+            })
+            .map_err(SEOError::UnknownKind)?;
+        let value =
+            value.ok_or_else(|| SEOError::UnknownKind(UnknownResourceKind::new(kind.clone())))?;
+        publish(Prepared {
+            value,
+            validator: self.options.validate_seo.clone(),
+        })
+        .map_err(SEOError::Validation)
+    }
+
     /// Produce the page SEO value for a request, kind and surface.
     ///
     /// The returned effect is lazy; the registry lookup, translation and canonical
@@ -191,8 +219,7 @@ where
     where
         R: Send + Sync + 'static,
     {
-        let resources = Arc::clone(&self.resources);
-        let options = self.options.clone();
+        let service = self.clone();
         let request = match request.try_clone() {
             Ok(request) => request,
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
@@ -201,15 +228,7 @@ where
         let mode = mode.clone();
         effect_try_sync! {
             body {
-                let definition = resources
-                    .definition(&kind)
-                    .map_err(SEOError::UnknownKind)?;
-                let value = page_view_model(&definition, &kind, &mode, &request, &options);
-                publish(Prepared {
-                    value,
-                    validator: options.validate_seo.clone(),
-                })
-                .map_err(SEOError::Validation)
+                service.compute_page(&request, &kind, &mode)
             },
         }
     }
@@ -227,10 +246,15 @@ where
         let kind = kind.clone();
         effect_try_sync! {
             body {
-                let definition = resources
-                    .definition(&kind)
+                let mut value = None;
+                resources
+                    .visit_definition(&kind, &mut |definition| {
+                        value = Some(sitemap_document_for_kind(definition, &kind));
+                    })
                     .map_err(SEOError::UnknownKind)?;
-                let value = sitemap_document_for_kind(&definition, &kind);
+                let value = value.ok_or_else(|| {
+                    SEOError::UnknownKind(UnknownResourceKind::new(kind.clone()))
+                })?;
                 publish(Prepared {
                     value,
                     validator: options.validate_sitemap_document.clone(),
@@ -280,7 +304,7 @@ where
                 if has_owned_validator {
                     return Err(SitemapWriteError::OwnedIndexValidator);
                 }
-                let mut output = outputs.try_checkout().map_err(SitemapWriteError::Memory)?;
+                let mut output = outputs.checkout().map_err(SitemapWriteError::Memory)?;
                 output.clear();
                 write_sitemap_index(resources.as_ref(), maximum_entries, &mut output)?;
                 Ok(BufferView::new(output.share()))

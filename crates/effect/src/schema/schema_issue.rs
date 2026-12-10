@@ -15,7 +15,9 @@ pub enum IssueSegment {
     /// A property-name constraint failed at this name, rather than in its encoded value.
     PropertyName(/** Encoded property name rejected by the constraint. */ Arc<str>),
     /// A property name retained in prepared text backing.
-    PreparedPropertyName(/** Regional backing that retains the rejected name. */ PreparedDiagnosticText),
+    PreparedPropertyName(
+        /** Regional backing that retains the rejected name. */ PreparedDiagnosticText,
+    ),
     /// Zero-based alternative index whose constraint or decode produced this issue.
     Alternative(/** Zero-based branch index in declaration order. */ usize),
 }
@@ -32,7 +34,9 @@ enum SegmentView<'a> {
     /// Constraint failure belongs to the encoded property name rather than its value.
     PropertyName(/** Borrowed encoded name used for this diagnostic path location. */ &'a str),
     /// Path location identifying a zero-based alternative in declaration order.
-    Alternative(/** Zero-based path position within its sequence or declared alternatives. */ usize),
+    Alternative(
+        /** Zero-based path position within its sequence or declared alternatives. */ usize,
+    ),
 }
 impl IssueSegment {
     /// Borrows representation-independent node or diagnostic data while its actual owner remains live.
@@ -127,7 +131,10 @@ pub enum ValueKind {
 /// Distinct reasons for schema failure; callers need not inspect message text.
 pub enum SchemaIssueKind {
     /// Physical prepared-memory ownership or admission failed.
-    Memory(/** Prepared-memory error returned while constructing the issue. */ crate::memory::MemoryError),
+    Memory(
+        /** Prepared-memory error returned while constructing the issue. */
+        crate::memory::MemoryError,
+    ),
     /// The type differs from the recorded or required value.
     TypeMismatch {
         /// The value required by the requested condition. Type: `ValueKind`.
@@ -140,11 +147,15 @@ pub enum SchemaIssueKind {
     /// The field is not recognized. Carries `Arc<str>`.
     UnknownField(/** Encoded field name absent from the schema. */ Arc<str>),
     /// Unknown field name retained in prepared text backing.
-    PreparedUnknownField(/** Regional backing that retains the unknown name. */ PreparedDiagnosticText),
+    PreparedUnknownField(
+        /** Regional backing that retains the unknown name. */ PreparedDiagnosticText,
+    ),
     /// The field already exists or occurred twice. Carries `Arc<str>`.
     DuplicateField(/** Encoded name encountered more than once. */ Arc<str>),
     /// Duplicate field name retained in prepared text backing.
-    PreparedDuplicateField(/** Regional backing that retains the duplicate name. */ PreparedDiagnosticText),
+    PreparedDuplicateField(
+        /** Regional backing that retains the duplicate name. */ PreparedDiagnosticText,
+    ),
     /// The literal differs from the recorded or required value.
     LiteralMismatch,
     /// The pattern differs from the recorded or required value.
@@ -182,7 +193,7 @@ pub enum SchemaIssueKind {
     /// JSON syntax detail retained in prepared text backing.
     PreparedJsonSyntax {
         /// Syntax diagnostic text retained in its prepared backing.
-        detail: PreparedDiagnosticText
+        detail: PreparedDiagnosticText,
     },
     /// A value could not be encoded as JSON.
     JsonEncoding {
@@ -192,7 +203,7 @@ pub enum SchemaIssueKind {
     /// JSON encoding detail retained in prepared text backing.
     PreparedJsonEncoding {
         /// Encoding diagnostic text retained in its prepared backing.
-        detail: PreparedDiagnosticText
+        detail: PreparedDiagnosticText,
     },
     /// The representation is not supported.
     UnsupportedRepresentation {
@@ -247,13 +258,22 @@ pub enum SchemaIssueKind {
 /// Borrowed issue-kind data independent of native versus prepared diagnostic ownership.
 enum KindView<'a> {
     /// Physical storage or retained-owner admission refused.
-    Memory(/** Exact physical admission or retained-owner refusal reason. */ &'a crate::memory::MemoryError),
+    Memory(
+        /** Exact physical admission or retained-owner refusal reason. */
+        &'a crate::memory::MemoryError,
+    ),
     /// The required field is missing. Carries `Arc<str>`.
-    MissingField(/** Borrowed or shared original text retained for this value or diagnostic. */ &'a Arc<str>),
+    MissingField(
+        /** Borrowed or shared original text retained for this value or diagnostic. */ &'a Arc<str>,
+    ),
     /// The field is not recognized. Carries `Arc<str>`.
-    UnknownField(/** Borrowed or shared original text retained for this value or diagnostic. */ &'a str),
+    UnknownField(
+        /** Borrowed or shared original text retained for this value or diagnostic. */ &'a str,
+    ),
     /// The field already exists or occurred twice. Carries `Arc<str>`.
-    DuplicateField(/** Borrowed or shared original text retained for this value or diagnostic. */ &'a str),
+    DuplicateField(
+        /** Borrowed or shared original text retained for this value or diagnostic. */ &'a str,
+    ),
     /// The literal differs from the recorded or required value.
     LiteralMismatch,
     /// The pattern differs from the recorded or required value.
@@ -586,7 +606,10 @@ enum IssueChildren {
     /// Borrowed native representation or diagnostic storage.
     Native(/** Retained structured child issue or diagnostic collection. */ Vec<SchemaIssue>),
     /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
-    Prepared(/** Retained structured child issue or diagnostic collection. */ super::SharedPreparedJsonArray<SchemaIssue>),
+    Prepared(
+        /** Retained structured child issue or diagnostic collection. */
+        super::SharedPreparedJsonArray<SchemaIssue>,
+    ),
 }
 impl IssueChildren {
     /// Borrows retained values in their existing order for the lifetime of this owner.
@@ -623,7 +646,10 @@ enum IssuePath {
     /// Borrowed native representation or diagnostic storage.
     Native(/** Owned path segments retained in root-to-leaf order. */ Vec<IssueSegment>),
     /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
-    Prepared(/** Caller-provisioned counted backing whose capacity and lifetime remain explicit. */ super::SharedPreparedJsonArray<IssueSegment>),
+    Prepared(
+        /** Caller-provisioned counted backing whose capacity and lifetime remain explicit. */
+        super::SharedPreparedJsonArray<IssueSegment>,
+    ),
 }
 impl IssuePath {
     /// Borrows retained values in their existing order for the lifetime of this owner.
@@ -908,7 +934,10 @@ impl PreparedMatchIndices {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedDiagnosticTextError {
     /// Actual prepared-memory refusal.
-    Memory(/** Prepared-memory error returned while writing diagnostic text. */ crate::memory::MemoryError),
+    Memory(
+        /** Prepared-memory error returned while writing diagnostic text. */
+        crate::memory::MemoryError,
+    ),
     /// A formatter returned `fmt::Error` without a physical memory refusal.
     Format,
     /// The produced bytes are not valid UTF-8.
@@ -933,7 +962,10 @@ impl From<crate::memory::MemoryError> for PreparedDiagnosticTextError {
 }
 
 /// Immutable UTF-8 text retaining its entire prepared byte array and frame.
-pub struct PreparedDiagnosticText(/** Complete prepared UTF-8 byte array and owner frame retained by this diagnostic text. */ super::SharedPreparedJsonArray<u8>);
+pub struct PreparedDiagnosticText(
+    /** Complete prepared UTF-8 byte array and owner frame retained by this diagnostic text. */
+    super::SharedPreparedJsonArray<u8>,
+);
 impl std::fmt::Debug for PreparedDiagnosticText {
     /// Formats the borrowed semantic payload without changing its storage or ownership identity.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1122,7 +1154,10 @@ impl IssueBacking {
     }
 }
 /// Retained typed issue-kind frame and its nested storage ownership.
-struct IssueOwner(/** Physical backing owner retaining this payload generation until final release. */ crate::memory::SlotLease<'static, IssueBacking>);
+struct IssueOwner(
+    /** Physical backing owner retaining this payload generation until final release. */
+    crate::memory::SlotLease<'static, IssueBacking>,
+);
 impl Drop for IssueOwner {
     fn drop(&mut self) {
         drop(std::mem::replace(&mut *self.0, IssueBacking::empty()));
@@ -1131,7 +1166,10 @@ impl Drop for IssueOwner {
 /// Selected ownership of issue kind, path, and child records without changing diagnostic semantics.
 enum IssueStorage {
     /// Borrowed native representation or diagnostic storage.
-    Native(/** Owned path segments retained in root-to-leaf order. */ Vec<IssueSegment>, /** Retained structured child issue or diagnostic collection. */ Vec<SchemaIssue>),
+    Native(
+        /** Owned path segments retained in root-to-leaf order. */ Vec<IssueSegment>,
+        /** Retained structured child issue or diagnostic collection. */ Vec<SchemaIssue>,
+    ),
     /// Prepared immutable path ownership paired with otherwise native issue data.
     PreparedPath(
         /// Immutable prepared path segments retained in root-to-leaf order.
@@ -1154,7 +1192,10 @@ enum IssueStorage {
         super::SharedPreparedJsonArray<SchemaIssue>,
     ),
     /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
-    Prepared(/** Caller-provisioned counted backing whose capacity and lifetime remain explicit. */ IssueOwner),
+    Prepared(
+        /** Caller-provisioned counted backing whose capacity and lifetime remain explicit. */
+        IssueOwner,
+    ),
 }
 impl IssueStorage {
     /// Keep one mode tag for the path/children pair without copying either owner.

@@ -11,8 +11,7 @@ use super::{
         resource_validation_summary,
     },
     render_helpers::{
-        resource_form_action_props, resource_form_media_managers, resource_form_page_attributes,
-        resource_page_title, shared_values,
+        resource_form_action_props, resource_form_page_attributes, resource_page_title, with_shared,
     },
     render_list::{
         resource_back_button, resource_detail_actions, resource_detail_page_body,
@@ -85,7 +84,7 @@ pub fn resource_form_page_body(
             @if let Some(alerts)=&o.live_submit_alerts {(alerts("mt-2"))}
             @if let Some(actions)=&o.form_submit_actions {(actions(&resource_form_action_props(&p.actions),""))}
         }))))
-        @if let Some(roots)=&o.media_modal_roots {@for manager in resource_form_media_managers(p){(roots(&manager.mounts))}}
+        @if let Some(roots)=&o.media_modal_roots {@for section in &p.sections {@for field in &section.fields {@if let Some(manager)=&field.media_manager {(roots(&manager.mounts))}}}}
     })
 }
 ///
@@ -112,7 +111,7 @@ pub fn media_resource_form_workbench(
                         @if let Some(actions)=&o.form_submit_actions {(actions(&resource_form_action_props(&p.actions),""))}
                     }}
                 })))
-                @if let Some(roots)=&o.media_modal_roots {@for manager in resource_form_media_managers(p){(roots(&manager.mounts))}}
+                @if let Some(roots)=&o.media_modal_roots {@for section in &p.sections {@for field in &section.fields {@if let Some(manager)=&field.media_manager {(roots(&manager.mounts))}}}}
             }
             aside class="space-y-4 lg:sticky lg:top-24 lg:self-start" {(media_resource_preview_panel(c,p))
                 @if !o.inline_media_actions&&!p.cancel_href.trim().is_empty(){(resourceui::Panel(&resourceui::PanelProps{title:c.t("common.actions"),no_padding:true,..Default::default()},html!{div class="space-y-3 p-4" {
@@ -193,7 +192,7 @@ pub fn resource_dashboard_page_content(
         html! {div class="space-y-6" {
             (resource_page_breadcrumb(c,&p.title,&p.breadcrumb,true,o.breadcrumb.as_ref()))
             div class="space-y-2" {(heading::H1("2xl",false,"font-heading font-bold",html!{(resource_page_title(&p.title,&p.breadcrumb))}))@if !p.subtitle.trim().is_empty(){p class="text-sm text-muted-foreground" {(&p.subtitle)}}}
-            (resource_dashboard_header_actions(&shared_values(p.actions.as_ref())))(resource_dashboard_page_body(c,p,o))
+            (with_shared(p.actions.as_ref(), resource_dashboard_header_actions))(resource_dashboard_page_body(c,p,o))
         }},
     )
 }

@@ -191,10 +191,9 @@ async fn bench_http1_keepalive(
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
-                    let Ok((sender, conn)) = hyper::client::conn::http1::handshake(
-                        hyper_util::rt::TokioIo::new(stream),
-                    )
-                    .await
+                    let Ok((sender, conn)) =
+                        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                            .await
                     else {
                         other.fetch_add(1, Ordering::AcqRel);
                         continue;
@@ -374,10 +373,7 @@ async fn bench_h2c_multiplex(
     ))
 }
 
-async fn bench_ws_echo(
-    port: u16,
-    total_msgs: usize,
-) -> Result<LatencySummary, String> {
+async fn bench_ws_echo(port: u16, total_msgs: usize) -> Result<LatencySummary, String> {
     let mut ws_opt = None;
     let mut last_err = String::new();
     for attempt in 0..8u64 {
@@ -420,8 +416,10 @@ async fn bench_ws_echo(
         let res = if i % 2 == 0 {
             ws.send(Message::Text("bench-ping-utf8-🦀".into())).await
         } else {
-            ws.send(Message::Binary(Bytes::from_static(b"bench-bin-payload-123456")))
-                .await
+            ws.send(Message::Binary(Bytes::from_static(
+                b"bench-bin-payload-123456",
+            )))
+            .await
         };
         if res.is_err() {
             other += 1;
@@ -664,7 +662,15 @@ fn run_suite(
     let mut results = Vec::with_capacity(7);
 
     let (s1, rss, _) = with_fresh_gateway(binary, cfg, rt, |port| {
-        bench_http1_keepalive(port, "GET", "/health", None, "HTTP/1.1 KA /health", reqs, concurrency)
+        bench_http1_keepalive(
+            port,
+            "GET",
+            "/health",
+            None,
+            "HTTP/1.1 KA /health",
+            reqs,
+            concurrency,
+        )
     })?;
     print_summary(&s1);
     peak_rss_kb = peak_rss_kb.max(rss);
@@ -672,7 +678,15 @@ fn run_suite(
     results.push(s1);
 
     let (s2, rss, _) = with_fresh_gateway(binary, cfg, rt, |port| {
-        bench_http1_keepalive(port, "GET", "/owned", None, "HTTP/1.1 KA /owned", reqs, concurrency)
+        bench_http1_keepalive(
+            port,
+            "GET",
+            "/owned",
+            None,
+            "HTTP/1.1 KA /owned",
+            reqs,
+            concurrency,
+        )
     })?;
     print_summary(&s2);
     peak_rss_kb = peak_rss_kb.max(rss);
@@ -680,7 +694,15 @@ fn run_suite(
     results.push(s2);
 
     let (s3, rss, _) = with_fresh_gateway(binary, cfg, rt, |port| {
-        bench_http1_keepalive(port, "GET", "/ext", None, "HTTP/1.1 KA /ext", reqs, concurrency)
+        bench_http1_keepalive(
+            port,
+            "GET",
+            "/ext",
+            None,
+            "HTTP/1.1 KA /ext",
+            reqs,
+            concurrency,
+        )
     })?;
     print_summary(&s3);
     peak_rss_kb = peak_rss_kb.max(rss);

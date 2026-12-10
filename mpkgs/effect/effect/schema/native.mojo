@@ -87,12 +87,15 @@ struct JsonRepresentation(ObjectRepresentation, SequenceRepresentation):
                 raise MemoryError(MemoryError.NoSlot, count, result.capacity())
         except error:
             raise SchemaIssue.backing(error)
-        for index in range(value.count()):
-            var child = value.child(index)
+        var cursor = value.view().first_child()
+        while cursor:
+            var item = cursor.value()
+            var child = value._materialize(item)
             try:
                 result.append(child^)
             except error:
                 raise SchemaIssue.backing(error)
+            cursor = item.next_sibling()
         return result^
 
     def write_sequence(
@@ -137,9 +140,11 @@ struct JsonRepresentation(ObjectRepresentation, SequenceRepresentation):
                 raise MemoryError(MemoryError.NoSlot, count, result.capacity())
         except error:
             raise SchemaIssue.backing(error)
-        for index in range(value.count()):
-            var child = value.child(index)
-            var name = child.member_name()
+        var cursor = value.view().first_child()
+        var index = 0
+        while cursor:
+            var item = cursor.value()
+            var name = item.member_name()
             var previous = result.entries()
             for position in range(len(previous)):
                 if _equal(previous[position].name(), name):
@@ -148,10 +153,13 @@ struct JsonRepresentation(ObjectRepresentation, SequenceRepresentation):
             var root = document.make(ValueKind.string, 1, name)
             var encoded = document^.finish(root)
             var owned_name = encoded.as_string()
+            var child = value._materialize(item)
             try:
                 result.push(owned_name^, child^)
             except error:
                 raise SchemaIssue.backing(error)
+            cursor = item.next_sibling()
+            index += 1
         return result^
 
     def write_object(
@@ -253,12 +261,15 @@ struct OrdinaryJsonRepresentation(
             result = PreparedValues[JsonValue](self.memory, count)
         except error:
             raise SchemaIssue.backing(error)
-        for index in range(count):
-            var child = value.child(index)
+        var cursor = value.view().first_child()
+        while cursor:
+            var item = cursor.value()
+            var child = value._materialize(item)
             try:
                 result.append(child^)
             except error:
                 raise SchemaIssue.backing(error)
+            cursor = item.next_sibling()
         return result^
 
     def write_sequence(
@@ -296,10 +307,13 @@ struct OrdinaryJsonRepresentation(
             result = OwnedObjectValue[JsonValue].reserve(self.memory, count)
         except error:
             raise SchemaIssue.backing(error)
-        for index in range(count):
-            var child = value.child(index)
-            var name = SchemaString.from_utf8(child.member_name(), self.memory)
+        var cursor = value.view().first_child()
+        while cursor:
+            var item = cursor.value()
+            var name = SchemaString.from_utf8(item.member_name(), self.memory)
+            var child = value._materialize(item)
             result.push(name^, child^)
+            cursor = item.next_sibling()
         return result^
 
     def write_object(

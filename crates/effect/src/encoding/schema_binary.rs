@@ -117,9 +117,14 @@ pub enum BinaryError {
     /// The number failed validation.
     InvalidNumber,
     /// The key already exists or occurred twice. Carries `String`.
-    DuplicateKey(#[doc = "Repeated object-field name retained for duplicate-key diagnostics."] String),
+    DuplicateKey(
+        #[doc = "Repeated object-field name retained for duplicate-key diagnostics."] String,
+    ),
     /// The duplicate key retained in prepared text backing.
-    PreparedDuplicateKey(#[doc = "Prepared backing or diagnostic owner retained until the corresponding result is consumed."] crate::schema::PreparedDiagnosticText),
+    PreparedDuplicateKey(
+        #[doc = "Prepared backing or diagnostic owner retained until the corresponding result is consumed."]
+         crate::schema::PreparedDiagnosticText,
+    ),
     /// The binary payload ends before the next value is complete.
     Truncated {
         /// Byte position of the incomplete value. Type: `usize`.
@@ -137,13 +142,24 @@ pub enum BinaryError {
     /// The configured resource limit was exceeded. Retains the `SchemaResource` detail.
     LimitExceeded(#[doc = "Resource limit exceeded during binary traversal."] SchemaResource),
     /// No union variant is available. Carries `Vec<Self>`.
-    NoUnionVariant(#[doc = "Ordered alternative failures retained when no union schema matches."] Vec<Self>),
+    NoUnionVariant(
+        #[doc = "Ordered alternative failures retained when no union schema matches."] Vec<Self>,
+    ),
     /// No union alternative matched; failures retain their prepared array owner.
-    PreparedNoUnionVariant(#[doc = "Prepared backing or diagnostic owner retained until the corresponding result is consumed."] crate::schema::SharedPreparedJsonArray<Self>),
+    PreparedNoUnionVariant(
+        #[doc = "Prepared backing or diagnostic owner retained until the corresponding result is consumed."]
+         crate::schema::SharedPreparedJsonArray<Self>,
+    ),
     /// Prepared backing admission or output failed.
-    Memory(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] crate::memory::MemoryError),
+    Memory(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        crate::memory::MemoryError,
+    ),
     /// The value failed schema validation. Retains the `SchemaIssue` detail.
-    Schema(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] SchemaIssue),
+    Schema(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        SchemaIssue,
+    ),
 }
 
 impl std::fmt::Display for BinaryError {

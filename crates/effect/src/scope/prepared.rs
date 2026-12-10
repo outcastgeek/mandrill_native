@@ -220,7 +220,7 @@ impl<E: Send + 'static> PreparedScope<E> {
         if state.segments_in_use >= state.segment_limit.unwrap_or(0) {
             return Err(MemoryError::NoSlot);
         }
-        let batch = FinalizerBatch::prepared(self.batches.try_checkout()?);
+        let batch = FinalizerBatch::prepared(self.batches.checkout()?);
         state.segments_in_use += 1;
         Ok(PreparedCheckpoint {
             scope: SegmentLease { inner },
@@ -842,7 +842,7 @@ where
         let mut factory = Some(factory);
         let values = memory.slots(metadata, 1, |_| factory.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
-            factory: values.try_checkout()?.share(),
+            factory: values.checkout()?.share(),
             marker: PhantomData,
         })
     }

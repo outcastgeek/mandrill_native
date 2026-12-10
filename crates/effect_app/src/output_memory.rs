@@ -54,13 +54,20 @@ impl std::error::Error for OutputMemoryError {}
 /// Selected ownership of the bounded terminal-output text payload.
 enum Backing {
     /// Retain a reusable backing lease until its current operation finishes.
-    Reused(#[doc = "Reusable text lease returned to its pool after the final output owner retires."] TextLease<'static>),
+    Reused(
+        #[doc = "Reusable text lease returned to its pool after the final output owner retires."]
+        TextLease<'static>,
+    ),
     /// Own a bounded allocation created under the selected memory authority.
-    Allocated(#[doc = "Bounded text allocation retained until the output is consumed."] Text<'static>),
+    Allocated(
+        #[doc = "Bounded text allocation retained until the output is consumed."] Text<'static>,
+    ),
 }
 
 /// Complete staged or terminal text retaining its actual region backing.
-pub struct OutputBytes(#[doc = "Selected reusable or bounded-allocation ownership of the output text."] Backing);
+pub struct OutputBytes(
+    #[doc = "Selected reusable or bounded-allocation ownership of the output text."] Backing,
+);
 
 impl OutputBytes {
     /// Borrow the exact bytes to write to the selected sink.
@@ -90,7 +97,10 @@ impl OutputBytes {
 /// Prepared reusable or bounded-allocation strategy for output buffers.
 enum Storage {
     /// Check out output backing from the prepared reusable text pool.
-    Reuse(#[doc = "Reusable output-text pool provisioned before application execution."] SlotPool<'static, Text<'static>>),
+    Reuse(
+        #[doc = "Reusable output-text pool provisioned before application execution."]
+        SlotPool<'static, Text<'static>>,
+    ),
     /// Allocate output backing under an explicit region and capacity authority.
     Bounded {
         /// Selected region identifier funding this adapter’s physical backing.
@@ -103,7 +113,9 @@ enum Storage {
 }
 
 /// Independent selected ownership for the application's complete output.
-pub struct OutputMemory(#[doc = "Selected output admission policy and its retained memory authority."] Storage);
+pub struct OutputMemory(
+    #[doc = "Selected output admission policy and its retained memory authority."] Storage,
+);
 
 impl OutputMemory {
     /// Derive output-frame size and alignment from the configured per-run terminal text limit.
@@ -157,7 +169,7 @@ impl OutputMemory {
     fn reserve(&self, memory: &Memory<'static>) -> Result<OutputBytes, MemoryError> {
         let backing = match &self.0 {
             Storage::Reuse(texts) => {
-                let mut text = texts.try_checkout()?;
+                let mut text = texts.checkout()?;
                 text.clear();
                 Backing::Reused(text)
             }

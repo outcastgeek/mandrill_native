@@ -26,13 +26,20 @@ pub struct RayonCpu {
 /// Ownership alternatives for the caller-selected Rayon pool.
 enum PoolOwner {
     /// Use the ordinary shared ownership or admission route.
-    Ordinary(#[doc = "Shared owner retaining the selected native resource or ordered failure records."] Arc<rayon::ThreadPool>),
+    Ordinary(
+        #[doc = "Shared owner retaining the selected native resource or ordered failure records."]
+        Arc<rayon::ThreadPool>,
+    ),
     /// Use ownership retained in a caller-provisioned region frame.
-    Regional(#[doc = "Shared region frame retaining the initialized native resource."] effect::memory::SharedFrameValue<rayon::ThreadPool>),
+    Regional(
+        #[doc = "Shared region frame retaining the initialized native resource."]
+        effect::memory::SharedFrameValue<rayon::ThreadPool>,
+    ),
 }
 
 impl PoolOwner {
     /// Retain the same selected pool owner, returning the regional retention error if another owner cannot be admitted.
+    #[inline]
     fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
             Self::Ordinary(pool) => Ok(Self::Ordinary(Arc::clone(pool))),
@@ -46,6 +53,7 @@ impl std::ops::Deref for PoolOwner {
     type Target = rayon::ThreadPool;
 
     /// Borrow the selected native resource without changing its ownership or admission state.
+    #[inline]
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Ordinary(pool) => pool,
@@ -60,6 +68,7 @@ impl RayonCpu {
     /// # Errors
     /// Returns the selected owner or admission storage's retention error if an
     /// additional handle cannot be admitted. The original adapter is unchanged.
+    #[inline]
     pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         Ok(Self {
             pool: self.pool.try_clone()?,
@@ -98,6 +107,7 @@ impl RayonCpu {
         effect::prepared_provider::PreparedProvider::prepare(memory, region, capacity, native)
     }
     #[must_use]
+    #[inline]
     /// Attach an existing pool to Effect with explicit job admission and diagnostics.
     /// # Parameters
     /// - `pool` (`Arc<rayon::ThreadPool>`): The pool supplied to this operation.
@@ -116,6 +126,7 @@ impl RayonCpu {
 
     /// Attach a caller-prepared admission owner to the CPU pool.
     #[must_use]
+    #[inline]
     pub const fn with_admission(
         pool: Arc<rayon::ThreadPool>,
         admission: ProviderAdmission,
@@ -130,6 +141,7 @@ impl RayonCpu {
 
     /// Attach a Rayon pool retained in a caller-owned frame.
     #[must_use]
+    #[inline]
     pub const fn with_prepared_pool(
         pool: effect::memory::SharedFrameValue<rayon::ThreadPool>,
         admission: ProviderAdmission,
@@ -148,10 +160,12 @@ impl RayonCpu {
     /// # Errors
     /// Returns a retention error if the drain owner cannot be admitted. In that
     /// case the admission state and accepted jobs are unchanged.
+    #[inline]
     pub fn stop(&self) -> Result<ProviderDrain, effect::memory::MemoryError> {
         self.admission.stop()
     }
     #[must_use]
+    #[inline]
     /// Count jobs currently admitted through this adapter.
     /// # Returns
     /// Type: `usize`.
@@ -159,6 +173,7 @@ impl RayonCpu {
         self.admission.active()
     }
     #[must_use]
+    #[inline]
     /// Report the worker count configured on the supplied Rayon pool.
     /// # Returns
     /// Type: `usize`.
@@ -173,6 +188,7 @@ impl CpuExecutor for RayonCpu {
     ///
     /// # Returns
     /// Type: `Result<(), Defect>`.
+    #[inline]
     fn submit(&self, job: ScheduledJob) -> Result<(), Defect> {
         let permit = self.admission.admit()?;
         let job = permit.job(job, self.diagnostics.clone());

@@ -199,38 +199,75 @@ impl SwitchProps {
     }
 }
 
-#[must_use]
-/// Renders switch markup.
-pub fn Switch(props: &SwitchProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders switch markup with an optional prefix class and `aria-label` override without cloning `props`.
+fn render_switch_with_options(
+    props: &SwitchProps,
+    prefix_class: &str,
+    aria_label_override: Option<&str>,
+) -> Markup {
+    let has_custom_class = !props.class.is_empty() || !prefix_class.is_empty();
+    let bg_classes = if has_custom_class {
+        ""
+    } else {
+        "data-[state=checked]:bg-primary data-[state=unchecked]:bg-input"
+    };
+    let thumb_bg_class = if has_custom_class {
+        ""
+    } else {
+        "bg-background"
+    };
+    let track_classes = [
+        "peer inline-flex shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent switch-track-hover transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50",
+        shared::switch_size_classes(props.size),
+        bg_classes,
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let thumb_classes = [
+        "pointer-events-none block rounded-full shadow-lg ring-0 transition-transform duration-150 data-[state=unchecked]:translate-x-0",
+        shared::switch_thumb_size_classes(props.size),
+        thumb_bg_class,
+    ];
+    let aria_label_explicit = aria_label_override.unwrap_or(props.aria_label.as_str());
+    let state = props.get_state();
     html! {
         button
             type="button"
             role="switch"
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            aria-checked=[shared::attr_value(&attrs, "aria-checked")]
-            data-state=[shared::attr_value(&attrs, "data-state")]
+            class=(shared::render_classes(&track_classes))
+            id=[shared::attr_or(&props.attributes, "id", &props.id)]
+            aria-checked=(if props.checked { "true" } else { "false" })
+            data-state=(state)
             disabled[props.disabled]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", aria_label_explicit)]
+            aria-describedby=[shared::attr_or(&props.attributes, "aria-describedby", &props.aria_described_by)]
             name=[shared::optional_attr(&props.name)]
             value=[if props.name.is_empty() { None } else { Some(props.value.as_str()) }]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
-            span class=(props.build_thumb_classes()) data-state=(props.get_state()) {}
+            span class=(shared::render_classes(&thumb_classes)) data-state=(state) {}
         }
     }
+}
+
+/// Renders switch markup with an extra prefix class inserted before `props.class` without cloning `props`.
+pub(crate) fn render_switch_with_prefix_class(props: &SwitchProps, prefix_class: &str) -> Markup {
+    render_switch_with_options(props, prefix_class, None)
+}
+
+#[must_use]
+/// Renders switch markup.
+pub fn Switch(props: &SwitchProps) -> Markup {
+    render_switch_with_options(props, "", None)
 }
 
 #[must_use]
 /// Renders switch with label markup.
 pub fn SwitchWithLabel(props: &SwitchProps, label: impl Into<String>) -> Markup {
     let label = label.into();
-    let switch_props = props.clone().with_aria_label(&label);
     html! {
         div class="flex items-center space-x-2" {
-            (Switch(&switch_props))
+            (render_switch_with_options(props, "", Some(&label)))
             label
                 for=[shared::optional_attr(&props.id)]
                 class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"

@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::slidepager as base;
 use maud::Markup;
 
@@ -43,48 +42,21 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addPagerNeomorphClasses(props: &SlidePagerProps) -> SlidePagerProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `SlidePager` using the base markup with this family's styling applied.
 pub fn SlidePager(props: &SlidePagerProps, children: Markup) -> Markup {
-    let neo_props = addPagerNeomorphClasses(props);
-    base::SlidePager(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addCounterNeomorphClasses(props: &SlideCounterProps) -> SlideCounterProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_slide_pager_with_extra_class(props, children, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `SlideCounter` using the base markup with this family's styling applied.
 pub fn SlideCounter(props: &SlideCounterProps) -> Markup {
-    let neo_props = addCounterNeomorphClasses(props);
-    base::SlideCounter(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addThumbnailNeomorphClasses(props: &SlideThumbnailStripProps) -> SlideThumbnailStripProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_slide_counter_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `SlideThumbnailStrip` using the base markup with this family's styling applied.
 pub fn SlideThumbnailStrip(props: &SlideThumbnailStripProps) -> Markup {
-    let neo_props = addThumbnailNeomorphClasses(props);
-    base::SlideThumbnailStrip(&neo_props)
+    base::render_slide_thumbnail_strip_with_extra_class(props, "neomorph-flat")
 }
 
 #[cfg(test)]

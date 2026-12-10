@@ -49,7 +49,6 @@ use crate::access::{hex_escape_non_ascii, new_redirect_access_response, resolved
 use crate::commands::MutationResult;
 use crate::definitions::{
     RESOURCE_AUX_ROUTE_SSE, Registry, ResourceAuxRoute, ResourceKind, ResourceRouteSet,
-    find_resource_definition,
 };
 use crate::forms::PreparedMergedForms;
 use crate::queries::{
@@ -349,25 +348,31 @@ pub fn build_resource_sse_url_for_kind<R: Registry + ?Sized>(
     page: i64,
     route_path: Option<&RoutePathBuilder>,
 ) -> String {
-    let Some(definition) = find_resource_definition(resources, kind) else {
+    let Some(resources) = resources else {
         return build_resource_sse_url(request, &ResourceRouteSet::default(), page, route_path);
     };
-    let management_aux = !definition
-        .management_routes
-        .aux
-        .with(std::collections::BTreeMap::is_empty);
-    let public_aux = !definition
-        .public_routes
-        .aux
-        .with(std::collections::BTreeMap::is_empty);
-    let route_set = if manage && management_aux {
-        definition.management_routes
-    } else if public_aux {
-        definition.public_routes
-    } else {
-        definition.management_routes
-    };
-    build_resource_sse_url(request, &route_set, page, route_path)
+    let mut built = None;
+    let _ = resources.visit_definition(kind, &mut |definition| {
+        let management_aux = !definition
+            .management_routes
+            .aux
+            .with(std::collections::BTreeMap::is_empty);
+        let public_aux = !definition
+            .public_routes
+            .aux
+            .with(std::collections::BTreeMap::is_empty);
+        let route_set = if manage && management_aux {
+            &definition.management_routes
+        } else if public_aux {
+            &definition.public_routes
+        } else {
+            &definition.management_routes
+        };
+        built = Some(build_resource_sse_url(request, route_set, page, route_path));
+    });
+    built.unwrap_or_else(|| {
+        build_resource_sse_url(request, &ResourceRouteSet::default(), page, route_path)
+    })
 }
 
 /// Flatten redirect parameters into lexically sorted key/value pairs.

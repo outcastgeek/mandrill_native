@@ -182,7 +182,7 @@ struct _Guard[N: Int, origin: ImmOrigin](Movable):
         if self.accepted:
             var state = self.owner[]._unsafe_mut_pointer()
             _ = state[].gate.unlock(self.token)
-        _ = self.owner[].value().gate.counter.load()
+        _ = self.owner[]._unsafe_index
 
 
 def _restore[

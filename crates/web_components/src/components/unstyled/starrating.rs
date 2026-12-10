@@ -192,12 +192,12 @@ fn half_star(classes: &str, index: i32) -> Markup {
     html! {
         svg class=(classes) fill="currentColor" viewBox="0 0 20 20" aria-hidden="true" {
             defs {
-                linearGradient id=(format!("half-star-{index}")) {
+                linearGradient id=(maud::display(format_args!("half-star-{index}"))) {
                     stop offset="50%" stop-color="currentColor" {}
                     stop offset="50%" stop-color="currentColor" stop-opacity="0.3" {}
                 }
             }
-            path fill=(format!("url(#half-star-{index})")) d=(STAR_PATH) {}
+            path fill=(maud::display(format_args!("url(#half-star-{index})"))) d=(STAR_PATH) {}
         }
     }
 }
@@ -205,7 +205,7 @@ fn half_star(classes: &str, index: i32) -> Markup {
 /// Computes empty star for the component's markup or client-side bindings.
 fn empty_star(classes: &str) -> Markup {
     html! {
-        svg class=(format!("{classes} opacity-30")) fill="currentColor" viewBox="0 0 20 20" aria-hidden="true" {
+        svg class=(maud::display(format_args!("{classes} opacity-30"))) fill="currentColor" viewBox="0 0 20 20" aria-hidden="true" {
             path d=(STAR_PATH) {}
         }
     }
@@ -214,15 +214,18 @@ fn empty_star(classes: &str) -> Markup {
 #[must_use]
 /// Renders star rating markup.
 pub fn StarRating(props: &StarRatingProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     let classes = props.build_classes();
     html! {
         div
-            class=(format!("flex items-center gap-1 {}", props.class))
+            class=(maud::display(format_args!("flex items-center gap-1 {}", props.class)))
             role="img"
-            aria-label=(ratingAriaLabel(props))
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            aria-label=(maud::display(format_args!(
+                "Rating: {:.1} out of {} stars",
+                props.rating, props.max_rating
+            )))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             div class="flex gap-1" {
                 @for index in 1..=props.max_rating {
@@ -237,7 +240,7 @@ pub fn StarRating(props: &StarRatingProps) -> Markup {
             }
             @if props.show_value {
                 span class="text-sm ml-1" {
-                    (format!("{:.1}", props.rating))
+                    (maud::display(format_args!("{:.1}", props.rating)))
                 }
             }
         }

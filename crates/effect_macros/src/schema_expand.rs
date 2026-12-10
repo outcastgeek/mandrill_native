@@ -286,21 +286,39 @@ fn finish_effect_record(
 /// Variants of schema input used by schema expand.
 pub enum SchemaInput {
     /// Environment-aware array schema fields.
-    EffectArray(#[doc = "Ordered environment-aware array schema fields."] crate::domain_expand::Fields),
+    EffectArray(
+        #[doc = "Ordered environment-aware array schema fields."] crate::domain_expand::Fields,
+    ),
     /// Environment-aware map schema fields.
     EffectMap(#[doc = "Ordered environment-aware map schema fields."] crate::domain_expand::Fields),
     /// Prepared sequence schema fields and operations.
-    PreparedSequence(#[doc = "Ordered prepared sequence options and operation fields."] crate::domain_expand::Fields),
+    PreparedSequence(
+        #[doc = "Ordered prepared sequence options and operation fields."]
+        crate::domain_expand::Fields,
+    ),
     /// Prepared object schema fields and operations.
-    PreparedObject(#[doc = "Ordered prepared object options and operation fields."] crate::domain_expand::Fields),
+    PreparedObject(
+        #[doc = "Ordered prepared object options and operation fields."]
+        crate::domain_expand::Fields,
+    ),
     /// Prepared binary schema fields and operations.
-    PreparedBinary(#[doc = "Ordered prepared binary options and operation fields."] crate::domain_expand::Fields),
+    PreparedBinary(
+        #[doc = "Ordered prepared binary options and operation fields."]
+        crate::domain_expand::Fields,
+    ),
     /// Environment-aware record schema declaration.
-    EffectRecord(#[doc = "Parsed environment-aware record schema declaration."] Box<EffectRecordInput>),
+    EffectRecord(
+        #[doc = "Parsed environment-aware record schema declaration."] Box<EffectRecordInput>,
+    ),
     /// Ordinary or prepared record schema declaration.
-    Record(#[doc = "Parsed ordinary or prepared record schema declaration."] Box<RecordSchemaInput>),
+    Record(
+        #[doc = "Parsed ordinary or prepared record schema declaration."] Box<RecordSchemaInput>,
+    ),
     /// Tagged enum schema declaration.
-    Enum(#[doc = "Parsed tagged enum schema declaration."] Box<crate::schema_enum_expand::SchemaEnumInput>),
+    Enum(
+        #[doc = "Parsed tagged enum schema declaration."]
+        Box<crate::schema_enum_expand::SchemaEnumInput>,
+    ),
 }
 
 impl Parse for SchemaInput {

@@ -283,13 +283,13 @@ impl Drop for AdmissionPermit {
     /// Type: `()`.
     fn drop(&mut self) {
         if let Some((inner, _permit)) = self.inner.take() {
-            let empty = {
+            let drained = {
                 let mut state = inner.state.lock();
                 state.active -= NonZeroUsize::MIN.get();
                 state.drivers -= NonZeroUsize::MIN.get();
-                state.drivers == 0
+                state.closed && state.drivers == 0
             };
-            if empty {
+            if drained {
                 inner.notify_drained();
             }
         }
@@ -403,12 +403,12 @@ impl Drop for DriverPermit {
     /// Type: `()`.
     fn drop(&mut self) {
         if let Some(inner) = self.0.take() {
-            let empty = {
+            let drained = {
                 let mut state = inner.state.lock();
                 state.drivers -= NonZeroUsize::MIN.get();
-                state.drivers == usize::default()
+                state.closed && state.drivers == usize::default()
             };
-            if empty {
+            if drained {
                 inner.notify_drained();
             }
         }

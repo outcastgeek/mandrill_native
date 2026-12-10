@@ -121,7 +121,7 @@ struct _JournalGate[
 
     def __deinit__(deinit self):
         _ = self.state[].lock.unlock(self.token)
-        _ = self.owner[].value().lock.counter.load()
+        _ = self.owner[]._unsafe_index
 
 
 def _stream_index[

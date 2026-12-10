@@ -13,7 +13,9 @@ extern crate self as web_components;
 #[doc(hidden)]
 /// Expansion support referenced by the HTML macro; not an application API.
 pub mod __private {
-    pub use crate::html_spread::AttributeSlots;
+    pub use crate::html_spread::{
+        AttributeSlots, NonEmptyRenderedSpread, NonEmptySpread, spread_opt, spread_rendered_opt,
+    };
     pub use maud::html as maud_html;
 }
 

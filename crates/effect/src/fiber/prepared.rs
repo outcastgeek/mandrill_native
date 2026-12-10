@@ -180,7 +180,7 @@ impl<E: Send + 'static> PreparedUnitForks<E> {
             None
         };
         Ok(PreparedUnitFork {
-            fiber: self.fibers.try_checkout()?,
+            fiber: self.fibers.checkout()?,
             cleanup: CleanupReservation::reserve(&self.finalizers)?,
             outcome: self.outcomes.reserve()?,
             task,
@@ -341,7 +341,9 @@ impl<F: Future<Output = Exit<(), E>>, E: Send + 'static> ForkTask<F, E> {
 }
 
 /// One-shot scheduler notice for an admitted fiber.
-struct ForkNotice<E: Send + 'static>(/** Fiber retained until the final provider notice. */ Fiber<(), E>);
+struct ForkNotice<E: Send + 'static>(
+    /** Fiber retained until the final provider notice. */ Fiber<(), E>,
+);
 
 impl<E: Send + 'static> ForkNotice<E> {
     /// Publish task completion or loss through the fiber's settlement path.

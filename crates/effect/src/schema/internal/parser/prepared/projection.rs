@@ -63,7 +63,10 @@ pub enum PreparedJsonProjectionError<E> {
     /// Parsing or prepared representation storage failed.
     Json(/** Structured JSON syntax or physical prepared-storage issue. */ SchemaIssue),
     /// The JSON value violated the selected typed wire descriptor.
-    Shape(/** Caller-selected typed wire-descriptor error, distinct from JSON syntax and storage failures. */ E),
+    Shape(
+        /** Caller-selected typed wire-descriptor error, distinct from JSON syntax and storage failures. */
+         E,
+    ),
 }
 
 impl<E> From<SchemaIssue> for PreparedJsonProjectionError<E> {

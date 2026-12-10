@@ -95,6 +95,7 @@ fn neomorph_class_for_variant(variant: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &ButtonProps) -> ButtonProps {
@@ -109,19 +110,30 @@ fn addNeomorphClasses(props: &ButtonProps) -> ButtonProps {
 #[must_use]
 /// Renders `Button` using the base markup with this family's styling applied.
 pub fn Button(props: &ButtonProps, children: Markup) -> Markup {
-    base::Button(&addNeomorphClasses(props), children)
+    base::render_button_with_classes(
+        props,
+        neomorph_class_for_variant(props.variant),
+        "",
+        &[],
+        children,
+    )
 }
 
 #[must_use]
 /// Renders `ButtonWithIcon` using the base markup with this family's styling applied.
 pub fn ButtonWithIcon(props: &ButtonProps, icon_position: &str, children: Markup) -> Markup {
-    base::ButtonWithIcon(&addNeomorphClasses(props), icon_position, children)
+    base::render_button_with_icon_and_prefix(
+        props,
+        neomorph_class_for_variant(props.variant),
+        icon_position,
+        children,
+    )
 }
 
 #[must_use]
 /// Renders `IconButton` using the base markup with this family's styling applied.
 pub fn IconButton(props: &ButtonProps, children: Markup) -> Markup {
-    base::IconButton(&addNeomorphClasses(props), children)
+    base::render_icon_button_with_prefix(props, neomorph_class_for_variant(props.variant), children)
 }
 
 #[must_use]

@@ -32,9 +32,13 @@ struct Records {
 }
 #[derive(Clone)]
 /// Test subscriber retaining span records or scope-entry counters for assertions.
-struct Subscriber(#[doc = "Shared subscriber observations retained for integration assertions."] Arc<Records>);
+struct Subscriber(
+    #[doc = "Shared subscriber observations retained for integration assertions."] Arc<Records>,
+);
 /// Formatting visitor accumulating native tracing field values for assertions.
-struct Fields(#[doc = "Formatted native tracing fields accumulated for integration assertions."] String);
+struct Fields(
+    #[doc = "Formatted native tracing fields accumulated for integration assertions."] String,
+);
 impl tracing::field::Visit for Fields {
     /// Append a native field name and debug-formatted value to the assertion record.
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {

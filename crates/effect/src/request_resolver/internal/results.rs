@@ -64,7 +64,7 @@ impl<A: Send + 'static, E: Send + 'static> ResultCollector<A, E> for PreparedRes
         if count == 0 {
             return Ok(Self { slot: None });
         }
-        let slot = pool.try_checkout()?;
+        let slot = pool.checkout()?;
         Ok(Self { slot: Some(slot) })
     }
 

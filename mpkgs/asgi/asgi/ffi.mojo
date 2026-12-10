@@ -570,6 +570,7 @@ def ffi_tokio_runtime_create(
     )
 
 
+@inline(.always)
 def ffi_tokio_runtime_memory_report(
     rt: c_size_t, mut out_report: CAsgiRustMemoryReport
 ) -> Int32:
@@ -578,10 +579,12 @@ def ffi_tokio_runtime_memory_report(
     )
 
 
+@inline(.always)
 def ffi_tokio_runtime_request_cancel(rt: c_size_t):
     external_call["asgi_tokio_runtime_request_cancel", NoneType](rt)
 
 
+@inline(.always)
 def ffi_tokio_runtime_is_cancelled(rt: c_size_t) -> Bool:
     return external_call["asgi_tokio_runtime_is_cancelled", Int32](rt) != 0
 
@@ -608,6 +611,7 @@ def ffi_run_mojo_effect_blocking(
     )
 
 
+@inline(.always)
 def ffi_tokio_sleep_start(
     rt: c_size_t,
     duration_ms: UInt64,
@@ -624,18 +628,22 @@ def ffi_tokio_sleep_start(
     )
 
 
+@inline(.always)
 def ffi_tokio_sleep_poll(timer: c_size_t) -> Int32:
     return external_call["asgi_tokio_sleep_poll", Int32](timer)
 
 
+@inline(.always)
 def ffi_tokio_sleep_cancel(timer: c_size_t):
     external_call["asgi_tokio_sleep_cancel", NoneType](timer)
 
 
+@inline(.always)
 def ffi_tokio_sleep_destroy(timer: c_size_t):
     external_call["asgi_tokio_sleep_destroy", NoneType](timer)
 
 
+@inline(.always)
 def ffi_tokio_blocking_start(
     rt: c_size_t,
     job_ctx: c_size_t,
@@ -654,12 +662,14 @@ def ffi_tokio_blocking_start(
     )
 
 
+@inline(.always)
 def ffi_tokio_blocking_poll(job: c_size_t, mut out_job_result: Int32) -> Int32:
     return external_call["asgi_tokio_blocking_poll", Int32](
         job, Pointer(to=out_job_result)
     )
 
 
+@inline(.always)
 def ffi_tokio_blocking_destroy(job: c_size_t):
     external_call["asgi_tokio_blocking_destroy", NoneType](job)
 
@@ -735,6 +745,7 @@ def ffi_host_destroy(host: c_size_t):
     external_call["asgi_host_destroy", NoneType](host)
 
 
+@inline(.always)
 def ffi_invocation_scope_info(
     inv: c_size_t, mut out_info: CAsgiScopeHeaderView
 ) -> Int32:
@@ -743,6 +754,7 @@ def ffi_invocation_scope_info(
     )
 
 
+@inline(.always)
 def ffi_invocation_header_at(
     inv: c_size_t, idx: c_size_t, mut out_pair: CAsgiHeaderPair
 ) -> Int32:
@@ -751,6 +763,7 @@ def ffi_invocation_header_at(
     )
 
 
+@inline(.always)
 def ffi_invocation_extension_find(
     inv: c_size_t, extension_id: UInt64, mut out_entry: CAsgiExtensionEntry
 ) -> Int32:
@@ -759,10 +772,12 @@ def ffi_invocation_extension_find(
     )
 
 
+@inline(.always)
 def ffi_invocation_is_committed(inv: c_size_t) -> Bool:
     return external_call["asgi_invocation_is_committed", Int32](inv) != 0
 
 
+@inline(.always)
 def ffi_bridge_try_receive(
     inv: c_size_t, mut out_event: CAsgiReceiveEvent
 ) -> Int32:
@@ -771,6 +786,7 @@ def ffi_bridge_try_receive(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_http_start(
     inv: c_size_t,
     status: UInt16,
@@ -787,6 +803,7 @@ def ffi_bridge_send_http_start(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_http_body_owned(
     inv: c_size_t, bytes: CAsgiMojoOwnedBytes, more_body: Bool
 ) -> Int32:
@@ -796,6 +813,7 @@ def ffi_bridge_send_http_body_owned(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_http_body_static(
     inv: c_size_t, static_bytes: CAsgiSlice, more_body: Bool
 ) -> Int32:
@@ -805,6 +823,7 @@ def ffi_bridge_send_http_body_static(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_http_body_foreign(
     inv: c_size_t, foreign_bytes: CAsgiForeignBytes, more_body: Bool
 ) -> Int32:
@@ -814,6 +833,7 @@ def ffi_bridge_send_http_body_foreign(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_http_trailers(
     inv: c_size_t,
     headers_ptr: c_size_t,
@@ -828,6 +848,7 @@ def ffi_bridge_send_http_trailers(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_http_complete_owned(
     inv: c_size_t,
     status: UInt16,
@@ -841,6 +862,7 @@ def ffi_bridge_send_http_complete_owned(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_http_complete_static(
     inv: c_size_t,
     status: UInt16,
@@ -854,6 +876,7 @@ def ffi_bridge_send_http_complete_static(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_ws_accept(
     inv: c_size_t,
     subprotocol: CAsgiSlice,
@@ -866,6 +889,7 @@ def ffi_bridge_send_ws_accept(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_ws_frame_owned(
     inv: c_size_t, is_text: Bool, bytes: CAsgiMojoOwnedBytes
 ) -> Int32:
@@ -875,6 +899,7 @@ def ffi_bridge_send_ws_frame_owned(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_ws_frame_static(
     inv: c_size_t, is_text: Bool, static_bytes: CAsgiSlice
 ) -> Int32:
@@ -884,6 +909,7 @@ def ffi_bridge_send_ws_frame_static(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_ws_frame_foreign(
     inv: c_size_t, is_text: Bool, foreign_bytes: CAsgiForeignBytes
 ) -> Int32:
@@ -893,6 +919,7 @@ def ffi_bridge_send_ws_frame_foreign(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_ws_close(
     inv: c_size_t, code: UInt16, reason: CAsgiSlice
 ) -> Int32:
@@ -902,6 +929,7 @@ def ffi_bridge_send_ws_close(
     )
 
 
+@inline(.always)
 def ffi_bridge_send_lifespan(
     inv: c_size_t, event_kind: UInt8, message: CAsgiSlice
 ) -> Int32:
@@ -911,5 +939,6 @@ def ffi_bridge_send_lifespan(
     )
 
 
+@inline(.always)
 def ffi_foreign_bytes_release(lease_handle: c_size_t):
     external_call["asgi_foreign_bytes_release", NoneType](lease_handle)

@@ -1,13 +1,18 @@
 """Compile-time StaticRouteTable, 1-FFI fast_sync replies, and full Effect HTTP/WS handlers."""
 
+from std.atomic import Ordering
 from std.collections import Array
+from std.collections.string import StringSpan
 from std.ffi import c_size_t
+from std.memory import unsafe_memcpy
 from effect import (
     Defect,
     Effect,
     EffectConstruction,
     Exit,
     FailureReason,
+    MemoryError,
+    RegionAllocator,
     SharedSlot,
 )
 from asgi import (
@@ -28,6 +33,7 @@ from asgi import (
     asgi_tokio_blocking,
     asgi_tokio_sleep,
 )
+from .budget import MEMORY_JSON_STACK_BUF_BYTES
 from .env import GatewayEnv, GatewayServices
 from .lifespan import handle_lifespan
 from .policy import drop_http_done, id_err, on_mem
@@ -48,6 +54,43 @@ comptime GATEWAY_ROUTES: Array[RouteEntry, 11] = [
 ]
 
 
+struct _StackBufWriter(Movable, Writer):
+    """Fixed-capacity stack `Writer` avoiding heap `String` allocations on hot routes.
+    """
+
+    var _bytes: Array[UInt8, MEMORY_JSON_STACK_BUF_BYTES]
+    var _used: Int
+
+    def __init__(out self):
+        self._bytes = Array[UInt8, MEMORY_JSON_STACK_BUF_BYTES](
+            uninitialized=True
+        )
+        self._used = 0
+
+    def write_bytes(mut self, bytes: Span[mut=False, UInt8, _]):
+        var n = len(bytes)
+        if n <= 0 or n > MEMORY_JSON_STACK_BUF_BYTES - self._used:
+            return
+        unsafe_memcpy(
+            dest=Pointer(to=self._bytes[0]).unsafe_offset(self._used),
+            src=bytes.unsafe_ptr(),
+            count=n,
+        )
+        self._used += n
+
+    def write_string(mut self, text: StringSpan):
+        self.write_bytes(text.as_bytes())
+
+    def as_span(self) -> Span[mut=False, UInt8, origin_of(self)]:
+        var bytes = Span(self._bytes)
+        return Span(
+            unsafe_ptr=Pointer[UInt8, origin_of(self)](
+                unsafe_from_address=Int(bytes.unsafe_ptr())
+            ),
+            length=self._used,
+        )
+
+
 def _cpu_compute_work(ctx: c_size_t) abi("C") -> Int32:
     """Deterministic CPU compute workload executed off the event loop."""
     var acc: UInt64 = 1469598103934665603
@@ -56,27 +99,62 @@ def _cpu_compute_work(ctx: c_size_t) abi("C") -> Int32:
     return Int32(acc & UInt64(0x7FFFFFFF))
 
 
-def _format_memory_json(ref svc: GatewayServices) raises -> String:
+def _format_memory_json_buf(
+    ref svc: GatewayServices,
+) raises AsgiError -> _StackBufWriter:
     var rep = svc.rt.memory_report()
     var drv_u = svc.driver_mem.usage()
     var pay_u = svc.payload_mem.usage()
     var cln_u = svc.cleanup_mem.usage()
-    return (
-        String('{"rust_committed":')
-        + String(rep.committed_bytes)
-        + String(',"rust_bridge_active":')
-        + String(rep.bridge.active_bytes)
-        + String(',"rust_bodies_active":')
-        + String(rep.bodies.active_bytes)
-        + String(',"mojo_driver_active":')
-        + String(drv_u.active)
-        + String(',"mojo_payload_active":')
-        + String(pay_u.active)
-        + String(',"mojo_cleanup_active":')
-        + String(cln_u.active)
-        + String(',"requests_served":')
-        + String(Int(svc.state.value().requests_served.load()))
-        + String("}")
+    var served = Int(
+        svc.state.value().requests_served.load[ordering=Ordering.relaxed]()
+    )
+    var buf = _StackBufWriter()
+    buf.write(
+        '{"rust_committed":',
+        rep.committed_bytes,
+        ',"rust_bridge_active":',
+        rep.bridge.active_bytes,
+        ',"rust_bodies_active":',
+        rep.bodies.active_bytes,
+        ',"mojo_driver_active":',
+        drv_u.active,
+    )
+    buf.write(
+        ',"mojo_payload_active":',
+        pay_u.active,
+        ',"mojo_cleanup_active":',
+        cln_u.active,
+        ',"requests_served":',
+        served,
+        "}",
+    )
+    return buf^
+
+
+def _build_ext_owned_bytes(
+    scope: AsgiScope, allocator: RegionAllocator
+) raises MemoryError -> AsgiBytes:
+    """Write `ext=<tag>` directly into `AsgiPayloadSegment` with zero heap `String` allocations.
+    """
+    var prefix = StaticString("ext=").as_bytes()
+    if case .some(ext) = scope.find_extension(UInt64(777)):
+        var tag_len = Int(ext.data.len)
+        if tag_len < 0 or ext.data.data == c_size_t(0):
+            tag_len = 0
+        var alloc = allocator.allocate_bytes(len(prefix) + tag_len, 1)
+        var dst = alloc.mutable_span().unsafe_ptr()
+        unsafe_memcpy(dest=dst, src=prefix.unsafe_ptr(), count=len(prefix))
+        if tag_len > 0:
+            var src = Pointer[UInt8, ImmUntrackedOrigin](
+                unsafe_from_address=Int(ext.data.data)
+            )
+            unsafe_memcpy(
+                dest=dst.unsafe_offset(len(prefix)), src=src, count=tag_len
+            )
+        return AsgiBytes.from_allocation(allocator, alloc^)
+    return AsgiBytes.copy_from_bytes(
+        allocator, StaticString("ext=none").as_bytes()
     )
 
 
@@ -95,40 +173,42 @@ def gateway_fast_sync(
     ref svc = services.value()
 
     if route_id == 1:
-        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add(1)
+        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add[
+            ordering=Ordering.relaxed
+        ](1)
         return AsgiQuickReply.write_static[200, "text/plain"](reply, "ok")
 
     if route_id == 4:
-        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add(1)
+        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add[
+            ordering=Ordering.relaxed
+        ](1)
         try:
-            var msg = String("owned-from-AsgiPayloadSegment")
             var owned = AsgiBytes.copy_from_bytes(
-                svc.payload_alloc, msg.as_bytes()
+                svc.payload_alloc,
+                StaticString("owned-from-AsgiPayloadSegment").as_bytes(),
             )
             return AsgiQuickReply.write_bytes[200, "text/plain"](reply, owned^)
         except:
             return ASGI_PENDING
 
     if route_id == 9:
-        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add(1)
-        var tag = String("none")
-        if case .some(ext) = scope.find_extension(UInt64(777)):
-            tag = ext.data_string()
+        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add[
+            ordering=Ordering.relaxed
+        ](1)
         try:
-            var body_str = String("ext=") + tag
-            var owned = AsgiBytes.copy_from_bytes(
-                svc.payload_alloc, body_str.as_bytes()
-            )
+            var owned = _build_ext_owned_bytes(scope, svc.payload_alloc)
             return AsgiQuickReply.write_bytes[200, "text/plain"](reply, owned^)
         except:
             return ASGI_PENDING
 
     if route_id == 10:
-        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add(1)
+        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add[
+            ordering=Ordering.relaxed
+        ](1)
         try:
-            var json = _format_memory_json(svc)
+            var buf = _format_memory_json_buf(svc)
             var owned = AsgiBytes.copy_from_bytes(
-                svc.payload_alloc, json.as_bytes()
+                svc.payload_alloc, buf.as_span()
             )
             return AsgiQuickReply.write_bytes[200, "application/json"](
                 reply, owned^
@@ -137,32 +217,44 @@ def gateway_fast_sync(
             return ASGI_PENDING
 
     if route_id == -1:
-        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add(1)
-        return AsgiQuickReply.write_static[404, "text/plain"](reply, "not found")
+        _ = svc.state._unsafe_mut_pointer()[].requests_served.fetch_add[
+            ordering=Ordering.relaxed
+        ](1)
+        return AsgiQuickReply.write_static[404, "text/plain"](
+            reply, "not found"
+        )
 
     return ASGI_PENDING
 
 
-def _reply_with_owned_string(
+def _send_owned_reply(
+    c: EffectConstruction[AsgiError, GatewayEnv],
+    status: UInt16,
+    content_type_json: Bool,
+    var owned: AsgiBytes,
+) -> Effect[NoneType, AsgiError, GatewayEnv]:
+    var hdr = HeaderBuf[1]()
+    if content_type_json:
+        _ = hdr.push_static["content-type", "application/json"]()
+    else:
+        _ = hdr.push_static["content-type", "text/plain"]()
+    return asgi_send_http_complete[AsgiError, GatewayEnv, 1](
+        c, id_err, status, hdr, owned^
+    )
+
+
+def _reply_with_owned_bytes(
     c: EffectConstruction[AsgiError, GatewayEnv],
     mut env: GatewayEnv,
     status: UInt16,
     content_type_json: Bool,
-    text: String,
+    bytes: Span[UInt8, _],
 ) -> Effect[NoneType, AsgiError, GatewayEnv]:
     try:
-        var bytes = text.as_bytes()
         var owned = AsgiBytes.copy_from_bytes(
             env.asgi_payload_allocator(), bytes
         )
-        var hdr = HeaderBuf()
-        if content_type_json:
-            _ = hdr.push_static["content-type", "application/json"]()
-        else:
-            _ = hdr.push_static["content-type", "text/plain"]()
-        return asgi_send_http_complete[AsgiError, GatewayEnv](
-            c, id_err, status, hdr, owned^
-        )
+        return _send_owned_reply(c, status, content_type_json, owned^)
     except err:
         return Effect[NoneType, AsgiError, GatewayEnv].refused(err^, on_mem)
 
@@ -174,8 +266,11 @@ def _after_cpu_compute(
         var c = EffectConstruction[AsgiError, GatewayEnv](
             env.memory().try_clone(), on_mem
         )
-        var msg = String("cpu=") + String(Int(checksum))
-        return _reply_with_owned_string(c, env, UInt16(200), False, msg)
+        var buf = _StackBufWriter()
+        buf.write("cpu=", Int(checksum))
+        return _reply_with_owned_bytes(
+            c, env, UInt16(200), False, buf.as_span()
+        )
     except err:
         return Effect[NoneType, AsgiError, GatewayEnv].refused(err^, on_mem)
 
@@ -234,13 +329,17 @@ def gateway_dispatch(
             return asgi_deny_ws[AsgiError, GatewayEnv, on_mem](
                 c, id_err, UInt16(1008), "denied"
             )
-        var ws_hdr = HeaderBuf()
+        var ws_hdr = HeaderBuf[1]()
         _ = ws_hdr.push_static["x-ws-mode", "echo"]()
-        return asgi_echo_ws[AsgiError, GatewayEnv, on_mem](
+        return asgi_echo_ws[AsgiError, GatewayEnv, on_mem, 1](
             c, id_err, "chat.v1", ws_hdr
         )
 
-    _ = env.state_slot()._unsafe_mut_pointer()[].requests_served.fetch_add(1)
+    _ = (
+        env.state_slot()
+        ._unsafe_mut_pointer()[]
+        .requests_served.fetch_add[ordering=Ordering.relaxed](1)
+    )
     var route_id = StaticRouteTable[11, GATEWAY_ROUTES].dispatch(scope)
 
     if route_id == 1:
@@ -253,25 +352,29 @@ def gateway_dispatch(
         )
 
     if route_id == 2:
-        var hdr = HeaderBuf()
+        var hdr = HeaderBuf[1]()
         _ = hdr.push_static["content-type", "application/octet-stream"]()
-        return asgi_echo_http[AsgiError, GatewayEnv, on_mem](
+        return asgi_echo_http[AsgiError, GatewayEnv, on_mem, 1, 1](
             c, id_err, UInt16(200), hdr
         )
 
     if route_id == 3:
-        var hdr = HeaderBuf()
+        var hdr = HeaderBuf[2]()
         _ = hdr.push_static["content-type", "application/octet-stream"]()
         _ = hdr.push_static["trailer", "x-asgi-trailer"]()
-        var tr = HeaderBuf()
+        var tr = HeaderBuf[1]()
         _ = tr.push_static["x-asgi-trailer", "verified"]()
-        return asgi_echo_http[AsgiError, GatewayEnv, on_mem](
+        return asgi_echo_http[AsgiError, GatewayEnv, on_mem, 2, 1](
             c, id_err, UInt16(200), hdr, True, tr
         )
 
     if route_id == 4:
-        return _reply_with_owned_string(
-            c, env, UInt16(200), False, "owned-from-AsgiPayloadSegment"
+        return _reply_with_owned_bytes(
+            c,
+            env,
+            UInt16(200),
+            False,
+            StaticString("owned-from-AsgiPayloadSegment").as_bytes(),
         )
 
     if route_id == 5:
@@ -295,18 +398,21 @@ def gateway_dispatch(
         ](c, 0)
 
     if route_id == 9:
-        var tag = String("none")
-        if case .some(ext) = scope.find_extension(UInt64(777)):
-            tag = ext.data_string()
-        return _reply_with_owned_string(
-            c, env, UInt16(200), False, String("ext=") + tag
-        )
+        try:
+            var owned = _build_ext_owned_bytes(
+                scope, env.asgi_payload_allocator()
+            )
+            return _send_owned_reply(c, UInt16(200), False, owned^)
+        except err:
+            return Effect[NoneType, AsgiError, GatewayEnv].refused(err^, on_mem)
 
     if route_id == 10:
         try:
-            var json = _format_memory_json(env.services.value())
-            return _reply_with_owned_string(c, env, UInt16(200), True, json)
-        except err:
+            var buf = _format_memory_json_buf(env.services.value())
+            return _reply_with_owned_bytes(
+                c, env, UInt16(200), True, buf.as_span()
+            )
+        except:
             return Effect[NoneType, AsgiError, GatewayEnv].fail[on_mem](
                 AsgiError.invalid(), c.memory()
             )

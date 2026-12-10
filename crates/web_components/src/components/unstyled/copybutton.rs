@@ -79,7 +79,11 @@ impl CopyButtonProps {
             return String::new();
         }
 
-        let sanitized = self.target_id.replace('\'', "\\'");
+        let sanitized = if self.target_id.contains('\'') {
+            std::borrow::Cow::Owned(self.target_id.replace('\'', "\\'"))
+        } else {
+            std::borrow::Cow::Borrowed(self.target_id.as_str())
+        };
         format!(
             "navigator.clipboard.writeText(document.getElementById('{sanitized}').innerText).then(()=>{{evt.target.closest('[data-copied]').dataset.copied='true';setTimeout(()=>evt.target.closest('[data-copied]').dataset.copied='false',2000)}})"
         )
@@ -111,26 +115,33 @@ pub fn CopyButtonStyles() -> Markup {
     }
 }
 
-#[must_use]
-/// Renders copy button markup. Emits client-side event bindings for its controls.
-pub fn CopyButton(props: &CopyButtonProps) -> Markup {
+/// Renders copy button markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_copy_button_with_extra_class(
+    props: &CopyButtonProps,
+    extra_class: &str,
+) -> Markup {
     if props.target_id.is_empty() {
         return html! {};
     }
 
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "absolute top-1.5 right-1.5 w-6 h-6 flex items-center justify-center rounded-md opacity-40 hover:opacity-100 transition-all duration-150 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1",
+        props.class.as_str(),
+        extra_class,
+    ];
+    let attrs = &props.attributes;
     html! {
         button
             type="button"
             data-copied="false"
             data-on:click=(props.get_copy_on_click_expr())
             aria-label=(props.get_aria_label())
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
-            data-class:active=[shared::attr_value(&attrs, "data-class:active")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-show=[shared::attr_value(attrs, "data-show")]
+            data-bind=[shared::attr_value(attrs, "data-bind")]
+            data-class:active=[shared::attr_value(attrs, "data-class:active")]
         {
             svg class="icon-clipboard w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" {
                 rect width="8" height="4" x="8" y="2" rx="1" ry="1" {}
@@ -141,6 +152,12 @@ pub fn CopyButton(props: &CopyButtonProps) -> Markup {
             }
         }
     }
+}
+
+#[must_use]
+/// Renders copy button markup. Emits client-side event bindings for its controls.
+pub fn CopyButton(props: &CopyButtonProps) -> Markup {
+    render_copy_button_with_extra_class(props, "")
 }
 
 #[cfg(test)]

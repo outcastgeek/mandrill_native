@@ -160,8 +160,8 @@ impl<E: Send + 'static> PreparedScopePool<E> {
         }
         let batches = self.batches.try_clone()?;
         let callbacks = self.callbacks.try_clone()?;
-        let root = FinalizerBatch::prepared(batches.try_checkout()?);
-        let mut inner = self.scopes.try_checkout()?;
+        let root = FinalizerBatch::prepared(batches.checkout()?);
+        let mut inner = self.scopes.checkout()?;
         // Unique row checkout proves every prior handle/listener/segment lease
         // for that generation has gone. Replace state without locking or running
         // destructors under a gate; preserve the prepared Event storage itself.

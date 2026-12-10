@@ -105,25 +105,32 @@ impl FramedNotification {
     /// Detach the entry from the owning list.
     fn unlink(&self, target: &SharedFrameValue<FramedWaiter>) {
         let removed = self.head.with(|head| {
-            let mut prefix: WaiterLink = None;
-            let mut removed = None;
-            while let Some(current) = head.take() {
-                *head = current.value().next.with(Option::take);
-                if current.same_owner(target) {
-                    removed = Some(current);
-                    break;
+            let first = head.as_ref()?;
+            if first.same_owner(target) {
+                let removed = head.take();
+                if let Some(node) = removed.as_ref() {
+                    *head = node.value().next.with(Option::take);
                 }
-                *current.value().next.lock() = prefix;
-                prefix = Some(current);
+                return removed;
             }
-            while let Some(current) = prefix {
-                prefix = current
-                    .value()
-                    .next
-                    .with(|next| std::mem::replace(next, head.take()));
-                *head = Some(current);
+            // SAFETY: holding `self.head` serializes all list mutations on
+            // linked nodes; every node reachable from `head` remains retained
+            // in stable frame storage for the duration of this critical section.
+            let mut cursor: *const FramedWaiter = std::ptr::from_ref(first.value());
+            loop {
+                // SAFETY: `cursor` points to a linked node still retained by `head`.
+                let current = unsafe { &*cursor };
+                let mut next = current.next.lock();
+                let candidate = next.as_ref()?;
+                if candidate.same_owner(target) {
+                    let removed = next.take();
+                    if let Some(node) = removed.as_ref() {
+                        *next = node.value().next.with(Option::take);
+                    }
+                    return removed;
+                }
+                cursor = std::ptr::from_ref(candidate.value());
             }
-            removed
         });
         drop(removed);
     }

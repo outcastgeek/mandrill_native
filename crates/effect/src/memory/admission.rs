@@ -99,7 +99,9 @@ impl<const N: usize> State<N> {
             if let Ok(guard) = self.try_lock() {
                 return guard;
             }
-            std::hint::spin_loop();
+            while self.locked.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
         }
     }
     /// Return the bundle’s work and control counts to the shared admission coordinator.

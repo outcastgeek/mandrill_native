@@ -12,7 +12,6 @@ use effect_server::Request;
 use crate::definitions::{
     RESOURCE_SECTION_KEY_IDENTITY, Registry, ResourceDetailDefinition,
     ResourceDetailFieldDefinition, ResourceDetailSectionDefinition, ResourceSectionKey,
-    find_resource_definition,
 };
 use crate::localization::TranslateKeyFunc;
 
@@ -47,38 +46,43 @@ pub fn build_resource_detail_sections(
     request: &Request,
     translate: Option<&TranslateKeyFunc<Request>>,
 ) -> Vec<SectionVM> {
-    let declared = definition.sections.to_vec();
-    if declared.is_empty() {
-        return Vec::new();
-    }
-    let mut sections = Vec::with_capacity(declared.len());
-    for section_definition in declared {
-        let value = state.get(&section_definition.key);
-        let section = SectionVM {
-            key: section_definition.key.clone(),
-            title: first_detail_text(&[
-                value.map_or_default(|value| value.title.clone()),
-                translate_detail_key(request, translate, &section_definition.title_key),
-            ]),
-            description: first_detail_text(&[
-                value.map_or_default(|value| value.description.clone()),
-                translate_detail_key(request, translate, &section_definition.description_key),
-            ]),
-            body: value.map_or_default(|value| value.body.clone()),
-            body_is_html: value.is_some_and(|value| value.body_is_html),
-            items: value.map_or_default(|value| value.items.clone()),
-            fields: detail_fields(
-                request,
-                &section_definition,
-                value.map(|value| &value.fields),
-                translate,
-            ),
-        };
-        if value.is_some() || resource_has_detail_content(&section) {
-            sections.push(section);
+    definition.sections.with(|declared| {
+        if declared.is_empty() {
+            return Vec::new();
         }
-    }
-    sections
+        let mut sections = Vec::with_capacity(declared.len());
+        for section_definition in declared {
+            let value = state.get(&section_definition.key);
+            let section = SectionVM {
+                key: section_definition.key.clone(),
+                title: resolve_detail_text(
+                    value.map(|v| v.title.as_str()),
+                    request,
+                    translate,
+                    &section_definition.title_key,
+                ),
+                description: resolve_detail_text(
+                    value.map(|v| v.description.as_str()),
+                    request,
+                    translate,
+                    &section_definition.description_key,
+                ),
+                body: value.map_or_default(|value| value.body.clone()),
+                body_is_html: value.is_some_and(|value| value.body_is_html),
+                items: value.map_or_default(|value| value.items.clone()),
+                fields: detail_fields(
+                    request,
+                    section_definition,
+                    value.map(|value| &value.fields),
+                    translate,
+                ),
+            };
+            if value.is_some() || resource_has_detail_content(&section) {
+                sections.push(section);
+            }
+        }
+        sections
+    })
 }
 
 /// Build the detail sections through a registered definition.
@@ -90,10 +94,11 @@ pub fn build_resource_detail_sections_for_kind<R: Registry + ?Sized>(
     request: &Request,
     translate: Option<&TranslateKeyFunc<Request>>,
 ) -> Vec<SectionVM> {
-    let Some(definition) = find_resource_definition(Some(resources), kind) else {
-        return Vec::new();
-    };
-    build_resource_detail_sections(&definition.detail, state, request, translate)
+    let mut sections = Vec::new();
+    let _ = resources.visit_definition(kind, &mut |definition| {
+        sections = build_resource_detail_sections(&definition.detail, state, request, translate);
+    });
+    sections
 }
 
 /// Build the identity section from supplied field values.
@@ -162,31 +167,33 @@ fn detail_fields(
     values: Option<&BTreeMap<String, String>>,
     translate: Option<&TranslateKeyFunc<Request>>,
 ) -> Vec<FieldVM> {
-    let declared = section.fields.to_vec();
-    if declared.is_empty() {
-        return Vec::new();
-    }
-    let mut fields = Vec::with_capacity(declared.len());
-    for field in declared {
-        let value = values
-            .and_then(|values| {
-                values
-                    .get(&resource_detail_field_state_key(&field))
-                    .cloned()
-            })
-            .unwrap_or_default();
-        if value.is_empty() {
-            continue;
+    section.fields.with(|declared| {
+        if declared.is_empty() {
+            return Vec::new();
         }
-        fields.push(FieldVM {
-            key: field.key.clone(),
-            name: field.name.clone(),
-            label: translate_detail_key(request, translate, &field.label_key),
-            value: value.into(),
-            ..FieldVM::default()
-        });
-    }
-    fields
+        let mut fields = Vec::with_capacity(declared.len());
+        for field in declared {
+            let state_key = if field.name.is_empty() {
+                field.key.as_str()
+            } else {
+                field.name.as_str()
+            };
+            let Some(value) = values
+                .and_then(|values| values.get(state_key))
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            fields.push(FieldVM {
+                key: field.key.clone(),
+                name: field.name.clone(),
+                label: translate_detail_key(request, translate, &field.label_key),
+                value: value.as_str().into(),
+                ..FieldVM::default()
+            });
+        }
+        fields
+    })
 }
 
 /// Resolve one detail text key.
@@ -201,13 +208,20 @@ fn translate_detail_key(
     )
 }
 
-/// The first trimmed non-blank value.
-fn first_detail_text(values: &[String]) -> String {
-    for value in values {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
+/// Prefer a trimmed non-blank override, otherwise translate and trim the fallback key.
+fn resolve_detail_text(
+    override_value: Option<&str>,
+    request: &Request,
+    translate: Option<&TranslateKeyFunc<Request>>,
+    key: &str,
+) -> String {
+    if let Some(trimmed) = override_value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return trimmed.to_owned();
     }
-    String::new()
+    translate_detail_key(request, translate, key)
+        .trim()
+        .to_owned()
 }

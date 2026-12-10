@@ -38,7 +38,9 @@ impl RequestKey {
 /// Stable batch partition. Two requests may be resolved together only when
 /// their group identities match under the same resolver/environment scope.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestGroup(/** Immutable group identity used to partition compatible request batches. */ Arc<[u8]>);
+pub struct RequestGroup(
+    /** Immutable group identity used to partition compatible request batches. */ Arc<[u8]>,
+);
 
 impl RequestGroup {
     #[must_use]

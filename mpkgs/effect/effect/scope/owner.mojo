@@ -142,7 +142,7 @@ struct _CellGuard[T: Movable & Deinitable, origin: ImmOrigin](Movable):
 
     def __deinit__(deinit self):
         _ = self.state[].lock.unlock(self.token)
-        _ = self.owner[].value().lock.counter.load()
+        _ = self.owner[]._unsafe_index
 
 
 struct _CellPin[T: Movable & Deinitable, origin: ImmOrigin](Movable):
@@ -1242,7 +1242,10 @@ struct _ScopeMetadataGate[E: Movable & Deinitable, origin: ImmOrigin](Movable):
 
     def __deinit__(deinit self):
         _ = self.state[].lock.unlock(self.token)
-        _ = self.owner[].value().lock.counter.load()
+        _ = self.owner[]._unsafe_index
+
+
+comptime _SCOPE_WAIT_BATCH = 16
 
 
 def _notify_scope_waiters[
@@ -1250,28 +1253,42 @@ def _notify_scope_waiters[
 ](metadata: SharedSlot[_ScopeMetadata[E]]):
     # Waiters own their record and metadata until unlinking under this gate.
     # Resume scheduling and wake-owner destruction both happen after unlock.
+    var wakes = Array[Optional[_RunWake], _SCOPE_WAIT_BATCH]()
+    var handles = Array[Optional[AnyCoroutine], _SCOPE_WAIT_BATCH]()
     while True:
+        var count = 0
+        var more = False
         var gate = _ScopeMetadataGate(Pointer(to=metadata))
-        if not gate.state[].waiters:
-            return
-        var record = gate.state[].waiters.take()
-        gate.state[].waiters = record[].next
-        if case .some(next) = record[].next:
-            next[].previous = None
-        record[].next = None
-        record[].previous = None
-        record[].linked = False
-        var wake: Optional[_RunWake] = None
-        if record[].wake:
-            wake = record[].wake.take()
-        var handle: Optional[AnyCoroutine] = None
-        if record[].handle:
-            handle = record[].handle.take()
+        while gate.state[].waiters:
+            var record = gate.state[].waiters.take()
+            gate.state[].waiters = record[].next
+            if case .some(next) = record[].next:
+                next[].previous = None
+            record[].next = None
+            record[].previous = None
+            record[].linked = False
+            var has_wake = Bool(record[].wake)
+            var has_handle = Bool(record[].handle)
+            if has_wake:
+                wakes[count] = record[].wake.take()
+            if has_handle:
+                handles[count] = record[].handle.take()
+            if has_wake or has_handle:
+                count += 1
+                if count == _SCOPE_WAIT_BATCH:
+                    more = Bool(gate.state[].waiters)
+                    break
         _ = gate^
-        if wake:
-            wake.value().notify()
-        if handle:
-            _schedule_resume(handle.take())
+        for index in range(count):
+            if wakes[index]:
+                var wake = wakes[index].take()
+                wake.notify()
+                _ = wake^
+            if handles[index]:
+                var handle = handles[index].take()
+                _schedule_resume(handle)
+        if not more:
+            return
 
 
 struct _AbandonMetadataSettlement[E: Movable & Deinitable, origin: ImmOrigin](

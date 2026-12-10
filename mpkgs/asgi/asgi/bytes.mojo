@@ -1,6 +1,7 @@
 """Zero-copy ASGI byte carrier bridging StaticString, consumer RegionAllocation, and Rust leases."""
 
-from std.ffi import c_size_t
+from std.ffi import c_int, c_size_t, external_call
+from std.memory import ImmPointer, unsafe_memcpy
 from effect import MemoryError, RegionAllocation, RegionAllocator
 from effect.core.capture import UnsafeAuditedCapture
 from .ffi import (
@@ -14,6 +15,79 @@ from .memory import pin_in_memory, unpin_and_drop
 comptime ASGI_BYTES_STATIC = UInt8(0)
 comptime ASGI_BYTES_MOJO_OWNED = UInt8(1)
 comptime ASGI_BYTES_FOREIGN = UInt8(2)
+
+
+@inline(.always)
+def _load_u64_unaligned(ptr: ImmPointer[UInt8, _]) -> UInt64:
+    var word = UInt64(0)
+    unsafe_memcpy(
+        dest=Pointer(to=word).unsafe_bitcast[UInt8](),
+        src=ptr,
+        count=8,
+    )
+    return word
+
+
+@inline(.always)
+def _load_u32_unaligned(ptr: ImmPointer[UInt8, _]) -> UInt32:
+    var word = UInt32(0)
+    unsafe_memcpy(
+        dest=Pointer(to=word).unsafe_bitcast[UInt8](),
+        src=ptr,
+        count=4,
+    )
+    return word
+
+
+@inline(.always)
+def _load_u16_unaligned(ptr: ImmPointer[UInt8, _]) -> UInt16:
+    var word = UInt16(0)
+    unsafe_memcpy(
+        dest=Pointer(to=word).unsafe_bitcast[UInt8](),
+        src=ptr,
+        count=2,
+    )
+    return word
+
+
+@inline(.always)
+def _bytes_equal_ptr(
+    a: ImmPointer[UInt8, _], b: ImmPointer[UInt8, _], n: Int
+) -> Bool:
+    if n <= 0:
+        return True
+    if n >= 8:
+        if n >= 64:
+            return external_call["memcmp", c_int](a, b, c_size_t(n)) == 0
+        var i = 0
+        while i + 8 <= n:
+            if _load_u64_unaligned(a.unsafe_offset(i)) != _load_u64_unaligned(
+                b.unsafe_offset(i)
+            ):
+                return False
+            i += 8
+        if i < n:
+            var tail = n - 8
+            return _load_u64_unaligned(
+                a.unsafe_offset(tail)
+            ) == _load_u64_unaligned(b.unsafe_offset(tail))
+        return True
+    if n >= 4:
+        if _load_u32_unaligned(a) != _load_u32_unaligned(b):
+            return False
+        if n > 4:
+            var tail = n - 4
+            return _load_u32_unaligned(
+                a.unsafe_offset(tail)
+            ) == _load_u32_unaligned(b.unsafe_offset(tail))
+        return True
+    if n >= 2:
+        if _load_u16_unaligned(a) != _load_u16_unaligned(b):
+            return False
+        if n == 3:
+            return a[unsafe_offset=2] == b[unsafe_offset=2]
+        return True
+    return a[unsafe_offset=0] == b[unsafe_offset=0]
 
 
 def _release_mojo_owned_bytes(ctx: c_size_t) abi("C"):
@@ -113,8 +187,11 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
         if n == 0:
             return Self.empty()
         var alloc = allocator.allocate_bytes(n, 1)
-        for i in range(n):
-            alloc.set(i, src[i])
+        unsafe_memcpy(
+            dest=alloc.mutable_span().unsafe_ptr(),
+            src=src.unsafe_ptr(),
+            count=n,
+        )
         return Self.from_allocation(allocator, alloc^)
 
     @staticmethod
@@ -144,12 +221,20 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
 
     def equals_static(self, expected: StaticString) -> Bool:
         var raw = expected.as_bytes()
-        if self._len != len(raw):
+        var n = len(raw)
+        if self._len != n:
             return False
-        for i in range(self._len):
-            if self.byte_at(i) != raw[i]:
-                return False
-        return True
+        if n == 0:
+            return True
+        if self._data == c_size_t(0):
+            for i in range(n):
+                if raw[i] != UInt8(0):
+                    return False
+            return True
+        var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+            unsafe_from_address=Int(self._data)
+        )
+        return _bytes_equal_ptr(ptr, raw.unsafe_ptr(), n)
 
     def to_utf8_string(self) -> String:
         """Decode UTF-8 payload bytes losslessly into an owned `String`."""
@@ -169,8 +254,15 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
         """Explicitly copy bytes into a fresh `RegionAllocation` in caller's segment.
         """
         var alloc = allocator.allocate_bytes(self._len, 1)
-        for i in range(self._len):
-            alloc.set(i, self.byte_at(i))
+        if self._len > 0 and self._data != c_size_t(0):
+            var src = Pointer[UInt8, ImmUntrackedOrigin](
+                unsafe_from_address=Int(self._data)
+            )
+            unsafe_memcpy(
+                dest=alloc.mutable_span().unsafe_ptr(),
+                src=src,
+                count=self._len,
+            )
         return alloc^
 
     def _as_static_slice(self) -> CAsgiSlice:

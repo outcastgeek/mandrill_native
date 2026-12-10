@@ -11,9 +11,15 @@ use std::sync::Arc;
 /// Borrowed JSON view abstracting ordinary owned trees and prepared document nodes.
 enum View<'a> {
     /// Use the ordinary owned JSON, vector, or diagnostic representation.
-    Native(#[doc = "JSON value or borrowed prepared view retained for this traversal representation."] &'a JsonValue),
+    Native(
+        #[doc = "JSON value or borrowed prepared view retained for this traversal representation."]
+        &'a JsonValue,
+    ),
     /// Use a prepared document view, node index, or assembly while retaining its external backing.
-    Managed(#[doc = "JSON value or borrowed prepared view retained for this traversal representation."] crate::schema::PreparedJsonValue<'a>),
+    Managed(
+        #[doc = "JSON value or borrowed prepared view retained for this traversal representation."]
+        crate::schema::PreparedJsonValue<'a>,
+    ),
 }
 /// Scalar content or collection width read without changing the source tree’s ownership.
 enum ViewKind<'a> {
@@ -26,18 +32,33 @@ enum ViewKind<'a> {
     /// Borrowed UTF-8 JSON string content.
     String(#[doc = "Borrowed or shared text retained for this value or diagnostic path."] &'a str),
     /// Array width or iterator over its positional child values.
-    Array(#[doc = "Collection width, node index, or positional path component retained by this variant."] usize),
+    Array(
+        #[doc = "Collection width, node index, or positional path component retained by this variant."]
+         usize,
+    ),
     /// Object width, child iterator, or schema-field resume state.
-    Object(#[doc = "Collection width, node index, or positional path component retained by this variant."] usize),
+    Object(
+        #[doc = "Collection width, node index, or positional path component retained by this variant."]
+         usize,
+    ),
 }
 /// Borrowed child iterator over ordinary arrays, ordinary objects, or prepared sibling links.
 enum Children<'a> {
     /// Array width or iterator over its positional child values.
-    Array(#[doc = "JSON value or borrowed prepared view retained for this traversal representation."] std::slice::Iter<'a, JsonValue>),
+    Array(
+        #[doc = "JSON value or borrowed prepared view retained for this traversal representation."]
+        std::slice::Iter<'a, JsonValue>,
+    ),
     /// Object width, child iterator, or schema-field resume state.
-    Object(#[doc = "Remaining borrowed children traversed without cloning their source values."] serde_json::map::Iter<'a>),
+    Object(
+        #[doc = "Remaining borrowed children traversed without cloning their source values."]
+        serde_json::map::Iter<'a>,
+    ),
     /// Use a prepared document view, node index, or assembly while retaining its external backing.
-    Managed(#[doc = "JSON value or borrowed prepared view retained for this traversal representation."] Option<crate::schema::PreparedJsonValue<'a>>),
+    Managed(
+        #[doc = "JSON value or borrowed prepared view retained for this traversal representation."]
+        Option<crate::schema::PreparedJsonValue<'a>>,
+    ),
     /// No child values remain because the source value is scalar.
     Empty,
 }
@@ -138,7 +159,10 @@ enum ControlFrame<'a> {
         shape: Arc<SchemaShape>,
     },
     /// Retain a diagnostic path segment around one nested decode operation.
-    DecodePath(#[doc = "Owned path segment retained until nested traversal completes or unwinds."] OwnedPath),
+    DecodePath(
+        #[doc = "Owned path segment retained until nested traversal completes or unwinds."]
+        OwnedPath,
+    ),
     /// Encode a schema-constrained source view and charge its resource demand.
     EncodeShape {
         /// Shared schema definition retained until this continuation completes.
@@ -193,7 +217,10 @@ enum ControlFrame<'a> {
         object: bool,
     },
     /// Retain a diagnostic path segment around one nested encode operation.
-    EncodePath(#[doc = "Owned path segment retained until nested traversal completes or unwinds."] OwnedPath),
+    EncodePath(
+        #[doc = "Owned path segment retained until nested traversal completes or unwinds."]
+        OwnedPath,
+    ),
     /// Attempt the next union alternative while retaining earlier failures.
     EncodeUnionTry {
         /// Shared schema definition retained until this continuation completes.
@@ -254,7 +281,10 @@ enum ControlFrame<'a> {
 /// Retained path segment used to attach schema diagnostics while unwinding iterative traversal.
 enum OwnedPath {
     /// Positional child index attached to a traversal failure.
-    Index(#[doc = "Collection width, node index, or positional path component retained by this variant."] usize),
+    Index(
+        #[doc = "Collection width, node index, or positional path component retained by this variant."]
+         usize,
+    ),
     /// Object-field name attached to a traversal failure.
     Field(#[doc = "Borrowed or shared text retained for this value or diagnostic path."] Arc<str>),
 }
@@ -304,11 +334,20 @@ enum DecodeName<'a> {
 /// Selected ownership backing collecting failed union alternatives in their attempted order.
 enum UnionFailures {
     /// Use the ordinary owned JSON, vector, or diagnostic representation.
-    Native(#[doc = "Ordered alternative failures retained until the union succeeds or its aggregate failure is published."] Vec<BinaryError>),
+    Native(
+        #[doc = "Ordered alternative failures retained until the union succeeds or its aggregate failure is published."]
+         Vec<BinaryError>,
+    ),
     /// Use prepared byte, traversal, or diagnostic storage with explicit capacity admission.
-    Prepared(#[doc = "Ordered alternative failures retained until the union succeeds or its aggregate failure is published."] crate::schema::PreparedJsonArrayBuilder<BinaryError>),
+    Prepared(
+        #[doc = "Ordered alternative failures retained until the union succeeds or its aggregate failure is published."]
+         crate::schema::PreparedJsonArrayBuilder<BinaryError>,
+    ),
     /// Use the union-failure bank admitted before prepared encoding begins.
-    Bank(#[doc = "Ordered alternative failures retained until the union succeeds or its aggregate failure is published."] super::bank::BankBuilder),
+    Bank(
+        #[doc = "Ordered alternative failures retained until the union succeeds or its aggregate failure is published."]
+         super::bank::BankBuilder,
+    ),
 }
 /// Fixed prepared storage containing uninitialized traversal-control cells.
 type Cell = crate::memory::FixedVector<'static, std::mem::MaybeUninit<ControlFrame<'static>>>;
@@ -361,7 +400,10 @@ impl PreparedBinaryTraversalPool {
     }
 }
 /// Exclusive traversal-stack lease admitted before value encoding begins.
-pub(super) struct ReservedTraversal(#[doc = "Exclusive prepared traversal cells retained until every scoped frame is retired."] crate::memory::SlotLease<'static, Cell>);
+pub(super) struct ReservedTraversal(
+    #[doc = "Exclusive prepared traversal cells retained until every scoped frame is retired."]
+    crate::memory::SlotLease<'static, Cell>,
+);
 impl ReservedTraversal {
     /// Convert the preadmitted lease into an empty stack tied to the caller’s input lifetime.
     fn into_stack<'input>(self) -> FrameStack<'input> {
@@ -375,9 +417,15 @@ impl ReservedTraversal {
 /// Ordinary growable or prepared fixed backing for lifetime-scoped traversal frames.
 enum StackBacking {
     /// Use the ordinary owned JSON, vector, or diagnostic representation.
-    Native(#[doc = "Prepared storage or scoped traversal state retained for the selected representation."] Vec<std::mem::MaybeUninit<ControlFrame<'static>>>),
+    Native(
+        #[doc = "Prepared storage or scoped traversal state retained for the selected representation."]
+         Vec<std::mem::MaybeUninit<ControlFrame<'static>>>,
+    ),
     /// Use prepared byte, traversal, or diagnostic storage with explicit capacity admission.
-    Prepared(#[doc = "Exclusive prepared traversal cells retained until every scoped frame is retired."] crate::memory::SlotLease<'static, Cell>),
+    Prepared(
+        #[doc = "Exclusive prepared traversal cells retained until every scoped frame is retired."]
+        crate::memory::SlotLease<'static, Cell>,
+    ),
 }
 /// Initialized-prefix stack whose private projections keep borrowed frame contents within their input scopes.
 struct FrameStack<'input> {
@@ -860,12 +908,18 @@ enum Diagnostics<'a> {
     /// Use the ordinary owned JSON, vector, or diagnostic representation.
     Native,
     /// Use prepared byte, traversal, or diagnostic storage with explicit capacity admission.
-    Prepared(#[doc = "Prepared storage or scoped traversal state retained for the selected representation."] Option<&'a crate::schema::PreparedIssueMemory>),
+    Prepared(
+        #[doc = "Prepared storage or scoped traversal state retained for the selected representation."]
+         Option<&'a crate::schema::PreparedIssueMemory>,
+    ),
 }
 /// Borrowed diagnostic path segment converted using the selected ordinary or prepared issue storage.
 enum BinaryPath<'a> {
     /// Positional child index attached to a traversal failure.
-    Index(#[doc = "Collection width, node index, or positional path component retained by this variant."] usize),
+    Index(
+        #[doc = "Collection width, node index, or positional path component retained by this variant."]
+         usize,
+    ),
     /// Object-field name attached to a traversal failure.
     Field(#[doc = "Borrowed or shared text retained for this value or diagnostic path."] &'a str),
 }
@@ -1028,9 +1082,15 @@ impl Budget {
 /// Typed output used by encoding schema binary internal.
 enum Destination<'a, 'b> {
     /// Use the ordinary owned JSON, vector, or diagnostic representation.
-    Native(#[doc = "Prepared storage or scoped traversal state retained for the selected representation."] &'a mut Vec<u8>),
+    Native(
+        #[doc = "Prepared storage or scoped traversal state retained for the selected representation."]
+         &'a mut Vec<u8>,
+    ),
     /// Use prepared byte, traversal, or diagnostic storage with explicit capacity admission.
-    Prepared(#[doc = "Prepared storage or scoped traversal state retained for the selected representation."] &'a mut crate::memory::Buffer<'b>),
+    Prepared(
+        #[doc = "Prepared storage or scoped traversal state retained for the selected representation."]
+         &'a mut crate::memory::Buffer<'b>,
+    ),
 }
 /// Transactional binary writer retaining its initial byte length, traversal budget, and diagnostic backing.
 pub(super) struct Output<'a, 'b> {
@@ -2065,9 +2125,15 @@ pub(super) struct Cursor<'a> {
 /// Decoded ordinary JSON value or index into the selected prepared document assembly.
 pub(super) enum DecodeNode {
     /// Use the ordinary owned JSON, vector, or diagnostic representation.
-    Native(#[doc = "JSON value or borrowed prepared view retained for this traversal representation."] JsonValue),
+    Native(
+        #[doc = "JSON value or borrowed prepared view retained for this traversal representation."]
+        JsonValue,
+    ),
     /// Use a prepared document view, node index, or assembly while retaining its external backing.
-    Managed(#[doc = "Collection width, node index, or positional path component retained by this variant."] usize),
+    Managed(
+        #[doc = "Collection width, node index, or positional path component retained by this variant."]
+         usize,
+    ),
 }
 impl DecodeNode {
     /// Extract the prepared document root index, rejecting a native node supplied to the managed route.

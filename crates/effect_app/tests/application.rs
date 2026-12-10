@@ -42,7 +42,9 @@ fn scopes<E: From<AppError> + Send + 'static>()
 /// Atomic sequence making temporary fixture directory names distinct.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Temporary directory owner removed when the integration scenario ends.
-struct Directory(#[doc = "Temporary fixture path removed when its directory owner is dropped."] PathBuf);
+struct Directory(
+    #[doc = "Temporary fixture path removed when its directory owner is dropped."] PathBuf,
+);
 impl Directory {
     /// Construct the configured local fixture or adapter with its required retained resources.
     fn new() -> Result<Self, String> {

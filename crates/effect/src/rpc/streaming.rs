@@ -277,7 +277,10 @@ pub trait HasRpcStreamConnector {
 /// - `Backend`: Backend-specific error or provider type.
 pub enum RpcStreamError<E, Backend> {
     /// Prepared resource ownership could not be retained.
-    Memory(/** Refusal while admitting or retaining the prepared stream resources. */ crate::memory::MemoryError),
+    Memory(
+        /** Refusal while admitting or retaining the prepared stream resources. */
+        crate::memory::MemoryError,
+    ),
     /// The application’s expected domain operation failed. Retains the `E` detail.
     Domain(/** Expected application error supplied by the remote handler. */ E),
     /// The request failed its declared schema validation. Retains the `SchemaIssue` detail.
@@ -287,7 +290,9 @@ pub enum RpcStreamError<E, Backend> {
     /// The stream’s terminal value failed schema validation. Retains the `SchemaIssue` detail.
     TerminalSchema(/** Diagnostic produced while validating the terminal result. */ SchemaIssue),
     /// An expected-error payload failed schema validation. Retains the `SchemaIssue` detail.
-    ErrorSchema(/** Diagnostic produced while validating an expected-error response. */ SchemaIssue),
+    ErrorSchema(
+        /** Diagnostic produced while validating an expected-error response. */ SchemaIssue,
+    ),
     /// RPC framing or envelope validation failed. Retains the `RpcWireError` detail.
     Wire(/** Envelope framing or encoding failure. */ RpcWireError),
     /// The selected transport provider failed. Retains the `Backend` detail.
@@ -311,7 +316,9 @@ pub enum RpcStreamError<E, Backend> {
     },
     /// The local reader stopped, but the server may or may not have received
     /// the cancellation frame. Its external work can still be running.
-    CancellationUncertain(/** Transport failure that prevents confirming remote cancellation. */ Backend),
+    CancellationUncertain(
+        /** Transport failure that prevents confirming remote cancellation. */ Backend,
+    ),
     /// The remote connection ended before settlement.
     Disconnected,
     /// The required frame is missing.
@@ -323,7 +330,9 @@ pub enum RpcStreamError<E, Backend> {
     /// The operation differs from the required or recorded value.
     OperationMismatch,
     /// The received kind is invalid in the current protocol state. Retains the `RpcEnvelopeKind` detail.
-    UnexpectedKind(/** Envelope kind encountered outside the current protocol phase. */ RpcEnvelopeKind),
+    UnexpectedKind(
+        /** Envelope kind encountered outside the current protocol phase. */ RpcEnvelopeKind,
+    ),
     /// The required sequence is missing.
     MissingSequence,
     /// The sequence differs from the required or recorded value.
@@ -336,7 +345,9 @@ pub enum RpcStreamError<E, Backend> {
     /// No further sequence can be allocated without exceeding its range.
     SequenceExhausted,
     /// The current stream item must be acknowledged before another pull. Retains the `NonZeroU64` detail.
-    AcknowledgementRequired(/** Sequence number of the chunk still awaiting acknowledgement. */ NonZeroU64),
+    AcknowledgementRequired(
+        /** Sequence number of the chunk still awaiting acknowledgement. */ NonZeroU64,
+    ),
     /// No acknowledgement pending is available.
     NoAcknowledgementPending,
     /// Another read is already in progress.

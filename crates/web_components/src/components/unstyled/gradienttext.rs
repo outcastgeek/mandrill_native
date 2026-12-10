@@ -151,35 +151,75 @@ fn body(props: &GradientTextProps, children: impl std::borrow::Borrow<Markup>) -
     }
 }
 
+/// Formats gradient text classes directly into Maud's buffer without allocating.
+#[derive(Clone, Copy)]
+struct GradientTextClasses<'a> {
+    /// Gradient direction token.
+    direction: &'a str,
+    /// Starting gradient color token.
+    from: &'a str,
+    /// Ending gradient color token.
+    to: &'a str,
+    /// Optional middle gradient stop token.
+    via: &'a str,
+    /// Additional trimmed caller classes.
+    class: &'a str,
+}
+
+impl std::fmt::Display for GradientTextClasses<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "bg-clip-text text-transparent bg-gradient-{} from-{} to-{}",
+            self.direction, self.from, self.to
+        )?;
+        if !self.via.is_empty() {
+            write!(f, " via-{}", self.via)?;
+        }
+        let extra = self.class.trim();
+        if !extra.is_empty() {
+            f.write_str(" ")?;
+            f.write_str(extra)?;
+        }
+        Ok(())
+    }
+}
+
 #[must_use]
 /// Renders gradient text markup.
 pub fn GradientText(props: &GradientTextProps, children: Markup) -> Markup {
-    let attrs = props.build_attributes();
-    let class = props.build_classes();
+    let attrs = &props.attributes;
+    let class = maud::display(GradientTextClasses {
+        direction: &props.direction,
+        from: props.from.as_str(),
+        to: props.to.as_str(),
+        via: props.via.as_str(),
+        class: props.class.as_str(),
+    });
     match props.level {
         "h1" => {
-            html! { h1 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] data-testid=[shared::attr_value(&attrs, "data-testid")] { (body(props, children)) } }
+            html! { h1 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] data-testid=[shared::attr_value(attrs, "data-testid")] { (body(props, children)) } }
         }
         "h2" => {
-            html! { h2 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] data-testid=[shared::attr_value(&attrs, "data-testid")] { (body(props, children)) } }
+            html! { h2 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] data-testid=[shared::attr_value(attrs, "data-testid")] { (body(props, children)) } }
         }
         "h3" => {
-            html! { h3 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] data-testid=[shared::attr_value(&attrs, "data-testid")] { (body(props, children)) } }
+            html! { h3 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] data-testid=[shared::attr_value(attrs, "data-testid")] { (body(props, children)) } }
         }
         "h4" => {
-            html! { h4 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] data-testid=[shared::attr_value(&attrs, "data-testid")] { (body(props, children)) } }
+            html! { h4 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] data-testid=[shared::attr_value(attrs, "data-testid")] { (body(props, children)) } }
         }
         "h5" => {
-            html! { h5 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] data-testid=[shared::attr_value(&attrs, "data-testid")] { (body(props, children)) } }
+            html! { h5 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] data-testid=[shared::attr_value(attrs, "data-testid")] { (body(props, children)) } }
         }
         "h6" => {
-            html! { h6 class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] data-testid=[shared::attr_value(&attrs, "data-testid")] { (body(props, children)) } }
+            html! { h6 class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] data-testid=[shared::attr_value(attrs, "data-testid")] { (body(props, children)) } }
         }
         "p" => {
-            html! { p class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] data-testid=[shared::attr_value(&attrs, "data-testid")] { (body(props, children)) } }
+            html! { p class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] data-testid=[shared::attr_value(attrs, "data-testid")] { (body(props, children)) } }
         }
         _ => {
-            html! { span class=(class) id=[shared::attr_value(&attrs, "id")] title=[shared::attr_value(&attrs, "title")] data-testid=[shared::attr_value(&attrs, "data-testid")] { (body(props, children)) } }
+            html! { span class=(class) id=[shared::attr_value(attrs, "id")] title=[shared::attr_value(attrs, "title")] data-testid=[shared::attr_value(attrs, "data-testid")] { (body(props, children)) } }
         }
     }
 }

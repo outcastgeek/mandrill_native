@@ -44,9 +44,14 @@ pub struct IssueBudget {
 /// Native or prepared issue-count owner shared by nested invocation contexts.
 enum IssueCounter {
     /// Native ownership or allocation backend preserving ordinary behavior.
-    Ordinary(/** Shared invocation counter serialized across nested context clones. */ Arc<Mutex<usize>>),
+    Ordinary(
+        /** Shared invocation counter serialized across nested context clones. */ Arc<Mutex<usize>>,
+    ),
     /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
-    Prepared(/** Retained invocation-root identity sharing node, issue, and pattern counters. */ super::prepared_parse_context::RootRef),
+    Prepared(
+        /** Retained invocation-root identity sharing node, issue, and pattern counters. */
+        super::prepared_parse_context::RootRef,
+    ),
 }
 impl IssueCounter {
     /// Borrows or temporarily takes guarded operation state for synchronous work, retaining the same backing owner.
@@ -174,7 +179,10 @@ enum ContextCounters {
         pattern: Arc<Mutex<usize>>,
     },
     /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
-    Prepared(/** Retained invocation-root identity sharing node, issue, and pattern counters. */ super::prepared_parse_context::RootRef),
+    Prepared(
+        /** Retained invocation-root identity sharing node, issue, and pattern counters. */
+        super::prepared_parse_context::RootRef,
+    ),
 }
 #[derive(Clone)]
 /// Owned immutable issue path retaining either native segments or a prepared snapshot loan.
@@ -182,7 +190,10 @@ enum ContextPath {
     /// Native ownership or allocation backend preserving ordinary behavior.
     Ordinary(/** Owned path segments retained in root-to-leaf order. */ Vec<IssueSegment>),
     /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
-    Prepared(/** Immutable prepared path loan preventing segment storage reuse while borrowed. */ super::prepared_parse_context::PathRef),
+    Prepared(
+        /** Immutable prepared path loan preventing segment storage reuse while borrowed. */
+        super::prepared_parse_context::PathRef,
+    ),
 }
 impl ParseContext {
     /// Borrow explicitly selected diagnostic backing, if present.

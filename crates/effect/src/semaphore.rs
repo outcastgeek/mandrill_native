@@ -371,8 +371,14 @@ impl OrdinarySemaphore {
             }
             state.issued = issued;
             state.available += count.get();
+            let notify = state
+                .waiters
+                .first_key_value()
+                .is_some_and(|(_, needed)| needed.get() <= state.available);
             drop(state);
-            notify_all(&semaphore.inner.changed);
+            if notify {
+                notify_all(&semaphore.inner.changed);
+            }
             Exit::Success(())
         })
     }
@@ -569,7 +575,7 @@ impl OrdinarySemaphore {
         };
         loop {
             let changed = self.inner.changed.listen();
-            let result = {
+            let (result, notify) = {
                 let mut state = self
                     .inner
                     .state
@@ -597,12 +603,19 @@ impl OrdinarySemaphore {
                 } else {
                     None
                 };
+                let notify = selected.is_some()
+                    && state
+                        .waiters
+                        .first_key_value()
+                        .is_some_and(|(_, needed)| needed.get() <= state.available);
                 drop(state);
-                selected
+                (selected, notify)
             };
             if let Some(result) = result {
                 registration.id = None;
-                notify_all(&self.inner.changed);
+                if notify {
+                    notify_all(&self.inner.changed);
+                }
                 return result;
             }
             let changed = pin!(changed);
@@ -624,15 +637,19 @@ impl Drop for WaitRegistration {
     /// Type: `()`.
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            let removed = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .waiters
-                .remove(&id)
-                .is_some();
-            if removed
+            let notify = {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.waiters.remove(&id).is_some()
+                    && state
+                        .waiters
+                        .first_key_value()
+                        .is_some_and(|(_, needed)| needed.get() <= state.available)
+            };
+            if notify
                 && let Err(payload) =
                     catch_unwind(AssertUnwindSafe(|| notify_all(&self.inner.changed)))
             {
@@ -661,7 +678,7 @@ impl SemaphorePermit {
         let Some(inner) = self.inner.take() else {
             return Ok(false);
         };
-        {
+        let notify = {
             let mut state = inner
                 .state
                 .lock()
@@ -675,8 +692,14 @@ impl SemaphorePermit {
                 return Err(SemaphoreError::PermitAccountingViolation);
             }
             state.available = available;
+            state
+                .waiters
+                .first_key_value()
+                .is_some_and(|(_, needed)| needed.get() <= state.available)
+        };
+        if notify {
+            notify_all(&inner.changed);
         }
-        notify_all(&inner.changed);
         Ok(true)
     }
 }

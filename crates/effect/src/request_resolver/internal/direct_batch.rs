@@ -93,9 +93,7 @@ where
     /// Unregister each tracked entry if its parent resolver still exists.
     fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
-            for entry in self.entries.entries() {
-                owner.forget(entry);
-            }
+            owner.forget_batch(self.entries.entries());
         }
     }
 }
@@ -184,10 +182,9 @@ where
                         return capacity_failure(MemoryError::MissingRuntimeStorage);
                     }
                     for (offset, entry) in entries.iter().enumerate() {
-                        let (Some(result), Some(completion)) = (
-                            outcomes.take_outcome(offset),
-                            expected.take_completion(offset),
-                        ) else {
+                        let Some((result, completion)) =
+                            outcomes.take_outcome_and_completion(offset)
+                        else {
                             return capacity_failure(MemoryError::MissingRuntimeStorage);
                         };
                         entry.complete(share_prepared_request(result, completion));

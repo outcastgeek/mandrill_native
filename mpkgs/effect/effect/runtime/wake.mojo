@@ -1,5 +1,6 @@
 """A coalescing readiness notification for one Effect driver."""
 
+from std.atomic import Atomic, Ordering
 from std.builtin._coroutine import AnyCoroutine, _suspend_async
 from std.runtime._asyncrt import _async_execute
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
@@ -19,13 +20,16 @@ def _schedule_resume(handle: AnyCoroutine):
     _async_execute[NoneType](handle, desired_worker_id=-1)
 
 
+comptime _WAKE_READY: Int64 = 1
+comptime _WAKE_CANCELLED: Int64 = 2
+comptime _WAKE_CLOSED: Int64 = 4
+
+
 struct _WakeCell(Movable, UnsafeAuditedCapture):
     var gate: BlockingSpinLock
-    var ready: Bool
+    var _state: Atomic[Int64]
     var waiter: Optional[AnyCoroutine]
     var external_waker: Optional[ReturnWaker]
-    var cancelled: Bool
-    var closed: Bool
     var forward: Optional[Pointer[_ForwardWake, MutUntrackedOrigin]]
 
     @staticmethod
@@ -37,11 +41,9 @@ struct _WakeCell(Movable, UnsafeAuditedCapture):
 
     def __init__(out self):
         self.gate = BlockingSpinLock()
-        self.ready = False
+        self._state = Atomic[Int64](0)
         self.waiter = None
         self.external_waker = None
-        self.cancelled = False
-        self.closed = False
         self.forward = None
 
 
@@ -57,11 +59,12 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def prepare(memory: PreparedMemory) raises MemoryError -> Self:
-        return Self(memory.reserve[_WakeCell]().initialize(_WakeCell()).share())
+        return Self(memory._reserve_shared[_WakeCell](_WakeCell()))
 
     def try_clone(self) raises MemoryError -> Self:
         return Self(self._owner.try_clone())
 
+    @inline(.always)
     def same_channel(self, other: Self) -> Bool:
         return (
             self._owner._unsafe_mut_pointer()
@@ -123,7 +126,10 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
         )
         var already_ready: Bool
         with BlockingScopedLock(cell[].gate):
-            already_ready = cell[].cancelled or cell[].closed
+            already_ready = (
+                cell[]._state.load[ordering=Ordering.relaxed]()
+                & (_WAKE_CANCELLED | _WAKE_CLOSED)
+            ) != 0
             if not already_ready:
                 pointer[].next = cell[].forward
                 if case .some(next) = cell[].forward:
@@ -145,19 +151,21 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
     def request_cancel(self) -> Bool:
         return self._signal(True)
 
+    @inline(.always)
     def cancellation_requested(self) -> Bool:
         var cell = self._owner._unsafe_mut_pointer()
-        var requested: Bool
-        with BlockingScopedLock(cell[].gate):
-            requested = cell[].cancelled
+        var requested = (
+            cell[]._state.load[ordering=Ordering.acquire]() & _WAKE_CANCELLED
+        ) != 0
         _ = self._owner
         return requested
 
+    @inline(.always)
     def is_closed(self) -> Bool:
         var cell = self._owner._unsafe_mut_pointer()
-        var closed: Bool
-        with BlockingScopedLock(cell[].gate):
-            closed = cell[].closed
+        var closed = (
+            cell[]._state.load[ordering=Ordering.acquire]() & _WAKE_CLOSED
+        ) != 0
         _ = self._owner
         return closed
 
@@ -166,7 +174,8 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
         var waiter: Optional[AnyCoroutine]
         var external: Optional[ReturnWaker] = None
         with BlockingScopedLock(cell[].gate):
-            cell[].closed = True
+            var state = cell[]._state.load[ordering=Ordering.relaxed]()
+            cell[]._state.store[ordering=Ordering.release](state | _WAKE_CLOSED)
             waiter = cell[].waiter
             cell[].waiter = None
             if cell[].external_waker:
@@ -188,9 +197,13 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
         var fire: Optional[ReturnWaker] = None
         var previous: Optional[ReturnWaker] = None
         with BlockingScopedLock(cell[].gate):
-            var ready = cell[].ready or cell[].closed
+            var state = cell[]._state.load[ordering=Ordering.relaxed]()
+            var ready = (state & (_WAKE_READY | _WAKE_CLOSED)) != 0
             if ready:
-                cell[].ready = False
+                if (state & _WAKE_READY) != 0:
+                    cell[]._state.store[ordering=Ordering.release](
+                        state ^ _WAKE_READY
+                    )
                 fire = waker^
             else:
                 if cell[].external_waker:
@@ -204,11 +217,21 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
 
     def _take_ready(self) -> Bool:
         var cell = self._owner._unsafe_mut_pointer()
+        var snapshot = cell[]._state.load[ordering=Ordering.acquire]()
+        if (snapshot & (_WAKE_READY | _WAKE_CLOSED)) == 0:
+            _ = self._owner
+            return False
+        if (snapshot & _WAKE_CLOSED) != 0 and (snapshot & _WAKE_READY) == 0:
+            _ = self._owner
+            return True
         var ready: Bool
         with BlockingScopedLock(cell[].gate):
-            ready = cell[].ready or cell[].closed
-            if ready:
-                cell[].ready = False
+            var state = cell[]._state.load[ordering=Ordering.relaxed]()
+            ready = (state & (_WAKE_READY | _WAKE_CLOSED)) != 0
+            if (state & _WAKE_READY) != 0:
+                cell[]._state.store[ordering=Ordering.release](
+                    state ^ _WAKE_READY
+                )
         _ = self._owner
         return ready
 
@@ -217,9 +240,13 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
         var cell = self._owner._unsafe_mut_pointer()
         var ready: Bool
         with BlockingScopedLock(cell[].gate):
-            ready = cell[].ready or cell[].closed
+            var state = cell[]._state.load[ordering=Ordering.relaxed]()
+            ready = (state & (_WAKE_READY | _WAKE_CLOSED)) != 0
             if ready:
-                cell[].ready = False
+                if (state & _WAKE_READY) != 0:
+                    cell[]._state.store[ordering=Ordering.release](
+                        state ^ _WAKE_READY
+                    )
             else:
                 cell[].waiter = handle
         _ = self._owner
@@ -246,17 +273,21 @@ def _publish_signal(
     var external: Optional[ReturnWaker] = None
     var changed = False
     with BlockingScopedLock(cell[].gate):
-        if not cell[].closed and not (cancel and cell[].cancelled):
+        var state = cell[]._state.load[ordering=Ordering.relaxed]()
+        var is_closed = (state & _WAKE_CLOSED) != 0
+        var is_cancelled = (state & _WAKE_CANCELLED) != 0
+        if not is_closed and not (cancel and is_cancelled):
             changed = True
+            var next_state = state | _WAKE_READY
             if cancel:
-                cell[].cancelled = True
-            cell[].ready = True
+                next_state |= _WAKE_CANCELLED
             waiter = cell[].waiter
             cell[].waiter = None
             if cell[].external_waker:
                 external = cell[].external_waker.take()
             if waiter or external:
-                cell[].ready = False
+                next_state = next_state ^ _WAKE_READY
+            cell[]._state.store[ordering=Ordering.release](next_state)
     return (changed, waiter, external^)
 
 

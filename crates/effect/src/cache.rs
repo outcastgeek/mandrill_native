@@ -29,6 +29,7 @@ use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -50,11 +51,20 @@ pub struct SharedValue<T: Send + 'static> {
 /// Backend-specific shared ownership preserving the same protected application payload.
 enum SharedStorage<T: Send + 'static> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
-    Ordinary(/** Guarded shared payload retained until the last owner releases or extracts it. */ Arc<MetadataLock<T>>),
+    Ordinary(
+        /** Guarded shared payload retained until the last owner releases or extracts it. */
+        Arc<MetadataLock<T>>,
+    ),
     /// Counted caller-provisioned storage retaining the same physical generation through its final owner.
-    Prepared(/** Guarded shared payload retained until the last owner releases or extracts it. */ Cell<MetadataLock<T>>),
+    Prepared(
+        /** Guarded shared payload retained until the last owner releases or extracts it. */
+        Cell<MetadataLock<T>>,
+    ),
     /// Actual prepared region-frame ownership paired with its exact typed access shim.
-    Regional(/** Guarded shared payload retained until the last owner releases or extracts it. */ SharedValueCell<T>),
+    Regional(
+        /** Guarded shared payload retained until the last owner releases or extracts it. */
+        SharedValueCell<T>,
+    ),
 }
 /// Counted region frame containing a guarded shared payload and its retirement tail.
 type SharedValueCell<T> = SharedFrameValue<MetadataLock<RegionalValue<T>>>;
@@ -113,7 +123,7 @@ impl<T: Send + 'static> PreparedSharedValuePool<T> {
     /// Returns the slot checkout refusal if no value cell can be admitted.
     pub fn reserve(&self) -> Result<PreparedSharedValueReservation<T>, MemoryError> {
         Ok(PreparedSharedValueReservation {
-            cell: self.cells.try_checkout()?,
+            cell: self.cells.checkout()?,
         })
     }
 }
@@ -188,7 +198,7 @@ impl<T: Send + 'static> SharedValue<T> {
         value: T,
     ) -> Result<Self, MemoryError> {
         let slots = memory.slots(region, 1, |_| Ok(MaybeUninit::uninit()))?;
-        Ok(Self::from_reserved(slots.try_checkout()?, value))
+        Ok(Self::from_reserved(slots.checkout()?, value))
     }
 
     /// Reserve a shared value's physical owner before the value is produced.
@@ -457,7 +467,10 @@ pub enum CacheTtl<A, E> {
     /// Use one optional duration for all retainable outcomes; None retains without time expiry.
     Fixed(/** Optional retention duration; absence selects no time expiry. */ Option<Duration>),
     /// Compute an optional duration from the full settled outcome outside the cache gate; callback errors remain defects.
-    Outcome(/** Caller-selected callback with captures retained for this policy or operation. */ OutcomeTtl<A, E>),
+    Outcome(
+        /** Caller-selected callback with captures retained for this policy or operation. */
+        OutcomeTtl<A, E>,
+    ),
 }
 impl<A, E> Clone for CacheTtl<A, E> {
     /// Retains the same callback and ownership identity rather than cloning stored application payloads.
@@ -525,7 +538,9 @@ pub enum CacheSelectionError<E: Send + 'static> {
     /// Selection failed outside the expected application error channel.
     Defect(/** Retained defect with its original diagnostic ownership. */ Defect),
     /// The application mapped a physical capacity refusal into its error type.
-    Capacity(/** Shared success or expected-error ownership retained for this outcome. */ SharedValue<E>),
+    Capacity(
+        /** Shared success or expected-error ownership retained for this outcome. */ SharedValue<E>,
+    ),
 }
 impl<E: Send + 'static> CacheSelectionError<E> {
     /// Converts a typed selection defect or capacity refusal into its corresponding result channel.
@@ -755,11 +770,19 @@ impl<E: Send + 'static> Retirement<E> {
 /// Key ownership selected by the cache storage backend.
 pub enum EntryKey<K: Send + Sync + 'static> {
     /// Native shared key owner.
-    Ordinary(/** Shared key ownership preserving identity through lookup and loader execution. */ Arc<K>),
+    Ordinary(
+        /** Shared key ownership preserving identity through lookup and loader execution. */ Arc<K>,
+    ),
     /// Key retained in a prepared cache cell.
-    Prepared(/** Retained key owner preserving identity through lookup and producer execution. */ CacheKey<K>),
+    Prepared(
+        /** Retained key owner preserving identity through lookup and producer execution. */
+        CacheKey<K>,
+    ),
     /// Key retained by a shared region frame.
-    Regional(/** Counted regional key frame retained through lookup and loader execution. */ crate::memory::SharedFrameValue<K>),
+    Regional(
+        /** Counted regional key frame retained through lookup and loader execution. */
+        crate::memory::SharedFrameValue<K>,
+    ),
 }
 impl<K: Send + Sync + 'static> Deref for EntryKey<K> {
     /// Borrowed retained payload or canonical state exposed by this storage adapter.
@@ -790,15 +813,25 @@ enum RecipeKey<K: Send + Sync + 'static> {
     /// Work or key admission remains pending; provisional data cannot yet become a committed outcome.
     Pending(/** Unadmitted key taken once when physical key ownership is installed. */ Option<K>),
     /// Physical key ownership has been admitted and retained for reuse.
-    Admitted(/** Retained key owner preserving identity through lookup and producer execution. */ CacheKey<K>),
+    Admitted(
+        /** Retained key owner preserving identity through lookup and producer execution. */
+        CacheKey<K>,
+    ),
 }
 
 /// Retained key, deferred admission recipe, or exact prior admission refusal.
 enum LookupKey<K: Send + Sync + 'static> {
     /// Key ownership is already retained and does not require deferred key admission.
-    Owned(/** Retained key owner preserving identity through lookup and producer execution. */ EntryKey<K>),
+    Owned(
+        /** Retained key owner preserving identity through lookup and producer execution. */
+        EntryKey<K>,
+    ),
     /// Work or key admission remains pending; provisional data cannot yet become a committed outcome.
-    Pending(/** Shared deferred key recipe reused only after physical key admission succeeds. */ Arc<Mutex<RecipeKey<K>>>, /** Business-lookup or maintenance purpose governing deferred admission. */ KeyPurpose),
+    Pending(
+        /** Shared deferred key recipe reused only after physical key admission succeeds. */
+        Arc<Mutex<RecipeKey<K>>>,
+        /** Business-lookup or maintenance purpose governing deferred admission. */ KeyPurpose,
+    ),
     /// Original admission refusal retained for the selected application mapper.
     Refused(/** Exact physical admission refusal reason. */ MemoryError),
 }
@@ -830,7 +863,10 @@ type InvalidationPredicate<K, A> =
 /// Either a caller-selected predicate or an exact key used to select retirement candidates.
 enum Invalidation<K, A: Send + 'static, Q> {
     /// Caller-supplied selection predicate evaluated against retained snapshot data outside the state gate.
-    Predicate(/** Caller-selected callback with captures retained for this policy or operation. */ InvalidationPredicate<K, A>),
+    Predicate(
+        /** Caller-selected callback with captures retained for this policy or operation. */
+        InvalidationPredicate<K, A>,
+    ),
     /// Exact key selection using the caller's configured equivalence policy.
     Key(/** Exact key selected for this invalidation operation. */ Q),
 }
@@ -873,6 +909,8 @@ pub struct Entry<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
     pub(crate) key: EntryKey<K>,
     /// Mutex-protected lifecycle state shared by publication and observation.
     state: Mutex<EntryState<A, E>>,
+    /// Lock-free mirror of `state.invalidated` updated under `state` lock.
+    invalidated: AtomicBool,
     /// Pre-admitted success/error ownership installed when the producer result is published.
     outcome_storage: Mutex<Option<OutcomeStorage<A, E>>>,
     /// Raw producer result held until the scheduled-task settlement notice publishes it.
@@ -890,11 +928,19 @@ pub struct Entry<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
 /// Strong ownership of a cache entry across supported storage backends.
 pub enum IndexEntry<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> {
     /// Native shared entry owner.
-    Ordinary(/** Strong entry owner preventing reuse of this physical generation. */ Arc<Entry<K, A, E>>),
+    Ordinary(
+        /** Strong entry owner preventing reuse of this physical generation. */ Arc<Entry<K, A, E>>,
+    ),
     /// Prepared entry-cell owner.
-    Prepared(/** Strong entry owner preventing reuse of this physical generation. */ Cell<Entry<K, A, E>>),
+    Prepared(
+        /** Strong entry owner preventing reuse of this physical generation. */
+        Cell<Entry<K, A, E>>,
+    ),
     /// Region-frame entry owner.
-    Regional(/** Strong entry owner preventing reuse of this physical generation. */ crate::memory::SharedFrameValue<Entry<K, A, E>>),
+    Regional(
+        /** Strong entry owner preventing reuse of this physical generation. */
+        crate::memory::SharedFrameValue<Entry<K, A, E>>,
+    ),
 }
 /// Exclusive prepared cache-entry lease before publication creates shared ownership.
 type EntryLease<K, A, E> = CellLease<Entry<K, A, E>>;
@@ -954,11 +1000,20 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> IndexEntry<
 /// Non-owning cache index link preserving the entry backend identity.
 pub enum WeakIndexEntry<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> {
     /// Weak native shared entry link.
-    Ordinary(/** Strong entry owner preventing reuse of this physical generation. */ Weak<Entry<K, A, E>>),
+    Ordinary(
+        /** Strong entry owner preventing reuse of this physical generation. */
+        Weak<Entry<K, A, E>>,
+    ),
     /// Weak prepared entry-cell link.
-    Prepared(/** Strong entry owner preventing reuse of this physical generation. */ WeakSlot<'static, MaybeUninit<Entry<K, A, E>>>),
+    Prepared(
+        /** Strong entry owner preventing reuse of this physical generation. */
+        WeakSlot<'static, MaybeUninit<Entry<K, A, E>>>,
+    ),
     /// Weak regional frame link.
-    Regional(/** Strong entry owner preventing reuse of this physical generation. */ WeakFrameValue<Entry<K, A, E>>),
+    Regional(
+        /** Strong entry owner preventing reuse of this physical generation. */
+        WeakFrameValue<Entry<K, A, E>>,
+    ),
 }
 
 impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakIndexEntry<K, A, E> {
@@ -1306,8 +1361,8 @@ type CommittedCacheObservation<K, A, E> = (
 struct EntryPublication<'a, K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> {
     /// Observation or transition controls acquired before committing shared state.
     reservation: ObservationReservation<E>,
-    /// Retained entry owners or physical controls kept alive through publication or cleanup.
-    retained: IndexEntry<K, A, E>,
+    /// Retained entry owner to install at the MRU back, or `None` when retained membership and LRU order are unchanged.
+    retained: Option<IndexEntry<K, A, E>>,
     /// Prepared task or refusal-mapping authority selected before dispatch.
     prepared: Option<ScheduledTask>,
     /// Deferred loader invocation released only after entry publication commits.
@@ -1330,6 +1385,8 @@ struct ObservedCacheCandidates<K: Send + Sync + 'static, A: Send + 'static, E: S
     fresh: CacheIndex<K, A, E>,
     /// Equivalent reusable entry found in the versioned snapshot, if any.
     found: Option<IndexEntry<K, A, E>>,
+    /// Whether selecting `found` leaves retained membership and LRU order unchanged.
+    unchanged: bool,
 }
 
 /// Versioned strong entry snapshot allowing user key comparisons outside the cache gate.
@@ -1369,7 +1426,10 @@ enum SnapshotKind {
     /// Business lookup selection, subject to normal open-cache admission.
     Lookup,
     /// Maintenance selection used for invalidation or replacement without starting independent producer work.
-    Maintenance { /** Whether maintenance may inspect entries after admission closes. */ allow_closed: bool },
+    Maintenance {
+        /** Whether maintenance may inspect entries after admission closes. */
+        allow_closed: bool,
+    },
 }
 
 /// Keeps only chosen unique entry identities in their original order, dropping rejected snapshot owners.
@@ -1377,17 +1437,39 @@ fn retain_selected<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'stati
     entries: &mut CacheIndex<K, A, E>,
     mut choose: impl FnMut(&IndexEntry<K, A, E>) -> bool,
 ) {
-    let mut index = 0;
-    while let Some(entry) = entries.get(index) {
-        if choose(entry)
-            && !entries
-                .iter()
-                .take(index)
-                .any(|earlier| earlier.same_entry(entry))
-        {
-            index += 1;
-        } else {
-            drop(entries.remove(index));
+    if entries.iter().next().is_none() {
+        return;
+    }
+    let mut start = 0usize;
+    let mut first_pass = true;
+    while start < entries.len() || first_pass {
+        let mut seen = [std::ptr::null::<Entry<K, A, E>>(); 128];
+        let mut seen_len = 0usize;
+        let mut position = 0usize;
+        entries.retain(|entry| {
+            if first_pass && !choose(entry) {
+                return false;
+            }
+            let current = position;
+            position += 1;
+            if current < start {
+                return true;
+            }
+            let ptr = std::ptr::from_ref::<Entry<K, A, E>>(entry);
+            let slice = seen.get(..seen_len).unwrap_or_default();
+            if slice.contains(&ptr) {
+                return false;
+            }
+            if let Some(slot) = seen.get_mut(seen_len) {
+                *slot = ptr;
+                seen_len += 1;
+            }
+            true
+        });
+        first_pass = false;
+        start += seen_len;
+        if seen_len < seen.len() {
+            break;
         }
     }
 }
@@ -1516,7 +1598,10 @@ fn take_diagnostics<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'stat
 /// Variants of submission used by cache.
 enum Submission {
     /// Work or key admission remains pending; provisional data cannot yet become a committed outcome.
-    Pending(/** Provisional task-loss defect retained until provider acceptance commits. */ Option<Defect>),
+    Pending(
+        /** Provisional task-loss defect retained until provider acceptance commits. */
+        Option<Defect>,
+    ),
     /// Provider accepted the task; completion may now publish its terminal outcome.
     Accepted,
     /// Submission settlement already published and cannot be replaced by later notices.
@@ -1613,9 +1698,17 @@ type StoredLoad<K, A, E> = fn(&ErasedSharedFrame, &EntryKey<K>, &Context, Finish
 /// Loader callback stored either in ordinary shared ownership or a prepared region frame.
 enum LoadEffect<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
-    Ordinary(/** Caller-selected callback with captures retained for this policy or operation. */ Arc<LoadCallback<K, A, E>>),
+    Ordinary(
+        /** Caller-selected callback with captures retained for this policy or operation. */
+        Arc<LoadCallback<K, A, E>>,
+    ),
     /// Actual prepared region-frame ownership paired with its exact typed access shim.
-    Regional(/** Actual counted regional capture backing retained through matching callback dispatch. */ ErasedSharedFrame, /** Matching typed dispatch shim for the retained regional loader capture. */ StoredLoad<K, A, E>),
+    Regional(
+        /** Actual counted regional capture backing retained through matching callback dispatch. */
+        ErasedSharedFrame,
+        /** Matching typed dispatch shim for the retained regional loader capture. */
+        StoredLoad<K, A, E>,
+    ),
 }
 
 impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> LoadEffect<K, A, E> {
@@ -1921,7 +2014,10 @@ enum CacheShutdown<E: Send + 'static> {
     /// Canonical shutdown/return is running and concurrent callers must join its settlement.
     Closing,
     /// Canonical shutdown/return settled; optional retained outcome is available to its designated consumer.
-    Closed(/** Shared success or expected-error ownership retained for this outcome. */ Option<Exit<(), SharedValue<E>>>),
+    Closed(
+        /** Shared success or expected-error ownership retained for this outcome. */
+        Option<Exit<(), SharedValue<E>>>,
+    ),
 }
 /// Typed inner used by cache.
 ///
@@ -2042,7 +2138,10 @@ enum LoaderRecipe<F: Send + Sync + 'static> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
     Ordinary(/** Reusable loader captures retained by the selected storage owner. */ Arc<F>),
     /// Typed callback captures retained in an actual prepared shared frame.
-    Stored(/** Reusable loader captures retained by the selected storage owner. */ crate::memory::SharedFrameValue<F>),
+    Stored(
+        /** Reusable loader captures retained by the selected storage owner. */
+        crate::memory::SharedFrameValue<F>,
+    ),
 }
 
 impl<F: Send + Sync + 'static> LoaderRecipe<F> {
@@ -2076,17 +2175,29 @@ pub struct Cache<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>
 /// Strong ordinary or regional ownership of the canonical cache state.
 enum CacheOwner<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
-    Ordinary(/** Strong ownership of canonical state for this cache or pool generation. */ Arc<Inner<K, A, E>>),
+    Ordinary(
+        /** Strong ownership of canonical state for this cache or pool generation. */
+        Arc<Inner<K, A, E>>,
+    ),
     /// Actual prepared region-frame ownership paired with its exact typed access shim.
-    Regional(/** Strong ownership of canonical state for this cache or pool generation. */ SharedFrameValue<Inner<K, A, E>>),
+    Regional(
+        /** Strong ownership of canonical state for this cache or pool generation. */
+        SharedFrameValue<Inner<K, A, E>>,
+    ),
 }
 
 /// Non-owning cache identity used by producers without extending canonical cache ownership.
 enum WeakCache<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
-    Ordinary(/** Weak identity that does not extend the original owner's strong lifetime. */ Weak<Inner<K, A, E>>),
+    Ordinary(
+        /** Weak identity that does not extend the original owner's strong lifetime. */
+        Weak<Inner<K, A, E>>,
+    ),
     /// Actual prepared region-frame ownership paired with its exact typed access shim.
-    Regional(/** Weak identity that does not extend the original owner's strong lifetime. */ WeakFrameValue<Inner<K, A, E>>),
+    Regional(
+        /** Weak identity that does not extend the original owner's strong lifetime. */
+        WeakFrameValue<Inner<K, A, E>>,
+    ),
 }
 
 impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> CacheOwner<K, A, E> {
@@ -2163,7 +2274,10 @@ pub enum CacheCapture<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'st
     /// Cache ownership was retained successfully.
     Ready(/** Retained canonical cache owner captured by the reusable operation. */ Cache<K, A, E>),
     /// Retention failed and the original mapping authority is retained.
-    Refused(/** Original retention refusal and its unchanged application mapping authority. */ CacheRefusal<E>),
+    Refused(
+        /** Original retention refusal and its unchanged application mapping authority. */
+        CacheRefusal<E>,
+    ),
 }
 /// Capacity-error mapping authority retained without allocating new callback controls.
 pub struct CacheMemoryMapper<E: Send + 'static> {
@@ -2378,15 +2492,23 @@ fn settle<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>(
 /// Shared-result representation preserving all primary and cleanup outcome families.
 enum CachePublication<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> {
     /// Shared successful producer value retained without cloning the application payload.
-    Success(/** Shared success or expected-error ownership retained for this outcome. */ SharedValue<A>),
+    Success(
+        /** Shared success or expected-error ownership retained for this outcome. */ SharedValue<A>,
+    ),
     /// Shared expected application failure preserving the producer's error channel.
-    Fail(/** Shared success or expected-error ownership retained for this outcome. */ SharedValue<E>),
+    Fail(
+        /** Shared success or expected-error ownership retained for this outcome. */ SharedValue<E>,
+    ),
     /// Defect outcome retained independently of expected application errors.
     Die(/** Retained defect with its original diagnostic ownership. */ Defect),
     /// Cancellation or interrupted admission preserved without fabricating an application error.
     Interrupted,
     /// Primary outcome and appended cleanup failures preserved together.
-    Finalization(/** Shared success or expected-error ownership retained for this outcome. */ Finalization<SharedValue<E>>, /** Strong entry owner preventing reuse of this physical generation. */ IndexEntry<K, A, E>),
+    Finalization(
+        /** Shared success or expected-error ownership retained for this outcome. */
+        Finalization<SharedValue<E>>,
+        /** Strong entry owner preventing reuse of this physical generation. */ IndexEntry<K, A, E>,
+    ),
 }
 impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> CachePublication<K, A, E> {
     /// Converts a settled shared outcome into its publication branch, retaining diagnostic entry ownership only for appended finalization failures.
@@ -3547,11 +3669,12 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
             state.owner_loss = Some(Defect::from(LibraryDefect::ScopeOwnerDropped));
             state.advance_revision();
             for entry in state.active.iter().chain(state.retained.iter()) {
-                entry
+                let mut entry_state = entry
                     .state
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .invalidated = true;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                entry.invalidated.store(true, Ordering::Release);
+                entry_state.invalidated = true;
             }
         }
         let _ = self.inner.parent.request();
@@ -3723,7 +3846,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
         self.inner
             .prepared_index
             .as_ref()
-            .map(|selection| selection.index.observers.try_checkout())
+            .map(|selection| selection.index.observers.checkout())
             .transpose()
     }
 
@@ -3968,17 +4091,31 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
             revision,
             entries: mut fresh,
         } = self.snapshot_index(&SnapshotKind::Lookup)?;
-        let now = self.inner.driver.now();
-        fresh.retain(|entry| {
-            let state = entry
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            !state.invalidated && state.expires.is_none_or(|expires| now < expires)
-        });
-        let found = fresh
+        let initial_len = fresh.len();
+        if matches!(self.inner.options.ttl, CacheTtl::Fixed(None)) {
+            fresh.retain(|entry| !entry.invalidated.load(Ordering::Acquire));
+        } else {
+            let now = self.inner.driver.now();
+            fresh.retain(|entry| {
+                if entry.invalidated.load(Ordering::Acquire) {
+                    return false;
+                }
+                let state = entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                !state.invalidated && state.expires.is_none_or(|expires| now < expires)
+            });
+        }
+        let filtered = fresh.len() != initial_len;
+        let found_position = fresh
             .iter()
-            .find(|entry| self.inner.config.equal(&entry.key, key))
+            .position(|entry| self.inner.config.equal(&entry.key, key));
+        let lru_unchanged = matches!(self.inner.config.capacity, CacheCapacity::Unbounded)
+            || found_position.is_some_and(|position| position + 1 == fresh.len());
+        let unchanged = !filtered && found_position.is_some() && lru_unchanged;
+        let found = found_position
+            .and_then(|position| fresh.get(position))
             .map(IndexEntry::try_clone)
             .transpose()
             .map_err(|error| self.index_error(error))?;
@@ -3986,6 +4123,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
             revision,
             fresh,
             found,
+            unchanged,
         })
     }
 
@@ -4017,7 +4155,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
         let reserved = (|| {
             admitted.diagnostic = match &self.inner.prepared_index {
                 Some(selection) if !selection.independent => {
-                    Some(selection.index.diagnostic_permits.try_checkout()?)
+                    Some(selection.index.diagnostic_permits.checkout()?)
                 }
                 Some(_) | None => None,
             };
@@ -4118,6 +4256,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                 observed: false,
                 diagnostic,
             }),
+            invalidated: AtomicBool::new(false),
             changed,
             framed_changed: FramedNotification::new(),
             cancellation,
@@ -4232,7 +4371,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
             dispatch,
             loaded: true,
             prepared,
-            retained,
+            retained: Some(retained),
             reservation,
         })
     }
@@ -4244,16 +4383,22 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
         mut fresh: CacheIndex<K, A, E>,
         entry: IndexEntry<K, A, E>,
         reservation: ObservationReservation<E>,
+        unchanged: bool,
     ) -> Result<EntryPublication<'a, K, A, E>, CacheSelectionError<E>> {
-        let retained = match entry.try_clone() {
-            Ok(entry) => entry,
-            Err(error) => {
-                drop(state);
-                drop(fresh);
-                return Err(self.index_error(error));
-            }
+        let retained = if unchanged {
+            None
+        } else {
+            let retained = match entry.try_clone() {
+                Ok(entry) => entry,
+                Err(error) => {
+                    drop(state);
+                    drop(fresh);
+                    return Err(self.index_error(error));
+                }
+            };
+            fresh.retain(|candidate| !candidate.same_entry(&entry));
+            Some(retained)
         };
-        fresh.retain(|candidate| !candidate.same_entry(&entry));
         Ok(EntryPublication {
             fresh,
             state,
@@ -4280,9 +4425,14 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
             retained,
             reservation,
         } = publication;
-        fresh.push_reserved(retained);
-        let old = std::mem::replace(&mut state.retained, fresh);
-        state.advance_revision();
+        let old = if let Some(retained) = retained {
+            fresh.push_reserved(retained);
+            let old = std::mem::replace(&mut state.retained, fresh);
+            state.advance_revision();
+            old
+        } else {
+            fresh
+        };
         let observation = if loaded {
             CacheObservation::Loaded
         } else if entry
@@ -4325,6 +4475,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                 revision,
                 mut fresh,
                 found,
+                unchanged,
             } = self.observe_cache_candidates(&key)?;
             let (selection, stale) = {
                 let mut state = self
@@ -4383,7 +4534,13 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                         }
                     };
                     let publication = if let Some(entry) = found {
-                        self.admit_existing_observation(state, fresh, entry, reservation)?
+                        self.admit_existing_observation(
+                            state,
+                            fresh,
+                            entry,
+                            reservation,
+                            unchanged,
+                        )?
                     } else {
                         let admitted =
                             self.reserve_observed_entry(state, fresh, reservation, context)?;
@@ -4865,7 +5022,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
             ignore_selected_diagnostics,
             &mut cleanup,
         );
-        while let Some(entry) = selected.pop_front() {
+        for entry in selected.drain() {
             loop {
                 if let Some(registration) = cleanup.framed.take() {
                     let listener = {
@@ -5197,6 +5354,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 entry_state.invalidated = true;
+                entry.invalidated.store(true, Ordering::Release);
                 entry_state.retiring = true;
             }
             state
@@ -5386,6 +5544,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                         observed: true,
                         diagnostic: None,
                     }),
+                    invalidated: AtomicBool::new(false),
                     changed,
                     framed_changed: FramedNotification::new(),
                     cancellation,
@@ -5407,6 +5566,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.invalidated = true;
+                entry.invalidated.store(true, Ordering::Release);
                 state.retiring = true;
             }
             take_diagnostics(&mut state.diagnostics, selected, diagnostics);
@@ -5490,7 +5650,6 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                 });
             }
             failures.finish();
-            let earlier = std::iter::from_fn(move || diagnostics.pop_front());
             let cleanup = framed.map_or_else(
                 || Retirement::new(cleanup.take()),
                 |framed| Retirement {
@@ -5502,7 +5661,10 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                     framed: Some(framed),
                 },
             );
-            let mut retirement = self.retire(selected, earlier, true, cancel, cleanup).await;
+            let mut retirement = self
+                .retire(selected, diagnostics.drain(), true, cancel, cleanup)
+                .await;
+            drop(diagnostics);
             retirement.release_waiters();
             let mut state = self
                 .inner
@@ -5559,11 +5721,12 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
     /// Marks retained entries invalidated before detaching their ownership for shutdown retirement.
     fn mark_retained_invalidated(retained: &CacheIndex<K, A, E>) {
         for entry in retained.iter() {
-            entry
+            let mut entry_state = entry
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .invalidated = true;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entry.invalidated.store(true, Ordering::Release);
+            entry_state.invalidated = true;
         }
     }
 
@@ -5592,6 +5755,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         entry_state.invalidated = cancel;
+                        entry.invalidated.store(cancel, Ordering::Release);
                         entry_state.retiring = true;
                     }
                     let diagnostics = std::mem::take(&mut state.diagnostics);
@@ -5828,10 +5992,12 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Entry<K, A,
     /// # Returns
     /// Type: `()`.
     pub(crate) fn invalidate_association(&self) {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidated = true;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.invalidated.store(true, Ordering::Release);
+        state.invalidated = true;
     }
     /// # Type parameters
     /// - `K`: Key type used for identity or lookup. Bound: `Send + Sync + 'static`.
@@ -5842,10 +6008,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Entry<K, A,
     /// Type: `bool`.
     /// Returns whether the requested condition holds.
     pub(crate) fn is_invalidated(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidated
+        self.invalidated.load(Ordering::Acquire)
     }
 }
 

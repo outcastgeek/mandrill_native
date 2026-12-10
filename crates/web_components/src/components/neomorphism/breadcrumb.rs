@@ -4,6 +4,7 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
+#[cfg(test)]
 use crate::components::shared;
 use crate::components::unstyled::breadcrumb as base;
 use maud::Markup;
@@ -57,14 +58,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &BreadcrumbProps) -> BreadcrumbProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat-sm p-2 rounded-lg"]);
-    props
-}
-
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addItemNeomorphClasses(props: &BreadcrumbItemProps) -> BreadcrumbItemProps {
@@ -81,15 +75,18 @@ fn addItemNeomorphClasses(props: &BreadcrumbItemProps) -> BreadcrumbItemProps {
 #[must_use]
 /// Renders `Breadcrumb` using the base markup with this family's styling applied.
 pub fn Breadcrumb(props: &BreadcrumbProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Breadcrumb(&neo_props, children)
+    base::render_breadcrumb_with_extra_class(props, "neomorph-flat-sm p-2 rounded-lg", children)
 }
 
 #[must_use]
 /// Renders `BreadcrumbItem` using the base markup with this family's styling applied.
 pub fn BreadcrumbItem(props: &BreadcrumbItemProps, children: Markup) -> Markup {
-    let neo_props = addItemNeomorphClasses(props);
-    base::BreadcrumbItem(&neo_props, children)
+    let prefix = if props.current {
+        ""
+    } else {
+        "hover:neomorph-hover-lift px-2 py-1 rounded"
+    };
+    base::render_breadcrumb_item_with_prefix(props, prefix, children)
 }
 
 #[cfg(test)]

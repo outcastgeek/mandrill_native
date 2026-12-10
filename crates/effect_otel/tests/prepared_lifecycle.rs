@@ -59,7 +59,9 @@ unsafe impl ProviderWorkingSet for SdkFixtureWork {
 }
 
 /// Test startup environment exposing the selected Tokio blocking executor.
-struct Startup(#[doc = "Blocking executor used to acquire native SDK providers in the test."] TokioBlocking);
+struct Startup(
+    #[doc = "Blocking executor used to acquire native SDK providers in the test."] TokioBlocking,
+);
 impl HasBlockingExecutor for Startup {
     /// Blocking executor used for native SDK acquisition in this test.
     type Executor = TokioBlocking;

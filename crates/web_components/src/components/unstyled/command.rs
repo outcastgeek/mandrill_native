@@ -310,21 +310,28 @@ pub fn resolveCommandPlaceholder(props: &CommandInputProps) -> String {
     }
 }
 
-#[must_use]
-/// Renders command markup. Emits client-side event bindings for its controls.
-pub fn Command(props: &CommandProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders command markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_command_with_extra_class(
+    props: &CommandProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "flex h-full w-full flex-col overflow-hidden rounded-md bg-popover text-popover-foreground",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         @if props.open {
             div class="fixed inset-0 z-50 bg-foreground/80" {
                 div class="fixed left-[50%] top-[50%] z-50 grid w-full max-w-lg translate-x-[-50%] translate-y-[-50%] gap-4 border bg-background shadow-lg sm:rounded-lg" {
                     div
-                        class=(props.build_classes())
+                        class=(shared::render_classes(&class_parts))
                         aria-label=(resolveCommandAriaLabel())
-                        role=[attr(&attrs, "role")]
-                        data-testid=[attr(&attrs, "data-testid")]
-                        data-on:keydown=[attr(&attrs, "data-on:keydown")]
+                        role="dialog"
+                        data-testid=[attr(&props.attributes, "data-testid")]
+                        data-on:keydown=[attr(&props.attributes, "data-on:keydown")]
                     {
                         (children)
                     }
@@ -335,9 +342,26 @@ pub fn Command(props: &CommandProps, children: impl std::borrow::Borrow<Markup>)
 }
 
 #[must_use]
-/// Renders command input markup. Emits client-side event bindings for its controls.
-pub fn CommandInput(props: &CommandInputProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders command markup. Emits client-side event bindings for its controls.
+pub fn Command(props: &CommandProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_command_with_extra_class(props, "", children)
+}
+
+/// Renders command input markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_command_input_with_extra_class(
+    props: &CommandInputProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "flex h-11 w-full rounded-md bg-transparent py-3 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50",
+        props.class.as_str(),
+        extra_class,
+    ];
+    let placeholder = if props.placeholder.is_empty() {
+        "Type a command or search..."
+    } else {
+        props.placeholder.as_str()
+    };
     html! {
         div class="flex items-center border-b px-3" {
             svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="mr-2 h-4 w-4 shrink-0 opacity-50" {
@@ -346,27 +370,40 @@ pub fn CommandInput(props: &CommandInputProps) -> Markup {
             }
             input
                 type="text"
-                class=(props.build_classes())
-                placeholder=(resolveCommandPlaceholder(props))
-                data-testid=[attr(&attrs, "data-testid")]
-                data-bind=[attr(&attrs, "data-bind")]
-                data-on:input=[attr(&attrs, "data-on:input")]
-                aria-label=[attr(&attrs, "aria-label")]
+                class=(shared::render_classes(&class_parts))
+                placeholder=(placeholder)
+                data-testid=[attr(&props.attributes, "data-testid")]
+                data-bind=[attr(&props.attributes, "data-bind")]
+                data-on:input=[attr(&props.attributes, "data-on:input")]
+                aria-label=[attr(&props.attributes, "aria-label")]
             {}
         }
     }
 }
 
 #[must_use]
-/// Renders command list markup.
-pub fn CommandList(props: &CommandListProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders command input markup. Emits client-side event bindings for its controls.
+pub fn CommandInput(props: &CommandInputProps) -> Markup {
+    render_command_input_with_extra_class(props, "")
+}
+
+/// Renders command list markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_command_list_with_extra_class(
+    props: &CommandListProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "max-h-[300px] overflow-y-auto overflow-x-hidden",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         div
-            class=(props.build_classes())
-            role=[attr(&attrs, "role")]
-            data-testid=[attr(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            role="listbox"
+            data-testid=[attr(&props.attributes, "data-testid")]
         {
             (children)
         }
@@ -374,18 +411,28 @@ pub fn CommandList(props: &CommandListProps, children: impl std::borrow::Borrow<
 }
 
 #[must_use]
-/// Renders command group markup.
-pub fn CommandGroup(
+/// Renders command list markup.
+pub fn CommandList(props: &CommandListProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_command_list_with_extra_class(props, "", children)
+}
+
+/// Renders command group markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_command_group_with_extra_class(
     props: &CommandGroupProps,
+    extra_class: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "overflow-hidden p-1 text-foreground",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         div
-            class=(props.build_classes())
-            role=[attr(&attrs, "role")]
-            data-testid=[attr(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            role="group"
+            data-testid=[attr(&props.attributes, "data-testid")]
         {
             @if !props.heading.is_empty() {
                 div class="px-2 py-1.5 text-xs font-medium text-muted-foreground" {
@@ -398,9 +445,27 @@ pub fn CommandGroup(
 }
 
 #[must_use]
+/// Renders command group markup.
+pub fn CommandGroup(
+    props: &CommandGroupProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    render_command_group_with_extra_class(props, "", children)
+}
+
+/// Renders command item markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_command_item_with_extra_class(
+    props: &CommandItemProps,
+    extra_class: &str,
+    children: Markup,
+) -> Markup {
+    render_command_item(props, extra_class, None, children)
+}
+
+#[must_use]
 /// Renders command item markup.
 pub fn CommandItem(props: &CommandItemProps, children: Markup) -> Markup {
-    render_command_item(props, None, children)
+    render_command_item(props, "", None, children)
 }
 
 #[must_use]
@@ -410,25 +475,35 @@ pub fn CommandItemWithIcon(
     icon: Option<Markup>,
     children: Markup,
 ) -> Markup {
-    render_command_item(props, icon, children)
+    render_command_item(props, "", icon, children)
 }
 
 /// Render command item for the component's rendered output.
 fn render_command_item(
     props: &CommandItemProps,
+    extra_class: &str,
     icon: Option<Markup>,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "relative flex cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground",
+        if props.disabled {
+            "pointer-events-none opacity-50"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         div
-            class=(props.build_classes())
-            role=[attr(&attrs, "role")]
-            data-value=[attr(&attrs, "data-value")]
-            aria-disabled=[attr(&attrs, "aria-disabled")]
-            data-testid=[attr(&attrs, "data-testid")]
-            data-on:click=[attr(&attrs, "data-on:click")]
+            class=(shared::render_classes(&class_parts))
+            role="option"
+            data-value=[shared::attr_or(&props.attributes, "data-value", &props.value)]
+            aria-disabled=[if props.disabled { Some("true") } else { attr(&props.attributes, "aria-disabled") }]
+            data-testid=[attr(&props.attributes, "data-testid")]
+            data-on:click=[attr(&props.attributes, "data-on:click")]
         {
             @if let Some(icon_markup) = icon {
                 span class="mr-2 h-4 w-4" { (icon_markup) }

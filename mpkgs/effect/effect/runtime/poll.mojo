@@ -1,5 +1,5 @@
 """Cycle-free cooperative polling contract shared by graph and run ownership."""
-from std.atomic import Atomic
+from std.atomic import Atomic, Ordering
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.outcome import Outcome, Defect
 from ..memory.storage import (
@@ -36,6 +36,7 @@ struct _CancellationLink(Movable):
     var upstream: Optional[SharedErasedLease]
 
 
+@inline(.always)
 def _cancellation_link(
     lease: SharedErasedLease,
 ) -> Pointer[_CancellationLink, MutUntrackedOrigin]:
@@ -51,7 +52,7 @@ def _linked_cancellation(upstream: Optional[SharedErasedLease]) -> Bool:
         return False
     var link = _cancellation_link(upstream.value())
     while True:
-        if link[].requested.load() != 0:
+        if link[].requested.load[ordering=Ordering.acquire]() != 0:
             return True
         if not link[].upstream:
             return False
@@ -76,6 +77,7 @@ struct _InheritedCancellation(Movable):
         self.external = external^
         self.token = token^
 
+    @inline(.always)
     def requested(self) -> Bool:
         if self.external and self.external.value().is_requested():
             return True
@@ -83,6 +85,8 @@ struct _InheritedCancellation(Movable):
             return True
         if self.wake and self.wake.value().cancellation_requested():
             return True
+        if not self.upstream:
+            return False
         return _linked_cancellation(self.upstream)
 
 
@@ -143,6 +147,7 @@ struct RunContext(Movable):
         self._unsafe_continuation_frontier = 0
         self._native_suspension = False
 
+    @inline(.always)
     def _hold_continuation(
         self, var acknowledgment: ErasedLease
     ) raises MemoryError:
@@ -154,6 +159,7 @@ struct RunContext(Movable):
             unsafe_from_address=self._unsafe_continuation_frontier
         )[] = (acknowledgment^)
 
+    @inline(.always)
     def _acknowledge_continuation(mut self):
         self._native_suspension = True
         if self._unsafe_continuation_frontier != 0:
@@ -323,11 +329,13 @@ struct RunContext(Movable):
         self._wake_armed = True
         return self._wake.value().return_waker()
 
+    @inline(.always)
     def _inherit_readiness(mut self, child: Self):
         if child._wake_armed and child._wake and self._wake:
             if self._wake.value().same_channel(child._wake.value()):
                 self._wake_armed = True
 
+    @inline(.always)
     def interrupted(self) -> Bool:
         if self.mask_depth != 0:
             return False
@@ -346,6 +354,8 @@ struct RunContext(Movable):
             and self._wake.value().cancellation_requested()
         ):
             return True
+        if not self._upstream:
+            return False
         return _linked_cancellation(self._upstream)
 
     def _retain_inherited_cancellation(
@@ -370,7 +380,9 @@ struct RunContext(Movable):
         if self._cancellation:
             _ = self._cancellation.value().request()
         if self._published:
-            _cancellation_link(self._published.value())[].requested.store(1)
+            _cancellation_link(self._published.value())[].requested.store[
+                ordering=Ordering.release
+            ](1)
         if self._owns_wake_cancellation and self._wake:
             _ = self._wake.value().request_cancel()
 
@@ -433,19 +445,15 @@ struct RunContext(Movable):
             if self._upstream:
                 ref ancestor = self._upstream.value()
                 upstream = ancestor.try_clone()
-            var slot = memory.reserve[_CancellationLink]()
-            var published = (
-                slot
-                ^.initialize(
-                    _CancellationLink(
-                        Atomic(Int64(self.cancellation_requested)), upstream^
-                    )
+            var published, child_upstream = memory._reserve_shared_pair[
+                _CancellationLink
+            ](
+                _CancellationLink(
+                    Atomic(Int64(self.cancellation_requested)), upstream^
                 )
-                .erase()
-                .share()
             )
-            child._upstream = published.try_clone()
-            self._published = published^
+            child._upstream = child_upstream^.erase()
+            self._published = published^.erase()
         return child^
 
 
@@ -534,6 +542,7 @@ trait ComposedOperation(PendingOperation):
     pass
 
 
+@inline(.always)
 def _poll_operation[
     Op: PendingOperation
 ](mut operation: Op, mut context: RunContext) -> Optional[Outcome[Op.A, Op.E]]:
@@ -590,8 +599,10 @@ struct PreparedPollInstrumentation[Hook: PreparedPollHook](
     def audit_capture():
         require_owned_capture[Self.Hook]()
 
+    @inline(.always)
     def enter(self, trace: TraceContext):
         self._hook.on_poll_enter(trace)
 
+    @inline(.always)
     def exit(self, trace: TraceContext):
         self._hook.on_poll_exit(trace)

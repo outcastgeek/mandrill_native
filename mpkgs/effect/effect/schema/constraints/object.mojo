@@ -469,10 +469,17 @@ struct ObjectConstraintsCodec[
         var budget = Budget.new(context, active)
         var initial = budget.used()
         var nodes = 0
+        var cursor = value.view().first_child()
         for index in range(count):
             if active.errors.accumulate:
                 budget.available()
-            var item = value.child(index)
+            if not cursor:
+                raise SchemaIssue(
+                    SchemaIssueKind.collection_limit, 0, count, index
+                )
+            var current = cursor.value()
+            cursor = current.next_sibling()
+            var item = value._materialize(current)
             var slot = self._slot()
             var name = self._input_name(item, active)
             var before = budget.used()

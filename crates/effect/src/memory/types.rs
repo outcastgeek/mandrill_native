@@ -2,7 +2,9 @@ use std::fmt;
 
 /// Exact bytes. Decimal and binary constructors use checked arithmetic.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Bytes(#[doc = "Byte quantity represented without implicit allocation or unit conversion."] usize);
+pub struct Bytes(
+    #[doc = "Byte quantity represented without implicit allocation or unit conversion."] usize,
+);
 
 impl From<usize> for Bytes {
     /// Preserve the source byte count or memory failure in its typed wrapper.
@@ -68,7 +70,9 @@ impl Bytes {
 
 /// Numeric identity within a memory plan; no dynamically allocated labels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RegionId(#[doc = "Stable region identifier value used to match configured partitions."] pub u32);
+pub struct RegionId(
+    #[doc = "Stable region identifier value used to match configured partitions."] pub u32,
+);
 
 /// Explicit execution policy. Neither policy grows backing storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,13 +120,21 @@ pub enum MemoryError {
     /// An affine construction binding was used before publication.
     ConstructionUnbound,
     /// A construction key appears more than once in the binding set.
-    ConstructionDuplicateKey(#[doc = "Typed value retained by this memory capability or diagnostic."] u64),
+    ConstructionDuplicateKey(
+        #[doc = "Typed value retained by this memory capability or diagnostic."] u64,
+    ),
     /// A required construction key is absent from the binding set.
-    ConstructionMissingKey(#[doc = "Typed value retained by this memory capability or diagnostic."] u64),
+    ConstructionMissingKey(
+        #[doc = "Typed value retained by this memory capability or diagnostic."] u64,
+    ),
     /// The value bound to a construction key has an incompatible type.
-    ConstructionTypeMismatch(#[doc = "Typed value retained by this memory capability or diagnostic."] u64),
+    ConstructionTypeMismatch(
+        #[doc = "Typed value retained by this memory capability or diagnostic."] u64,
+    ),
     /// The affine value for this construction key was already claimed.
-    ConstructionAlreadyClaimed(#[doc = "Typed value retained by this memory capability or diagnostic."] u64),
+    ConstructionAlreadyClaimed(
+        #[doc = "Typed value retained by this memory capability or diagnostic."] u64,
+    ),
     /// Two incompatible control roles would alias the same physical pool.
     ControlPoolAlias,
     /// The requested value does not fit its admitted physical storage.
@@ -146,9 +158,13 @@ pub enum MemoryError {
     /// The requested allocation layout cannot be represented.
     InvalidLayout,
     /// The memory plan declares the same region identity more than once.
-    DuplicateRegion(#[doc = "Stable region identifier value used to match configured partitions."] RegionId),
+    DuplicateRegion(
+        #[doc = "Stable region identifier value used to match configured partitions."] RegionId,
+    ),
     /// The requested region identity is absent from the memory plan.
-    UnknownRegion(#[doc = "Stable region identifier value used to match configured partitions."] RegionId),
+    UnknownRegion(
+        #[doc = "Stable region identifier value used to match configured partitions."] RegionId,
+    ),
     /// The required managed storage exceeds the supplied budget.
     BudgetExceeded {
         /// Bytes required by the requested plan.

@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::divider as base;
 use maud::Markup;
 
@@ -18,18 +17,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
 }];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &DividerProps) -> DividerProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-divider"]);
-    props
-}
-
-#[must_use]
 /// Renders `Divider` using the base markup with this family's styling applied.
 pub fn Divider(props: &DividerProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Divider(&neo_props)
+    base::render_divider_with_extra_class(props, "neomorph-divider")
 }
 
 #[cfg(test)]

@@ -1,17 +1,18 @@
 //! Registered dashboard cards and pages, built lazily over consumer callbacks.
 use super::{
-    DashboardCardVM, DashboardRoutePath, ResourceDashboardPageVM, build_dashboard_actions,
-    dashboard_search_query_value, resource_dashboard_search_vm,
+    DashboardCardVM, DashboardRoutePath, ResourceDashboardPageVM, dashboard_search_query_value,
+    helpers::{build_dashboard_actions_sync, resource_dashboard_search_vm_sync},
 };
 use crate::definitions::{
     RESOURCE_VIEW_MODE_DASHBOARD, Registry, ResourceKind, ResourceViewMode, SharedList,
 };
 use crate::localization::TranslateKeyFunc;
-use crate::queries::{ResourceListQuery, first_non_blank};
+use crate::queries::ResourceListQuery;
 use crate::rendering::RenderingError;
 use crate::routing::{ManagementBreadcrumbBuilder, RoutePathBuilder, RouteSetForModeResolver};
-use effect::{Effect, effect, effect_sync, effect_try_sync};
+use effect::{Effect, effect_sync, effect_try_sync};
 use effect_server::Request;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// Validate or amend the assembled dashboard page before returning it.
@@ -89,16 +90,44 @@ impl<E: Send + 'static> DashboardService<E> {
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
         };
         effect_sync! {body:move || {
-            let text=|key:&str|service.options.translate_key.as_ref().map_or_else(||key.trim().to_owned(), |t|t(&request,key));
-            let mut cards=Vec::new();
-            for definition in service.resources.definitions(){
-                let route=first_non_blank(&[definition.management_routes.dashboard.clone(),definition.management_routes.list.clone(),definition.public_routes.list.clone()]);
-                if route.is_empty(){continue;}
-                let title=first_non_blank(&[text(&definition.display.dashboard_title_key),text(&definition.display.list_title_key)]);
-                let description=first_non_blank(&[text(&definition.display.dashboard_subtitle_key),text(&definition.display.list_subtitle_key)]);
-                let href=service.options.route_path.as_ref().map_or_else(||route.trim().to_owned(), |p|p(&request,&route,&[]));
-                cards.push(DashboardCardVM{kind:definition.kind,title,description,href});
-            }cards
+            let mut cards = Vec::new();
+            let _ = service.resources.visit_definitions(&mut |definition| {
+                let route = [
+                    definition.management_routes.dashboard.as_str(),
+                    definition.management_routes.list.as_str(),
+                    definition.public_routes.list.as_str(),
+                ]
+                .into_iter()
+                .map(str::trim)
+                .find(|value| !value.is_empty())
+                .unwrap_or_default();
+                if route.is_empty() {
+                    return ControlFlow::Continue(());
+                }
+                let title = service.first_translated(
+                    &request,
+                    &definition.display.dashboard_title_key,
+                    &definition.display.list_title_key,
+                );
+                let description = service.first_translated(
+                    &request,
+                    &definition.display.dashboard_subtitle_key,
+                    &definition.display.list_subtitle_key,
+                );
+                let href = service
+                    .options
+                    .route_path
+                    .as_ref()
+                    .map_or_else(|| route.to_owned(), |p| p(&request, route, &[]));
+                cards.push(DashboardCardVM {
+                    kind: definition.kind.clone(),
+                    title,
+                    description,
+                    href,
+                });
+                ControlFlow::Continue(())
+            });
+            cards
         }}
     }
     /// Build a resource dashboard from request search state and declared dashboard actions.
@@ -131,33 +160,115 @@ impl<E: Send + 'static> DashboardService<E> {
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
         };
         let kind = kind.clone();
-        effect! {
-            let service=service.clone();let kind=kind.clone();let query=query.clone();
-            let registry=service.resources.clone();let lookup=kind.clone();let request=match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-            let action_requests = if query.is_none() { request.try_clone().and_then(|context| request.try_clone().map(|request| Some((context, request)))) } else { Ok(None) };
-            let search_requests = request.try_clone().and_then(|context| request.try_clone().map(|request| (context, request)));
-            let action_requests = match action_requests { Ok(requests) => requests, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-            let (search_context, search_request) = match search_requests { Ok(requests) => requests, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-            let definition=effect_try_sync! {once;body:move ||registry.definition(&lookup),on_error:RenderingError::Definition} ?;
-            let text=|key:&str|service.options.translate_key.as_ref().map_or_else(||key.trim().to_owned(), |t|t(&request,key));
-            let mode=ResourceViewMode::new(RESOURCE_VIEW_MODE_DASHBOARD);
-            let title=first_non_blank(&[text(&definition.display.dashboard_title_key),text(&definition.display.list_title_key)]);
-            let subtitle=first_non_blank(&[text(&definition.display.dashboard_subtitle_key),text(&definition.display.list_subtitle_key)]);
-            let breadcrumb=service.options.breadcrumb.as_ref().map_or_default(|b|b(&request,&definition,&mode));
-            let routes=service.options.route_set_for_mode.as_ref().map_or_default(|r|r(&definition,&mode));
-            let path=service.options.route_path.clone();
-            let path:Option<DashboardRoutePath>=path.map(|p|Arc::new(move |request:Option<&Request>,name:&str,params:&[(String,String)]| request.map_or_else(||name.trim().to_owned(), |r|p(r,name,params))) as DashboardRoutePath);
-            let action_items = match action_requests {
-                Some((context, request)) => build_dashboard_actions(Arc::new(context), Some(request), definition.clone(), path.clone(), service.options.translate_key.clone())?,
-                None => Vec::new(),
-            };
-            let actions = Some(SharedList::new(action_items));
-            let query=query.unwrap_or_else(||ResourceListQuery{search:dashboard_search_query_value(Some(&request)),..Default::default()});
-            let search=resource_dashboard_search_vm(Arc::new(search_context),Some(search_request),definition,query,path,service.options.translate_key.clone())?;
-            let mut page=ResourceDashboardPageVM{kind,mode,title,subtitle,breadcrumb,routes,actions,search,sections:Some(SharedList::new(Vec::new()))};
-            let validate=service.options.validate_page.clone();
-            effect_try_sync! {once;body:move ||{if let Some(validate)=validate{validate(&mut page).map_err(RenderingError::Consumer)?;}Ok::<_,RenderingError<E>>(page)}} ?
+        effect_try_sync! {
+            body: move || service.build_page_sync(&request, &kind, query.as_ref()),
         }
+    }
+
+    fn first_translated(&self, request: &Request, primary: &str, secondary: &str) -> String {
+        let translate = |key: &str| {
+            self.options
+                .translate_key
+                .as_ref()
+                .map_or_else(|| key.trim().to_owned(), |t| t(request, key))
+        };
+        let first = translate(primary);
+        let trimmed = first.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        translate(secondary).trim().to_owned()
+    }
+
+    fn dashboard_route_path(&self) -> Option<DashboardRoutePath> {
+        self.options.route_path.clone().map(|p| {
+            Arc::new(
+                move |request: Option<&Request>, name: &str, params: &[(String, String)]| {
+                    request.map_or_else(|| name.trim().to_owned(), |r| p(r, name, params))
+                },
+            ) as DashboardRoutePath
+        })
+    }
+
+    fn build_page_sync(
+        &self,
+        request: &Request,
+        kind: &ResourceKind,
+        query: Option<&ResourceListQuery>,
+    ) -> Result<ResourceDashboardPageVM, RenderingError<E>> {
+        let mut built = None;
+        self.resources
+            .visit_definition(kind, &mut |definition| {
+                let mode = ResourceViewMode::new(RESOURCE_VIEW_MODE_DASHBOARD);
+                let title = self.first_translated(
+                    request,
+                    &definition.display.dashboard_title_key,
+                    &definition.display.list_title_key,
+                );
+                let subtitle = self.first_translated(
+                    request,
+                    &definition.display.dashboard_subtitle_key,
+                    &definition.display.list_subtitle_key,
+                );
+                let breadcrumb = self
+                    .options
+                    .breadcrumb
+                    .as_ref()
+                    .map_or_default(|b| b(request, definition, &mode));
+                let routes = self
+                    .options
+                    .route_set_for_mode
+                    .as_ref()
+                    .map_or_default(|r| r(definition, &mode));
+                let path = self.dashboard_route_path();
+                let action_items = if query.is_none() {
+                    build_dashboard_actions_sync(
+                        request,
+                        Some(request),
+                        definition,
+                        path.as_ref(),
+                        self.options.translate_key.as_ref(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                let fallback_query;
+                #[allow(clippy::option_if_let_else)]
+                let effective_query = if let Some(query) = query {
+                    query
+                } else {
+                    fallback_query = ResourceListQuery {
+                        search: dashboard_search_query_value(Some(request)),
+                        ..Default::default()
+                    };
+                    &fallback_query
+                };
+                let search = resource_dashboard_search_vm_sync(
+                    request,
+                    Some(request),
+                    definition,
+                    effective_query,
+                    path.as_ref(),
+                    self.options.translate_key.as_ref(),
+                );
+                built = Some(ResourceDashboardPageVM {
+                    kind: kind.clone(),
+                    mode,
+                    title,
+                    subtitle,
+                    breadcrumb,
+                    routes,
+                    actions: Some(SharedList::new(action_items)),
+                    search,
+                    sections: Some(SharedList::new(Vec::new())),
+                });
+            })
+            .map_err(RenderingError::Definition)?;
+        let mut page = built.unwrap_or_default();
+        if let Some(validate) = self.options.validate_page.as_ref() {
+            validate(&mut page).map_err(RenderingError::Consumer)?;
+        }
+        Ok(page)
     }
 }
 

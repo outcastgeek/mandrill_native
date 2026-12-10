@@ -536,22 +536,30 @@ impl MenuLabelProps {
     }
 }
 
+/// Resolves a `data-*` attribute preferring `props.data_attributes` over `props.attributes`.
+fn menu_data_attr<'a>(props: &'a MenuProps, data_key: &str, attr_key: &str) -> Option<&'a str> {
+    props.data_attributes.get(data_key).map_or_else(
+        || shared::attr_value(&props.attributes, attr_key),
+        |value| shared::optional_attr(value),
+    )
+}
+
 #[must_use]
 /// Renders menu markup.
 pub fn Menu(props: &MenuProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = ["relative inline-block", props.class.as_str()];
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             data-component="menu"
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            data-track=[shared::attr_value(&attrs, "data-track")]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[menu_data_attr(props, "testid", "data-testid")]
+            data-track=[menu_data_attr(props, "track", "data-track")]
         {
             @if let Some(trigger) = &props.trigger {
                 div data-menu-trigger="" {
-                    (trigger.clone())
+                    (trigger)
                 }
             }
             (children)
@@ -566,15 +574,15 @@ pub fn MenuDisclosure(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = ["group relative inline-block", props.class.as_str()];
     html! {
         details
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             data-component="menu-disclosure"
-            data-on:click__outside=[shared::attr_value(&attrs, "data-on:click__outside")]
-            data-on:keydown=[shared::attr_value(&attrs, "data-on:keydown")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            data-on:click__outside=[shared::attr_or_default(&props.attributes, "data-on:click__outside", Some("el.open = false"))]
+            data-on:keydown=[shared::attr_or_default(&props.attributes, "data-on:keydown", Some("if (evt.key === 'Escape') { evt.preventDefault(); el.open = false }"))]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             (children)
         }
@@ -585,15 +593,61 @@ pub fn MenuDisclosure(
 /// Renders menu summary markup.
 pub fn MenuSummary(props: &MenuSummaryProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let variant = if props.variant.is_empty() {
+        shared::VARIANT_GHOST
+    } else {
+        props.variant
+    };
+    let size = if props.size.is_empty() {
+        shared::SIZE_SM
+    } else {
+        props.size
+    };
+    let class_parts = [
+        "inline-flex items-center justify-center gap-2 whitespace-nowrap font-medium transition-all duration-150 ease-out cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 list-none [&::-webkit-details-marker]:hidden",
+        shared::button_variant_classes(variant),
+        shared::button_size_classes(size),
+        if props.icon_only {
+            "aspect-square p-0"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+    ];
     html! {
         summary
-            class=(props.build_classes())
-            role=[shared::attr_value(&attrs, "role")]
-            aria-haspopup=[shared::attr_value(&attrs, "aria-haspopup")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            role="button"
+            aria-haspopup="menu"
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+        {
+            (children)
+        }
+    }
+}
+
+/// Renders menu content markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_menu_content_with_extra_class(
+    props: &MenuContentProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
+    let class_parts = [
+        "absolute z-50 min-w-[12rem] overflow-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md hidden data-[state=open]:block group-open:block",
+        props.class.as_str(),
+        extra_class,
+    ];
+    html! {
+        div
+            role="menu"
+            class=(shared::render_classes(&class_parts))
+            data-state="closed"
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             (children)
         }
@@ -603,20 +657,7 @@ pub fn MenuSummary(props: &MenuSummaryProps, children: impl std::borrow::Borrow<
 #[must_use]
 /// Renders menu content markup.
 pub fn MenuContent(props: &MenuContentProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
-    let children = children.borrow();
-    let attrs = props.build_attributes();
-    html! {
-        div
-            role="menu"
-            class=(props.build_classes())
-            data-state="closed"
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-        {
-            (children)
-        }
-    }
+    render_menu_content_with_extra_class(props, "", children)
 }
 
 /// Computes menu item inner for the component's markup or client-side bindings.
@@ -624,7 +665,7 @@ fn menu_item_inner(props: &MenuItemProps, children: impl std::borrow::Borrow<Mar
     let children = children.borrow();
     html! {
         @if let Some(icon) = &props.icon {
-            span class="menu-item-icon" { (icon.clone()) }
+            span class="menu-item-icon" { (icon) }
         }
         span class="menu-item-content min-w-0 flex-1" { (children) }
         @if !props.shortcut.is_empty() {
@@ -635,32 +676,55 @@ fn menu_item_inner(props: &MenuItemProps, children: impl std::borrow::Borrow<Mar
     }
 }
 
-#[must_use]
-/// Renders menu item markup.
-pub fn MenuItem(props: &MenuItemProps, children: Markup) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders menu item markup with an extra class inserted before `props.class` without cloning `props`.
+pub(crate) fn render_menu_item_with_prefix_class(
+    props: &MenuItemProps,
+    prefix_class: &str,
+    children: Markup,
+) -> Markup {
+    let state = if props.disabled {
+        "pointer-events-none opacity-50"
+    } else if props.destructive {
+        "text-destructive hover:bg-destructive hover:text-destructive-foreground"
+    } else {
+        "hover:bg-accent hover:text-accent-foreground"
+    };
+    let class_parts = [
+        "relative flex w-full cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-none transition-colors duration-150 focus-visible:bg-accent focus-visible:text-accent-foreground",
+        state,
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let aria_label = shared::attr_or(&props.attributes, "aria-label", &props.aria_label);
+    let id = shared::attr_value(&props.attributes, "id");
+    let data_testid = shared::attr_value(&props.attributes, "data-testid");
     if !props.href.is_empty() && !props.disabled {
         html! {
             a
                 href=(&props.href)
                 role="menuitem"
-                class=(props.build_classes())
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                class=(shared::render_classes(&class_parts))
+                aria-label=[aria_label]
+                id=[id]
+                data-testid=[data_testid]
             {
                 (menu_item_inner(props, children))
             }
         }
     } else {
+        let aria_disabled = if props.disabled {
+            Some("true")
+        } else {
+            shared::attr_value(&props.attributes, "aria-disabled")
+        };
         html! {
             div
                 role="menuitem"
-                class=(props.build_classes())
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-disabled=[shared::attr_value(&attrs, "aria-disabled")]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                class=(shared::render_classes(&class_parts))
+                aria-label=[aria_label]
+                aria-disabled=[aria_disabled]
+                id=[id]
+                data-testid=[data_testid]
             {
                 (menu_item_inner(props, children))
             }
@@ -669,10 +733,17 @@ pub fn MenuItem(props: &MenuItemProps, children: Markup) -> Markup {
 }
 
 #[must_use]
+/// Renders menu item markup.
+pub fn MenuItem(props: &MenuItemProps, children: Markup) -> Markup {
+    render_menu_item_with_prefix_class(props, "", children)
+}
+
+#[must_use]
 /// Renders menu separator markup.
 pub fn MenuSeparator(props: &MenuSeparatorProps) -> Markup {
+    let class_parts = ["-mx-1 my-1 h-px bg-muted", props.class.as_str()];
     html! {
-        div role="separator" class=(props.build_classes()) aria-orientation="horizontal" {}
+        div role="separator" class=(shared::render_classes(&class_parts)) aria-orientation="horizontal" {}
     }
 }
 
@@ -680,13 +751,13 @@ pub fn MenuSeparator(props: &MenuSeparatorProps) -> Markup {
 /// Renders menu group markup.
 pub fn MenuGroup(props: &MenuGroupProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children = children.borrow();
-    let attrs = props.attributes.clone();
+    let class_parts = ["py-1", props.class.as_str()];
     html! {
         div
             role="group"
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             @if !props.label.is_empty() {
                 (MenuLabel(&MenuLabelProps::default(), html! { (&props.label) }))
@@ -700,12 +771,15 @@ pub fn MenuGroup(props: &MenuGroupProps, children: impl std::borrow::Borrow<Mark
 /// Renders menu label markup.
 pub fn MenuLabel(props: &MenuLabelProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children = children.borrow();
-    let attrs = props.attributes.clone();
+    let class_parts = [
+        "px-2 py-1.5 text-sm font-semibold text-muted-foreground",
+        props.class.as_str(),
+    ];
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             (children)
         }
@@ -719,7 +793,7 @@ pub fn MenuTrigger(class: &str, children: impl std::borrow::Borrow<Markup>) -> M
     html! {
         button
             type="button"
-            class=(format!("inline-flex items-center justify-center {class}"))
+            class=(maud::display(format_args!("inline-flex items-center justify-center {class}")))
             data-menu-trigger=""
             aria-haspopup="true"
             aria-expanded="false"

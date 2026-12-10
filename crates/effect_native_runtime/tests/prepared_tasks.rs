@@ -64,7 +64,9 @@ fn native_submission_runs_funded_effects_and_observes_precancellation() -> Resul
     use std::time::Duration;
 
     /// Test environment exposing the capability exercised by this scenario.
-    struct Environment(#[doc = "Cancellation token exposed by this integration-test environment."] Cancellation);
+    struct Environment(
+        #[doc = "Cancellation token exposed by this integration-test environment."] Cancellation,
+    );
     impl HasCancellation for Environment {
         /// Borrow the cancellation token supplied to this test environment.
         fn cancellation(&self) -> &Cancellation {

@@ -35,7 +35,7 @@ trait Object {
 /// Deserializes an optional object directly into an existing destination.
 struct ObjectSeed<'a, T>(
     /// Destination whose members receive non-null updates.
-    &'a mut T
+    &'a mut T,
 );
 impl<'de, T: Object> DeserializeSeed<'de> for ObjectSeed<'_, T> {
     /// The destination receives updates in place instead of returning a replacement.
@@ -246,7 +246,7 @@ impl<'de> Visitor<'de> for TagsSeed<'_> {
 /// Reads an optional stored media list into an owned vector.
 struct ItemsSeed<'a>(
     /// Result slot left empty for a null document.
-    &'a mut Option<Vec<ContentMediaItem>>
+    &'a mut Option<Vec<ContentMediaItem>>,
 );
 impl<'de> DeserializeSeed<'de> for ItemsSeed<'_> {
     /// The decoded media array is published through the borrowed result slot.

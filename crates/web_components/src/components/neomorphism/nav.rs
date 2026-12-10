@@ -3,8 +3,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
+use crate::components::ComponentInfo;
+#[cfg(test)]
+use crate::components::shared;
 use crate::components::unstyled::nav as base;
-use crate::components::{ComponentInfo, shared};
 use maud::Markup;
 
 pub use base::{
@@ -45,6 +47,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &NavItemProps) -> NavItemProps {
@@ -63,8 +66,14 @@ fn addNeomorphClasses(props: &NavItemProps) -> NavItemProps {
 #[must_use]
 /// Renders `NavItem` using the base markup with this family's styling applied.
 pub fn NavItem(props: &NavItemProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::NavItem(&neo_props, children)
+    let neomorph_class = if props.active {
+        "neomorph-sidebar-item bg-accent text-accent-foreground"
+    } else if !props.disabled {
+        "neomorph-hover-lift hover:neomorph-flat-sm"
+    } else {
+        ""
+    };
+    base::render_nav_item_with_prefix_class(props, neomorph_class, children)
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ use crate::memory::{
     Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
 };
 use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Physical invocation roots and independently retained immutable paths.
@@ -42,7 +43,12 @@ struct RootControl {
     counts: SharedSlot<'static, Mutex<Counts>>,
 }
 /// Provisioned root-control registry guarded during independent invocation admission.
-type RootRegistry = Mutex<FixedVector<'static, Arc<RootControl>>>;
+struct RootRegistry {
+    /// Provisioned root controls checked out for independent parse runs.
+    controls: Mutex<FixedVector<'static, Arc<RootControl>>>,
+    /// Rotating scan cursor reducing repeated scans over busy slots.
+    cursor: AtomicUsize,
+}
 #[derive(Clone)]
 /// Retained invocation counter identity and selected issue/validation pools.
 pub(super) struct RootRef {
@@ -73,7 +79,7 @@ impl RootRef {
 /// Immutable published path segments protected by a reader-loan count.
 struct PathPayload {
     /// Number of live immutable path readers preventing mutation or final cleanup.
-    loans: Mutex<usize>,
+    loans: AtomicUsize,
     /// Ordered child values or immutable path segments retained by this owner.
     values: UnsafeCell<FixedVector<'static, IssueSegment>>,
 }
@@ -88,12 +94,19 @@ struct PathControl {
 /// Distinguishes logical path-depth refusal from physical path-storage admission refusal.
 pub(super) enum PathError {
     /// Logical path-depth or resource admission limit was reached.
-    Resource(/** Specific logical resource whose selected bound was exhausted. */ super::SchemaResource),
+    Resource(
+        /** Specific logical resource whose selected bound was exhausted. */ super::SchemaResource,
+    ),
     /// Physical storage or retained-owner admission refused.
     Memory(/** Exact physical admission or retained-owner refusal reason. */ MemoryError),
 }
 /// Provisioned path-control registry selecting unpublished segment-vector vacancies.
-type PathRegistry = Mutex<FixedVector<'static, Arc<PathControl>>>;
+struct PathRegistry {
+    /// Provisioned path controls selecting unpublished segment-vector vacancies.
+    controls: Mutex<FixedVector<'static, Arc<PathControl>>>,
+    /// Rotating scan cursor reducing repeated scans over busy slots.
+    cursor: AtomicUsize,
+}
 /// Provisioned registry selecting exclusive unpublished vacancies for new path snapshots.
 struct Paths {
     /// Provisioned registry retaining reusable physical root or path controls.
@@ -110,11 +123,7 @@ impl Clone for PathRef {
     /// Retains or copies the same semantic value while preserving the documented native/prepared ownership behavior.
     fn clone(&self) -> Self {
         let control = Arc::clone(&self.control);
-        *control
-            .payload
-            .loans
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        control.payload.loans.fetch_add(1, Ordering::Relaxed);
         Self {
             control,
             paths: Arc::clone(&self.paths),
@@ -156,23 +165,13 @@ impl PathRef {
 }
 impl Drop for PathRef {
     fn drop(&mut self) {
-        let last = {
-            let mut loans = self
-                .control
-                .payload
-                .loans
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *loans -= 1;
-            *loans == 0
-        };
-        if last {
-            // SAFETY: the last loan is gone and this Arc prevents registry reuse;
-            // each segment is removed and dropped without holding the loan gate.
+        if self.control.payload.loans.fetch_sub(1, Ordering::Release) == 1 {
+            fence(Ordering::Acquire);
+            // SAFETY: the last loan is gone (Acquire fence synchronizes with all
+            // prior Release decrements) and this Arc prevents registry reuse;
+            // values.clear() retires all segments before this Arc drops.
             let values = unsafe { &mut *self.control.payload.values.get() };
-            while let Some(value) = values.remove_first() {
-                drop(value);
-            }
+            values.clear();
         }
     }
 }
@@ -192,12 +191,7 @@ impl PathVacancy {
     }
     /// Installs initialized state/output into its already-admitted backing and transfers retained ownership to the returned handle.
     fn publish(mut self, paths: Arc<Paths>) -> PathRef {
-        *self
-            .control
-            .payload
-            .loans
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = 1;
+        self.control.payload.loans.store(1, Ordering::Release);
         self.published = true;
         PathRef {
             control: Arc::clone(&self.control),
@@ -210,31 +204,44 @@ impl Drop for PathVacancy {
         if !self.published {
             // SAFETY: unpublished vacancy exclusively owns its physical cell.
             let values = unsafe { &mut *self.control.payload.values.get() };
-            while let Some(value) = values.remove_first() {
-                drop(value);
-            }
+            values.clear();
         }
     }
+}
+/// Selects the next unused control starting from a rotating cursor.
+fn reserve_control<T>(
+    controls: &Mutex<FixedVector<'static, Arc<T>>>,
+    cursor: &AtomicUsize,
+) -> Result<Arc<T>, MemoryError> {
+    let mut registry = controls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slice = registry.as_mut_slice();
+    let len = slice.len();
+    if len == 0 {
+        return Err(MemoryError::NoSlot);
+    }
+    let start = cursor.load(Ordering::Relaxed) % len;
+    let (head, tail) = slice.split_at_mut(start);
+    for (offset, control) in tail.iter_mut().chain(head.iter_mut()).enumerate() {
+        if Arc::get_mut(control).is_some() {
+            cursor.store((start + offset + 1) % len, Ordering::Relaxed);
+            let chosen = Arc::clone(control);
+            drop(registry);
+            return Ok(chosen);
+        }
+    }
+    drop(registry);
+    Err(MemoryError::NoSlot)
 }
 impl Paths {
     /// Checks out physical operation or builder ownership before invoking child codecs or constructors.
     fn reserve(&self) -> Result<PathVacancy, MemoryError> {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for control in registry.as_mut_slice() {
-            if Arc::get_mut(control).is_some() {
-                let vacancy = PathVacancy {
-                    control: Arc::clone(control),
-                    published: false,
-                };
-                drop(registry);
-                return Ok(vacancy);
-            }
-        }
-        drop(registry);
-        Err(MemoryError::NoSlot)
+        let control = reserve_control(&self.registry.controls, &self.registry.cursor)?;
+        Ok(PathVacancy {
+            control,
+            published: false,
+        })
     }
 }
 /// Caller-prepared roots and paths; context clones allocate no control blocks.
@@ -303,7 +310,7 @@ impl PreparedParseContextPool {
         })?;
         let paths = memory.slots(region, capacity.paths, |_| {
             Ok(PathPayload {
-                loans: Mutex::new(0),
+                loans: AtomicUsize::new(0),
                 values: UnsafeCell::new(FixedVector::prepare(
                     memory.allocator(region)?,
                     capacity.segments_per_path,
@@ -319,15 +326,22 @@ impl PreparedParseContextPool {
             capacity.paths,
         )?);
         let root_registry = memory.slots(region, 1, |_| {
-            Ok(Mutex::new(root_index.take().ok_or(MemoryError::NoSlot)?))
+            Ok(RootRegistry {
+                controls: Mutex::new(root_index.take().ok_or(MemoryError::NoSlot)?),
+                cursor: AtomicUsize::new(0),
+            })
         })?;
         let path_registry = memory.slots(region, 1, |_| {
-            Ok(Mutex::new(path_index.take().ok_or(MemoryError::NoSlot)?))
+            Ok(PathRegistry {
+                controls: Mutex::new(path_index.take().ok_or(MemoryError::NoSlot)?),
+                cursor: AtomicUsize::new(0),
+            })
         })?;
         let mut root_registry = root_registry.checkout()?;
         let mut path_registry = path_registry.checkout()?;
         for _ in 0..capacity.roots {
             root_registry
+                .controls
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Arc::new(RootControl {
@@ -337,6 +351,7 @@ impl PreparedParseContextPool {
         }
         for _ in 0..capacity.paths {
             path_registry
+                .controls
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Arc::new(PathControl {
@@ -383,23 +398,7 @@ impl PreparedParseContextPool {
     /// # Errors
     /// Returns a memory error if root/path capacity or ownership retention cannot be admitted.
     pub fn try_context(&self, policy: SchemaPolicy) -> Result<ParseContext, MemoryError> {
-        let root = {
-            let mut roots = self
-                .roots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            roots
-                .as_mut_slice()
-                .iter_mut()
-                .find_map(|control| {
-                    if Arc::get_mut(control).is_some() {
-                        Some(Arc::clone(control))
-                    } else {
-                        None
-                    }
-                })
-                .ok_or(MemoryError::NoSlot)?
-        };
+        let root = reserve_control(&self.roots.controls, &self.roots.cursor)?;
         let root = RootRef {
             control: root,
             validation: self.validation.clone(),

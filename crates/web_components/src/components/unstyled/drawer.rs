@@ -373,41 +373,89 @@ fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> 
     shared::attr_value(attrs, name)
 }
 
-#[must_use]
-/// Renders drawer markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
-pub fn Drawer(props: &DrawerProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders drawer markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_drawer_with_extra_class(
+    props: &DrawerProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let root_classes = [
+        "fixed inset-0 z-50",
+        if props.signal_name.is_empty() && !props.open {
+            "hidden"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
+    let backdrop_classes = [
+        "absolute inset-0 animate-overlay-in",
+        props.backdrop_class.as_str(),
+    ];
+    let panel_classes = [
+        "absolute top-0 bottom-0 flex flex-col",
+        props.panel_width.as_str(),
+        props.panel_class.as_str(),
+        props.panel_position_class(),
+        props.panel_animation_class(),
+    ];
+    let close_action = if props.is_signal_based() {
+        Some(props.close_signal_action())
+    } else {
+        None
+    };
+    let style_attr = if props.is_signal_based() && !props.open {
+        Some(std::borrow::Cow::Owned(appendDisplayNone(
+            props.attributes.get("style").map(String::as_str),
+        )))
+    } else {
+        attr(&props.attributes, "style").map(std::borrow::Cow::Borrowed)
+    };
+    let keydown_window = close_action.as_deref().map_or_else(
+        || attr(&props.attributes, "data-on:keydown__window").map(std::borrow::Cow::Borrowed),
+        |action| {
+            Some(std::borrow::Cow::Owned(format!(
+                "if (evt.key === 'Escape') {{ {action} }}"
+            )))
+        },
+    );
+    let title = if props.title.is_empty() {
+        "Menu"
+    } else {
+        props.title.as_str()
+    };
     html! {
         div
-            class=(props.build_classes())
-            data-show=[if props.is_signal_based() { Some(props.signal_expression()) } else { None }]
-            role=[attr(&attrs, "role")]
-            aria-modal=[attr(&attrs, "aria-modal")]
-            aria-label=[attr(&attrs, "aria-label")]
-            aria-hidden=[attr(&attrs, "aria-hidden")]
-            style=[attr(&attrs, "style")]
-            data-on:keydown__window=[attr(&attrs, "data-on:keydown__window")]
-            data-testid=[attr(&attrs, "data-testid")]
-            data-signals=[shared::attr_value(&attrs, "data-signals")]
-            data-on:load=[shared::attr_value(&attrs, "data-on:load")]
+            class=(shared::render_classes(&root_classes))
+            data-show=[props.is_signal_based().then(|| shared::prefixed("$", props.signal_name.as_str()))]
+            role="dialog"
+            aria-modal="true"
+            aria-label=[shared::optional_attr(&props.title)]
+            aria-hidden=(if props.open { "false" } else { "true" })
+            style=[style_attr.as_deref()]
+            data-on:keydown__window=[keydown_window.as_deref()]
+            data-testid=[attr(&props.attributes, "data-testid")]
+            data-signals=[shared::attr_value(&props.attributes, "data-signals")]
+            data-on:load=[shared::attr_value(&props.attributes, "data-on:load")]
         {
             div
-                class=(props.build_backdrop_classes())
-                data-on:click=[if props.is_signal_based() { Some(props.close_signal_action()) } else { None }]
+                class=(shared::render_classes(&backdrop_classes))
+                data-on:click=[close_action.as_deref()]
                 data-drawer-backdrop="true"
                 aria-hidden="true"
             {}
-            div class=(props.build_panel_classes()) {
+            div class=(shared::render_classes(&panel_classes)) {
                 @if props.show_header {
                     div class="p-4 border-b border-border flex items-center justify-between" {
-                        h2 class="text-lg font-bold text-foreground" { (drawerTitle(props)) }
+                        h2 class="text-lg font-bold text-foreground" { (title) }
                         @if props.show_close_button {
                             (DrawerCloseButton(props))
                         }
                     }
                 }
-                div class=(props.build_content_classes()) {
+                div class=(&props.content_class) {
                     (children)
                 }
             }
@@ -416,21 +464,32 @@ pub fn Drawer(props: &DrawerProps, children: impl std::borrow::Borrow<Markup>) -
 }
 
 #[must_use]
+/// Renders drawer markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
+pub fn Drawer(props: &DrawerProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_drawer_with_extra_class(props, "", children)
+}
+
+#[must_use]
 /// Renders drawer close button markup. Emits client-side event bindings for its controls.
 pub fn DrawerCloseButton(props: &DrawerProps) -> Markup {
-    let attrs = closeButtonAttributes(props);
+    let class_parts = [
+        "inline-flex items-center justify-center gap-2 whitespace-nowrap font-medium transition-all duration-150 ease-out cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98]",
+        shared::button_variant_classes(shared::VARIANT_GHOST),
+        shared::button_size_classes(shared::SIZE_SM),
+        "p-1.5",
+    ];
+    let on_click = if props.is_signal_based() {
+        Some(props.close_signal_action())
+    } else {
+        None
+    };
     html! {
         button
             type="button"
-            class=(shared::build_classes(&[
-                "inline-flex items-center justify-center gap-2 whitespace-nowrap font-medium transition-all duration-150 ease-out cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98]",
-                shared::button_variant_classes(shared::VARIANT_GHOST),
-                shared::button_size_classes(shared::SIZE_SM),
-                "p-1.5",
-            ]))
-            aria-label=[attr(&attrs, "aria-label")]
-            data-drawer-close=[attr(&attrs, "data-drawer-close")]
-            data-on:click=[attr(&attrs, "data-on:click")]
+            class=(shared::render_classes(&class_parts))
+            aria-label="Close menu"
+            data-drawer-close="true"
+            data-on:click=[on_click.as_deref()]
         {
             (CloseIcon())
         }
@@ -450,19 +509,25 @@ pub fn CloseIcon() -> Markup {
 #[must_use]
 /// Renders drawer trigger markup. Emits client-side event bindings for its controls.
 pub fn DrawerTrigger(aria_label: &str, signal_name: &str, class: &str) -> Markup {
-    let attrs = triggerButtonAttributes(aria_label, signal_name);
+    let class_parts = [
+        "inline-flex items-center justify-center gap-2 whitespace-nowrap font-medium transition-all duration-150 ease-out cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98]",
+        shared::button_variant_classes(shared::VARIANT_GHOST),
+        shared::button_size_classes(shared::SIZE_SM),
+        "p-2",
+        class,
+    ];
+    let resolved_label = if aria_label.is_empty() {
+        "Toggle menu"
+    } else {
+        aria_label
+    };
     html! {
         button
             type="button"
-            class=(shared::build_classes(&[
-                "inline-flex items-center justify-center gap-2 whitespace-nowrap font-medium transition-all duration-150 ease-out cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98]",
-                shared::button_variant_classes(shared::VARIANT_GHOST),
-                shared::button_size_classes(shared::SIZE_SM),
-                buildTriggerClasses(class).as_str(),
-            ]))
-            aria-label=[attr(&attrs, "aria-label")]
-            data-drawer-trigger=[attr(&attrs, "data-drawer-trigger")]
-            data-on:click=[attr(&attrs, "data-on:click")]
+            class=(shared::render_classes(&class_parts))
+            aria-label=(resolved_label)
+            data-drawer-trigger="true"
+            data-on:click=[(!signal_name.is_empty()).then(|| shared::toggle_signal(signal_name))]
         {
             (HamburgerIcon())
         }

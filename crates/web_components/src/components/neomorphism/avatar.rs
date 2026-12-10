@@ -50,25 +50,15 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &AvatarProps) -> AvatarProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat-sm"]);
-    props
-}
-
-#[must_use]
 /// Renders `Avatar` using the base markup with this family's styling applied.
 pub fn Avatar(props: &AvatarProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Avatar(&neo_props, children)
+    base::render_avatar_with_extra_class(props, "neomorph-flat-sm", children)
 }
 
 #[must_use]
 /// Renders `AvatarWithIcon` using the base markup with this family's styling applied.
 pub fn AvatarWithIcon(props: &AvatarProps, icon: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::AvatarWithIcon(&neo_props, icon)
+    base::render_avatar_with_icon_with_extra_class(props, "neomorph-flat-sm", icon)
 }
 
 #[must_use]

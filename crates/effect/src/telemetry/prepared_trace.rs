@@ -95,18 +95,7 @@ impl PreparedTracePool {
         span: Option<&str>,
         annotations: &[(&str, &str)],
     ) -> Result<PreparedTraceContext, MemoryError> {
-        let mut previous = None;
-        let ordered = std::iter::from_fn(move || {
-            let next = annotations
-                .iter()
-                .rev()
-                .copied()
-                .filter(|(key, _)| previous.is_none_or(|previous| *key > previous))
-                .min_by(|(left, _), (right, _)| left.cmp(right))?;
-            previous = Some(next.0);
-            Some(next)
-        });
-        self.pack(span, ordered)
+        self.pack(span, ordered_annotations(annotations))
     }
 
     /// Merge a borrowed execution context with explicit overlays. Later overlay
@@ -119,28 +108,30 @@ impl PreparedTracePool {
         inherited: Option<&TraceContext>,
         annotations: &[(&str, &str)],
     ) -> Result<PreparedTraceContext, MemoryError> {
-        let mut previous = None;
-        let ordered = std::iter::from_fn(move || {
-            let inherited_pairs = inherited.into_iter().flat_map(|trace| {
+        let mut inherited_iter = inherited
+            .into_iter()
+            .flat_map(|trace| {
                 trace
                     .annotations
                     .iter()
                     .map(|(key, value)| (key.as_ref(), value.as_ref()))
-            });
-            let next_key = inherited_pairs
-                .chain(annotations.iter().copied())
-                .map(|(key, _)| key)
-                .filter(|key| previous.is_none_or(|previous| *key > previous))
-                .min()?;
-            let value = annotations
-                .iter()
-                .rev()
-                .find_map(|(key, value)| (*key == next_key).then_some(*value))
-                .or_else(|| {
-                    inherited.and_then(|trace| trace.annotations.get(next_key).map(AsRef::as_ref))
-                })?;
-            previous = Some(next_key);
-            Some((next_key, value))
+            })
+            .peekable();
+        let mut overlay_iter = ordered_annotations(annotations).peekable();
+        let ordered = std::iter::from_fn(move || {
+            match (inherited_iter.peek().copied(), overlay_iter.peek().copied()) {
+                (Some(left), Some(right)) => match left.0.cmp(right.0) {
+                    std::cmp::Ordering::Less => inherited_iter.next(),
+                    std::cmp::Ordering::Greater => overlay_iter.next(),
+                    std::cmp::Ordering::Equal => {
+                        let _ = inherited_iter.next();
+                        overlay_iter.next()
+                    }
+                },
+                (Some(_), None) => inherited_iter.next(),
+                (None, Some(_)) => overlay_iter.next(),
+                (None, None) => None,
+            }
         });
         self.pack(
             inherited.and_then(|trace| trace.span.as_ref().map(super::SpanId::as_str)),
@@ -158,7 +149,7 @@ impl PreparedTracePool {
         span: Option<&str>,
         write: impl FnOnce(&mut PreparedTraceAnnotations<'_>) -> T,
     ) -> Result<(PreparedTraceContext, T), MemoryError> {
-        let mut storage = self.snapshots.try_checkout()?;
+        let mut storage = self.snapshots.checkout()?;
         storage.clear();
         storage.extend_from_slice(&span.map_or(NO_SPAN, str::len).to_ne_bytes())?;
         if let Some(span) = span {
@@ -187,7 +178,7 @@ impl PreparedTracePool {
         span: Option<&str>,
         annotations: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Result<PreparedTraceContext, MemoryError> {
-        let mut storage = self.snapshots.try_checkout()?;
+        let mut storage = self.snapshots.checkout()?;
         storage.clear();
         storage.extend_from_slice(&span.map_or(NO_SPAN, str::len).to_ne_bytes())?;
         if let Some(span) = span {
@@ -213,6 +204,42 @@ impl PreparedTracePool {
             bytes: storage.share(),
         })
     }
+}
+
+/// Check whether annotation keys are already strictly ascending with no duplicates.
+fn is_strictly_sorted(annotations: &[(&str, &str)]) -> bool {
+    let mut iter = annotations.iter();
+    let Some(&(mut previous, _)) = iter.next() else {
+        return true;
+    };
+    for &(key, _) in iter {
+        if key <= previous {
+            return false;
+        }
+        previous = key;
+    }
+    true
+}
+
+/// Yield annotations in ascending key order without allocating, keeping the last value for duplicates.
+fn ordered_annotations<'a>(
+    annotations: &'a [(&'a str, &'a str)],
+) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+    let mut fast = is_strictly_sorted(annotations).then(|| annotations.iter().copied());
+    let mut previous: Option<&'a str> = None;
+    std::iter::from_fn(move || {
+        if let Some(iter) = &mut fast {
+            return iter.next();
+        }
+        let next = annotations
+            .iter()
+            .rev()
+            .copied()
+            .filter(|(key, _)| previous.is_none_or(|previous| *key > previous))
+            .min_by(|(left, _), (right, _)| left.cmp(right))?;
+        previous = Some(next.0);
+        Some(next)
+    })
 }
 
 /// Checked regional destination for a prepared annotation redactor. No values

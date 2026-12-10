@@ -38,10 +38,7 @@ impl<K: Ord + Send + 'static> RetirementGuard<'_, K> {
     fn drain_and_restore(&mut self) {
         let mut failures = crate::defect::CleanupUnwinds::new();
         loop {
-            let entry = self
-                .batch
-                .as_mut()
-                .and_then(|batch| batch.entries.remove_first());
+            let entry = self.batch.as_mut().and_then(|batch| batch.entries.pop());
             let Some(Entry { key, semaphore }) = entry else {
                 break;
             };
@@ -76,6 +73,36 @@ impl<K: Ord + Send + 'static> Drop for RetirementGuard<'_, K> {
     fn drop(&mut self) {
         self.drain_and_restore();
     }
+}
+
+/// Partition `entries` in place into `[active..., idle...]` while preserving
+/// the sorted order of both active and idle snapshots without comparing keys.
+fn stable_partition_active<K: Ord + Send + 'static>(entries: &mut [Entry<K>]) -> usize {
+    let len = entries.len();
+    if len == 0 {
+        return 0;
+    }
+    if len == 1 {
+        return usize::from(
+            entries
+                .first()
+                .is_some_and(|entry| !entry.semaphore.is_idle_indexed()),
+        );
+    }
+    let mid = len / 2;
+    let Some((left, right)) = entries.split_at_mut_checked(mid) else {
+        return 0;
+    };
+    let left_kept = stable_partition_active(left);
+    let right_kept = stable_partition_active(right);
+    let left_idle = mid - left_kept;
+    if left_idle > 0
+        && right_kept > 0
+        && let Some(middle) = entries.get_mut(left_kept..mid + right_kept)
+    {
+        middle.rotate_left(left_idle);
+    }
+    left_kept + right_kept
 }
 /// Per-key semaphore index with caller-provisioned partition and waiter storage.
 /// Prune and close require caller-provided diagnostic and cleanup capacity.
@@ -238,22 +265,12 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
                 .index
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut position = 0;
-            while position < index.entries.len() {
-                if index
-                    .entries
-                    .as_slice()
-                    .get(position)
-                    .is_some_and(|entry| entry.semaphore.is_idle_indexed())
-                {
-                    for current in position + 1..index.entries.len() {
-                        index.entries.as_mut_slice().swap(current - 1, current);
-                    }
-                    if let Some(entry) = index.entries.pop() {
-                        batch.entries.push_reserved(entry);
-                    }
-                } else {
-                    position += 1;
+            let kept = stable_partition_active(index.entries.as_mut_slice());
+            // Popping the sorted idle suffix pushes entries in reverse sorted
+            // order so subsequent `pop()` calls retire them in sorted order.
+            while index.entries.len() > kept {
+                if let Some(entry) = index.entries.pop() {
+                    batch.entries.push_reserved(entry);
                 }
             }
         }
@@ -266,7 +283,7 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
                 .ok_or(MemoryError::UnsupportedRunContract)?;
             let Entry { key, semaphore } = batch
                 .entries
-                .remove_first()
+                .pop()
                 .ok_or(MemoryError::UnsupportedRunContract)?;
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
                 let mut retirement = crate::defect::CleanupUnwinds::new();
@@ -312,12 +329,11 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
                 false
             } else {
                 index.closed = true;
-                while let Some(entry) = index.entries.remove_first() {
-                    batch.entries.push_reserved(entry);
-                }
+                std::mem::swap(&mut index.entries, &mut batch.entries);
                 true
             }
         };
+        batch.entries.as_mut_slice().reverse();
         let mut result = PreparedCleanupAccumulator::from_reserved(Exit::Success(first), failures);
         while !batch.entries.is_empty() {
             // Validate the complete pair before consuming either token or entry.
@@ -335,7 +351,7 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
                 .ok_or(MemoryError::UnsupportedRunContract)?;
             let Entry { key, semaphore } = batch
                 .entries
-                .remove_first()
+                .pop()
                 .ok_or(MemoryError::UnsupportedRunContract)?;
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
                 let _ = semaphore.close_now();
@@ -408,9 +424,10 @@ impl<K: Ord + Send + 'static> PreparedPartitionedSemaphore<K> {
             key,
             semaphore: lease,
         });
-        let entries = index.entries.as_mut_slice();
-        for current in (position + 1..entries.len()).rev() {
-            entries.swap(current - 1, current);
+        if let Some(tail) = index.entries.as_mut_slice().get_mut(position..)
+            && tail.len() > 1
+        {
+            tail.rotate_right(1);
         }
         drop(index);
         Ok(semaphore)

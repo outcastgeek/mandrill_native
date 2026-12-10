@@ -1,5 +1,5 @@
 """Prepared immutable transaction values and one optimistic domain journal."""
-from std.atomic import Atomic
+from std.atomic import Atomic, Ordering
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.outcome import Outcome
@@ -120,7 +120,7 @@ struct _RetryRecord(Movable):
 
 struct _Domain(Movable):
     var gate: BlockingSpinLock
-    var epoch: UInt64
+    var epoch: Atomic[UInt64]
     var next_id: UInt64
     var waiters: Optional[Pointer[_RetryRecord, MutUntrackedOrigin]]
     var capacity: PreparedTransactionCapacity
@@ -133,7 +133,7 @@ struct _Domain(Movable):
         out self, capacity: PreparedTransactionCapacity, prepared: Bool = True
     ):
         self.gate = BlockingSpinLock()
-        self.epoch = 0
+        self.epoch = Atomic[UInt64](0)
         self.next_id = 0
         self.waiters = None
         self.capacity = capacity
@@ -446,31 +446,42 @@ struct TransactionDomain(Movable, UnsafeAuditedCapture):
         return ReleaseJournal(slot^.share())
 
     def epoch(self) -> UInt64:
-        var state = self._unsafe_state._unsafe_mut_pointer()
-        with BlockingScopedLock(state[].gate):
-            return state[].epoch
+        return self._unsafe_state.value().epoch.load[
+            ordering=Ordering.acquire
+        ]()
 
     def _notify(self):
-        # Detach one registration before resuming its owning coroutine. Never
+        # Detach registrations before resuming their owning coroutines. Never
         # carry an unpinned next pointer across a reentrant notification.
+        comptime _NOTIFY_BATCH = 16
         var state = self._unsafe_state._unsafe_mut_pointer()
         var target = self.epoch()
+        var wakes = Array[Optional[_RunWake], _NOTIFY_BATCH]()
         while True:
-            var wake: Optional[_RunWake]
+            var count = 0
+            var more = False
             with BlockingScopedLock(state[].gate):
-                if not state[].waiters:
-                    return
-                var record = state[].waiters.value()
-                while record[].notified_epoch >= target:
-                    if not record[].next:
-                        return
-                    record = record[].next.value()
-                state[].unlink(record)
-                record[].signaled = True
-                record[].notified_epoch = target
-                wake = record[].wake.take() if record[].wake else None
-            if case .some(ref ready) = wake:
+                var cursor = state[].waiters
+                while cursor:
+                    var record = cursor.value()
+                    cursor = record[].next
+                    if record[].notified_epoch >= target:
+                        continue
+                    if count == _NOTIFY_BATCH:
+                        more = True
+                        break
+                    state[].unlink(record)
+                    record[].signaled = True
+                    record[].notified_epoch = target
+                    if record[].wake:
+                        wakes[count] = record[].wake.take()
+                        count += 1
+            for index in range(count):
+                var ready = wakes[index].take()
                 ready.notify()
+                _ = ready^
+            if not more:
+                return
 
 
 @fieldwise_init
@@ -814,7 +825,9 @@ struct Journal(Movable):
                 and state[].journals == state[].capacity.journals
             ):
                 raise MemoryError(MemoryError.NoSlot)
-            self._unsafe_snapshot = state[].epoch
+            self._unsafe_snapshot = state[].epoch.load[
+                ordering=Ordering.relaxed
+            ]()
             state[].journals += 1
         self._unsafe_head = None
         self._unsafe_reads = 0
@@ -999,9 +1012,11 @@ struct Journal(Movable):
             raise JournalError(JournalError.MixedDomain, None)
         var id = reference._unsafe_cell.value().id
         var found = self._unsafe_find(id)
-        with BlockingScopedLock(domain[].gate):
-            if domain[].epoch != self._unsafe_snapshot:
-                raise JournalError(JournalError.Conflict, None)
+        if (
+            domain[].epoch.load[ordering=Ordering.acquire]()
+            != self._unsafe_snapshot
+        ):
+            raise JournalError(JournalError.Conflict, None)
         if found:
             # Unique domain cell identity fixes the stored T; only TxRef's
             # explicitly unsafe owner constructor can violate that identity.
@@ -1012,7 +1027,10 @@ struct Journal(Movable):
             )
             if not visit[].snapshot:
                 with BlockingScopedLock(domain[].gate):
-                    if domain[].epoch != self._unsafe_snapshot:
+                    if (
+                        domain[].epoch.load[ordering=Ordering.relaxed]()
+                        != self._unsafe_snapshot
+                    ):
                         raise JournalError(JournalError.Conflict, None)
                     try:
                         visit[].snapshot = (
@@ -1044,7 +1062,10 @@ struct Journal(Movable):
         var value: SharedSlot[T]
         var version: UInt64
         with BlockingScopedLock(domain[].gate):
-            if domain[].epoch != self._unsafe_snapshot:
+            if (
+                domain[].epoch.load[ordering=Ordering.relaxed]()
+                != self._unsafe_snapshot
+            ):
                 raise JournalError(JournalError.Conflict, None)
             try:
                 value = cell.value().current.try_clone()
@@ -1097,8 +1118,9 @@ struct Journal(Movable):
         var domain = self._unsafe_domain._unsafe_state._unsafe_mut_pointer()
         var changed = False
         with BlockingScopedLock(domain[].gate):
+            var current_epoch = domain[].epoch.load[ordering=Ordering.relaxed]()
             if (
-                domain[].epoch != self._unsafe_snapshot
+                current_epoch != self._unsafe_snapshot
                 or not self._unsafe_each_valid()
             ):
                 raise JournalError(JournalError.Conflict, None)
@@ -1120,18 +1142,16 @@ struct Journal(Movable):
                         )
                     )
                 if changed:
-                    if domain[].epoch == UInt64.max:
+                    if current_epoch == UInt64.max:
                         raise JournalError(JournalError.VersionExhausted, None)
-                    domain[].epoch += 1
+                    var next_epoch = current_epoch + 1
                     node = Pointer[_Entry, MutUntrackedOrigin](
                         unsafe_from_address=Int(
                             Pointer(to=self._unsafe_head.value().value())
                         )
                     )
                     while True:
-                        node[].commit(
-                            node[].capture._unsafe_data(), domain[].epoch
-                        )
+                        node[].commit(node[].capture._unsafe_data(), next_epoch)
                         if not node[].next:
                             break
                         node = Pointer[_Entry, MutUntrackedOrigin](
@@ -1139,6 +1159,7 @@ struct Journal(Movable):
                                 Pointer(to=node[].next.value().value())
                             )
                         )
+                    domain[].epoch.store[ordering=Ordering.release](next_epoch)
         if changed:
             self._unsafe_domain._notify()
             self.clear_writes()

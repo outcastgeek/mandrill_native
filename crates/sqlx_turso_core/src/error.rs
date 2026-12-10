@@ -155,29 +155,31 @@ const fn turso_error_code(error: &turso::Error) -> &'static str {
 
 /// Classify constraints into `SQLx` error kinds while preserving other database failures as `Other`.
 fn sqlx_error_kind(code: &str, message: &str) -> ErrorKind {
-    match code {
-        "SQLITE_CONSTRAINT" if constraint_message_contains(message, "unique") => {
-            ErrorKind::UniqueViolation
-        }
-        "SQLITE_CONSTRAINT" if constraint_message_contains(message, "primary") => {
-            ErrorKind::UniqueViolation
-        }
-        "SQLITE_CONSTRAINT" if constraint_message_contains(message, "foreign") => {
-            ErrorKind::ForeignKeyViolation
-        }
-        "SQLITE_CONSTRAINT" if constraint_message_contains(message, "not null") => {
-            ErrorKind::NotNullViolation
-        }
-        "SQLITE_CONSTRAINT" if constraint_message_contains(message, "check") => {
-            ErrorKind::CheckViolation
-        }
-        _ => ErrorKind::Other,
+    if code != "SQLITE_CONSTRAINT" {
+        return ErrorKind::Other;
+    }
+
+    if constraint_message_contains(message, b"unique")
+        || constraint_message_contains(message, b"primary")
+    {
+        ErrorKind::UniqueViolation
+    } else if constraint_message_contains(message, b"foreign") {
+        ErrorKind::ForeignKeyViolation
+    } else if constraint_message_contains(message, b"not null") {
+        ErrorKind::NotNullViolation
+    } else if constraint_message_contains(message, b"check") {
+        ErrorKind::CheckViolation
+    } else {
+        ErrorKind::Other
     }
 }
 
-/// Inspect native constraint message text using ASCII-insensitive matching.
-fn constraint_message_contains(message: &str, needle: &str) -> bool {
-    message.to_ascii_lowercase().contains(needle)
+/// Inspect native constraint message text using zero-allocation ASCII-insensitive byte windows.
+fn constraint_message_contains(message: &str, needle: &[u8]) -> bool {
+    message
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 #[cfg(test)]

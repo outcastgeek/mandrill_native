@@ -241,6 +241,101 @@ pub fn media_dashboard_page_href(
     )
 }
 
+#[derive(Default)]
+struct MediaDashboardRowLabels {
+    edit: Option<String>,
+    delete: Option<String>,
+    delete_confirm: Option<String>,
+    open_source: Option<String>,
+}
+
+struct MediaDashboardRowContext<'a> {
+    request: Option<&'a Request>,
+    translate: Option<&'a TranslateDashboardTextFunc>,
+    translate_key: Option<&'a crate::localization::TranslateKeyFunc<Request>>,
+    format: Option<&'a FormatDashboardDateFunc>,
+    edit: Option<&'a MediaDashboardRecordHref>,
+    delete: Option<&'a MediaDashboardRecordHref>,
+    labels: MediaDashboardRowLabels,
+}
+
+impl MediaDashboardRowContext<'_> {
+    fn cached_label<'a>(
+        slot: &'a mut Option<String>,
+        request: Option<&Request>,
+        translate: Option<&TranslateDashboardTextFunc>,
+        key: &str,
+    ) -> &'a str {
+        slot.get_or_insert_with(|| translated(request, translate, key, &[]))
+            .as_str()
+    }
+
+    fn build_actions(
+        &mut self,
+        title_href: &str,
+        delete_href: String,
+        url_text: &str,
+        has_url: bool,
+    ) -> Vec<DashboardRowActionVM> {
+        let mut actions = Vec::with_capacity(
+            usize::from(!title_href.is_empty())
+                + usize::from(!delete_href.is_empty())
+                + usize::from(has_url),
+        );
+        if !title_href.is_empty() {
+            actions.push(DashboardRowActionVM {
+                kind: "edit".into(),
+                label: Self::cached_label(
+                    &mut self.labels.edit,
+                    self.request,
+                    self.translate,
+                    "common.edit",
+                )
+                .to_owned(),
+                href: title_href.to_owned(),
+                ..Default::default()
+            });
+        }
+        if !delete_href.is_empty() {
+            let label = Self::cached_label(
+                &mut self.labels.delete,
+                self.request,
+                self.translate,
+                "common.delete",
+            )
+            .to_owned();
+            let confirm_message = Self::cached_label(
+                &mut self.labels.delete_confirm,
+                self.request,
+                self.translate,
+                "media.list.delete_confirm",
+            )
+            .to_owned();
+            actions.push(DashboardRowActionVM {
+                kind: "delete".into(),
+                label,
+                href: delete_href,
+                confirm_message,
+            });
+        }
+        if has_url {
+            actions.push(DashboardRowActionVM {
+                kind: "external-link".into(),
+                label: Self::cached_label(
+                    &mut self.labels.open_source,
+                    self.request,
+                    self.translate,
+                    "contentmgmt.media_dashboard.open_source",
+                )
+                .to_owned(),
+                href: url_text.to_owned(),
+                ..Default::default()
+            });
+        }
+        actions
+    }
+}
+
 #[must_use]
 /// Project an asset into a preview row with normalized kind/status badges and available edit/delete/source actions.
 pub fn media_dashboard_row(
@@ -252,92 +347,88 @@ pub fn media_dashboard_row(
     edit: Option<&MediaDashboardRecordHref>,
     delete: Option<&MediaDashboardRecordHref>,
 ) -> DashboardRowVM {
-    let link = |resolve: Option<&MediaDashboardRecordHref>| {
-        if item.id.trim().is_empty() {
-            String::new()
-        } else {
-            resolve.map_or_default(|resolve| resolve(item).trim().to_owned())
-        }
+    let mut context = MediaDashboardRowContext {
+        request,
+        translate,
+        translate_key,
+        format,
+        edit,
+        delete,
+        labels: MediaDashboardRowLabels::default(),
     };
-    let title_href = link(edit);
-    let meta_text = dashboard_row_metadata(request, item, translate, format);
+    media_dashboard_row_with_context(&mut context, item)
+}
+
+fn media_dashboard_row_with_context(
+    context: &mut MediaDashboardRowContext<'_>,
+    item: &MediaAssetRecord,
+) -> DashboardRowVM {
+    let id_blank = item.id.trim().is_empty();
+    let title_href = if id_blank {
+        String::new()
+    } else {
+        context
+            .edit
+            .map_or_default(|resolve| resolve(item).trim().to_owned())
+    };
+    let delete_href = if id_blank {
+        String::new()
+    } else {
+        context
+            .delete
+            .map_or_default(|resolve| resolve(item).trim().to_owned())
+    };
+    let meta_text =
+        dashboard_row_metadata(context.request, item, context.translate, context.format);
     let preview_url = view_text(media_asset_preview_url(item, "image", None));
-    let label = |kind: bool| {
-        request.map_or_else(
-            || {
-                if kind {
-                    format!(
-                        "media.kind.{}",
-                        crate::media::assets::normalize_media_kind(&item.kind)
-                    )
-                } else {
-                    format!(
-                        "media.status.{}",
-                        crate::media::assets::normalize_media_status(&item.status)
-                    )
-                }
-            },
-            |request| {
-                if kind {
-                    media_kind_label(translate_key, request, &item.kind)
-                } else {
-                    media_status_label(translate_key, request, &item.status)
-                }
-            },
-        )
-    };
+    let (kind_label, status_label) = context.request.map_or_else(
+        || {
+            (
+                format!(
+                    "media.kind.{}",
+                    crate::media::assets::normalize_media_kind(&item.kind)
+                ),
+                format!(
+                    "media.status.{}",
+                    crate::media::assets::normalize_media_status(&item.status)
+                ),
+            )
+        },
+        |request| {
+            (
+                media_kind_label(context.translate_key, request, &item.kind),
+                media_status_label(context.translate_key, request, &item.status),
+            )
+        },
+    );
     let badges = vec![
         DashboardRowBadgeVM {
-            label: label(true),
+            label: kind_label,
             variant: DashboardRowBadgeVariant(DASHBOARD_ROW_BADGE_VARIANT_OUTLINE.into()),
         },
         DashboardRowBadgeVM {
-            label: label(false),
+            label: status_label,
             variant: DashboardRowBadgeVariant(DASHBOARD_ROW_BADGE_VARIANT_SECONDARY.into()),
         },
     ];
-    let delete_href = link(delete);
-    let mut actions = Vec::new();
-    if !title_href.is_empty() {
-        actions.push(DashboardRowActionVM {
-            kind: "edit".into(),
-            label: translated(request, translate, "common.edit", &[]),
-            href: title_href.clone(),
-            ..Default::default()
-        });
-    }
-    if !delete_href.is_empty() {
-        actions.push(DashboardRowActionVM {
-            kind: "delete".into(),
-            label: translated(request, translate, "common.delete", &[]),
-            href: delete_href,
-            confirm_message: translated(request, translate, "media.list.delete_confirm", &[]),
-        });
-    }
-    if !item.url.trim().is_empty() {
-        actions.push(DashboardRowActionVM {
-            kind: "external-link".into(),
-            label: translated(
-                request,
-                translate,
-                "contentmgmt.media_dashboard.open_source",
-                &[],
-            ),
-            href: view_text(item.url.trim()),
-            ..Default::default()
-        });
-    }
+    let trimmed_url = item.url.trim();
+    let has_url = !trimmed_url.is_empty();
+    let url_text = view_text(trimmed_url);
+    let actions = context.build_actions(&title_href, delete_href, &url_text, has_url);
+    let display_name = view_text(media_asset_display_name(item));
+    let trimmed_alt = item.alt.trim();
+    let preview_alt = if trimmed_alt.is_empty() {
+        display_name.clone()
+    } else {
+        view_text(trimmed_alt)
+    };
     DashboardRowVM {
-        title: view_text(media_asset_display_name(item)),
+        title: display_name,
         title_href,
-        secondary_text: view_text(item.url.trim()),
+        secondary_text: url_text,
         meta_text,
         preview_url,
-        preview_alt: if item.alt.trim().is_empty() {
-            view_text(media_asset_display_name(item))
-        } else {
-            view_text(item.alt.trim())
-        },
+        preview_alt,
         preview_kind: item.kind.trim().into(),
         badges: Some(SharedList::new(badges)),
         actions: Some(SharedList::new(actions)),
@@ -351,25 +442,32 @@ fn dashboard_row_metadata(
     translate: Option<&TranslateDashboardTextFunc>,
     format: Option<&FormatDashboardDateFunc>,
 ) -> String {
-    let mut metadata = vec![view_text(item.provider.trim())];
-    if item.updated_at > 0
+    let provider = view_text(item.provider.trim());
+    let updated = if item.updated_at > 0
         && let Some(format) = format
     {
         let date = format(item.updated_at);
-        if !date.trim().is_empty() {
-            metadata.push(translated(
+        let trimmed_date = date.trim();
+        if trimmed_date.is_empty() {
+            None
+        } else {
+            let label = translated(
                 request,
                 translate,
                 "contentmgmt.media_dashboard.updated_on",
-                &[date.trim().into()],
-            ));
+                &[trimmed_date.into()],
+            );
+            (!label.trim().is_empty()).then_some(label)
         }
+    } else {
+        None
+    };
+    match (provider.trim().is_empty(), updated) {
+        (true, None) => String::new(),
+        (false, None) => provider,
+        (true, Some(updated)) => updated,
+        (false, Some(updated)) => format!("{provider} · {updated}"),
     }
-    metadata
-        .into_iter()
-        .filter(|value| !value.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 #[must_use]
 /// Project asset records into dashboard rows in their supplied order.
@@ -382,19 +480,18 @@ pub fn media_dashboard_rows(
     edit: Option<&MediaDashboardRecordHref>,
     delete: Option<&MediaDashboardRecordHref>,
 ) -> Vec<DashboardRowVM> {
+    let mut context = MediaDashboardRowContext {
+        request,
+        translate,
+        translate_key,
+        format,
+        edit,
+        delete,
+        labels: MediaDashboardRowLabels::default(),
+    };
     items
         .iter()
-        .map(|item| {
-            media_dashboard_row(
-                request,
-                item,
-                translate,
-                translate_key,
-                format,
-                edit,
-                delete,
-            )
-        })
+        .map(|item| media_dashboard_row_with_context(&mut context, item))
         .collect()
 }
 
@@ -595,14 +692,15 @@ fn default_media_dashboard_search(
     translate: Option<&TranslateDashboardTextFunc>,
 ) -> DashboardSearchVM {
     let t = |key: &str| translated(Some(request), translate, key, &[]);
+    let placeholder = t("contentmgmt.media_dashboard.search_placeholder");
     new_dashboard_search_vm(DashboardSearchOptions {
         enabled: true,
         id: "media-dashboard-search".into(),
         form_id: "media-dashboard-search-form".into(),
         name: "search".into(),
         value: dashboard_search_query_value(Some(request)),
-        placeholder: t("contentmgmt.media_dashboard.search_placeholder"),
-        aria_label: t("contentmgmt.media_dashboard.search_placeholder"),
+        aria_label: placeholder.clone(),
+        placeholder,
         action: request.uri().path().trim().into(),
         shortcut_label: t("common.search_shortcut"),
     })

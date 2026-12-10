@@ -1001,25 +1001,38 @@ macro_rules! resource_element {
     }};
 }
 
+/// Defines a resource element renderer that borrows `props.attributes` directly without cloning.
+macro_rules! resource_element_borrowed {
+    ($tag:ident, $props:expr, $children:expr) => {{
+        let props = $props;
+        crate::html! {
+            $tag
+                class=(props.build_classes())
+                ..(&props.attributes)
+            { ($children) }
+        }
+    }};
+}
+
 #[must_use]
 /// Renders toolbar markup.
 pub fn Toolbar(props: &ToolbarProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    resource_element!(section, props, children)
+    resource_element_borrowed!(section, props, children)
 }
 
 #[must_use]
 /// Renders split markup.
 pub fn Split(props: &SplitProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    resource_element!(div, props, children)
+    resource_element_borrowed!(div, props, children)
 }
 
 #[must_use]
 /// Renders stat group markup.
 pub fn StatGroup(props: &StatGroupProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    resource_element!(div, props, children)
+    resource_element_borrowed!(div, props, children)
 }
 
 #[must_use]
@@ -1040,7 +1053,7 @@ pub fn ResultList(props: &ResultListProps, children: impl std::borrow::Borrow<Ma
 /// Renders action group markup.
 pub fn ActionGroup(props: &ActionGroupProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    resource_element!(div, props, children)
+    resource_element_borrowed!(div, props, children)
 }
 
 #[must_use]
@@ -1057,13 +1070,13 @@ pub fn PaginationBar(
 /// Renders form layout markup.
 pub fn FormLayout(props: &FormLayoutProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    resource_element!(div, props, children)
+    resource_element_borrowed!(div, props, children)
 }
 
 #[must_use]
 /// Renders stat chip markup.
 pub fn StatChip(props: &StatChipProps) -> Markup {
-    resource_element!(
+    resource_element_borrowed!(
         div,
         props,
         html! {
@@ -1178,7 +1191,7 @@ pub fn PreviewFrame(props: &PreviewFrameProps) -> Markup {
 /// Renders form section markup.
 pub fn FormSection(props: &FormSectionProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    resource_element!(
+    resource_element_borrowed!(
         section,
         props,
         html! {

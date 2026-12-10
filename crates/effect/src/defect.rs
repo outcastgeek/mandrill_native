@@ -86,7 +86,7 @@ pub enum LibraryDefect {
         /// Number of secondary cleanup entries omitted from retained diagnostics.
         omitted: usize,
         /// Whether the omitted-entry count reached its representable maximum.
-        saturated: bool
+        saturated: bool,
     },
     /// Computing clock deadline exceeded its supported range.
     ClockDeadlineOverflow,

@@ -65,18 +65,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &TextProps) -> TextProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "antialiased"]);
-    props
-}
-
-#[must_use]
 /// Renders `Text` using the base markup with this family's styling applied.
 pub fn Text(props: &TextProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Text(&neo_props, children)
+    base::render_text_with_extra_class(props, children, "antialiased")
 }
 
 #[must_use]

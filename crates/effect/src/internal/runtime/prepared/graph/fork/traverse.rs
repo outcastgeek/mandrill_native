@@ -339,7 +339,7 @@ where
     if pool.contract != TypeId::of::<(I, J, R, K, V)>() {
         return Err(MemoryError::UnsupportedRunContract);
     }
-    let lanes = ActiveLanes(pool.lanes.try_checkout()?);
+    let lanes = ActiveLanes(pool.lanes.checkout()?);
     if count > lanes.0.capacity() {
         return Err(MemoryError::NoSlot);
     }

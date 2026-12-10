@@ -11,6 +11,7 @@ from ..memory.storage import (
     MemoryError,
     _checked_add,
 )
+from std.memory import unsafe_memcpy
 from std.sys import size_of
 from .output import JsonOutput
 
@@ -62,13 +63,18 @@ struct ByteBuffer(Movable, Sized):
 
     def extend(mut self, input: Span[mut=False, UInt8, _]) raises MemoryError:
         var start = len(self)
-        var length = _checked_add(start, len(input))
+        var count = len(input)
+        var length = _checked_add(start, count)
         if length > self.capacity():
             raise MemoryError(
                 MemoryError.ValueTooLarge, length, self.capacity()
             )
-        for index in range(len(input)):
-            self._storage.set(start + index, input[index])
+        if count > 0:
+            var dest = Pointer[UInt8, MutUntrackedOrigin](
+                unsafe_from_address=self._storage.address()
+            ).unsafe_offset(start)
+            unsafe_memcpy(dest=dest, src=input.unsafe_ptr(), count=count)
+            _ = self._storage.address()
         self._used = length
 
     def append(mut self, byte: UInt8) raises MemoryError:
@@ -77,18 +83,31 @@ struct ByteBuffer(Movable, Sized):
             raise MemoryError(
                 MemoryError.ValueTooLarge, start + 1, self.capacity()
             )
-        self._storage.set(start, byte)
+        var dest = Pointer[UInt8, MutUntrackedOrigin](
+            unsafe_from_address=self._storage.address()
+        )
+        dest[unsafe_offset=start] = byte
+        _ = self._storage.address()
         self._used = start + 1
 
     def get(self, index: Int) raises MemoryError -> UInt8:
         if index < 0 or index >= len(self):
             raise MemoryError(MemoryError.InvalidRange, index, len(self))
-        return self._storage.get(index)
+        var src = Pointer[UInt8, ImmUntrackedOrigin](
+            unsafe_from_address=self._storage.address()
+        )
+        var byte = src[unsafe_offset=index]
+        _ = self._storage.address()
+        return byte
 
     def set(mut self, index: Int, byte: UInt8) raises MemoryError:
         if index < 0 or index >= len(self):
             raise MemoryError(MemoryError.InvalidRange, index, len(self))
-        self._storage.set(index, byte)
+        var dest = Pointer[UInt8, MutUntrackedOrigin](
+            unsafe_from_address=self._storage.address()
+        )
+        dest[unsafe_offset=index] = byte
+        _ = self._storage.address()
 
     def replace_range(
         mut self, start: Int, end: Int, input: Span[mut=False, UInt8, _]
@@ -99,22 +118,43 @@ struct ByteBuffer(Movable, Sized):
         if start < 0 or end < start or end > used:
             raise MemoryError(MemoryError.InvalidRange, end, used)
         var retained = used - (end - start)
-        var new_length = _checked_add(retained, len(input))
+        var input_len = len(input)
+        var new_length = _checked_add(retained, input_len)
         if new_length > self.capacity():
             raise MemoryError(
                 MemoryError.ValueTooLarge, new_length, self.capacity()
             )
         var delta = new_length - used
+        var tail_len = used - end
         # All indices are now inside actual backing; moving right goes
         # backwards and moving left goes forwards, preserving overlapping tail.
-        if delta > 0:
-            for index in range(used - 1, end - 1, -1):
-                self._storage.set(index + delta, self._storage.get(index))
-        elif delta < 0:
-            for index in range(end, used):
-                self._storage.set(index + delta, self._storage.get(index))
-        for index in range(len(input)):
-            self._storage.set(start + index, input[index])
+        var base = Pointer[UInt8, MutUntrackedOrigin](
+            unsafe_from_address=self._storage.address()
+        )
+        if tail_len > 0 and delta != 0:
+            if delta >= tail_len or delta <= -tail_len:
+                unsafe_memcpy(
+                    dest=base.unsafe_offset(end + delta),
+                    src=base.unsafe_offset(end),
+                    count=tail_len,
+                )
+            elif delta > 0:
+                for index in range(used - 1, end - 1, -1):
+                    base[unsafe_offset=index + delta] = base[
+                        unsafe_offset=index
+                    ]
+            else:
+                for index in range(end, used):
+                    base[unsafe_offset=index + delta] = base[
+                        unsafe_offset=index
+                    ]
+        if input_len > 0:
+            unsafe_memcpy(
+                dest=base.unsafe_offset(start),
+                src=input.unsafe_ptr(),
+                count=input_len,
+            )
+        _ = self._storage.address()
         self._used = new_length
 
 

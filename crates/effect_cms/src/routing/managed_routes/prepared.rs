@@ -101,7 +101,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedManagedRouteStorage<E,
             }
         }
         let mut table = RouteTable {
-            rows: self.storage.try_checkout()?,
+            rows: self.storage.checkout()?,
         };
         for route in routes {
             table.rows.push(route).map_err(|_| MemoryError::NoSlot)?;

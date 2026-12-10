@@ -10,6 +10,7 @@ use std::alloc::Layout;
 use std::task::{Context, Poll};
 
 /// Refusal before a prepared row program starts, preserving invalid decoder versus memory causes.
+#[derive(Debug)]
 pub(super) enum RowAdmissionError {
     InvalidDecoder,
     Memory(effect::memory::MemoryError),
@@ -114,18 +115,19 @@ impl<A: Send + 'static> Future for RegionalRun<A> {
     type Output = Exit<A, RowError>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let ready = Pin::new(&mut this.driver).poll(cx).is_ready();
+        if Pin::new(&mut this.driver).poll(cx).is_pending() {
+            return Poll::Pending;
+        }
         let Some(mut output) = this.output.try_lock() else {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         };
         let value = output.take();
         drop(output);
-        match value {
-            Some(value) => Poll::Ready(value),
-            None if ready => Poll::Ready(Exit::Fail(RowError::InvalidDecoder)),
-            None => Poll::Pending,
-        }
+        value.map_or_else(
+            || Poll::Ready(Exit::Fail(RowError::InvalidDecoder)),
+            Poll::Ready,
+        )
     }
 }
 impl<A: Send + 'static> Drop for RegionalRun<A> {
@@ -175,7 +177,7 @@ impl<A: Send + 'static, R: Send + Sync + 'static> RegionalProgram<A, R> {
             .map_err(RowAdmissionError::Memory)?;
             let output = backend
                 .outputs
-                .try_checkout()
+                .checkout()
                 .map_err(RowAdmissionError::Memory)?
                 .share();
             let driver_output = output.try_clone().map_err(RowAdmissionError::Memory)?;

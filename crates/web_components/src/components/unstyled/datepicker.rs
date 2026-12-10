@@ -7,8 +7,9 @@ use crate::components::{ComponentInfo, shared};
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use maud::{Markup, html};
 use serde::Serialize;
-use serde::ser::{SerializeStruct, Serializer};
+use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// Ordered map of named HTML attributes available to component renderers.
 type Attrs = BTreeMap<String, String>;
@@ -495,7 +496,12 @@ pub fn parseISODate(value: &str) -> Option<NaiveDate> {
 #[must_use]
 /// Formats a calendar date as the `YYYY-MM-DD` value used by bindings and comparisons.
 pub fn isoDateString(date: NaiveDate) -> String {
-    normalizeDate(date).format(ISO_DATE_FORMAT).to_string()
+    let year = date.year();
+    if (0..=9999).contains(&year) {
+        format!("{year:04}-{:02}-{:02}", date.month(), date.day())
+    } else {
+        normalizeDate(date).format(ISO_DATE_FORMAT).to_string()
+    }
 }
 
 #[must_use]
@@ -542,25 +548,17 @@ pub fn formatDisplayValue(value: &str) -> String {
 #[must_use]
 /// Format month year value for the component's rendered output.
 pub fn formatMonthYearValue(year: i32, month: u32) -> String {
-    applyPattern(
-        resolveMonthYearPattern(),
-        &[
-            ("month", month_name(month).to_string()),
-            ("year", year.to_string()),
-        ],
-    )
+    format!("{} {year}", month_name(month))
 }
 
 #[must_use]
 /// Format full date value for the component's rendered output.
 pub fn formatFullDateValue(date: NaiveDate) -> String {
-    applyPattern(
-        resolveFullDatePattern(),
-        &[
-            ("month", month_name(date.month()).to_string()),
-            ("day", date.day().to_string()),
-            ("year", date.year().to_string()),
-        ],
+    format!(
+        "{} {}, {}",
+        month_name(date.month()),
+        date.day(),
+        date.year()
     )
 }
 
@@ -574,6 +572,30 @@ fn first_of_month(year: i32, month: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, month.clamp(1, 12), 1).unwrap_or(NaiveDate::MIN)
 }
 
+/// Computes the initial calendar view date from pre-parsed selected, min, and max bounds.
+fn view_date_from_parsed(
+    selected: Option<NaiveDate>,
+    min_date: Option<NaiveDate>,
+    max_date: Option<NaiveDate>,
+    today: NaiveDate,
+) -> NaiveDate {
+    if let Some(selected) = selected {
+        return selected;
+    }
+    let mut view_date = normalizeDate(today);
+    if let Some(min_bound) = min_date
+        && view_date < min_bound
+    {
+        view_date = min_bound;
+    }
+    if let Some(max_bound) = max_date
+        && view_date > max_bound
+    {
+        view_date = max_bound;
+    }
+    view_date
+}
+
 #[must_use]
 /// Computes view date for value for the component's markup or client-side bindings.
 pub fn viewDateForValue(
@@ -582,27 +604,22 @@ pub fn viewDateForValue(
     max_value: &str,
     today: NaiveDate,
 ) -> NaiveDate {
-    if let Some(selected) = parseISODate(value) {
-        return selected;
-    }
-
-    let mut view_date = normalizeDate(today);
-    if let Some(min_date) = parseISODate(min_value)
-        && view_date < min_date
-    {
-        view_date = min_date;
-    }
-    if let Some(max_date) = parseISODate(max_value)
-        && view_date > max_date
-    {
-        view_date = max_date;
-    }
-    view_date
+    view_date_from_parsed(
+        parseISODate(value),
+        parseISODate(min_value),
+        parseISODate(max_value),
+        today,
+    )
 }
 
-#[must_use]
-/// Computes can shift month for the component's markup or client-side bindings.
-pub fn canShiftMonth(year: i32, month: u32, delta: i32, min_value: &str, max_value: &str) -> bool {
+/// Checks whether shifting by `delta` months remains within pre-parsed date bounds.
+fn can_shift_month_parsed(
+    year: i32,
+    month: u32,
+    delta: i32,
+    min_date: Option<NaiveDate>,
+    max_date: Option<NaiveDate>,
+) -> bool {
     let month_zero = i64::from(month.saturating_sub(1).cast_signed());
     let shifted = month_zero + i64::from(delta);
     let Ok(target_year) = i32::try_from(i64::from(year) + shifted.div_euclid(12)) else {
@@ -621,13 +638,13 @@ pub fn canShiftMonth(year: i32, month: u32, delta: i32, min_value: &str, max_val
         return false;
     };
 
-    if let Some(min_date) = parseISODate(min_value)
-        && target_last < min_date
+    if let Some(min_bound) = min_date
+        && target_last < min_bound
     {
         return false;
     }
-    if let Some(max_date) = parseISODate(max_value)
-        && target_first > max_date
+    if let Some(max_bound) = max_date
+        && target_first > max_bound
     {
         return false;
     }
@@ -635,11 +652,22 @@ pub fn canShiftMonth(year: i32, month: u32, delta: i32, min_value: &str, max_val
 }
 
 #[must_use]
-/// Computes build month options for the component's markup or client-side bindings.
-pub fn buildMonthOptions(
+/// Computes can shift month for the component's markup or client-side bindings.
+pub fn canShiftMonth(year: i32, month: u32, delta: i32, min_value: &str, max_value: &str) -> bool {
+    can_shift_month_parsed(
+        year,
+        month,
+        delta,
+        parseISODate(min_value),
+        parseISODate(max_value),
+    )
+}
+
+/// Builds month selector options using pre-parsed min and max date bounds.
+fn build_month_options_parsed(
     year: i32,
-    min_value: &str,
-    max_value: &str,
+    min_date: Option<NaiveDate>,
+    max_date: Option<NaiveDate>,
     names: &[&str],
 ) -> Vec<CalendarMonthOption> {
     names
@@ -657,8 +685,8 @@ pub fn buildMonthOptions(
                     Some((first, last))
                 });
             let disabled = bounds.is_none_or(|(first, last)| {
-                parseISODate(min_value).is_some_and(|min_date| last < min_date)
-                    || parseISODate(max_value).is_some_and(|max_date| first > max_date)
+                min_date.is_some_and(|min_bound| last < min_bound)
+                    || max_date.is_some_and(|max_bound| first > max_bound)
             });
             CalendarMonthOption {
                 value: u32::try_from(idx).unwrap_or(0),
@@ -667,6 +695,22 @@ pub fn buildMonthOptions(
             }
         })
         .collect()
+}
+
+#[must_use]
+/// Computes build month options for the component's markup or client-side bindings.
+pub fn buildMonthOptions(
+    year: i32,
+    min_value: &str,
+    max_value: &str,
+    names: &[&str],
+) -> Vec<CalendarMonthOption> {
+    build_month_options_parsed(
+        year,
+        parseISODate(min_value),
+        parseISODate(max_value),
+        names,
+    )
 }
 
 #[must_use]
@@ -685,39 +729,42 @@ pub fn buildCalendarCells(
         Some((first, i64::try_from(offset).ok()?))
     });
 
-    (0..42)
-        .map(|idx| {
-            let Some(day) = first_and_offset.and_then(|(first, offset)| {
-                first.checked_add_signed(Duration::days(i64::from(idx) - offset))
-            }) else {
-                return CalendarCell {
-                    label: String::new(),
-                    value: String::new(),
-                    aria_label: String::new(),
-                    state: CalendarCellState {
-                        current: false,
-                        today: false,
-                        selected: false,
-                    },
-                    disabled: true,
-                };
-            };
-            let value = isoDateString(day);
-            let disabled = (!min_value.is_empty() && value.as_str() < min_value)
-                || (!max_value.is_empty() && value.as_str() > max_value);
-            CalendarCell {
-                label: day.day().to_string(),
-                value: value.clone(),
-                aria_label: formatFullDateValue(day),
+    let mut cells = Vec::with_capacity(42);
+    for idx in 0..42 {
+        let Some(day) = first_and_offset.and_then(|(first, offset)| {
+            first.checked_add_signed(Duration::days(i64::from(idx) - offset))
+        }) else {
+            cells.push(CalendarCell {
+                label: String::new(),
+                value: String::new(),
+                aria_label: String::new(),
                 state: CalendarCellState {
-                    current: day.month() == month,
-                    today: value == today_value,
-                    selected: value == selected_value,
+                    current: false,
+                    today: false,
+                    selected: false,
                 },
-                disabled,
-            }
-        })
-        .collect()
+                disabled: true,
+            });
+            continue;
+        };
+        let value = isoDateString(day);
+        let disabled = (!min_value.is_empty() && value.as_str() < min_value)
+            || (!max_value.is_empty() && value.as_str() > max_value);
+        let is_today = value == today_value;
+        let is_selected = value == selected_value;
+        cells.push(CalendarCell {
+            label: day.day().to_string(),
+            value,
+            aria_label: formatFullDateValue(day),
+            state: CalendarCellState {
+                current: day.month() == month,
+                today: is_today,
+                selected: is_selected,
+            },
+            disabled,
+        });
+    }
+    cells
 }
 
 #[must_use]
@@ -830,46 +877,254 @@ pub fn resolvePlaceholder(props: &DatePickerProps) -> String {
     }
 }
 
+/// Serializes a `CalendarCell` with keys sorted alphabetically to match `serde_json::Map`.
+struct SortedCalendarCell<'a>(&'a CalendarCell);
+
+impl Serialize for SortedCalendarCell<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut output = serializer.serialize_struct("CalendarCell", 7)?;
+        output.serialize_field("ariaLabel", &self.0.aria_label)?;
+        output.serialize_field("current", &self.0.state.current)?;
+        output.serialize_field("disabled", &self.0.disabled)?;
+        output.serialize_field("label", &self.0.label)?;
+        output.serialize_field("selected", &self.0.state.selected)?;
+        output.serialize_field("today", &self.0.state.today)?;
+        output.serialize_field("value", &self.0.value)?;
+        output.end()
+    }
+}
+
+/// Serializes a slice of `CalendarCell` values using sorted object keys without an intermediate DOM.
+struct SortedCells<'a>(&'a [CalendarCell]);
+
+impl Serialize for SortedCells<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for cell in self.0 {
+            seq.serialize_element(&SortedCalendarCell(cell))?;
+        }
+        seq.end()
+    }
+}
+
+/// Serializes a `CalendarMonthOption` with keys sorted alphabetically to match `serde_json::Map`.
+struct SortedMonthOption<'a>(&'a CalendarMonthOption);
+
+impl Serialize for SortedMonthOption<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut output = serializer.serialize_struct("CalendarMonthOption", 3)?;
+        output.serialize_field("disabled", &self.0.disabled)?;
+        output.serialize_field("label", &self.0.label)?;
+        output.serialize_field("value", &self.0.value)?;
+        output.end()
+    }
+}
+
+/// Serializes a slice of `CalendarMonthOption` values using sorted object keys.
+struct SortedMonthOptions<'a>(&'a [CalendarMonthOption]);
+
+impl Serialize for SortedMonthOptions<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for option in self.0 {
+            seq.serialize_element(&SortedMonthOption(option))?;
+        }
+        seq.end()
+    }
+}
+
+/// Direct-serialization payload for `DatePicker` signals matching `serde_json::Map` key order.
+struct DatePickerSignalsPayload<'a> {
+    base: &'a str,
+    can_next: bool,
+    can_prev: bool,
+    cells: &'a [CalendarCell],
+    display: &'a str,
+    max: &'a str,
+    min: &'a str,
+    month: u32,
+    month_label: &'a str,
+    month_names: [&'static str; 12],
+    month_options: &'a [CalendarMonthOption],
+    today: &'a str,
+    value: &'a str,
+    week_start: usize,
+    year: i32,
+}
+
+/// Writes one `{base}_{suffix}` entry reusing `key` buffer without per-key heap allocation.
+fn write_signal_entry<M: SerializeMap, V: Serialize + ?Sized>(
+    map: &mut M,
+    key: &mut String,
+    prefix_len: usize,
+    suffix: &str,
+    value: &V,
+) -> Result<(), M::Error> {
+    key.truncate(prefix_len);
+    key.push_str(suffix);
+    map.serialize_entry(key.as_str(), value)
+}
+
+impl Serialize for DatePickerSignalsPayload<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(20))?;
+        let mut key = String::with_capacity(self.base.len() + 24);
+        key.push_str(self.base);
+        key.push('_');
+        let prefix = key.len();
+        write_signal_entry(&mut map, &mut key, prefix, "can_next", &self.can_next)?;
+        write_signal_entry(&mut map, &mut key, prefix, "can_prev", &self.can_prev)?;
+        write_signal_entry(
+            &mut map,
+            &mut key,
+            prefix,
+            "cells",
+            &SortedCells(self.cells),
+        )?;
+        write_signal_entry(&mut map, &mut key, prefix, "display", self.display)?;
+        write_signal_entry(
+            &mut map,
+            &mut key,
+            prefix,
+            "display_pattern",
+            resolveDisplayPattern(),
+        )?;
+        write_signal_entry(
+            &mut map,
+            &mut key,
+            prefix,
+            "full_date_pattern",
+            resolveFullDatePattern(),
+        )?;
+        write_signal_entry(&mut map, &mut key, prefix, "max", self.max)?;
+        write_signal_entry(&mut map, &mut key, prefix, "min", self.min)?;
+        write_signal_entry(&mut map, &mut key, prefix, "month", &self.month)?;
+        write_signal_entry(&mut map, &mut key, prefix, "month_label", self.month_label)?;
+        write_signal_entry(&mut map, &mut key, prefix, "month_names", &self.month_names)?;
+        write_signal_entry(
+            &mut map,
+            &mut key,
+            prefix,
+            "month_options",
+            &SortedMonthOptions(self.month_options),
+        )?;
+        write_signal_entry(
+            &mut map,
+            &mut key,
+            prefix,
+            "month_year_pattern",
+            resolveMonthYearPattern(),
+        )?;
+        write_signal_entry(&mut map, &mut key, prefix, "open", &false)?;
+        write_signal_entry(&mut map, &mut key, prefix, "popover_left", &0_i32)?;
+        write_signal_entry(&mut map, &mut key, prefix, "popover_top", &0_i32)?;
+        write_signal_entry(&mut map, &mut key, prefix, "today", self.today)?;
+        write_signal_entry(&mut map, &mut key, prefix, "value", self.value)?;
+        write_signal_entry(&mut map, &mut key, prefix, "week_start", &self.week_start)?;
+        write_signal_entry(&mut map, &mut key, prefix, "year", &self.year)?;
+        map.end()
+    }
+}
+
+/// Pre-computed date context shared between signal serialization and calendar grid rendering.
+struct DatePickerContext<'a> {
+    control_id: String,
+    base: String,
+    today: NaiveDate,
+    selected_value: &'a str,
+    display_value: String,
+    min_date: Option<NaiveDate>,
+    max_date: Option<NaiveDate>,
+    view_date: NaiveDate,
+}
+
+impl<'a> DatePickerContext<'a> {
+    /// Builds the shared render context with a single `Utc::now()` call and one parse per bound.
+    fn build(props: &'a DatePickerProps) -> Self {
+        let control_id = props.control_id();
+        let base = sanitizeSignalBase(&control_id, "dp");
+        let today = today_date();
+        let selected_value = props.value.trim();
+        let selected_date = parseISODate(selected_value);
+        let min_date = parseISODate(&props.min);
+        let max_date = parseISODate(&props.max);
+        let view_date = view_date_from_parsed(selected_date, min_date, max_date, today);
+        let display_value = selected_date.map_or_else(String::new, formatFullDateValue);
+        Self {
+            control_id,
+            base,
+            today,
+            selected_value,
+            display_value,
+            min_date,
+            max_date,
+            view_date,
+        }
+    }
+}
+
+/// Serializes date-picker signals directly from pre-parsed bounds without building a JSON DOM.
+fn build_signals_from_context(props: &DatePickerProps, ctx: &DatePickerContext<'_>) -> String {
+    let today_value = isoDateString(ctx.today);
+    let month_names = monthNames();
+    let month_label = formatMonthYearValue(ctx.view_date.year(), ctx.view_date.month());
+    let month_options = build_month_options_parsed(
+        ctx.view_date.year(),
+        ctx.min_date,
+        ctx.max_date,
+        &month_names,
+    );
+    let cells = buildCalendarCells(
+        ctx.view_date.year(),
+        ctx.view_date.month(),
+        ctx.selected_value,
+        &today_value,
+        &props.min,
+        &props.max,
+        props.week_starts_on,
+    );
+    let payload = DatePickerSignalsPayload {
+        base: &ctx.base,
+        can_next: can_shift_month_parsed(
+            ctx.view_date.year(),
+            ctx.view_date.month(),
+            1,
+            ctx.min_date,
+            ctx.max_date,
+        ),
+        can_prev: can_shift_month_parsed(
+            ctx.view_date.year(),
+            ctx.view_date.month(),
+            -1,
+            ctx.min_date,
+            ctx.max_date,
+        ),
+        cells: &cells,
+        display: &ctx.display_value,
+        max: &props.max,
+        min: &props.min,
+        month: ctx.view_date.month0(),
+        month_label: &month_label,
+        month_names,
+        month_options: &month_options,
+        today: &today_value,
+        value: ctx.selected_value,
+        week_start: props.week_starts_on.min(6),
+        year: ctx.view_date.year(),
+    };
+    let mut buf = Vec::with_capacity(6144);
+    if serde_json::to_writer(&mut buf, &payload).is_ok() {
+        String::from_utf8(buf).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 #[must_use]
 /// Computes build signals for the component's markup or client-side bindings.
 pub fn buildSignals(props: &DatePickerProps) -> String {
-    let base = props.signal_base();
-    let today = today_date();
-    let today_value = isoDateString(today);
-    let selected_value = props.value.trim();
-    let view_date = viewDateForValue(selected_value, &props.min, &props.max, today);
-    let month_names = monthNames();
-    let state = serde_json::json!({
-        props.open_signal(): false,
-        props.value_signal(): selected_value,
-        props.display_signal(): formatDisplayValue(selected_value),
-        props.year_signal(): view_date.year(),
-        props.month_signal(): view_date.month0(),
-        format!("{base}_month_label"): formatMonthYearValue(view_date.year(), view_date.month()),
-        format!("{base}_month_options"): buildMonthOptions(view_date.year(), &props.min, &props.max, &month_names),
-        props.cells_signal(): buildCalendarCells(
-            view_date.year(),
-            view_date.month(),
-            selected_value,
-            &today_value,
-            &props.min,
-            &props.max,
-            props.week_starts_on,
-        ),
-        props.can_prev_signal(): canShiftMonth(view_date.year(), view_date.month(), -1, &props.min, &props.max),
-        props.can_next_signal(): canShiftMonth(view_date.year(), view_date.month(), 1, &props.min, &props.max),
-        props.today_signal(): today_value,
-        format!("{base}_min"): props.min,
-        format!("{base}_max"): props.max,
-        format!("{base}_week_start"): props.week_starts_on.min(6),
-        format!("{base}_month_names"): month_names,
-        format!("{base}_display_pattern"): resolveDisplayPattern(),
-        format!("{base}_month_year_pattern"): resolveMonthYearPattern(),
-        format!("{base}_full_date_pattern"): resolveFullDatePattern(),
-        props.popover_top_signal(): 0,
-        props.popover_left_signal(): 0,
-    });
-    serde_json::to_string(&state).unwrap_or_default()
+    let ctx = DatePickerContext::build(props);
+    build_signals_from_context(props, &ctx)
 }
 
 #[must_use]
@@ -895,104 +1150,163 @@ const fn optional(value: &str) -> Option<&str> {
 }
 
 /// Value describing calendar grid in component rendering.
-struct CalendarGrid<'a>(/** Borrowed properties rendered by this adapter. */ &'a DatePickerProps);
+struct CalendarGrid<'a> {
+    props: &'a DatePickerProps,
+    base: &'a str,
+    view_date: NaiveDate,
+}
 
 impl maud::Render for CalendarGrid<'_> {
     /// Appends the component's HTML representation to the supplied output buffer.
     fn render_to(&self, output: &mut String) {
-        let props = self.0;
+        let props = self.props;
+        let base = self.base;
+        let mut weekday_classes = String::new();
+        maud::Render::render_to(
+            &maud::display(shared::class_list(&[
+                "text-center text-xs font-medium text-muted-foreground",
+                props.weekday_class.as_str(),
+            ])),
+            &mut weekday_classes,
+        );
         output.push_str("<div class=\"mt-3 grid grid-cols-7 gap-1\">");
         for weekday in weekdayNames(props.week_starts_on) {
             output.push_str("<div class=\"");
-            maud::Render::render_to(
-                &(shared::build_classes(&[
-                    "text-center text-xs font-medium text-muted-foreground",
-                    props.weekday_class.as_str(),
-                ])),
-                output,
-            );
+            output.push_str(&weekday_classes);
             output.push_str("\">");
-            maud::Render::render_to(&weekday, output);
+            output.push_str(weekday);
             output.push_str("</div>");
         }
         output.push_str("</div><div class=\"mt-2 grid grid-cols-7 gap-1\">");
-        for idx in 0..42 {
+        let mut day_btn_classes = String::new();
+        maud::Render::render_to(
+            &maud::display(shared::class_list(&[
+                "inline-flex h-9 w-9 items-center justify-center rounded-md text-sm hover:bg-muted disabled:opacity-40",
+                props.day_button_class.as_str(),
+            ])),
+            &mut day_btn_classes,
+        );
+        let first = first_of_month(self.view_date.year(), self.view_date.month());
+        let offset =
+            (first.weekday().num_days_from_sunday() as usize + 7 - props.week_starts_on.min(6)) % 7;
+        let offset_i64 = i64::try_from(offset).ok();
+        for idx in 0_i64..42 {
+            let day =
+                offset_i64.and_then(|off| first.checked_add_signed(Duration::days(idx - off)));
             output.push_str("<button type=\"button\" class=\"");
-            maud::Render::render_to(&(props.build_day_button_classes()), output);
+            output.push_str(&day_btn_classes);
             output.push_str("\" aria-label=\"");
-            maud::Render::render_to(&(dayCellAriaLabel(props, idx)), output);
-            output.push_str("\" data-on:click=\"");
-            maud::Render::render_to(
-                &(format!(
-                    "if ((${}[{}] || {{}}).value) {{ ${} = (${}[{}] || {{}}).value; ${} = false }}",
-                    props.cells_signal(),
-                    idx,
-                    props.value_signal(),
-                    props.cells_signal(),
-                    idx,
-                    props.open_signal()
-                )),
+            if let Some(date) = day {
+                let _ = write!(
+                    output,
+                    "{} {}, {}",
+                    month_name(date.month()),
+                    date.day(),
+                    date.year()
+                );
+            }
+            let _ = write!(
                 output,
+                "\" data-on:click=\"if ((${base}_cells[{idx}] || {{}}).value) {{ ${base}_value = (${base}_cells[{idx}] || {{}}).value; ${base}_open = false }}\" data-attr:disabled=\"(${base}_cells[{idx}] || {{}}).disabled\" data-attr:aria-label=\"(${base}_cells[{idx}] || {{}}).ariaLabel\" data-attr:aria-pressed=\"String(Boolean((${base}_cells[{idx}] || {{}}).selected))\"><span data-text=\"((${base}_cells[{idx}] || {{}}).label || '')\">"
             );
-            output.push_str("\" data-attr:disabled=\"");
-            maud::Render::render_to(
-                &(format!("(${}[{}] || {{}}).disabled", props.cells_signal(), idx)),
-                output,
-            );
-            output.push_str("\" data-attr:aria-label=\"");
-            maud::Render::render_to(
-                &(format!("(${}[{}] || {{}}).ariaLabel", props.cells_signal(), idx)),
-                output,
-            );
-            output.push_str("\" data-attr:aria-pressed=\"");
-            maud::Render::render_to(
-                &(format!(
-                    "String(Boolean((${}[{}] || {{}}).selected))",
-                    props.cells_signal(),
-                    idx
-                )),
-                output,
-            );
-            output.push_str("\"><span data-text=\"");
-            maud::Render::render_to(&(dayLabelExpr(props, idx)), output);
-            output.push_str("\">");
-            maud::Render::render_to(&(dayCellLabel(props, idx)), output);
+            if let Some(date) = day {
+                let _ = write!(output, "{}", date.day());
+            }
             output.push_str("</span></button>");
         }
         output.push_str("</div>");
     }
 }
 
+/// Renders the calendar disclosure popover for `DatePicker` reusing the precomputed context.
+fn render_calendar_popover(props: &DatePickerProps, ctx: &DatePickerContext<'_>) -> Markup {
+    let control_id = ctx.control_id.as_str();
+    let base = ctx.base.as_str();
+    let nav_button_classes = props.build_nav_button_classes();
+    let select_classes = props.build_select_classes();
+    let footer_button_classes = props.build_footer_button_classes();
+    html! {
+        div
+            id=(maud::display(format_args!("{control_id}-calendar")))
+            role="dialog"
+            aria-label="Calendar"
+            class=(props.build_popover_classes())
+            style="display:none"
+            data-attr:style=(maud::display(format_args!("'top:' + ${base}_popover_top + 'px;left:' + ${base}_popover_left + 'px;display:' + (${base}_open ? 'block' : 'none')")))
+            data-on:keydown=(maud::display(format_args!("if (evt.key === 'Escape') {{ evt.preventDefault(); ${base}_open = false }}")))
+        {
+            div class="flex items-center justify-between gap-2" {
+                button type="button" class=(&nav_button_classes) aria-label="Previous month" data-on:click=(maud::display(format_args!("${base}_month = ${base}_month - 1"))) data-attr:disabled=(maud::display(format_args!("!${base}_can_prev"))) { "‹" }
+                div class="flex min-w-0 flex-1 items-center gap-2" {
+                    select id=(maud::display(format_args!("{control_id}-month"))) class=(maud::display(shared::class_list(&[select_classes.as_str(), "min-w-0 flex-1"]))) aria-label="Month" disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(maud::display(format_args!("{base}_month"))) data-on:change=(maud::display(format_args!("${base}_month = Number(evt.target.value)"))) {
+                        @for (idx, month) in monthNames().iter().enumerate() {
+                            option value=(idx) { (month) }
+                        }
+                    }
+                    select id=(maud::display(format_args!("{control_id}-year"))) class=(maud::display(shared::class_list(&[select_classes.as_str(), "w-28 shrink-0"]))) aria-label="Year" disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(maud::display(format_args!("{base}_year"))) data-on:change=(maud::display(format_args!("${base}_year = Number(evt.target.value)"))) {
+                        @for year in 2020..=2035 {
+                            option value=(year) { (year) }
+                        }
+                    }
+                }
+                button type="button" class=(&nav_button_classes) aria-label="Next month" data-on:click=(maud::display(format_args!("${base}_month = ${base}_month + 1"))) data-attr:disabled=(maud::display(format_args!("!${base}_can_next"))) { "›" }
+            }
+            (CalendarGrid { props, base, view_date: ctx.view_date })
+            @if !props.footer.hide_today || !props.footer.hide_clear {
+                div class="mt-3 flex items-center justify-between gap-2 border-t border-border pt-3" {
+                    div class="flex items-center gap-2" {
+                        @if !props.footer.hide_today {
+                            button type="button" class=(&footer_button_classes) data-on:click=(maud::display(format_args!("${base}_value = ${base}_today"))) { "Today" }
+                        }
+                    }
+                    @if !props.footer.hide_clear {
+                        button type="button" class=(&footer_button_classes) data-on:click=(maud::display(format_args!("${base}_value = ''; ${base}_display = ''"))) { "Clear" }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[must_use]
 /// Renders the date input, calendar disclosure, month/year controls, and day grid with client-side date-selection bindings.
 pub fn DatePicker(props: &DatePickerProps) -> Markup {
+    let ctx = DatePickerContext::build(props);
+    let signals = build_signals_from_context(props, &ctx);
+    let control_id = ctx.control_id.as_str();
+    let base = ctx.base.as_str();
     let described_by = if props.aria_described_by.is_empty() && props.feedback.error {
-        props.error_id()
+        std::borrow::Cow::Owned(format!("{control_id}-error"))
     } else {
-        props.aria_described_by.clone()
+        std::borrow::Cow::Borrowed(props.aria_described_by.as_str())
+    };
+    let placeholder = if props.placeholder.is_empty() {
+        "Select a date"
+    } else {
+        props.placeholder.as_str()
     };
     html! {
         div
             class=(props.build_wrapper_classes())
-            data-signals=(buildSignals(props))
-            data-on:click__outside=(format!("${} = false", props.open_signal()))
-            data-on:resize__window=(format!("if (${}) {{ /* reposition */ }}", props.open_signal()))
-            data-on:scroll__window=(format!("if (${}) {{ /* reposition */ }}", props.open_signal()))
+            data-signals=(signals)
+            data-on:click__outside=(maud::display(format_args!("${base}_open = false")))
+            data-on:resize__window=(maud::display(format_args!("if (${base}_open) {{ /* reposition */ }}")))
+            data-on:scroll__window=(maud::display(format_args!("if (${base}_open) {{ /* reposition */ }}")))
         {
             input
                 type="hidden"
-                id=(props.hidden_input_id())
+                id=(maud::display(format_args!("{control_id}-value")))
                 name=[optional(&props.name)]
                 value=[optional(&props.value)]
                 disabled[props.interaction.disabled]
-                data-on:change=(format!("${} = evt.target.value", props.value_signal()));
+                data-on:change=(maud::display(format_args!("${base}_value = evt.target.value")));
 
             div class="relative" {
                 input
                     type="text"
-                    id=(props.control_id())
-                    value=[optional(&initialDisplayValue(props))]
-                    placeholder=[optional(&resolvePlaceholder(props))]
+                    id=(control_id)
+                    value=[optional(&ctx.display_value)]
+                    placeholder=[optional(placeholder)]
                     class=(props.build_display_classes())
                     required[props.interaction.required]
                     disabled[props.interaction.disabled]
@@ -1000,68 +1314,30 @@ pub fn DatePicker(props: &DatePickerProps) -> Markup {
                     aria-label=[optional(&props.aria_label)]
                     aria-describedby=[optional(&described_by)]
                     aria-invalid=[if props.feedback.error || props.aria_invalid { Some("true") } else { None }]
-                    data-attr:value=(format!("${}", props.display_signal()))
-                    data-attr:aria-expanded=(format!("String(${})", props.open_signal()))
-                    data-on:input=(format!("evt.target.value = ${}", props.display_signal()))
+                    data-attr:value=(maud::display(format_args!("${base}_display")))
+                    data-attr:aria-expanded=(maud::display(format_args!("String(${base}_open)")))
+                    data-on:input=(maud::display(format_args!("evt.target.value = ${base}_display")))
                     data-on:paste="evt.preventDefault()"
                     data-on:drop="evt.preventDefault()"
-                    data-on:click=(format!("${} = true", props.open_signal()))
-                    data-on:keydown=(format!("if (evt.key === 'Enter' || evt.key === 'ArrowDown') {{ evt.preventDefault(); ${} = true }}", props.open_signal()));
+                    data-on:click=(maud::display(format_args!("${base}_open = true")))
+                    data-on:keydown=(maud::display(format_args!("if (evt.key === 'Enter' || evt.key === 'ArrowDown') {{ evt.preventDefault(); ${base}_open = true }}")));
                 button
                     type="button"
                     aria-label="Open calendar"
                     disabled[props.interaction.disabled || props.interaction.read_only]
                     class="absolute inset-y-0 right-0 flex items-center pr-3"
-                    data-attr:aria-expanded=(format!("String(${})", props.open_signal()))
-                    data-on:click=(format!("evt.preventDefault(); ${} = !${}", props.open_signal(), props.open_signal()))
+                    data-attr:aria-expanded=(maud::display(format_args!("String(${base}_open)")))
+                    data-on:click=(maud::display(format_args!("evt.preventDefault(); ${base}_open = !${base}_open")))
                 {
-                    svg class=(shared::build_classes(&["h-4 w-4", props.icon_class.as_str()])) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
+                    svg class=(maud::display(shared::class_list(&["h-4 w-4", props.icon_class.as_str()]))) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
                         path stroke-linecap="round" stroke-linejoin="round" d="M8 2v3m8-3v3M3.75 9.75h16.5M5.25 5.25h13.5A1.5 1.5 0 0 1 20.25 6.75v12A1.5 1.5 0 0 1 18.75 20.25H5.25a1.5 1.5 0 0 1-1.5-1.5v-12A1.5 1.5 0 0 1 5.25 5.25Z" {}
                     }
                 }
             }
 
-            div
-                id=(props.popover_id())
-                role="dialog"
-                aria-label="Calendar"
-                class=(props.build_popover_classes())
-                style="display:none"
-                data-attr:style=(popoverStyleExpr(props))
-                data-on:keydown=(format!("if (evt.key === 'Escape') {{ evt.preventDefault(); ${} = false }}", props.open_signal()))
-            {
-                div class="flex items-center justify-between gap-2" {
-                    button type="button" class=(props.build_nav_button_classes()) aria-label="Previous month" data-on:click=(format!("${} = ${} - 1", props.month_signal(), props.month_signal())) data-attr:disabled=(format!("!${}", props.can_prev_signal())) { "‹" }
-                    div class="flex min-w-0 flex-1 items-center gap-2" {
-                        select id=(props.month_select_id()) class=(shared::build_classes(&[props.build_select_classes().as_str(), "min-w-0 flex-1"])) aria-label="Month" disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(props.month_signal()) data-on:change=(format!("${} = Number(evt.target.value)", props.month_signal())) {
-                            @for (idx, month) in monthNames().iter().enumerate() {
-                                option value=(idx) { (month) }
-                            }
-                        }
-                        select id=(props.year_select_id()) class=(shared::build_classes(&[props.build_select_classes().as_str(), "w-28 shrink-0"])) aria-label="Year" disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(props.year_signal()) data-on:change=(format!("${} = Number(evt.target.value)", props.year_signal())) {
-                            @for year in 2020..=2035 {
-                                option value=(year) { (year) }
-                            }
-                        }
-                    }
-                    button type="button" class=(props.build_nav_button_classes()) aria-label="Next month" data-on:click=(format!("${} = ${} + 1", props.month_signal(), props.month_signal())) data-attr:disabled=(format!("!${}", props.can_next_signal())) { "›" }
-                }
-                (CalendarGrid(props))
-                @if !props.footer.hide_today || !props.footer.hide_clear {
-                    div class="mt-3 flex items-center justify-between gap-2 border-t border-border pt-3" {
-                        div class="flex items-center gap-2" {
-                            @if !props.footer.hide_today {
-                                button type="button" class=(props.build_footer_button_classes()) data-on:click=(format!("${} = ${}", props.value_signal(), props.today_signal())) { "Today" }
-                            }
-                        }
-                        @if !props.footer.hide_clear {
-                            button type="button" class=(props.build_footer_button_classes()) data-on:click=(format!("${} = ''; ${} = ''", props.value_signal(), props.display_signal())) { "Clear" }
-                        }
-                    }
-                }
-            }
+            (render_calendar_popover(props, &ctx))
             @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
-                p id=(props.error_id()) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
+                p id=(maud::display(format_args!("{control_id}-error"))) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
             }
         }
     }

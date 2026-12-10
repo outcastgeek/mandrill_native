@@ -1497,7 +1497,8 @@ fn domain_lowerings_reject_handwritten_constructors() -> io::Result<()> {
             "#
         ))?;
     }
-    reject(r#"
+    reject(
+        r#"
         use fx::{Cache, CacheOptions, CachePolicy, Effect, EffectConstruction, HasClock, HasTaskSpawner, Scope, SharedValue};
         fn handwritten<R: HasClock + HasTaskSpawner + Send + Sync + 'static>(
             storage: &EffectConstruction<R, SharedValue<()>>, scope: Scope<SharedValue<()>>,
@@ -1507,8 +1508,10 @@ fn domain_lowerings_reject_handwritten_constructors() -> io::Result<()> {
             Cache::make_borrowed_with_storage(storage, scope, config, options, load)
         }
         fn main() {}
-    "#)?;
-    reject(r#"
+    "#,
+    )?;
+    reject(
+        r#"
         use fx::Effect;
         use fx::reactivity::{Atom, AtomError, AtomId, AtomMemory, AtomReadContext, AtomRegistry};
         fn handwritten(
@@ -1518,7 +1521,8 @@ fn domain_lowerings_reject_handwritten_constructors() -> io::Result<()> {
             Atom::new_with_memory(registry, id, evaluate, memory)
         }
         fn main() {}
-    "#)?;
+    "#,
+    )?;
     Ok(())
 }
 
@@ -1647,7 +1651,8 @@ fn prepared_consumer_forms_reject_invalid_units_ownership_and_callbacks() -> io:
 /// Require admitted Exit mapping to preserve borrowed callback inputs and single-use ownership.
 #[test]
 fn admitted_exit_mapper_modes_preserve_borrowed_callbacks_and_affine_ownership() -> io::Result<()> {
-    let result = compile(r#"
+    let result = compile(
+        r#"
 use fx::{Exit, PreparedCleanupConfig};
 use fx::memory::MemoryError;
 fn mapped(cleanup: &PreparedCleanupConfig<u16>, outcome: Exit<String,u8>, seen: &std::cell::Cell<u8>) -> Result<Exit<String,u16>,MemoryError> {
@@ -1658,15 +1663,23 @@ fn mapped(cleanup: &PreparedCleanupConfig<u16>, outcome: Exit<String,u8>, seen: 
     },})
 }
 fn main() {}
-"#)?;
-    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
-    reject(r#"
+"#,
+    )?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    reject(
+        r#"
 fn raw(cleanup: &fx::PreparedCleanupConfig<u16>) {
     let _ = fx::PreparedExitMapper::admit(cleanup);
 }
 fn main() {}
-"#)?;
-    let moved = compile(r#"
+"#,
+    )?;
+    let moved = compile(
+        r#"
 fn reused(cleanup: &fx::PreparedCleanupConfig<u16>) -> Result<(),fx::memory::MemoryError> {
     let mapper = fx::effect_future! {exit_mapper_admit;cleanup:cleanup,}?;
     let _: fx::Exit<(),u16> = fx::effect_future! {exit_mapper_map;mapper:mapper,outcome:fx::Exit::<(),u8>::Fail(1),on_error:u16::from,};
@@ -1674,8 +1687,13 @@ fn reused(cleanup: &fx::PreparedCleanupConfig<u16>) -> Result<(),fx::memory::Mem
     Ok(())
 }
 fn main() {}
-"#)?;
-    assert!(!moved.status.success(),"affine exit mapper was reused");
-    assert!(String::from_utf8_lossy(&moved.stderr).contains("use of moved value"),"{}",String::from_utf8_lossy(&moved.stderr));
+"#,
+    )?;
+    assert!(!moved.status.success(), "affine exit mapper was reused");
+    assert!(
+        String::from_utf8_lossy(&moved.stderr).contains("use of moved value"),
+        "{}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
     Ok(())
 }

@@ -724,7 +724,9 @@ pub struct Defaulted<F, N, V> {
 /// Uses the child's genuine borrowed default witness.
 pub struct ChildDefaultValidator;
 /// Uses a caller-supplied borrowed validator.
-pub struct ContextDefaultValidator<V>(/** Caller-supplied genuine borrowed validator used to check absent-field defaults. */ V);
+pub struct ContextDefaultValidator<V>(
+    /** Caller-supplied genuine borrowed validator used to check absent-field defaults. */ V,
+);
 #[doc(hidden)]
 /// Validate an absent field's default value without consuming it.
 pub trait DefaultValidator<A, C, D, E, X, B: RecordBacking>: Send + Sync + 'static

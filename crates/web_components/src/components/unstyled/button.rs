@@ -311,31 +311,36 @@ fn render_children(props: &ButtonProps, children: impl std::borrow::Borrow<Marku
     }
 }
 
-#[must_use]
-/// Renders button markup.
-pub fn Button(props: &ButtonProps, children: Markup) -> Markup {
-    ButtonWithAttributes(props, &[], children)
-}
-/// Render borrowed attributes through the same button output writer.
-#[must_use]
-pub fn ButtonWithAttributes(
+/// Renders button markup with optional prefix/suffix classes around `props.class` without cloning props.
+pub(crate) fn render_button_with_classes(
     props: &ButtonProps,
+    prefix_class: &str,
+    suffix_class: &str,
     extra: &[(&str, &dyn maud::Render)],
     children: Markup,
 ) -> Markup {
     let attrs = props.build_attributes();
-    let classes = props.build_classes();
+    let width_class = if props.full_width { "w-full" } else { "" };
+    let class_parts = [
+        "inline-flex items-center justify-center gap-2 whitespace-nowrap font-medium transition-all duration-150 ease-out cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98]",
+        shared::button_variant_classes(props.variant),
+        shared::button_size_classes(props.size),
+        width_class,
+        prefix_class,
+        props.class.as_str(),
+        suffix_class,
+    ];
+    let classes = shared::render_classes(&class_parts);
     let disabled_or_loading = props.disabled || props.loading;
     let aria_disabled = disabled_or_loading.then_some("true");
 
-    let slots = crate::html_spread::AttributeSlots::default();
-    let markup = match props.as_element {
+    match props.as_element {
         shared::ELEMENT_A => crate::html! {
             a
                 href=(props.href)
                 class=(classes)
                 aria-disabled=[aria_disabled]
-                data-web-components-spread=(slots.spread_rendered(crate::html_spread::override_attributes(&attrs,extra)))
+                s=[crate::html_spread::spread_rendered_opt(crate::html_spread::override_attributes(&attrs, extra))]
             {
                 (render_children(props, children))
             }
@@ -344,7 +349,7 @@ pub fn ButtonWithAttributes(
             span
                 class=(classes)
                 aria-disabled=[aria_disabled]
-                data-web-components-spread=(slots.spread_rendered(crate::html_spread::override_attributes(&attrs,extra)))
+                s=[crate::html_spread::spread_rendered_opt(crate::html_spread::override_attributes(&attrs, extra))]
             {
                 (render_children(props, children))
             }
@@ -355,7 +360,7 @@ pub fn ButtonWithAttributes(
                 role="button"
                 tabindex="0"
                 aria-disabled=[aria_disabled]
-                data-web-components-spread=(slots.spread_rendered(crate::html_spread::override_attributes(&attrs,extra)))
+                s=[crate::html_spread::spread_rendered_opt(crate::html_spread::override_attributes(&attrs, extra))]
             {
                 (render_children(props, children))
             }
@@ -365,13 +370,82 @@ pub fn ButtonWithAttributes(
                 type=(props.button_type)
                 class=(classes)
                 disabled[disabled_or_loading]
-                data-web-components-spread=(slots.spread_rendered(crate::html_spread::override_attributes(&attrs,extra)))
+                s=[crate::html_spread::spread_rendered_opt(crate::html_spread::override_attributes(&attrs, extra))]
             {
                 (render_children(props, children))
             }
         },
-    };
-    slots.finish(markup)
+    }
+}
+
+#[must_use]
+/// Renders button markup.
+pub fn Button(props: &ButtonProps, children: Markup) -> Markup {
+    render_button_with_classes(props, "", "", &[], children)
+}
+/// Render borrowed attributes through the same button output writer.
+#[must_use]
+pub fn ButtonWithAttributes(
+    props: &ButtonProps,
+    extra: &[(&str, &dyn maud::Render)],
+    children: Markup,
+) -> Markup {
+    render_button_with_classes(props, "", "", extra, children)
+}
+
+/// Renders `ButtonWithIcon` with an optional prefix class before `props.class` without cloning props.
+pub(crate) fn render_button_with_icon_and_prefix(
+    props: &ButtonProps,
+    prefix_class: &str,
+    icon_position: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
+    let width_class = if props.full_width { "w-full" } else { "" };
+    let class_parts = [
+        "inline-flex items-center justify-center gap-2 whitespace-nowrap font-medium transition-all duration-150 ease-out cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98]",
+        shared::button_variant_classes(props.variant),
+        shared::button_size_classes(props.size),
+        width_class,
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let attrs = &props.attributes;
+    let disabled_or_loading = props.disabled || props.loading;
+    html! {
+        button
+            type=(props.button_type)
+            class=(shared::render_classes(&class_parts))
+            disabled[disabled_or_loading]
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            aria-describedby=[shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)]
+            aria-pressed=[shared::attr_or(attrs, "aria-pressed", &props.aria_pressed)]
+            aria-busy=[if props.loading { Some("true") } else { shared::attr_value(attrs, "aria-busy") }]
+            title=[shared::attr_value(attrs, "title")]
+            id=[shared::attr_value(attrs, "id")]
+            data-on:click=[shared::attr_value(attrs, "data-on:click")]
+            data-on:change=[shared::attr_value(attrs, "data-on:change")]
+            data-on:submit=[shared::attr_value(attrs, "data-on:submit")]
+            data-on:input=[shared::attr_value(attrs, "data-on:input")]
+            data-on:load=[shared::attr_value(attrs, "data-on:load")]
+            data-on:click__outside=[shared::attr_value(attrs, "data-on:click__outside")]
+            data-bind=[shared::attr_value(attrs, "data-bind")]
+            data-show=[shared::attr_value(attrs, "data-show")]
+            data-text=[shared::attr_value(attrs, "data-text")]
+            data-signals=[shared::attr_value(attrs, "data-signals")]
+            data-init=[shared::attr_value(attrs, "data-init")]
+        {
+            @if props.loading {
+                (loadingSpinner())
+            } @else if icon_position == "left" {
+                span class="button-icon-left" { (children) }
+            }
+            span class="button-content" { (children) }
+            @if !props.loading && icon_position == "right" {
+                span class="button-icon-right" { (children) }
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -381,44 +455,7 @@ pub fn ButtonWithIcon(
     icon_position: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
-    let children = children.borrow();
-    let classes = props.build_classes();
-    let attrs = props.build_attributes();
-    let disabled_or_loading = props.disabled || props.loading;
-    html! {
-        button
-            type=(props.button_type)
-            class=(classes)
-            disabled[disabled_or_loading]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-            aria-pressed=[shared::attr_value(&attrs, "aria-pressed")]
-            aria-busy=[shared::attr_value(&attrs, "aria-busy")]
-            title=[shared::attr_value(&attrs, "title")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            data-on:change=[shared::attr_value(&attrs, "data-on:change")]
-            data-on:submit=[shared::attr_value(&attrs, "data-on:submit")]
-            data-on:input=[shared::attr_value(&attrs, "data-on:input")]
-            data-on:load=[shared::attr_value(&attrs, "data-on:load")]
-            data-on:click__outside=[shared::attr_value(&attrs, "data-on:click__outside")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            data-text=[shared::attr_value(&attrs, "data-text")]
-            data-signals=[shared::attr_value(&attrs, "data-signals")]
-            data-init=[shared::attr_value(&attrs, "data-init")]
-        {
-            @if props.loading {
-                (loadingSpinner())
-            } @else if icon_position == "left" {
-                span class="button-icon-left" { (children.clone()) }
-            }
-            span class="button-content" { (children.clone()) }
-            @if !props.loading && icon_position == "right" {
-                span class="button-icon-right" { (children) }
-            }
-        }
-    }
+    render_button_with_icon_and_prefix(props, "", icon_position, children)
 }
 
 #[must_use]
@@ -434,12 +471,25 @@ pub fn iconButtonContent(loading: bool, children: impl std::borrow::Borrow<Marku
     }
 }
 
+/// Renders `IconButton` with an optional prefix class before `props.class` without cloning props.
+pub(crate) fn render_icon_button_with_prefix(
+    props: &ButtonProps,
+    prefix_class: &str,
+    children: Markup,
+) -> Markup {
+    render_button_with_classes(
+        props,
+        prefix_class,
+        "aspect-square p-0",
+        &[],
+        iconButtonContent(props.loading, children),
+    )
+}
+
 #[must_use]
 /// Renders icon button markup.
 pub fn IconButton(props: &ButtonProps, children: Markup) -> Markup {
-    let mut icon_props = props.clone();
-    icon_props.class = shared::build_classes(&[props.class.as_str(), "aspect-square p-0"]);
-    Button(&icon_props, iconButtonContent(props.loading, children))
+    render_icon_button_with_prefix(props, "", children)
 }
 
 #[must_use]

@@ -198,8 +198,58 @@ fn seeds<A: Send + 'static>(owner: RunHandle<A>) -> Result<Seeds<A>, SchemaIssue
 const fn invalid() -> SchemaIssue {
     SchemaIssue::new(super::SchemaIssueKind::InvalidDefinition)
 }
+/// Removes and returns the last element in O(1) without shifting remaining entries.
+fn pop_last<T: Send + 'static>(values: &mut PreparedJsonArray<T>) -> Option<T> {
+    let last = values.as_slice().len().checked_sub(1)?;
+    values.remove_at(last)
+}
+/// Removes the next entry for in-place validation in O(1).
+fn take_validate_item<T: Send + 'static>(
+    values: &mut PreparedJsonArray<T>,
+    index: usize,
+    failed: bool,
+) -> Option<T> {
+    let slice = values.as_mut_slice();
+    let last = slice.len().checked_sub(1)?;
+    if !failed && index < last {
+        slice.swap(index, last);
+    }
+    values.remove_at(last)
+}
+/// Restores a validated entry back to its original position in O(1).
+fn restore_validate_item<T: Send + 'static>(
+    values: &mut PreparedJsonArray<T>,
+    index: usize,
+    value: T,
+) -> Result<(), SchemaIssue> {
+    values
+        .push(value)
+        .map_err(|_| super::prepared_alternatives::memory(MemoryError::NoSlot))?;
+    let slice = values.as_mut_slice();
+    if let Some(last) = slice.len().checked_sub(1)
+        && index < last
+    {
+        slice.swap(index, last);
+    }
+    Ok(())
+}
+/// Switches remaining unvalidated entries to reversed-tail pop order on the first accumulated error.
+fn enter_failed_validate<T: Send + 'static>(values: &mut PreparedJsonArray<T>, index: usize) {
+    if let Some(tail) = values.as_mut_slice().get_mut(index..)
+        && tail.len() > 1
+    {
+        tail.rotate_left(1);
+        tail.reverse();
+    }
+}
 
 impl<A: Send + 'static> RunState<A> {
+    /// Reports whether any child failure has already been accumulated for this run.
+    fn has_errors(&self) -> bool {
+        self.errors
+            .as_ref()
+            .is_some_and(|errors| !errors.is_empty())
+    }
     /// Descends the invocation context with the selected field/index path before invoking a child codec.
     fn child_context(&self) -> Result<Option<ParseContext>, SchemaIssue> {
         let Some(context) = self.context.as_ref() else {
@@ -446,6 +496,7 @@ where
         if seen != count {
             return Err(invalid());
         }
+        fields.as_mut_slice().reverse();
         let budget = Budget::new(context.as_ref(), policy);
         let initial = budget.used();
         Ok(PreparedMapOperationPool::publish(
@@ -508,6 +559,10 @@ where
                 count.min(policy.limits.issues.get()),
             )?)
         };
+        let mut entries = values.into_entries();
+        if matches!(direction, Direction::Encode | Direction::Write) {
+            entries.as_mut_slice().reverse();
+        }
         let budget = Budget::new(context.as_ref(), policy);
         let initial = budget.used();
         Ok(PreparedMapOperationPool::publish(
@@ -515,7 +570,7 @@ where
             RunState {
                 fields: None,
                 name: None,
-                values: Some(values.into_entries()),
+                values: Some(entries),
                 assembly,
                 writer,
                 errors,
@@ -669,14 +724,19 @@ where
                 body: { let selected=body_seed; let codec=Arc::clone(&codec); let body_codec=Arc::clone(&body_codec); move || {
                     let child_handle=selected.try_clone(); let codec=Arc::clone(&codec); let prepare=Arc::clone(&body_codec); let work_codec=Arc::clone(&body_codec); let mapper_codec=Arc::clone(&body_codec); let complete=Arc::clone(&body_codec); let capture_codec=Arc::clone(&body_codec);
                     effect! {
-                        let (owner,work,mapper,value,_writer,capture)=effect_try_sync! { once; body: move || {
+                        let (owner,work,mapper,value,capture)=effect_try_sync! { once; body: move || {
                             (|| -> Result<_,SchemaIssue> {
                                 let owner=child_handle.map_err(super::prepared_alternatives::memory)?;
-                                let capture=owner.with(|s| { let _index=s.begin_child()?; Ok(s.policy.errors==super::SchemaErrorMode::Accumulate) })?;
+                                let (value,capture)=owner.with(|s| {
+                                    let _index=s.begin_child()?;
+                                    let capture=s.policy.errors==super::SchemaErrorMode::Accumulate;
+                                    let (name,value)=pop_last(s.fields.as_mut().ok_or_else(invalid)?).ok_or_else(invalid)?.into_parts();
+                                    s.name=Some(name);
+                                    Ok((value,capture))
+                                })?;
                                 let work=owner.try_clone().map_err(super::prepared_alternatives::memory)?;
                                 let mapper=owner.try_clone().map_err(super::prepared_alternatives::memory)?;
-                                let (value,writer)=owner.with(|s| { let (name,value)=s.fields.as_mut().ok_or_else(invalid)?.remove_first().ok_or_else(invalid)?.into_parts();  s.name=Some(name); Ok((value,None::<JsonWriter>)) })?;
-                                Ok((owner,work,mapper,value,writer,capture))
+                                Ok((owner,work,mapper,value,capture))
                             })().map_err(|issue| (prepare.map)(issue))
                         }, }?;
                         let result=crate::effect_prepare! { description; program: effect_map_error! {
@@ -721,14 +781,20 @@ where
                 body: { let selected=body_seed; let codec=Arc::clone(&codec); let body_codec=Arc::clone(&body_codec); move || {
                     let child_handle=selected.try_clone(); let codec=Arc::clone(&codec); let prepare=Arc::clone(&body_codec); let work_codec=Arc::clone(&body_codec); let mapper_codec=Arc::clone(&body_codec); let complete=Arc::clone(&body_codec); let capture_codec=Arc::clone(&body_codec);
                     effect! {
-                        let (owner,work,mapper,value,_writer,capture)=effect_try_sync! { once; body: move || {
+                        let (owner,work,mapper,value,capture)=effect_try_sync! { once; body: move || {
                             (|| -> Result<_,SchemaIssue> {
                                 let owner=child_handle.map_err(super::prepared_alternatives::memory)?;
-                                let capture=owner.with(|s| { let _index=s.begin_child()?; Ok(s.policy.errors==super::SchemaErrorMode::Accumulate) })?;
+                                let (value,capture)=owner.with(|s| {
+                                    let _index=s.begin_child()?;
+                                    let capture=s.policy.errors==super::SchemaErrorMode::Accumulate;
+                                    let (name,value)=pop_last(s.values.as_mut().ok_or_else(invalid)?).ok_or_else(invalid)?.into_parts();
+                                    s.assembly.as_ref().ok_or_else(invalid)?.preflight(name.as_str())?;
+                                    s.name=Some(name);
+                                    Ok((value,capture))
+                                })?;
                                 let work=owner.try_clone().map_err(super::prepared_alternatives::memory)?;
                                 let mapper=owner.try_clone().map_err(super::prepared_alternatives::memory)?;
-                                let (value,writer)=owner.with(|s| { let (name,value)=s.values.as_mut().ok_or_else(invalid)?.remove_first().ok_or_else(invalid)?.into_parts(); s.assembly.as_ref().ok_or_else(invalid)?.preflight(name.as_str())?; s.name=Some(name); Ok((value,None::<JsonWriter>)) })?;
-                                Ok((owner,work,mapper,value,writer,capture))
+                                Ok((owner,work,mapper,value,capture))
                             })().map_err(|issue| (prepare.map)(issue))
                         }, }?;
                         let result=crate::effect_prepare! { description; program: effect_map_error! {
@@ -773,14 +839,20 @@ where
                 body: { let selected=body_seed; let codec=Arc::clone(&codec); let body_codec=Arc::clone(&body_codec); move || {
                     let child_handle=selected.try_clone(); let codec=Arc::clone(&codec); let prepare=Arc::clone(&body_codec); let work_codec=Arc::clone(&body_codec); let mapper_codec=Arc::clone(&body_codec); let complete=Arc::clone(&body_codec); let capture_codec=Arc::clone(&body_codec);
                     effect! {
-                        let (owner,work,mapper,value,_writer,capture)=effect_try_sync! { once; body: move || {
+                        let (owner,work,mapper,value,capture)=effect_try_sync! { once; body: move || {
                             (|| -> Result<_,SchemaIssue> {
                                 let owner=child_handle.map_err(super::prepared_alternatives::memory)?;
-                                let capture=owner.with(|s| { let _index=s.begin_child()?; Ok(s.policy.errors==super::SchemaErrorMode::Accumulate) })?;
+                                let (value,capture)=owner.with(|s| {
+                                    let _index=s.begin_child()?;
+                                    let capture=s.policy.errors==super::SchemaErrorMode::Accumulate;
+                                    let failed=s.has_errors();
+                                    let (name,value)=take_validate_item(s.values.as_mut().ok_or_else(invalid)?,s.index,failed).ok_or_else(invalid)?.into_parts();
+                                    s.name=Some(name);
+                                    Ok((value,capture))
+                                })?;
                                 let work=owner.try_clone().map_err(super::prepared_alternatives::memory)?;
                                 let mapper=owner.try_clone().map_err(super::prepared_alternatives::memory)?;
-                                let (value,writer)=owner.with(|s| { let (name,value)=s.values.as_mut().ok_or_else(invalid)?.remove_first().ok_or_else(invalid)?.into_parts();  s.name=Some(name); Ok((value,None::<JsonWriter>)) })?;
-                                Ok((owner,work,mapper,value,writer,capture))
+                                Ok((owner,work,mapper,value,capture))
                             })().map_err(|issue| (prepare.map)(issue))
                         }, }?;
                         let result=crate::effect_prepare! { description; program: effect_map_error! {
@@ -789,8 +861,8 @@ where
                             map: move |error| match (mapper_codec.classify)(error) { Ok(issue)=>(mapper_codec.map)(mapper.prefix(issue)),Err(error)=>error },
                         }, capture_errors: capture, classify_error: move |error| (capture_codec.classify)(error), }?;
                         let _done=effect_try_sync! { once; body: move || match result {
-                            Ok(value)=>owner.with(|s| { let name=s.name.take().ok_or_else(invalid)?; s.values.as_mut().ok_or_else(invalid)?.push(PreparedObjectEntry::new(name,value)).map_err(|_| super::prepared_alternatives::memory(MemoryError::NoSlot))?; s.index+=1; Ok(()) }).map_err(|issue| (complete.map)(issue)),
-                            Err(issue) => owner.with(|s| { drop(s.name.take()); s.record_failure(issue) }).map_err(|issue| (complete.map)(issue)),
+                            Ok(value)=>owner.with(|s| { let name=s.name.take().ok_or_else(invalid)?; if !s.has_errors() { restore_validate_item(s.values.as_mut().ok_or_else(invalid)?,s.index,PreparedObjectEntry::new(name,value))?; } s.index+=1; Ok(()) }).map_err(|issue| (complete.map)(issue)),
+                            Err(issue) => owner.with(|s| { drop(s.name.take()); if !s.has_errors() { enter_failed_validate(s.values.as_mut().ok_or_else(invalid)?,s.index); } s.record_failure(issue) }).map_err(|issue| (complete.map)(issue)),
                         }, }?;
                         ()
                     }
@@ -825,9 +897,9 @@ where
                         let (owner,mapper,value,writer,capture)=effect_try_sync! { once; body: move || {
                             (|| -> Result<_,SchemaIssue> {
                                 let owner=child_handle.map_err(super::prepared_alternatives::memory)?;
-                                owner.with(|_| Ok(()))?; let capture=false;
+                                let capture=false;
+                                let (value,writer)=owner.with(|s| { let (name,value)=pop_last(s.values.as_mut().ok_or_else(invalid)?).ok_or_else(invalid)?.into_parts(); let mut writer=s.writer.take().ok_or_else(invalid)?; writer.property(name.as_str())?; s.name=Some(name); Ok((value,writer)) })?;
                                 let mapper=owner.try_clone().map_err(super::prepared_alternatives::memory)?;
-                                let (value,writer)=owner.with(|s| { let (name,value)=s.values.as_mut().ok_or_else(invalid)?.remove_first().ok_or_else(invalid)?.into_parts();  let mut writer=s.writer.take().ok_or_else(invalid)?; writer.property(name.as_str())?; s.name=Some(name); Ok((value,writer)) })?;
                                 Ok((owner,mapper,value,writer,capture))
                             })().map_err(|issue| (prepare.map)(issue))
                         }, }?;

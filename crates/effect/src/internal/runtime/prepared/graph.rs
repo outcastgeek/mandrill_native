@@ -351,6 +351,19 @@ impl<A: Send + 'static, E: Send + 'static> Consume<(), Step> for Invoke<A, E> {
         self.finish.call(self.outcome).unwrap_or(Step::Done)
     }
 }
+/// Borrowed synchronous cancellation probe backed by the active prepared run context.
+#[derive(Clone, Copy)]
+pub struct SyncCancellation<'a> {
+    /// Callback observing whether the active run context has been cancelled.
+    check: &'a dyn Fn() -> bool,
+}
+impl SyncCancellation<'_> {
+    /// Observe whether cancellation has been requested on the active run context.
+    #[must_use]
+    pub fn is_requested(self) -> bool {
+        (self.check)()
+    }
+}
 /// Concrete description invoked synchronously after checked admission.
 trait Leaf: Description {
     /// Whether cancellation is checked before executing the leaf.
@@ -363,6 +376,14 @@ trait Leaf: Description {
     }
     /// Invoke the concrete callback with the owned state paired with its frame.
     fn invoke(self, environment: &Self::Env) -> Exit<Self::Value, Self::Error>;
+    /// Invoke the concrete callback with a borrowed synchronous cancellation probe.
+    fn invoke_with_cancellation(
+        self,
+        environment: &Self::Env,
+        _cancellation: SyncCancellation<'_>,
+    ) -> Exit<Self::Value, Self::Error> {
+        self.invoke(environment)
+    }
 }
 /// Retains the leaf outcome and context until completion is published.
 struct LeafTerminal<D: Description, V: Send + 'static> {
@@ -419,11 +440,15 @@ impl<D: Leaf, RootValue: Send + 'static> Consume<(), Step> for LeafOperation<D, 
         let outcome = if D::check_cancellation() && self.context.is_cancelled() {
             Exit::Interrupted
         } else {
+            let check = || self.context.is_cancelled();
+            let cancellation = SyncCancellation { check: &check };
             // OPEN diagnostic ownership finding, shared with existing prepared
             // future adapter; no bounded-panic/accounting completion is asserted.
             catch_unwind(AssertUnwindSafe(|| {
-                self.environment
-                    .with(|environment| self.description.invoke(environment))
+                self.environment.with(|environment| {
+                    self.description
+                        .invoke_with_cancellation(environment, cancellation)
+                })
             }))
             .unwrap_or_else(|panic| Err(super::panic_defect(self.panic, panic)))
             .unwrap_or_else(Exit::Die)
@@ -695,6 +720,127 @@ where
         Transition(leaf_dispatch(self, admission, finish.0))
     }
 }
+/// Synchronous leaf that computes a complete `Exit` with borrowed cancellation observation.
+pub struct ReadyChecked<F, A, E, R> {
+    /// Callback retained until the enclosing operation invokes it.
+    callback: F,
+    /// Tracks type relationships without storing an additional value.
+    marker: PhantomData<ReadyTypes<A, E, R>>,
+}
+/// Construct a prepared synchronous description that can observe cancellation before committing.
+#[must_use]
+pub fn ready_checked<F, A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    callback: F,
+) -> ReadyChecked<F, A, E, R>
+where
+    F: FnOnce(&R, SyncCancellation<'_>) -> Exit<A, E> + Send + 'static,
+{
+    ReadyChecked {
+        callback,
+        marker: PhantomData,
+    }
+}
+impl<F, A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Description
+    for ReadyChecked<F, A, E, R>
+where
+    F: FnOnce(&R, SyncCancellation<'_>) -> Exit<A, E> + Send + 'static,
+{
+}
+impl<F, A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Leaf
+    for ReadyChecked<F, A, E, R>
+where
+    F: FnOnce(&R, SyncCancellation<'_>) -> Exit<A, E> + Send + 'static,
+{
+    /// Invoke the selected callback without an active cancellation probe.
+    fn invoke(self, environment: &R) -> Exit<A, E> {
+        let check = || false;
+        (self.callback)(environment, SyncCancellation { check: &check })
+    }
+    /// Invoke the selected callback with the active run's synchronous cancellation probe.
+    fn invoke_with_cancellation(
+        self,
+        environment: &R,
+        cancellation: SyncCancellation<'_>,
+    ) -> Exit<A, E> {
+        (self.callback)(environment, cancellation)
+    }
+}
+impl<F, A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Spec
+    for ReadyChecked<F, A, E, R>
+where
+    F: FnOnce(&R, SyncCancellation<'_>) -> Exit<A, E> + Send + 'static,
+{
+    /// Success value produced by this description.
+    type Value = A;
+    /// Expected failure type carried by this description.
+    type Error = E;
+    /// Environment required by this description.
+    type Env = R;
+    /// Per-invocation ownership reserved before dispatch.
+    type Admission<V: Send + 'static> = LeafAdmission<Self, V>;
+    /// Reusable provisioned backing required by this description.
+    type Storage = ();
+    /// Provision reusable backing for the selected invocation capacity.
+    fn provision<V: Send + 'static>(
+        _memory: &PreparedMemory<'static>,
+        _region: RegionId,
+        _capacity: usize,
+        _frames: &FramePool<'static>,
+        cleanup: Option<&crate::PreparedCleanupConfig<Self::Error>>,
+    ) -> Result<(), MemoryError> {
+        let _ = cleanup;
+        Ok(())
+    }
+    /// Compute the concrete per-invocation storage demand for this description.
+    fn shape<V: Send + 'static>() -> Result<Demand, MemoryError> {
+        let demand: Result<Demand, MemoryError> = leaf_shape::<Self, V>();
+        demand?.add(output_origin_shape::<Self::Env, V, Self::Error>())
+    }
+    /// Count the finalizer entries needed from the enclosing scope.
+    fn scope_finalizers() -> Result<usize, MemoryError> {
+        Ok(0)
+    }
+    /// Admit the operation using the enclosing scope and its cleanup context.
+    fn reserve_scoped<V: Send + 'static>(
+        frames: &FramePool<'static>,
+        storage: &Self::Storage,
+        environment: &Environment<Self::Env>,
+        context: &PreparedRunContext<V, Self::Error>,
+        enclosing: &crate::PreparedScope<Self::Error>,
+        enclosing_cleanup: &PreparedRunContext<V, Self::Error>,
+    ) -> Result<Self::Admission<V>, MemoryError> {
+        let _ = (enclosing, enclosing_cleanup);
+        Self::reserve(frames, storage, environment, context)
+    }
+    /// Reserve the concrete backing needed to admit this operation.
+    fn reserve<V: Send + 'static>(
+        frames: &FramePool<'static>,
+        _storage: &Self::Storage,
+        environment: &Environment<R>,
+        context: &PreparedRunContext<V, E>,
+    ) -> Result<Self::Admission<V>, MemoryError> {
+        let origin =
+            output_origin_reserve::<Self::Env, V, Self::Error>(frames, environment, context)?;
+        let admitted = leaf_reserve(frames, environment, context);
+        match admitted {
+            Ok(admitted) => {
+                origin
+                    .attach(environment.try_clone()?)
+                    .map_err(|(error, _)| error)?;
+                Ok(admitted)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    /// Start the description with its matching admission and result continuation.
+    fn dispatch<V: Send + 'static>(
+        self,
+        admission: Self::Admission<V>,
+        finish: Continuation<A, E>,
+    ) -> Transition {
+        Transition(leaf_dispatch(self, admission, finish.0))
+    }
+}
 
 /// Existing native sync callback grammar lowers here, preserving its owning
 /// Rust language and fresh per-invocation values without a Clone requirement.
@@ -810,6 +956,58 @@ where
     F: FnOnce(P::Value) -> N + Send + 'static,
 {
     left.bind(next)
+}
+/// Function pointer forwarding a lexical resource value to a tail success leaf.
+type ResourceTailFinish<T, E, R> = fn(ResourceValue<T>) -> Success<ResourceValue<T>, E, R>;
+/// Sealed tail-binding dispatch: concrete descriptions stay direct while lexical resources retain their scope boundary.
+pub trait TailBindable: Bindable {
+    /// Concrete description produced when this bindable appears in tail position.
+    type Tail: Description<Value = Self::Value, Error = Self::Error, Env = Self::Env>;
+    /// Convert this bindable into its tail description without adding a redundant bind continuation.
+    #[must_use]
+    fn into_description(self) -> Self::Tail;
+}
+impl<D: Description> TailBindable for D {
+    /// Tail description preserves concrete descriptions directly.
+    type Tail = Self;
+    /// Return this description directly without wrapping in a redundant bind.
+    fn into_description(self) -> Self::Tail {
+        self
+    }
+}
+impl<A, F, C> TailBindable for Resource<A, F, C>
+where
+    A: Description,
+    A::Value: Sync,
+    C: Description<Value = (), Error = A::Error, Env = A::Env>,
+    F: for<'a> FnOnce(A::Value, crate::PrimaryOutcomeRef<'a, A::Error>) -> C + Send + 'static,
+{
+    /// Tail description preserves lexical resource acquisition and scoped release.
+    type Tail = Using<
+        A,
+        F,
+        C,
+        ResourceTailFinish<A::Value, A::Error, A::Env>,
+        Success<ResourceValue<A::Value>, A::Error, A::Env>,
+    >;
+    /// Bind the acquired resource directly to a success leaf so release remains lexical.
+    fn into_description(self) -> Self::Tail {
+        fn tail_success<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+            value: A,
+        ) -> Success<A, E, R> {
+            Success {
+                value,
+                marker: PhantomData,
+            }
+        }
+        let finish: ResourceTailFinish<A::Value, A::Error, A::Env> = tail_success;
+        self.bind(finish)
+    }
+}
+/// Lower a tail bindable into its concrete description without adding a redundant bind node.
+#[must_use]
+pub fn tail<P: TailBindable>(source: P) -> P::Tail {
+    source.into_description()
 }
 impl<L, F, N> Description for Bind<L, F, N>
 where

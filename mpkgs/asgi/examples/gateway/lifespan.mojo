@@ -98,6 +98,6 @@ def handle_lifespan(
 ) -> Effect[NoneType, AsgiError, GatewayEnv]:
     """Receive `lifespan.startup`, commit startup complete, wait for shutdown, and clean up.
     """
-    return asgi_receive[AsgiError, GatewayEnv](
-        c, id_err
-    ).flat_map_with_storage[Int, NoneType, _lifespan_on_startup](c, 0)
+    return asgi_receive[AsgiError, GatewayEnv](c, id_err).flat_map_with_storage[
+        Int, NoneType, _lifespan_on_startup
+    ](c, 0)

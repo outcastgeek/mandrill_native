@@ -27,6 +27,28 @@ from ...memory.buffer import PreparedValues
 from ...memory.storage import PreparedMemory, SharedSlot, MemoryError
 from ...schema.context import ParseLimits
 
+
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T], memory: PreparedMemory, required: Int
+) raises MemoryError:
+    if required < 0:
+        raise MemoryError(MemoryError.InvalidRange)
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var doubled = cap * 2 if cap <= Int.max // 2 else required
+    var target = max(required, doubled)
+    if target > required:
+        try:
+            values.reserve_capacity(memory, target)
+            return
+        except:
+            pass
+    values.reserve_capacity(memory, required)
+
+
 comptime Binding = HydrationBinding[EncodingBytes, HydrationError]
 
 
@@ -265,8 +287,8 @@ struct HydrationSet[R: HasMemory & Deinitable](Movable):
             var binding = make_binding[HydrationSchema[A]](
                 source, schema, self._controls
             )
-            self._bindings.reserve_capacity(
-                self._controls, len(self._bindings) + 1
+            _reserve_geometric(
+                self._bindings, self._controls, len(self._bindings) + 1
             )
             insert_binding(self._bindings, binding^)
         except error:

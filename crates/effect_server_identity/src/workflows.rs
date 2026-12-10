@@ -5,6 +5,7 @@
 //! application callbacks supply permission, delivery and public rendering policy.
 //! Inputs move once, and no credential-bearing native aggregate is an HTTP view.
 
+use crate::identity;
 use crate::services::{
     AcceptedDocument, AccountSelection, AccountSnapshot, AccountSnapshotMetadata, AccountSnapshots,
     ConsentSelection, ConsentStore, DeliverySelection, DurableRequests, JobSelection,
@@ -17,19 +18,18 @@ use crate::{
         PermissionOperation, PermissionTarget, RecentSelfGrant, RoleGrant, ScopeGrant, SelfGrant,
         VerifiedExternalGrant,
     },
-    capabilities::StoreSelection,
+    capabilities::{NativeBackend, StoreSelection},
     components::{BearerIssuance, BrowserComponents, PrincipalComponents, SessionIssuance},
     definition::{
         IdentityComponents, IdentityDefinition, LoginInput, LoginOutcome,
-        PreparedIdentityInvocation, RegistrationInput, complete_login,
+        PreparedNonPasswordInvocation, RegistrationInput, complete_login,
     },
     policies::{
         AuthenticatorSelection, BrowserSelection, EmailSelection, ExternalSelection,
         PasskeySelection, PrincipalSelection, TicketSelection, TokenSelection,
     },
 };
-use crate::{effect_map, identity};
-use effect::{Effect, Exit, effect, effect_future};
+use effect::{Effect, Exit, effect, effect_sync, effect_try_sync};
 use identity_rs::identity::{
     IdentityResult,
     axum::browser::BrowserRequestSecurity,
@@ -206,46 +206,51 @@ fn acknowledged(result: IdentityResult) -> Result<(), IdentityError> {
         Err(IdentityError::Native(result))
     }
 }
-/// Reload through the selected native account service, including selected personal
-/// data protection. Authority's raw security metadata is not a replacement for a
-/// decrypted manager aggregate and must never overwrite encrypted contact fields.
-async fn current_user<U: UserLifecycleManager>(
+/// Revalidate a self grant and load the current native manager aggregate in one read
+/// (including selected personal-data protection), seeding the invocation cache when
+/// no user mutation occurred during the load.
+async fn revalidate_manager_user<B: NativeBackend, U: UserLifecycleManager>(
+    authority: &IdentityAuthority<B>,
     manager: &U,
-    verified: IdentityUser,
+    grant: &SelfGrant,
 ) -> Result<IdentityUser, IdentityError> {
+    authority.check_self_grant_header(grant)?;
+    let epoch_before = authority.current_user_epoch();
     let current = manager
-        .find_by_id(&verified.id())
+        .find_by_id(&grant.user_id())
         .await
         .map_err(IdentityError::Native)?
         .ok_or(IdentityError::Unauthorized)?;
-    if current.security_stamp() != verified.security_stamp()
-        || current.concurrency_stamp() != verified.concurrency_stamp()
-    {
-        return Err(IdentityError::StaleGrant);
+    IdentityAuthority::<B>::check_self_grant_stamps(grant, &current)?;
+    if let Some(epoch) = epoch_before {
+        authority.seed_invocation_cache_if_unchanged(epoch, &current);
     }
     Ok(current)
 }
 
-/// Native principal adapter borrowing the whole invocation's selected manager.
-struct ScopedPrincipal<'a, U, P> {
-    /// Invocation-owned current native account source.
-    users: &'a U,
-    /// Retained selected native claim mapping and factory.
-    policy: &'a P,
-}
-impl<U: Send + Sync, P: PrincipalComponents<U>>
-    identity_rs::identity::principal::UserClaimsPrincipalFactory<IdentityUser>
-    for ScopedPrincipal<'_, U, P>
-{
-    /// Delegate current native principal construction to the retained configured source.
-    async fn create(
-        &self,
-        user: &IdentityUser,
-    ) -> Result<identity_rs::identity::principal::ClaimsPrincipal, IdentityResult> {
-        self.policy.create(self.users, user).await
+/// Revalidate a recent self grant and load the current native manager aggregate in one read.
+async fn revalidate_recent_manager_user<B: NativeBackend, U: UserLifecycleManager>(
+    authority: &IdentityAuthority<B>,
+    manager: &U,
+    grant: &RecentSelfGrant,
+) -> Result<IdentityUser, IdentityError> {
+    authority.check_recent_grant_header(grant)?;
+    let actor = grant.actor();
+    let epoch_before = authority.current_user_epoch();
+    let current = manager
+        .find_by_id(&actor.user_id())
+        .await
+        .map_err(IdentityError::Native)?
+        .ok_or(IdentityError::Unauthorized)?;
+    IdentityAuthority::<B>::check_self_grant_stamps(actor, &current)?;
+    if let Some(epoch) = epoch_before {
+        authority.seed_invocation_cache_if_unchanged(epoch, &current);
     }
+    Ok(current)
 }
-/// Forces current native stamp validation rather than accepting a periodic skip.
+
+/// Forces current native stamp validation rather than accepting a periodic skip,
+/// capturing the verified user aggregate so callers avoid a second persistence read.
 struct CurrentTicketValidator<'a, U, P> {
     /// Current persisted user/security-stamp source for this invocation.
     users: &'a U,
@@ -253,6 +258,26 @@ struct CurrentTicketValidator<'a, U, P> {
     policy: &'a P,
     /// Selected native UTC callable used for strict ticket/stamp validation.
     clock: crate::authority::IdentityClock,
+    /// Verified user captured during `validate_ticket` so callers reuse the exact aggregate.
+    verified: std::sync::Mutex<Option<IdentityUser>>,
+}
+impl<'a, U, P> CurrentTicketValidator<'a, U, P> {
+    /// Construct a strict current-stamp ticket validator.
+    const fn new(users: &'a U, policy: &'a P, clock: crate::authority::IdentityClock) -> Self {
+        Self {
+            users,
+            policy,
+            clock,
+            verified: std::sync::Mutex::new(None),
+        }
+    }
+    /// Take the verified user recorded during ticket validation, if any.
+    fn take_verified(&self) -> Option<IdentityUser> {
+        self.verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
 }
 impl<
     U: identity_rs::identity::principal::security_stamp::SecurityStampUserAccessor,
@@ -268,10 +293,6 @@ impl<
         identity_rs::identity::ticket::TicketValidationOutcome,
         identity_rs::identity::ticket::TicketError,
     > {
-        use identity_rs::identity::principal::security_stamp::{
-            SecurityStampValidationContext, SecurityStampValidationOutcome, SecurityStampValidator,
-            SecurityStampValidatorOptions,
-        };
         use identity_rs::identity::ticket::{TicketError, TicketValidationOutcome};
         let now = self.clock.now();
         if ticket
@@ -285,47 +306,184 @@ impl<
         {
             return Ok(TicketValidationOutcome::Rejected);
         }
-        let validator = SecurityStampValidator::new(
-            self.users,
-            ScopedPrincipal {
-                users: self.users,
-                policy: self.policy,
-            },
-        )
-        .with_options(SecurityStampValidatorOptions {
-            validation_interval: std::time::Duration::ZERO,
-            utc_now: self.clock.callable(),
-        })
-        .with_claims_options(self.policy.claims_options().clone());
-        // Omitting issued_utc explicitly forces the native persisted-user lookup.
-        match validator
-            .validate(SecurityStampValidationContext::new(ticket.principal()))
+        let claims_options = self.policy.claims_options();
+        let Some(user) = self
+            .users
+            .find_user_by_principal(ticket.principal(), claims_options)
             .await
             .map_err(|_| TicketError::ValidationFailed)?
-        {
-            SecurityStampValidationOutcome::Renewed(principal) => Ok(
-                TicketValidationOutcome::Accepted(ticket.with_principal(principal)),
-            ),
-            SecurityStampValidationOutcome::Rejected => Ok(TicketValidationOutcome::Rejected),
-            SecurityStampValidationOutcome::Unchanged => Err(TicketError::ValidationFailed),
+        else {
+            return Ok(TicketValidationOutcome::Rejected);
+        };
+        let stamp = ticket
+            .principal()
+            .find_first_value(&claims_options.security_stamp_claim_type);
+        let valid = self
+            .users
+            .validate_security_stamp(&user, stamp)
+            .await
+            .map_err(|_| TicketError::ValidationFailed)?;
+        if !valid {
+            return Ok(TicketValidationOutcome::Rejected);
+        }
+        let principal = self
+            .policy
+            .create(self.users, &user)
+            .await
+            .map_err(|_| TicketError::ValidationFailed)?;
+        *self
+            .verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(user);
+        Ok(TicketValidationOutcome::Accepted(
+            ticket.with_principal(principal),
+        ))
+    }
+}
+
+/// Internal cookie verification result retaining the verified user aggregate for request caching.
+enum VerifiedCookie {
+    /// Selected cookie absent.
+    Missing,
+    /// Native verification rejected the cookie and produced a deletion header.
+    Rejected {
+        /// Native deletion header emitted for the rejected session cookie.
+        removal: http::HeaderValue,
+    },
+    /// Accepted native ticket, self grant, optional renewal header, and verified user aggregate.
+    Authenticated {
+        /// Accepted native ticket retained without cloning credential contents.
+        ticket: Arc<identity_rs::identity::ticket::AuthenticationTicket>,
+        /// Private current self grant minted after trusted verification.
+        actor: SelfGrant,
+        /// Optional native cookie-renewal header from accepted authentication.
+        renewal: Option<http::HeaderValue>,
+        /// Verified user aggregate captured during ticket validation.
+        user: Box<IdentityUser>,
+        /// User-mutation epoch observed prior to ticket validation.
+        epoch_before: Option<u64>,
+    },
+}
+
+/// Verify cookie headers through the selected ticket service and current-stamp validator once.
+async fn verify_cookie_headers<B, N, P>(
+    native: &N,
+    headers: &http::HeaderMap,
+    authority: &IdentityAuthority<B>,
+    policies: &P,
+) -> Result<VerifiedCookie, IdentityError>
+where
+    B: NativeBackend,
+    N: SignInService,
+    Users<N>: identity_rs::identity::principal::security_stamp::SecurityStampUserAccessor,
+    P: TicketSelection + PrincipalSelection + Sync,
+    P::Service: CookieSessionService,
+    P::Principal: PrincipalComponents<Users<N>>,
+{
+    use identity_rs::identity::principal::security_stamp::SecurityStampUserAccessor;
+    use identity_rs::identity::ticket::CookieSessionResult;
+    let principal = policies.principal_policy()?;
+    let validator =
+        CurrentTicketValidator::new(native.user_manager(), principal, authority.clock());
+    let epoch_before = authority.current_user_epoch();
+    match policies
+        .ticket_service()?
+        .authenticate_with_validator(headers, &validator)
+        .await
+        .map_err(IdentityError::Ticket)?
+    {
+        CookieSessionResult::Missing => Ok(VerifiedCookie::Missing),
+        CookieSessionResult::Rejected { removal } => Ok(VerifiedCookie::Rejected { removal }),
+        CookieSessionResult::Authenticated { ticket, renewal } => {
+            let user = if let Some(user) = validator.take_verified() {
+                user
+            } else {
+                let user = native
+                    .user_manager()
+                    .find_user_by_principal(ticket.principal(), principal.claims_options())
+                    .await
+                    .map_err(IdentityError::Native)?
+                    .ok_or(IdentityError::Unauthorized)?;
+                if !native
+                    .user_manager()
+                    .validate_security_stamp(
+                        &user,
+                        ticket.principal().find_first_value(
+                            &principal.claims_options().security_stamp_claim_type,
+                        ),
+                    )
+                    .await
+                    .map_err(IdentityError::Native)?
+                {
+                    return Err(IdentityError::StaleGrant);
+                }
+                user
+            };
+            let actor = authority.bind_verified_user(&user, epoch_before).await?;
+            Ok(VerifiedCookie::Authenticated {
+                ticket: Arc::new(ticket),
+                actor,
+                renewal,
+                user: Box::new(user),
+                epoch_before,
+            })
         }
     }
 }
-/// Cookie header source retaining either owned fields or the original request owner.
-enum CookieHeaderSource {
-    /// Standalone native header ownership.
-    Owned(#[doc = "Owned cookie fields retained until native verification settles."] http::HeaderMap),
-    /// Request-backed fields retain the original request owner.
-    Request(#[doc = "Original request holding the cookie fields being verified."] effect_server::Request),
+
+/// Synchronous preflight outcome for `selected_bearer_stage` and `prepared_bearer_stage`.
+enum SelectedBearerPreflight {
+    /// Missing header, non-UTF-8 value, wrong scheme, or invalid bearer token format.
+    Ignore,
+    /// Repeated `Authorization` headers or non-`InvalidToken` bearer parse error.
+    Reject(IdentityError),
+    /// Parsed bearer token owner ready for async user lookup and validation.
+    Parsed(UserId),
 }
 
-impl CookieHeaderSource {
-    /// Borrow native fields without copying cookie credentials or request ownership.
-    fn headers(&self) -> &http::HeaderMap {
-        match self {
-            Self::Owned(headers) => headers,
-            Self::Request(request) => request.headers(),
+/// Inspect `Authorization` header synchronously before boxing or invoking native storage.
+fn selected_bearer_preflight(request: &effect_server::Request) -> SelectedBearerPreflight {
+    let mut values = request
+        .headers()
+        .get_all(http::header::AUTHORIZATION)
+        .iter();
+    let Some(header) = values.next() else {
+        return SelectedBearerPreflight::Ignore;
+    };
+    if values.next().is_some() {
+        return SelectedBearerPreflight::Reject(IdentityError::Policy(
+            http::StatusCode::BAD_REQUEST,
+        ));
+    }
+    let Ok(text) = header.to_str() else {
+        return SelectedBearerPreflight::Ignore;
+    };
+    let Some((scheme, token)) = text.split_once(' ') else {
+        return SelectedBearerPreflight::Ignore;
+    };
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return SelectedBearerPreflight::Ignore;
+    }
+    match identity_rs::identity::tokens::parse_bearer_token(token) {
+        Ok(parsed) => SelectedBearerPreflight::Parsed(parsed.user_id()),
+        Err(identity_rs::identity::tokens::BearerTokenError::InvalidToken) => {
+            SelectedBearerPreflight::Ignore
         }
+        Err(error) => SelectedBearerPreflight::Reject(IdentityError::Bearer(error)),
+    }
+}
+
+/// Convert a native authorization decision into the expected policy error channel.
+const fn map_authorization_decision(
+    decision: identity_rs::identity::axum::AuthorizationDecision,
+) -> Result<(), IdentityError> {
+    use identity_rs::identity::axum::AuthorizationDecision;
+    match decision {
+        AuthorizationDecision::Allowed => Ok(()),
+        AuthorizationDecision::Challenged => {
+            Err(IdentityError::Policy(http::StatusCode::UNAUTHORIZED))
+        }
+        AuthorizationDecision::Forbidden => Err(IdentityError::Policy(http::StatusCode::FORBIDDEN)),
     }
 }
 
@@ -492,13 +650,10 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserLifecycleManager,
     {
-        identity! {
-        identity: self, invoke_once(grant), native: |native, grant, authority, _| async move {
-                    let user =
-                        current_user(native.user_manager(), authority.revalidate(&grant).await?).await?;
-                    Ok(AccountView::from_user(&user))
-                },
-        }
+        self.invoke_non_password_once(grant, |native, grant, authority, _| async move {
+            let user = revalidate_manager_user(&authority, native.user_manager(), &grant).await?;
+            Ok(AccountView::from_user(&user))
+        })
     }
     /// Change a password after recent verification, with native old-secret validation
     /// and expected-version mutation. The returned acknowledgment invalidates old grants.
@@ -512,9 +667,10 @@ where
     {
         identity! {
         identity: self, invoke_once(input), native: |native, input, authority, _| async move {
-                    let user = current_user(
+                    let user = revalidate_recent_manager_user(
+                        &authority,
                         native.user_manager(),
-                        authority.revalidate_recent(&input.grant).await?,
+                        &input.grant,
                     )
                     .await?;
                     let user = native
@@ -536,21 +692,16 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserPasswordManager,
     {
-        identity! {
-        identity: self, invoke_once(grant), native: |native, grant, authority, _| async move {
-                    let user = current_user(
-                        native.user_manager(),
-                        authority.revalidate_recent(&grant).await?,
-                    )
-                    .await?;
-                    let user = native
-                        .user_manager()
-                        .remove_password(user)
-                        .await
-                        .map_err(IdentityError::Native)?;
-                    Ok(AccountView::from_user(&user))
-                },
-        }
+        self.invoke_non_password_once(grant, |native, grant, authority, _| async move {
+            let user =
+                revalidate_recent_manager_user(&authority, native.user_manager(), &grant).await?;
+            let user = native
+                .user_manager()
+                .remove_password(user)
+                .await
+                .map_err(IdentityError::Native)?;
+            Ok(AccountView::from_user(&user))
+        })
     }
     /// Generate reset-purpose evidence through the selected D18 token provider.
     /// Trusted delivery adapters consume this secret result; HTTP renderers must
@@ -565,25 +716,23 @@ where
         P: TokenSelection,
         P::Provider: UserTokenProvider<IdentityUser>,
     {
-        identity! {
-        identity: self, invoke_once(user_id), native: |native, id, _, policies| async move {
-                    let provider = policies.token_provider()?;
-                    let Some(user) = native
-                        .user_manager()
-                        .find_by_id(&id)
-                        .await
-                        .map_err(IdentityError::Native)?
-                    else {
-                        return Ok(None);
-                    };
-                    native
-                        .user_manager()
-                        .generate_password_reset_token(&user, provider)
-                        .await
-                        .map(Some)
-                        .map_err(IdentityError::Native)
-                },
-        }
+        self.invoke_non_password_once(user_id, |native, id, _, policies| async move {
+            let provider = policies.token_provider()?;
+            let Some(user) = native
+                .user_manager()
+                .find_by_id(&id)
+                .await
+                .map_err(IdentityError::Native)?
+            else {
+                return Ok(None);
+            };
+            native
+                .user_manager()
+                .generate_password_reset_token(&user, provider)
+                .await
+                .map(Some)
+                .map_err(IdentityError::Native)
+        })
     }
     /// Verify the selected native reset purpose before changing persisted credentials.
     pub fn recover_password<E, R>(&self, input: PasswordRecovery) -> Effect<AccountView, E, R>
@@ -626,25 +775,23 @@ where
         M: Fn(IdentityError) -> E,
         C::Native: TwoFactorAuthenticatorSignInManager,
     {
-        identity! {
-        identity: self, invoke_once(input), native: |native, input, authority, _| async move {
-                    authority.validate_pending(&input.pending).await?;
-                    if input.pending.external.is_some() {
-                        return Err(IdentityError::Configuration(
-                            "external factor completion requires its token acknowledgment workflow",
-                        ));
-                    }
-                    let session = native
-                        .two_factor_authenticator_sign_in_session(
-                            input.pending.native()?,
-                            &input.code,
-                            input.persistent,
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?;
-                    complete_login(&authority, session).await
-                },
-        }
+        self.invoke_non_password_once(input, |native, input, authority, _| async move {
+            authority.validate_pending(&input.pending).await?;
+            if input.pending.external.is_some() {
+                return Err(IdentityError::Configuration(
+                    "external factor completion requires its token acknowledgment workflow",
+                ));
+            }
+            let session = native
+                .two_factor_authenticator_sign_in_session(
+                    input.pending.native()?,
+                    &input.code,
+                    input.persistent,
+                )
+                .await
+                .map_err(IdentityError::Native)?;
+            complete_login(&authority, session).await
+        })
     }
     /// Redeem one native recovery hash before completing authentication. No cloned
     /// pending receipt can establish database one-use semantics.
@@ -658,25 +805,23 @@ where
         M: Fn(IdentityError) -> E,
         C::Native: TwoFactorRecoveryCodeSignInManager,
     {
-        identity! {
-        identity: self, invoke_once(input), native: |native, input, authority, _| async move {
-                    authority.validate_pending(&input.pending).await?;
-                    if input.pending.external.is_some() {
-                        return Err(IdentityError::Configuration(
-                            "external factor completion requires its token acknowledgment workflow",
-                        ));
-                    }
-                    let session = native
-                        .two_factor_recovery_code_sign_in_session(
-                            input.pending.native()?,
-                            input.code.as_str(),
-                            input.persistent,
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?;
-                    complete_login(&authority, session).await
-                },
-        }
+        self.invoke_non_password_once(input, |native, input, authority, _| async move {
+            authority.validate_pending(&input.pending).await?;
+            if input.pending.external.is_some() {
+                return Err(IdentityError::Configuration(
+                    "external factor completion requires its token acknowledgment workflow",
+                ));
+            }
+            let session = native
+                .two_factor_recovery_code_sign_in_session(
+                    input.pending.native()?,
+                    input.code.as_str(),
+                    input.persistent,
+                )
+                .await
+                .map_err(IdentityError::Native)?;
+            complete_login(&authority, session).await
+        })
     }
     /// Complete an external primary proof with the selected native authenticator;
     /// acknowledge the original verified provider tokens only after actual completion.
@@ -690,33 +835,31 @@ where
         M: Fn(IdentityError) -> E,
         C::Native: TwoFactorAuthenticatorSignInManager + ExternalLoginSignInManager,
     {
-        identity! {
-        identity: self, invoke_once(input), native: |native, mut input, authority, _| async move {
-                    authority.validate_pending(&input.pending).await?;
-                    let external = input
-                        .pending
-                        .external
-                        .take()
-                        .ok_or(IdentityError::Unauthorized)?;
-                    authority.validate_external(&external)?;
-                    let session = native
-                        .two_factor_authenticator_sign_in_session(
-                            input.pending.native()?,
-                            &input.code,
-                            input.persistent,
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?;
-                    if session.completed().is_some() {
-                        acknowledged(
-                            native
-                                .update_external_authentication_tokens(external.evidence.info())
-                                .await,
-                        )?;
-                    }
-                    complete_login(&authority, session).await
-                },
-        }
+        self.invoke_non_password_once(input, |native, mut input, authority, _| async move {
+            authority.validate_pending(&input.pending).await?;
+            let external = input
+                .pending
+                .external
+                .take()
+                .ok_or(IdentityError::Unauthorized)?;
+            authority.validate_external(&external)?;
+            let session = native
+                .two_factor_authenticator_sign_in_session(
+                    input.pending.native()?,
+                    &input.code,
+                    input.persistent,
+                )
+                .await
+                .map_err(IdentityError::Native)?;
+            if session.completed().is_some() {
+                acknowledged(
+                    native
+                        .update_external_authentication_tokens(external.evidence.info())
+                        .await,
+                )?;
+            }
+            complete_login(&authority, session).await
+        })
     }
     /// Consume a native one-use recovery code for external primary evidence and
     /// acknowledge its original provider tokens only on completed authentication.
@@ -730,33 +873,31 @@ where
         M: Fn(IdentityError) -> E,
         C::Native: TwoFactorRecoveryCodeSignInManager + ExternalLoginSignInManager,
     {
-        identity! {
-        identity: self, invoke_once(input), native: |native, mut input, authority, _| async move {
-                    authority.validate_pending(&input.pending).await?;
-                    let external = input
-                        .pending
-                        .external
-                        .take()
-                        .ok_or(IdentityError::Unauthorized)?;
-                    authority.validate_external(&external)?;
-                    let session = native
-                        .two_factor_recovery_code_sign_in_session(
-                            input.pending.native()?,
-                            input.code.as_str(),
-                            input.persistent,
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?;
-                    if session.completed().is_some() {
-                        acknowledged(
-                            native
-                                .update_external_authentication_tokens(external.evidence.info())
-                                .await,
-                        )?;
-                    }
-                    complete_login(&authority, session).await
-                },
-        }
+        self.invoke_non_password_once(input, |native, mut input, authority, _| async move {
+            authority.validate_pending(&input.pending).await?;
+            let external = input
+                .pending
+                .external
+                .take()
+                .ok_or(IdentityError::Unauthorized)?;
+            authority.validate_external(&external)?;
+            let session = native
+                .two_factor_recovery_code_sign_in_session(
+                    input.pending.native()?,
+                    input.code.as_str(),
+                    input.persistent,
+                )
+                .await
+                .map_err(IdentityError::Native)?;
+            if session.completed().is_some() {
+                acknowledged(
+                    native
+                        .update_external_authentication_tokens(external.evidence.info())
+                        .await,
+                )?;
+            }
+            complete_login(&authority, session).await
+        })
     }
     /// Verify the exact named provider from the retained native registry, then
     /// reapply current native admission/factor policy before returning completion.
@@ -772,27 +913,25 @@ where
         P: TokenSelection,
         P::Provider: UserTokenProviderRegistry<IdentityUser>,
     {
-        identity! {
-        identity: self, invoke_once(input), native: |native, input, authority, policies| async move {
-                    authority.validate_pending(&input.pending).await?;
-                    if input.pending.external.is_some() {
-                        return Err(IdentityError::Configuration(
-                            "external factor completion requires its token acknowledgment workflow",
-                        ));
-                    }
-                    let session = native
-                        .two_factor_sign_in_session_from_registry(
-                            input.pending.native()?,
-                            policies.token_provider()?,
-                            &input.provider,
-                            &input.code,
-                            input.persistent,
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?;
-                    complete_login(&authority, session).await
-                },
-        }
+        self.invoke_non_password_once(input, |native, input, authority, policies| async move {
+            authority.validate_pending(&input.pending).await?;
+            if input.pending.external.is_some() {
+                return Err(IdentityError::Configuration(
+                    "external factor completion requires its token acknowledgment workflow",
+                ));
+            }
+            let session = native
+                .two_factor_sign_in_session_from_registry(
+                    input.pending.native()?,
+                    policies.token_provider()?,
+                    &input.provider,
+                    &input.code,
+                    input.persistent,
+                )
+                .await
+                .map_err(IdentityError::Native)?;
+            complete_login(&authority, session).await
+        })
     }
     /// Complete externally verified primary evidence with the selected named native
     /// factor, acknowledging original provider tokens after actual completion.
@@ -808,35 +947,33 @@ where
         P: TokenSelection,
         P::Provider: UserTokenProviderRegistry<IdentityUser>,
     {
-        identity! {
-        identity: self, invoke_once(input), native: |native, mut input, authority, policies| async move {
-                    authority.validate_pending(&input.pending).await?;
-                    let external = input
-                        .pending
-                        .external
-                        .take()
-                        .ok_or(IdentityError::Unauthorized)?;
-                    authority.validate_external(&external)?;
-                    let session = native
-                        .two_factor_sign_in_session_from_registry(
-                            input.pending.native()?,
-                            policies.token_provider()?,
-                            &input.provider,
-                            &input.code,
-                            input.persistent,
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?;
-                    if session.completed().is_some() {
-                        acknowledged(
-                            native
-                                .update_external_authentication_tokens(external.evidence.info())
-                                .await,
-                        )?;
-                    }
-                    complete_login(&authority, session).await
-                },
-        }
+        self.invoke_non_password_once(input, |native, mut input, authority, policies| async move {
+            authority.validate_pending(&input.pending).await?;
+            let external = input
+                .pending
+                .external
+                .take()
+                .ok_or(IdentityError::Unauthorized)?;
+            authority.validate_external(&external)?;
+            let session = native
+                .two_factor_sign_in_session_from_registry(
+                    input.pending.native()?,
+                    policies.token_provider()?,
+                    &input.provider,
+                    &input.code,
+                    input.persistent,
+                )
+                .await
+                .map_err(IdentityError::Native)?;
+            if session.completed().is_some() {
+                acknowledged(
+                    native
+                        .update_external_authentication_tokens(external.evidence.info())
+                        .await,
+                )?;
+            }
+            complete_login(&authority, session).await
+        })
     }
     /// Enumerate currently eligible native registry providers under real primary
     /// evidence; this does not issue session or recent-self authentication.
@@ -853,21 +990,19 @@ where
         P: TokenSelection,
         P::Provider: UserTokenProviderRegistry<IdentityUser>,
     {
-        identity! {
-        identity: self, invoke_once(pending), native: |native, pending, authority, policies| async move {
-                    authority.validate_pending(&pending).await?;
-                    let providers = native
-                        .user_manager()
-                        .get_valid_two_factor_providers_from_registry(
-                            pending.native()?.user(),
-                            policies.token_provider()?,
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?;
-                    authority.validate_pending(&pending).await?;
-                    Ok((pending, providers))
-                },
-        }
+        self.invoke_non_password_once(pending, |native, pending, authority, policies| async move {
+            authority.validate_pending(&pending).await?;
+            let providers = native
+                .user_manager()
+                .get_valid_two_factor_providers_from_registry(
+                    pending.native()?.user(),
+                    policies.token_provider()?,
+                )
+                .await
+                .map_err(IdentityError::Native)?;
+            authority.validate_pending(&pending).await?;
+            Ok((pending, providers))
+        })
     }
     /// Generate only an eligible selected native factor token after real primary
     /// verification. Return the owned receipt with the secret for a trusted delivery
@@ -886,22 +1021,23 @@ where
         P: TokenSelection,
         P::Provider: UserTokenProviderRegistry<IdentityUser>,
     {
-        identity! {
-        identity: self, invoke_once((pending, provider)), native: |native, (pending, provider), authority, policies| async move {
-                        authority.validate_pending(&pending).await?;
-                        let token = native
-                            .user_manager()
-                            .generate_two_factor_token_from_registry(
-                                pending.native()?.user(),
-                                policies.token_provider()?,
-                                &provider,
-                            )
-                            .await
-                            .map_err(IdentityError::Native)?;
-                        authority.validate_pending(&pending).await?;
-                        Ok((pending, token))
-                    },
-        }
+        self.invoke_non_password_once(
+            (pending, provider),
+            |native, (pending, provider), authority, policies| async move {
+                authority.validate_pending(&pending).await?;
+                let token = native
+                    .user_manager()
+                    .generate_two_factor_token_from_registry(
+                        pending.native()?.user(),
+                        policies.token_provider()?,
+                        &provider,
+                    )
+                    .await
+                    .map_err(IdentityError::Native)?;
+                authority.validate_pending(&pending).await?;
+                Ok((pending, token))
+            },
+        )
     }
     /// Generate/install a selected native authenticator key after recent verification.
     /// The secret result is intended for an authorized enrollment renderer only.
@@ -916,41 +1052,36 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserAuthenticatorKeyManager,
     {
-        identity! {
-        identity: self, invoke_once(grant), native: |native, grant, authority, _| async move {
-                    let user = current_user(
-                        native.user_manager(),
-                        authority.revalidate_recent(&grant).await?,
-                    )
-                    .await?;
-                    let id = user.id();
-                    acknowledged(native.user_manager().reset_authenticator_key(user).await)?;
-                    let current = native
-                        .user_manager()
-                        .find_by_id(&id)
-                        .await
-                        .map_err(IdentityError::Native)?
-                        .ok_or(IdentityError::Unauthorized)?;
-                    let key = native
-                        .user_manager()
-                        .generate_new_authenticator_key()
-                        .map_err(IdentityError::Native)?;
-                    acknowledged(
-                        native
-                            .user_manager()
-                            .set_authenticator_key(&current, key)
-                            .await,
-                    )?;
-                    native
-                        .user_manager()
-                        .get_authenticator_key(&current)
-                        .await
-                        .map_err(IdentityError::Native)?
-                        .ok_or(IdentityError::Configuration(
-                            "native reset did not install an authenticator key",
-                        ))
-                },
-        }
+        self.invoke_non_password_once(grant, |native, grant, authority, _| async move {
+            let user =
+                revalidate_recent_manager_user(&authority, native.user_manager(), &grant).await?;
+            let id = user.id();
+            acknowledged(native.user_manager().reset_authenticator_key(user).await)?;
+            let current = native
+                .user_manager()
+                .find_by_id(&id)
+                .await
+                .map_err(IdentityError::Native)?
+                .ok_or(IdentityError::Unauthorized)?;
+            let key = native
+                .user_manager()
+                .generate_new_authenticator_key()
+                .map_err(IdentityError::Native)?;
+            acknowledged(
+                native
+                    .user_manager()
+                    .set_authenticator_key(&current, key)
+                    .await,
+            )?;
+            native
+                .user_manager()
+                .get_authenticator_key(&current)
+                .await
+                .map_err(IdentityError::Native)?
+                .ok_or(IdentityError::Configuration(
+                    "native reset did not install an authenticator key",
+                ))
+        })
     }
     /// Disable MFA after recent self proof. Enabling requires a verified factor
     /// completion workflow rather than trusting an HTTP boolean.
@@ -962,21 +1093,16 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserTwoFactorManager,
     {
-        identity! {
-        identity: self, invoke_once(grant), native: |native, grant, authority, _| async move {
-                    let user = current_user(
-                        native.user_manager(),
-                        authority.revalidate_recent(&grant).await?,
-                    )
-                    .await?;
-                    acknowledged(
-                        native
-                            .user_manager()
-                            .set_two_factor_enabled(&user, false)
-                            .await,
-                    )
-                },
-        }
+        self.invoke_non_password_once(grant, |native, grant, authority, _| async move {
+            let user =
+                revalidate_recent_manager_user(&authority, native.user_manager(), &grant).await?;
+            acknowledged(
+                native
+                    .user_manager()
+                    .set_two_factor_enabled(&user, false)
+                    .await,
+            )
+        })
     }
     /// Verify possession of the current persisted key through the selected native
     /// factor provider before enabling MFA. A caller boolean cannot enable it.
@@ -995,41 +1121,40 @@ where
         P::Provider:
             for<'a> UserTokenProvider<identity_rs::identity::tokens::AuthenticatorTokenContext<'a>>,
     {
-        identity! {
-        identity: self, invoke_once((grant, code)), native: |native, (grant, code), authority, policies| async move {
-                        let user = current_user(
-                            native.user_manager(),
-                            authority.revalidate_recent(&grant).await?,
-                        )
+        self.invoke_non_password_once(
+            (grant, code),
+            |native, (grant, code), authority, policies| async move {
+                let user =
+                    revalidate_recent_manager_user(&authority, native.user_manager(), &grant)
                         .await?;
-                        let key = native
-                            .user_manager()
-                            .get_authenticator_key(&user)
-                            .await
-                            .map_err(IdentityError::Native)?
-                            .ok_or(IdentityError::Unauthorized)?;
-                        let context =
-                            identity_rs::identity::tokens::AuthenticatorTokenContext::new(&user, &key);
-                        if !policies
-                            .authenticator_provider()?
-                            .validate(
-                                identity_rs::identity::tokens::Purpose::TWO_FACTOR,
-                                &code,
-                                &context,
-                            )
-                            .await
-                            .map_err(IdentityError::Token)?
-                        {
-                            return Err(IdentityError::Unauthorized);
-                        }
-                        acknowledged(
-                            native
-                                .user_manager()
-                                .set_two_factor_enabled(&user, true)
-                                .await,
-                        )
-                    },
-        }
+                let key = native
+                    .user_manager()
+                    .get_authenticator_key(&user)
+                    .await
+                    .map_err(IdentityError::Native)?
+                    .ok_or(IdentityError::Unauthorized)?;
+                let context =
+                    identity_rs::identity::tokens::AuthenticatorTokenContext::new(&user, &key);
+                if !policies
+                    .authenticator_provider()?
+                    .validate(
+                        identity_rs::identity::tokens::Purpose::TWO_FACTOR,
+                        &code,
+                        &context,
+                    )
+                    .await
+                    .map_err(IdentityError::Token)?
+                {
+                    return Err(IdentityError::Unauthorized);
+                }
+                acknowledged(
+                    native
+                        .user_manager()
+                        .set_two_factor_enabled(&user, true)
+                        .await,
+                )
+            },
+        )
     }
     /// Replace recovery hashes through the native bounded generator/store and return
     /// plaintext only after its acknowledgment to an authorized enrollment renderer.
@@ -1045,20 +1170,19 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserTwoFactorRecoveryCodeManager,
     {
-        identity! {
-        identity: self, invoke_once((grant, count)), native: |native, (grant, count), authority, _| async move {
-                        let user = current_user(
-                            native.user_manager(),
-                            authority.revalidate_recent(&grant).await?,
-                        )
+        self.invoke_non_password_once(
+            (grant, count),
+            |native, (grant, count), authority, _| async move {
+                let user =
+                    revalidate_recent_manager_user(&authority, native.user_manager(), &grant)
                         .await?;
-                        native
-                            .user_manager()
-                            .generate_new_two_factor_recovery_codes(&user, count.get())
-                            .await
-                            .map_err(IdentityError::Native)
-                    },
-        }
+                native
+                    .user_manager()
+                    .generate_new_two_factor_recovery_codes(&user, count.get())
+                    .await
+                    .map_err(IdentityError::Native)
+            },
+        )
     }
     /// Select trusted RP/origin/UV settings, then store a native expiring registration
     /// challenge bound to recent self proof. The original options are Arc-retained.
@@ -1076,31 +1200,30 @@ where
         P: PasskeySelection,
         P::Policy: PasskeyPolicy,
     {
-        identity! {
-        identity: self, invoke_once((grant, origin)), native: |native, (grant, origin), authority, policies| async move {
-                        let user = current_user(
-                            native.user_manager(),
-                            authority.revalidate_recent(&grant).await?,
-                        )
+        self.invoke_non_password_once(
+            (grant, origin),
+            |native, (grant, origin), authority, policies| async move {
+                let user =
+                    revalidate_recent_manager_user(&authority, native.user_manager(), &grant)
                         .await?;
-                        let request = policies
-                            .passkey_policy()?
-                            .resolve(origin.as_deref())
-                            .map_err(|_| IdentityError::Policy(http::StatusCode::FORBIDDEN))?;
-                        request
-                            .validate()
-                            .map_err(|_| IdentityError::Configuration("selected passkey settings"))?;
-                        let options = Arc::new(
-                            native
-                                .user_manager()
-                                .generate_passkey_registration_options(&user, &request)
-                                .await
-                                .map_err(IdentityError::Native)?,
-                        );
-                        let grant = crate::authority::EnrollmentGrant::new(grant, options.clone());
-                        Ok((grant, options))
-                    },
-        }
+                let request = policies
+                    .passkey_policy()?
+                    .resolve(origin.as_deref())
+                    .map_err(|_| IdentityError::Policy(http::StatusCode::FORBIDDEN))?;
+                request
+                    .validate()
+                    .map_err(|_| IdentityError::Configuration("selected passkey settings"))?;
+                let options = Arc::new(
+                    native
+                        .user_manager()
+                        .generate_passkey_registration_options(&user, &request)
+                        .await
+                        .map_err(IdentityError::Native)?,
+                );
+                let grant = crate::authority::EnrollmentGrant::new(grant, options.clone());
+                Ok((grant, options))
+            },
+        )
     }
     /// Revalidate recent owner/ceremony binding, then let native policy validation
     /// consume the one-use challenge and verify attestation before persistence.
@@ -1114,31 +1237,30 @@ where
         P: PasskeySelection,
         P::Policy: PasskeyPolicy,
     {
-        identity! {
-        identity: self, invoke_once(input), native: |native, input, authority, policies| async move {
-                    let user = current_user(
-                        native.user_manager(),
-                        authority.validate_enrollment(&input.grant).await?,
+        self.invoke_non_password_once(input, |native, input, authority, policies| async move {
+            let user = revalidate_recent_manager_user(
+                &authority,
+                native.user_manager(),
+                input.grant.recent(),
+            )
+            .await?;
+            let client = CollectedClientData::parse(input.response.client_data_json())
+                .map_err(|_| IdentityError::Unauthorized)?;
+            if client.challenge() != input.grant.options.challenge().as_bytes() {
+                return Err(IdentityError::Unauthorized);
+            }
+            acknowledged(
+                native
+                    .user_manager()
+                    .add_passkey_from_registration_challenge(
+                        &user,
+                        &input.response,
+                        policies.passkey_policy()?,
+                        input.name,
                     )
-                    .await?;
-                    let client = CollectedClientData::parse(input.response.client_data_json())
-                        .map_err(|_| IdentityError::Unauthorized)?;
-                    if client.challenge() != input.grant.options.challenge().as_bytes() {
-                        return Err(IdentityError::Unauthorized);
-                    }
-                    acknowledged(
-                        native
-                            .user_manager()
-                            .add_passkey_from_registration_challenge(
-                                &user,
-                                &input.response,
-                                policies.passkey_policy()?,
-                                input.name,
-                            )
-                            .await,
-                    )
-                },
-        }
+                    .await,
+            )
+        })
     }
     /// Begin a native discoverable assertion ceremony using retained trusted policy.
     pub fn passkey_login_options<E, R>(
@@ -1154,22 +1276,20 @@ where
         P: PasskeySelection,
         P::Policy: PasskeyPolicy,
     {
-        identity! {
-        identity: self, invoke_once(origin), native: |native, origin, _, policies| async move {
-                    let request = policies
-                        .passkey_policy()?
-                        .resolve(origin.as_deref())
-                        .map_err(|_| IdentityError::Policy(http::StatusCode::FORBIDDEN))?;
-                    request
-                        .validate()
-                        .map_err(|_| IdentityError::Configuration("selected passkey settings"))?;
-                    native
-                        .user_manager()
-                        .generate_passkey_assertion_options(None, &request)
-                        .await
-                        .map_err(IdentityError::Native)
-                },
-        }
+        self.invoke_non_password_once(origin, |native, origin, _, policies| async move {
+            let request = policies
+                .passkey_policy()?
+                .resolve(origin.as_deref())
+                .map_err(|_| IdentityError::Policy(http::StatusCode::FORBIDDEN))?;
+            request
+                .validate()
+                .map_err(|_| IdentityError::Configuration("selected passkey settings"))?;
+            native
+                .user_manager()
+                .generate_passkey_assertion_options(None, &request)
+                .await
+                .map_err(IdentityError::Native)
+        })
     }
     /// Complete native one-use assertion/counter handling and admission before grants.
     pub fn passkey_login<E, R>(
@@ -1184,15 +1304,16 @@ where
         P: PasskeySelection,
         P::Policy: PasskeyPolicy,
     {
-        identity! {
-        identity: self, invoke_once(response), native: |native, response, authority, policies| async move {
-                        let session = native
-                            .passkey_sign_in(&response, policies.passkey_policy()?)
-                            .await
-                            .map_err(IdentityError::Native)?;
-                        complete_login(&authority, session).await
-                    },
-        }
+        self.invoke_non_password_once(
+            response,
+            |native, response, authority, policies| async move {
+                let session = native
+                    .passkey_sign_in(&response, policies.passkey_policy()?)
+                    .await
+                    .map_err(IdentityError::Native)?;
+                complete_login(&authority, session).await
+            },
+        )
     }
     /// Remove an owned credential only after recent verification; native atomic
     /// ownership/security invalidation governs the acknowledged result.
@@ -1208,16 +1329,15 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserPasskeyManager,
     {
-        identity! {
-        identity: self, invoke_once((grant, id)), native: |native, (grant, id), authority, _| async move {
-                        let user = current_user(
-                            native.user_manager(),
-                            authority.revalidate_recent(&grant).await?,
-                        )
+        self.invoke_non_password_once(
+            (grant, id),
+            |native, (grant, id), authority, _| async move {
+                let user =
+                    revalidate_recent_manager_user(&authority, native.user_manager(), &grant)
                         .await?;
-                        acknowledged(native.user_manager().remove_passkey(&user, &id).await)
-                    },
-        }
+                acknowledged(native.user_manager().remove_passkey(&user, &id).await)
+            },
+        )
     }
     /// Verify application-owned external protocol evidence using the retained D18
     /// verifier. Unknown/invalid evidence yields no private external receipt.
@@ -1233,13 +1353,11 @@ where
         P: ExternalSelection,
         P::Verifier: identity_rs::identity::external::ExternalIdentityVerifier<I>,
     {
-        identity! {
-        identity: self, invoke_once(evidence), native: |_, evidence, authority, policies| async move {
-                    authority
-                        .external(&evidence, policies.external_verifier()?)
-                        .await
-                },
-        }
+        self.invoke_scoped_once(evidence, |evidence, authority, policies| async move {
+            authority
+                .external(&evidence, policies.external_verifier()?)
+                .await
+        })
     }
     /// Apply current native external admission/MFA policy to trusted evidence.
     /// External token persistence happens only on an actual completed outcome.
@@ -1254,27 +1372,28 @@ where
         M: Fn(IdentityError) -> E,
         C::Native: ExternalLoginSignInManager,
     {
-        identity! {
-        identity: self, invoke_once((grant, persistent)), native: |native, (grant, persistent), authority, _| async move {
-                        authority.validate_external(&grant)?;
-                        let session = native
-                            .external_login_sign_in_session(&grant.evidence, persistent)
-                            .await
-                            .map_err(IdentityError::Native)?;
-                        if session.completed().is_some() {
-                            acknowledged(
-                                native
-                                    .update_external_authentication_tokens(grant.evidence.info())
-                                    .await,
-                            )?;
-                        }
-                        let mut outcome = complete_login(&authority, session).await?;
-                        if let LoginOutcome::Pending(pending) = &mut outcome {
-                            pending.external = Some(grant);
-                        }
-                        Ok(outcome)
-                    },
-        }
+        self.invoke_non_password_once(
+            (grant, persistent),
+            |native, (grant, persistent), authority, _| async move {
+                authority.validate_external(&grant)?;
+                let session = native
+                    .external_login_sign_in_session(&grant.evidence, persistent)
+                    .await
+                    .map_err(IdentityError::Native)?;
+                if session.completed().is_some() {
+                    acknowledged(
+                        native
+                            .update_external_authentication_tokens(grant.evidence.info())
+                            .await,
+                    )?;
+                }
+                let mut outcome = complete_login(&authority, session).await?;
+                if let LoginOutcome::Pending(pending) = &mut outcome {
+                    pending.external = Some(grant);
+                }
+                Ok(outcome)
+            },
+        )
     }
     /// Link a provider association only after recent self and trusted external
     /// verification; the native store enforces unique provider/key ownership.
@@ -1290,22 +1409,21 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserLoginManager,
     {
-        identity! {
-        identity: self, invoke_once((recent, external)), native: |native, (recent, external), authority, _| async move {
-                        let user = current_user(
-                            native.user_manager(),
-                            authority.revalidate_recent(&recent).await?,
-                        )
+        self.invoke_non_password_once(
+            (recent, external),
+            |native, (recent, external), authority, _| async move {
+                let user =
+                    revalidate_recent_manager_user(&authority, native.user_manager(), &recent)
                         .await?;
-                        authority.validate_external(&external)?;
-                        acknowledged(
-                            native
-                                .user_manager()
-                                .add_login(&user, external.evidence.info().user_login_info())
-                                .await,
-                        )
-                    },
-        }
+                authority.validate_external(&external)?;
+                acknowledged(
+                    native
+                        .user_manager()
+                        .add_login(&user, external.evidence.info().user_login_info())
+                        .await,
+                )
+            },
+        )
     }
     /// Remove an owned association with recent proof and native security invalidation.
     pub fn unlink_external<E, R>(
@@ -1321,21 +1439,20 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserLoginManager,
     {
-        identity! {
-        identity: self, invoke_once((grant, provider, key)), native: |native, (grant, provider, key), authority, _| async move {
-                        let user = current_user(
-                            native.user_manager(),
-                            authority.revalidate_recent(&grant).await?,
-                        )
+        self.invoke_non_password_once(
+            (grant, provider, key),
+            |native, (grant, provider, key), authority, _| async move {
+                let user =
+                    revalidate_recent_manager_user(&authority, native.user_manager(), &grant)
                         .await?;
-                        acknowledged(
-                            native
-                                .user_manager()
-                                .remove_login(&user, &provider, &key)
-                                .await,
-                        )
-                    },
-        }
+                acknowledged(
+                    native
+                        .user_manager()
+                        .remove_login(&user, &provider, &key)
+                        .await,
+                )
+            },
+        )
     }
     /// Generate native email-confirmation evidence for current authorized self state.
     pub fn email_confirmation_token<E, R>(&self, grant: SelfGrant) -> Effect<String, E, R>
@@ -1348,17 +1465,14 @@ where
         P: EmailSelection,
         P::Provider: UserTokenProvider<IdentityUser>,
     {
-        identity! {
-        identity: self, invoke_once(grant), native: |native, grant, authority, policies| async move {
-                    let user =
-                        current_user(native.user_manager(), authority.revalidate(&grant).await?).await?;
-                    native
-                        .user_manager()
-                        .generate_email_confirmation_token(&user, policies.email_provider()?)
-                        .await
-                        .map_err(IdentityError::Native)
-                },
-        }
+        self.invoke_non_password_once(grant, |native, grant, authority, policies| async move {
+            let user = revalidate_manager_user(&authority, native.user_manager(), &grant).await?;
+            native
+                .user_manager()
+                .generate_email_confirmation_token(&user, policies.email_provider()?)
+                .await
+                .map_err(IdentityError::Native)
+        })
     }
     /// Confirm the native purpose-bound token; lookup identity alone grants nothing.
     pub fn confirm_email<E, R>(&self, id: UserId, token: String) -> Effect<(), E, R>
@@ -1371,22 +1485,20 @@ where
         P: EmailSelection,
         P::Provider: UserTokenProvider<IdentityUser>,
     {
-        identity! {
-        identity: self, invoke_once((id, token)), native: |native, (id, token), _, policies| async move {
-                    let user = native
-                        .user_manager()
-                        .find_by_id(&id)
-                        .await
-                        .map_err(IdentityError::Native)?
-                        .ok_or(IdentityError::Unauthorized)?;
-                    native
-                        .user_manager()
-                        .confirm_email(user, policies.email_provider()?, &token)
-                        .await
-                        .map(|_| ())
-                        .map_err(IdentityError::Native)
-                },
-        }
+        self.invoke_non_password_once((id, token), |native, (id, token), _, policies| async move {
+            let user = native
+                .user_manager()
+                .find_by_id(&id)
+                .await
+                .map_err(IdentityError::Native)?
+                .ok_or(IdentityError::Unauthorized)?;
+            native
+                .user_manager()
+                .confirm_email(user, policies.email_provider()?, &token)
+                .await
+                .map(|_| ())
+                .map_err(IdentityError::Native)
+        })
     }
     /// Change an unconfirmed contact through native normalization/uniqueness after
     /// recent verification; callers cannot claim confirmation by supplying a flag.
@@ -1402,21 +1514,20 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserEmailManager,
     {
-        identity! {
-        identity: self, invoke_once((grant, email)), native: |native, (grant, email), authority, _| async move {
-                        let user = current_user(
-                            native.user_manager(),
-                            authority.revalidate_recent(&grant).await?,
-                        )
+        self.invoke_non_password_once(
+            (grant, email),
+            |native, (grant, email), authority, _| async move {
+                let user =
+                    revalidate_recent_manager_user(&authority, native.user_manager(), &grant)
                         .await?;
-                        let user = native
-                            .user_manager()
-                            .set_email(user, email.as_ref().map(EmailAddress::as_str))
-                            .await
-                            .map_err(IdentityError::Native)?;
-                        Ok(AccountView::from_user(&user))
-                    },
-        }
+                let user = native
+                    .user_manager()
+                    .set_email(user, email.as_ref().map(EmailAddress::as_str))
+                    .await
+                    .map_err(IdentityError::Native)?;
+                Ok(AccountView::from_user(&user))
+            },
+        )
     }
     /// Change an unconfirmed phone contact using the selected native manager.
     pub fn set_phone_number<E, R>(
@@ -1431,21 +1542,20 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserPhoneNumberManager,
     {
-        identity! {
-        identity: self, invoke_once((grant, phone)), native: |native, (grant, phone), authority, _| async move {
-                        let user = current_user(
-                            native.user_manager(),
-                            authority.revalidate_recent(&grant).await?,
-                        )
+        self.invoke_non_password_once(
+            (grant, phone),
+            |native, (grant, phone), authority, _| async move {
+                let user =
+                    revalidate_recent_manager_user(&authority, native.user_manager(), &grant)
                         .await?;
-                        let user = native
-                            .user_manager()
-                            .set_phone_number(user, phone.as_ref().map(PhoneNumber::as_str))
-                            .await
-                            .map_err(IdentityError::Native)?;
-                        Ok(AccountView::from_user(&user))
-                    },
-        }
+                let user = native
+                    .user_manager()
+                    .set_phone_number(user, phone.as_ref().map(PhoneNumber::as_str))
+                    .await
+                    .map_err(IdentityError::Native)?;
+                Ok(AccountView::from_user(&user))
+            },
+        )
     }
     /// Read one finite native page, then revalidate scope and per-account application
     /// policy for each emitted view. No database transaction spans client rendering.
@@ -1470,10 +1580,9 @@ where
     {
         let decide = Arc::new(decide);
         let allow = Arc::new(allow);
-        identity! {
-            identity: self,
-            invoke_once((scope, after, limit)),
-            native: move |native, (scope, after, limit), authority, _| {
+        self.invoke_non_password_once(
+            (scope, after, limit),
+            move |native, (scope, after, limit), authority, _| {
                 let decide = decide.clone();
                 let allow = allow.clone();
                 async move {
@@ -1507,7 +1616,7 @@ where
                     Ok(AccountViewPage { accounts, next })
                 }
             },
-        }
+        )
     }
     /// Revalidate exact action/resource/revision permission before a selected
     /// administrative account callback. The callback receives current target state;
@@ -1598,10 +1707,9 @@ where
     {
         let decide = Arc::new(decide);
         let operation = Arc::new(operation);
-        identity! {
-            identity: self,
-            invoke_once((grant, operation_kind, input)),
-            native: move |native, (grant, operation_kind, input), authority, _| {
+        self.invoke_non_password_once(
+            (grant, operation_kind, input),
+            move |native, (grant, operation_kind, input), authority, _| {
                 let decide = decide.clone();
                 let operation = operation.clone();
                 async move {
@@ -1613,7 +1721,70 @@ where
                     operation(native, role, input).await
                 }
             },
-        }
+        )
+    }
+    /// Internal non-password administrative account helper for workflows that never hash/verify passwords.
+    fn administer_account_non_password<I, A, E, R, D, DFut, F, Fut>(
+        &self,
+        grant: PermissionGrant,
+        action: AccountAction,
+        target: UserId,
+        input: I,
+        decide: D,
+        operation: F,
+    ) -> Effect<A, E, R>
+    where
+        I: Send + 'static,
+        A: Send + 'static,
+        E: Send + 'static,
+        R: Send + Sync + 'static,
+        M: Fn(IdentityError) -> E,
+        C::Native: SignInService,
+        Users<C::Native>: UserLifecycleManager,
+        D: Fn(UserId, Arc<str>, Arc<str>) -> DFut + Send + Sync + 'static,
+        DFut: Future<Output = Result<PermissionDecision, IdentityError>> + Send + 'static,
+        F: Fn(C::Native, IdentityUser, I) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
+    {
+        let AccountAction {
+            operation: operation_kind,
+            action,
+            resource,
+        } = action;
+        let decide = Arc::new(decide);
+        let operation = Arc::new(operation);
+        self.invoke_non_password_once(
+            (grant, operation_kind, action, resource, target, input),
+            move |native,
+                  (grant, operation_kind, action, resource, target, input),
+                  authority,
+                  _| {
+                let decide = decide.clone();
+                let operation = operation.clone();
+                async move {
+                    if grant.target() != &PermissionTarget::Account(target)
+                        || grant.operation() != &operation_kind
+                    {
+                        return Err(IdentityError::Unauthorized);
+                    }
+                    authority
+                        .revalidate_permission(
+                            &grant,
+                            &action,
+                            &resource,
+                            |actor, action, resource| decide(actor, action, resource),
+                        )
+                        .await?;
+                    let user = native
+                        .user_manager()
+                        .find_by_id(&target)
+                        .await
+                        .map_err(IdentityError::Native)?
+                        .ok_or(IdentityError::Unauthorized)?;
+                    operation(native, user, input).await
+                }
+            },
+        )
     }
     /// Create a role through selected native validation/normalization only after
     /// exact application action/resource/revision permission revalidation.
@@ -1634,10 +1805,9 @@ where
         DFut: Future<Output = Result<PermissionDecision, IdentityError>> + Send + 'static,
     {
         let decide = Arc::new(decide);
-        identity! {
-            identity: self,
-            invoke_once((grant, action, resource, name)),
-            native: move |native, (grant, action, resource, name), authority, _| {
+        self.invoke_non_password_once(
+            (grant, action, resource, name),
+            move |native, (grant, action, resource, name), authority, _| {
                 let decide = decide.clone();
                 async move {
                     if grant.target() != &PermissionTarget::Roles
@@ -1657,7 +1827,7 @@ where
                     Ok(RoleView::from_role(&role))
                 }
             },
-        }
+        )
     }
     /// Rename the current revision-bound role and preserve its stable ID.
     pub fn rename_role<E, R, D, DFut>(
@@ -1780,10 +1950,9 @@ where
     {
         let decide = Arc::new(decide);
         let allow = Arc::new(allow);
-        identity! {
-            identity: self,
-            invoke_once((scope, after, limit)),
-            native: move |native, (scope, after, limit), authority, _| {
+        self.invoke_non_password_once(
+            (scope, after, limit),
+            move |native, (scope, after, limit), authority, _| {
                 let decide = decide.clone();
                 let allow = allow.clone();
                 async move {
@@ -1816,7 +1985,7 @@ where
                     Ok(RoleViewPage { roles, next })
                 }
             },
-        }
+        )
     }
     /// Apply membership to a current target only after exact administrative
     /// permission checks. Native role lookup resolves stable ownership/normalization.
@@ -1838,19 +2007,20 @@ where
         D: Fn(UserId, Arc<str>, Arc<str>) -> DFut + Send + Sync + 'static,
         DFut: Future<Output = Result<PermissionDecision, IdentityError>> + Send + 'static,
     {
-        identity! {
-            identity: self,
-            administer_account(
-                grant,
-                AccountAction { operation: PermissionOperation::MembershipAdd, action, resource },
-                target,
-                name,
-            ),
-            decide: decide,
-            operation |native, user, name| {
+        self.administer_account_non_password(
+            grant,
+            AccountAction {
+                operation: PermissionOperation::MembershipAdd,
+                action,
+                resource,
+            },
+            target,
+            name,
+            decide,
+            |native, user, name| async move {
                 acknowledged(native.user_manager().add_to_role(&user, &name).await)
             },
-        }
+        )
     }
     /// Remove current target membership under exact administrative permission.
     pub fn remove_account_from_role<E, R, D, DFut>(
@@ -1871,19 +2041,20 @@ where
         D: Fn(UserId, Arc<str>, Arc<str>) -> DFut + Send + Sync + 'static,
         DFut: Future<Output = Result<PermissionDecision, IdentityError>> + Send + 'static,
     {
-        identity! {
-            identity: self,
-            administer_account(
-                grant,
-                AccountAction { operation: PermissionOperation::MembershipRemove, action, resource },
-                target,
-                name,
-            ),
-            decide: decide,
-            operation |native, user, name| {
+        self.administer_account_non_password(
+            grant,
+            AccountAction {
+                operation: PermissionOperation::MembershipRemove,
+                action,
+                resource,
+            },
+            target,
+            name,
+            decide,
+            |native, user, name| async move {
                 acknowledged(native.user_manager().remove_from_role(&user, &name).await)
             },
-        }
+        )
     }
     /// Issue the configured native cookie only from a current completed result.
     /// The original native session/ticket is retained and no arbitrary ticket is accepted.
@@ -1898,31 +2069,28 @@ where
         P::Service: CookieSessionService + SessionIssuance,
         P::Principal: PrincipalComponents<Users<C::Native>>,
     {
-        identity! {
-        identity: self, invoke_once(outcome), native: |native, outcome, authority, policies| async move {
-                    let LoginOutcome::Completed { session, actor, .. } = outcome else {
-                        return Err(IdentityError::Unauthorized);
-                    };
-                    let user =
-                        current_user(native.user_manager(), authority.revalidate(&actor).await?).await?;
-                    let service = policies.ticket_service()?;
-                    let original = session.ticket().ok_or(IdentityError::Unauthorized)?;
-                    let ticket = session_ticket(
-                        native.user_manager(),
-                        &user,
-                        original,
-                        policies.principal_policy()?,
-                        service,
-                        authority.clock(),
-                    )
-                    .await?;
-                    authority.revalidate(&actor).await?;
-                    service
-                        .sign_in_cookie(&ticket)
-                        .await
-                        .map_err(IdentityError::Ticket)
-                },
-        }
+        self.invoke_non_password_once(outcome, |native, outcome, authority, policies| async move {
+            let LoginOutcome::Completed { session, actor, .. } = outcome else {
+                return Err(IdentityError::Unauthorized);
+            };
+            let user = revalidate_manager_user(&authority, native.user_manager(), &actor).await?;
+            let service = policies.ticket_service()?;
+            let original = session.ticket().ok_or(IdentityError::Unauthorized)?;
+            let ticket = session_ticket(
+                native.user_manager(),
+                &user,
+                original,
+                policies.principal_policy()?,
+                service,
+                authority.clock(),
+            )
+            .await?;
+            authority.revalidate(&actor).await?;
+            service
+                .sign_in_cookie(&ticket)
+                .await
+                .map_err(IdentityError::Ticket)
+        })
     }
     /// Authenticate native-cookie mode using native format, explicit expiry,
     /// unconditional native current-stamp validation and selected claim mapping.
@@ -1942,16 +2110,33 @@ where
         P::Service: CookieSessionService,
         P::Principal: PrincipalComponents<Users<C::Native>>,
     {
-        self.authenticate_cookie_from(CookieHeaderSource::Owned(headers), None)
+        self.invoke_non_password_once(headers, |native, headers, authority, policies| async move {
+            match verify_cookie_headers(&native, &headers, &authority, policies.as_ref()).await? {
+                VerifiedCookie::Missing => Ok(CookieAuthentication::Missing),
+                VerifiedCookie::Rejected { removal } => {
+                    Ok(CookieAuthentication::Rejected { removal })
+                }
+                VerifiedCookie::Authenticated {
+                    ticket,
+                    actor,
+                    renewal,
+                    ..
+                } => Ok(CookieAuthentication::Authenticated {
+                    ticket,
+                    actor,
+                    renewal,
+                }),
+            }
+        })
     }
 
-    /// Authenticate cookie fields from their retained source through selected native
-    /// verification and current-account checks.
-    fn authenticate_cookie_from<E, R>(
+    /// Authenticate request-owned cookie headers once, installing grant, cached user,
+    /// and any native renewal/removal `Set-Cookie` header directly on the request.
+    fn authenticate_cookie_request<E, R>(
         &self,
-        headers: CookieHeaderSource,
-        admission: Option<PreparedIdentityInvocation<S::Backend>>,
-    ) -> Effect<CookieAuthentication, E, R>
+        request: effect_server::Request,
+        admission: Option<PreparedNonPasswordInvocation<S::Backend>>,
+    ) -> Effect<bool, E, R>
     where
         E: Send + 'static,
         R: Send + Sync + 'static,
@@ -1964,62 +2149,48 @@ where
         P::Principal: PrincipalComponents<Users<C::Native>>,
     {
         let operation = |native: C::Native,
-                         headers: CookieHeaderSource,
+                         request: effect_server::Request,
                          authority: IdentityAuthority<S::Backend>,
                          policies: Arc<P>| async move {
-            use identity_rs::identity::principal::security_stamp::SecurityStampUserAccessor;
-            use identity_rs::identity::ticket::CookieSessionResult;
-            let principal = policies.principal_policy()?;
-            let validator = CurrentTicketValidator {
-                users: native.user_manager(),
-                policy: principal,
-                clock: authority.clock(),
-            };
-            match policies
-                .ticket_service()?
-                .authenticate_with_validator(headers.headers(), &validator)
-                .await
-                .map_err(IdentityError::Ticket)?
+            let (authenticated, header) = match verify_cookie_headers(
+                &native,
+                request.headers(),
+                &authority,
+                policies.as_ref(),
+            )
+            .await?
             {
-                CookieSessionResult::Missing => Ok(CookieAuthentication::Missing),
-                CookieSessionResult::Rejected { removal } => {
-                    Ok(CookieAuthentication::Rejected { removal })
+                VerifiedCookie::Missing => (false, None),
+                VerifiedCookie::Rejected { removal } => (false, Some(removal)),
+                VerifiedCookie::Authenticated {
+                    actor,
+                    renewal,
+                    user,
+                    epoch_before,
+                    ..
+                } => {
+                    authority.cache_request_user(&request, *user, epoch_before, true);
+                    request.insert_extension(actor);
+                    (true, renewal)
                 }
-                CookieSessionResult::Authenticated { ticket, renewal } => {
-                    let user = native
-                        .user_manager()
-                        .find_user_by_principal(ticket.principal(), principal.claims_options())
-                        .await
-                        .map_err(IdentityError::Native)?
-                        .ok_or(IdentityError::Unauthorized)?;
-                    if !native
-                        .user_manager()
-                        .validate_security_stamp(
-                            &user,
-                            ticket.principal().find_first_value(
-                                &principal.claims_options().security_stamp_claim_type,
-                            ),
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?
-                    {
-                        return Err(IdentityError::StaleGrant);
+            };
+            if let Some(header) = header {
+                request.with_extensions(|extensions| {
+                    if let Some(headers) = extensions.get::<effect_server::ResponseHeaders>() {
+                        headers
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .append(http::header::SET_COOKIE, header);
                     }
-                    let actor = authority.verify_user_grant(&user).await?;
-                    Ok(CookieAuthentication::Authenticated {
-                        ticket: Arc::new(ticket),
-                        actor,
-                        renewal,
-                    })
-                }
+                });
             }
+            Ok(authenticated)
         };
         if let Some(admission) = admission {
-            identity! {
-                identity: self, invoke_prepared_once(admission, headers), native: operation,
-            }
+            self.invoke_non_password_prepared_once(admission, request, operation)
         } else {
-            identity! { identity: self, invoke_once(headers), native: operation }
+            self.invoke_non_password_once(request, operation)
         }
     }
     /// Issue bearer mode only from trusted completion and exact current user state.
@@ -2034,37 +2205,34 @@ where
         P: TokenSelection,
         P::Provider: UserTokenProvider<IdentityUser> + BearerIssuance,
     {
-        identity! {
-        identity: self, invoke_once(outcome), native: |native, outcome, authority, policies| async move {
-                    let LoginOutcome::Completed { actor, .. } = outcome else {
-                        return Err(IdentityError::Unauthorized);
-                    };
-                    let user =
-                        current_user(native.user_manager(), authority.revalidate(&actor).await?).await?;
-                    let provider = policies.token_provider()?;
-                    let tokens = identity_rs::identity::tokens::issue_bearer_tokens(provider, &user)
-                        .await
-                        .map_err(IdentityError::Bearer)?;
-                    let hash = identity_rs::identity::tokens::refresh_token_hash(tokens.refresh_token())
-                        .map_err(IdentityError::Bearer)?;
-                    authority.revalidate(&actor).await?;
-                    acknowledged(
-                        native
-                            .user_manager()
-                            .set_authentication_token(
-                                &user,
-                                identity_rs::identity::tokens::bearer_login_provider(),
-                                identity_rs::identity::tokens::refresh_token_name(),
-                                Some(hash),
-                            )
-                            .await,
-                    )?;
-                    Ok(IssuedBearer {
-                        tokens,
-                        lifetime: provider.access_lifetime_seconds(),
-                    })
-                },
-        }
+        self.invoke_non_password_once(outcome, |native, outcome, authority, policies| async move {
+            let LoginOutcome::Completed { actor, .. } = outcome else {
+                return Err(IdentityError::Unauthorized);
+            };
+            let user = revalidate_manager_user(&authority, native.user_manager(), &actor).await?;
+            let provider = policies.token_provider()?;
+            let tokens = identity_rs::identity::tokens::issue_bearer_tokens(provider, &user)
+                .await
+                .map_err(IdentityError::Bearer)?;
+            let hash = identity_rs::identity::tokens::refresh_token_hash(tokens.refresh_token())
+                .map_err(IdentityError::Bearer)?;
+            authority.revalidate(&actor).await?;
+            acknowledged(
+                native
+                    .user_manager()
+                    .set_authentication_token(
+                        &user,
+                        identity_rs::identity::tokens::bearer_login_provider(),
+                        identity_rs::identity::tokens::refresh_token_name(),
+                        Some(hash),
+                    )
+                    .await,
+            )?;
+            Ok(IssuedBearer {
+                tokens,
+                lifetime: provider.access_lifetime_seconds(),
+            })
+        })
     }
     /// Verify native refresh evidence and atomically rotate exactly its current
     /// stored digest before returning replacements. Refresh never yields recent proof.
@@ -2078,50 +2246,51 @@ where
         P: TokenSelection,
         P::Provider: UserTokenProvider<IdentityUser> + BearerIssuance,
     {
-        identity! {
-        identity: self, invoke_once(token), native: |native, token, authority, policies| async move {
-                    let provider = policies.token_provider()?;
-                    let (completed, expected) =
-                        identity_rs::identity::CompletedAuthentication::verify_refresh(
-                            native.user_manager(),
-                            provider,
-                            &token,
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?
-                        .ok_or(IdentityError::Unauthorized)?;
-                    let actor = authority.from_completed(&completed).await?;
-                    let tokens =
-                        identity_rs::identity::tokens::issue_bearer_tokens(provider, completed.user())
-                            .await
-                            .map_err(IdentityError::Bearer)?;
-                    let replacement =
-                        identity_rs::identity::tokens::refresh_token_hash(tokens.refresh_token())
-                            .map_err(IdentityError::Bearer)?;
-                    authority.revalidate(&actor).await?;
-                    if !native
-                        .user_manager()
-                        .replace_authentication_token_if_matches(
-                            completed.user(),
-                            &identity_rs::identity::tokens::bearer_login_provider(),
-                            &identity_rs::identity::tokens::refresh_token_name(),
-                            &expected,
-                            replacement,
-                        )
-                        .await
-                        .map_err(IdentityError::Native)?
-                    {
-                        return Err(IdentityError::Unauthorized);
-                    }
-                    Ok((
-                        IssuedBearer {
-                            tokens,
-                            lifetime: provider.access_lifetime_seconds(),
-                        },
-                        actor,
-                    ))
+        self.invoke_non_password_once(token, |native, token, authority, policies| async move {
+            let provider = policies.token_provider()?;
+            let epoch_before = authority.current_user_epoch();
+            let (completed, expected) =
+                identity_rs::identity::CompletedAuthentication::verify_refresh(
+                    native.user_manager(),
+                    provider,
+                    &token,
+                )
+                .await
+                .map_err(IdentityError::Native)?
+                .ok_or(IdentityError::Unauthorized)?;
+            let actor = authority
+                .bind_verified_user(completed.user(), epoch_before)
+                .await?;
+            let tokens =
+                identity_rs::identity::tokens::issue_bearer_tokens(provider, completed.user())
+                    .await
+                    .map_err(IdentityError::Bearer)?;
+            let replacement =
+                identity_rs::identity::tokens::refresh_token_hash(tokens.refresh_token())
+                    .map_err(IdentityError::Bearer)?;
+            authority.revalidate(&actor).await?;
+            if !native
+                .user_manager()
+                .replace_authentication_token_if_matches(
+                    completed.user(),
+                    &identity_rs::identity::tokens::bearer_login_provider(),
+                    &identity_rs::identity::tokens::refresh_token_name(),
+                    &expected,
+                    replacement,
+                )
+                .await
+                .map_err(IdentityError::Native)?
+            {
+                return Err(IdentityError::Unauthorized);
+            }
+            Ok((
+                IssuedBearer {
+                    tokens,
+                    lifetime: provider.access_lifetime_seconds(),
                 },
-        }
+                actor,
+            ))
+        })
     }
     /// Acknowledge bearer refresh revocation for current self; no browser cookie
     /// or CSRF behavior is invented for bearer-only mode.
@@ -2133,22 +2302,19 @@ where
         C::Native: SignInService,
         Users<C::Native>: UserAuthenticationTokenManager,
     {
-        identity! {
-        identity: self, invoke_once(grant), native: |native, grant, authority, _| async move {
-                    let user =
-                        current_user(native.user_manager(), authority.revalidate(&grant).await?).await?;
-                    acknowledged(
-                        native
-                            .user_manager()
-                            .remove_authentication_token(
-                                &user,
-                                &identity_rs::identity::tokens::bearer_login_provider(),
-                                &identity_rs::identity::tokens::refresh_token_name(),
-                            )
-                            .await,
+        self.invoke_non_password_once(grant, |native, grant, authority, _| async move {
+            let user = revalidate_manager_user(&authority, native.user_manager(), &grant).await?;
+            acknowledged(
+                native
+                    .user_manager()
+                    .remove_authentication_token(
+                        &user,
+                        &identity_rs::identity::tokens::bearer_login_provider(),
+                        &identity_rs::identity::tokens::refresh_token_name(),
                     )
-                },
-        }
+                    .await,
+            )
+        })
     }
     /// Persist selected stored mode only after native completion and selected
     /// principal/UTC session policy. The receipt is acknowledged storage state.
@@ -2169,41 +2335,41 @@ where
         P::Principal: PrincipalComponents<Users<C::Native>>,
     {
         let storage = self.retained_storage();
-        identity! {
-        identity: self, invoke_once((outcome, id)), native: move |native, (outcome, id), authority, policies| {
-                        let storage = storage.clone();
-                        async move {
-                            let LoginOutcome::Completed { session, actor, .. } = outcome else {
-                                return Err(IdentityError::Unauthorized);
-                            };
-                            let user =
-                                current_user(native.user_manager(), authority.revalidate(&actor).await?)
-                                    .await?;
-                            let ticket = session_ticket(
-                                native.user_manager(),
-                                &user,
-                                session.ticket().ok_or(IdentityError::Unauthorized)?,
-                                policies.principal_policy()?,
-                                policies.ticket_service()?,
-                                authority.clock(),
-                            )
-                            .await?;
-                            authority.revalidate(&actor).await?;
-                            storage
-                                .sessions_store()?
-                                .store(
-                                    user.id(),
-                                    id,
-                                    ticket
-                                        .properties()
-                                        .expires_utc()
-                                        .ok_or(IdentityError::Configuration("stored session expiry"))?,
-                                    &ticket,
-                                )
-                                .await
-                        }
-                    },
-        }
+        self.invoke_non_password_once(
+            (outcome, id),
+            move |native, (outcome, id), authority, policies| {
+                let storage = storage.clone();
+                async move {
+                    let LoginOutcome::Completed { session, actor, .. } = outcome else {
+                        return Err(IdentityError::Unauthorized);
+                    };
+                    let user =
+                        revalidate_manager_user(&authority, native.user_manager(), &actor).await?;
+                    let ticket = session_ticket(
+                        native.user_manager(),
+                        &user,
+                        session.ticket().ok_or(IdentityError::Unauthorized)?,
+                        policies.principal_policy()?,
+                        policies.ticket_service()?,
+                        authority.clock(),
+                    )
+                    .await?;
+                    authority.revalidate(&actor).await?;
+                    storage
+                        .sessions_store()?
+                        .store(
+                            user.id(),
+                            id,
+                            ticket
+                                .properties()
+                                .expires_utc()
+                                .ok_or(IdentityError::Configuration("stored session expiry"))?,
+                            &ticket,
+                        )
+                        .await
+                }
+            },
+        )
     }
     /// Authenticate actual stored mode by native protected-ticket verification and
     /// current native stamp checks. A stored record alone cannot mint authority.
@@ -2224,51 +2390,61 @@ where
         P::Principal: PrincipalComponents<Users<C::Native>>,
     {
         let storage = self.retained_storage();
-        identity! {
-        identity: self, invoke_once((owner, id)), native: move |native, (owner, id), authority, policies| {
-                        let storage = storage.clone();
-                        async move {
-                            use identity_rs::identity::principal::security_stamp::SecurityStampUserAccessor;
-                            use identity_rs::identity::ticket::{
-                                AuthenticationTicketValidator, TicketValidationOutcome,
-                            };
-                            let Some(ticket) = storage
-                                .sessions_store()?
-                                .load(owner, id, authority.clock().now())
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            let principal = policies.principal_policy()?;
-                            let validator = CurrentTicketValidator {
-                                users: native.user_manager(),
-                                policy: principal,
-                                clock: authority.clock(),
-                            };
-                            let ticket = match validator
-                                .validate_ticket(ticket)
-                                .await
-                                .map_err(IdentityError::Ticket)?
-                            {
-                                TicketValidationOutcome::Accepted(ticket)
-                                | TicketValidationOutcome::Renewed(ticket) => ticket,
-                                TicketValidationOutcome::Rejected => return Ok(None),
-                            };
-                            let Some(user) = native
-                                .user_manager()
-                                .find_user_by_principal(ticket.principal(), principal.claims_options())
-                                .await
-                                .map_err(IdentityError::Native)?
-                            else {
-                                return Ok(None);
-                            };
-                            if user.id() != owner {
-                                return Err(IdentityError::Unauthorized);
-                            }
-                            authority.verify_user_grant(&user).await.map(Some)
-                        }
-                    },
-        }
+        self.invoke_non_password_once(
+            (owner, id),
+            move |native, (owner, id), authority, policies| {
+                let storage = storage.clone();
+                async move {
+                    use identity_rs::identity::principal::security_stamp::SecurityStampUserAccessor;
+                    use identity_rs::identity::ticket::{
+                        AuthenticationTicketValidator, TicketValidationOutcome,
+                    };
+                    let Some(ticket) = storage
+                        .sessions_store()?
+                        .load(owner, id, authority.clock().now())
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    let principal = policies.principal_policy()?;
+                    let validator = CurrentTicketValidator::new(
+                        native.user_manager(),
+                        principal,
+                        authority.clock(),
+                    );
+                    let epoch_before = authority.current_user_epoch();
+                    let ticket = match validator
+                        .validate_ticket(ticket)
+                        .await
+                        .map_err(IdentityError::Ticket)?
+                    {
+                        TicketValidationOutcome::Accepted(ticket)
+                        | TicketValidationOutcome::Renewed(ticket) => ticket,
+                        TicketValidationOutcome::Rejected => return Ok(None),
+                    };
+                    let user = if let Some(user) = validator.take_verified() {
+                        user
+                    } else {
+                        let Some(user) = native
+                            .user_manager()
+                            .find_user_by_principal(ticket.principal(), principal.claims_options())
+                            .await
+                            .map_err(IdentityError::Native)?
+                        else {
+                            return Ok(None);
+                        };
+                        user
+                    };
+                    if user.id() != owner {
+                        return Err(IdentityError::Unauthorized);
+                    }
+                    authority
+                        .bind_verified_user(&user, epoch_before)
+                        .await
+                        .map(Some)
+                }
+            },
+        )
     }
     /// Revoke exactly an owned stored revision and await acknowledgment before logout.
     pub fn revoke_session<E, R>(
@@ -2284,18 +2460,19 @@ where
         S: SessionSelection,
     {
         let storage = self.retained_storage();
-        identity! {
-        identity: self, invoke_once((grant, id, expected)), native: move |_, (grant, id, expected), authority, _| {
-                        let storage = storage.clone();
-                        async move {
-                            let user = authority.revalidate(&grant).await?;
-                            storage
-                                .sessions_store()?
-                                .revoke(user.id(), id, expected)
-                                .await
-                        }
-                    },
-        }
+        self.invoke_scoped_once(
+            (grant, id, expected),
+            move |(grant, id, expected), authority, _| {
+                let storage = storage.clone();
+                async move {
+                    let user = authority.revalidate(&grant).await?;
+                    storage
+                        .sessions_store()?
+                        .revoke(user.id(), id, expected)
+                        .await
+                }
+            },
+        )
     }
     /// Read selected consent/preferences after current self verification, then
     /// recheck authority immediately before emitting the application-owned document.
@@ -2311,20 +2488,18 @@ where
         S: ConsentSelection,
     {
         let storage = self.retained_storage();
-        identity! {
-        identity: self, invoke_once((grant, key)), native: move |_, (grant, key), authority, _| {
-                    let storage = storage.clone();
-                    async move {
-                        let user = authority.revalidate(&grant).await?;
-                        let value = storage
-                            .consent_store()?
-                            .read(user.id(), key, authority.clock().now())
-                            .await?;
-                        authority.revalidate(&grant).await?;
-                        Ok(value)
-                    }
-                },
-        }
+        self.invoke_scoped_once((grant, key), move |(grant, key), authority, _| {
+            let storage = storage.clone();
+            async move {
+                let user = authority.revalidate(&grant).await?;
+                let value = storage
+                    .consent_store()?
+                    .read(user.id(), key, authority.clock().now())
+                    .await?;
+                authority.revalidate(&grant).await?;
+                Ok(value)
+            }
+        })
     }
     /// Persist one selected consent/preferences representation under exact self
     /// ownership and optional expected revision; no default preference is invented.
@@ -2343,18 +2518,19 @@ where
         S: ConsentSelection,
     {
         let storage = self.retained_storage();
-        identity! {
-        identity: self, invoke_once((grant, key, expected, expires_at, document)), native: move |_, (grant, key, expected, expires_at, document), authority, _| {
-                        let storage = storage.clone();
-                        async move {
-                            let user = authority.revalidate(&grant).await?;
-                            storage
-                                .consent_store()?
-                                .write(user.id(), key, expected, expires_at, document)
-                                .await
-                        }
-                    },
-        }
+        self.invoke_scoped_once(
+            (grant, key, expected, expires_at, document),
+            move |(grant, key, expected, expires_at, document), authority, _| {
+                let storage = storage.clone();
+                async move {
+                    let user = authority.revalidate(&grant).await?;
+                    storage
+                        .consent_store()?
+                        .write(user.id(), key, expected, expires_at, document)
+                        .await
+                }
+            },
+        )
     }
     /// Obtain this owner's selected complete security aggregate for trusted
     /// application workflows. It has no automatic HTTP serialization/view policy.
@@ -2368,23 +2544,21 @@ where
         M: Fn(IdentityError) -> E,
         S: AccountSelection,
     {
-        identity! {
-        identity: self, invoke_capability_once(grant), native: |storage, _, grant, authority, _| async move {
-                    let user = authority.revalidate(&grant).await?;
-                    let snapshot = storage.accounts_store()?.load(user.id()).await?;
-                    if let Some(value) = &snapshot {
-                        let metadata = value.snapshot.metadata();
-                        if metadata.id() != user.id()
-                            || metadata.concurrency_stamp() != user.concurrency_stamp()
-                            || metadata.security_stamp() != user.security_stamp()
-                        {
-                            return Err(IdentityError::StaleGrant);
-                        }
-                    }
-                    authority.revalidate(&grant).await?;
-                    Ok(snapshot)
-                },
-        }
+        self.invoke_scoped_capability_once(grant, |storage, grant, authority, _| async move {
+            let user = authority.revalidate(&grant).await?;
+            let snapshot = storage.accounts_store()?.load(user.id()).await?;
+            if let Some(value) = &snapshot {
+                let metadata = value.snapshot.metadata();
+                if metadata.id() != user.id()
+                    || metadata.concurrency_stamp() != user.concurrency_stamp()
+                    || metadata.security_stamp() != user.security_stamp()
+                {
+                    return Err(IdentityError::StaleGrant);
+                }
+            }
+            authority.revalidate(&grant).await?;
+            Ok(snapshot)
+        })
     }
     /// Apply an application-owned native aggregate transform to the current
     /// recent-authorized owner and replace exactly its aggregate revision.
@@ -2451,21 +2625,19 @@ where
         M: Fn(IdentityError) -> E,
         S: AccountSelection,
     {
-        identity! {
-        identity: self, invoke_capability_once(grant), native: |storage, _, grant, authority, _| async move {
-                    let user = authority.revalidate_recent(&grant).await?;
-                    let value = storage
-                        .accounts_store()?
-                        .load(user.id())
-                        .await?
-                        .ok_or(IdentityError::Unauthorized)?;
-                    authority.revalidate_recent(&grant).await?;
-                    storage
-                        .accounts_store()?
-                        .delete(user.id(), value.revision)
-                        .await
-                },
-        }
+        self.invoke_scoped_capability_once(grant, |storage, grant, authority, _| async move {
+            let user = authority.revalidate_recent(&grant).await?;
+            let value = storage
+                .accounts_store()?
+                .load(user.id())
+                .await?
+                .ok_or(IdentityError::Unauthorized)?;
+            authority.revalidate_recent(&grant).await?;
+            storage
+                .accounts_store()?
+                .delete(user.id(), value.revision)
+                .await
+        })
     }
     /// Acknowledge selected durable delivery acceptance before handing the
     /// original request to its application-owned transport callback. Callback
@@ -2491,10 +2663,9 @@ where
         Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
     {
         let transport = Arc::new(transport);
-        identity! {
-            identity: self,
-            invoke_capability_once((grant, id, expires_at, request)),
-            native: move |storage, _, (grant, id, expires_at, request), authority, _| {
+        self.invoke_scoped_capability_once(
+            (grant, id, expires_at, request),
+            move |storage, (grant, id, expires_at, request), authority, _| {
                 let transport = transport.clone();
                 async move {
                     let user = authority.revalidate(&grant).await?;
@@ -2508,7 +2679,7 @@ where
                     transport(accepted).await
                 }
             },
-        }
+        )
     }
     /// Acknowledge selected notification acceptance before the actual configured
     /// application callback receives its original moved payload.
@@ -2533,10 +2704,9 @@ where
         Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
     {
         let dispatch = Arc::new(dispatch);
-        identity! {
-            identity: self,
-            invoke_capability_once((grant, id, expires_at, request)),
-            native: move |storage, _, (grant, id, expires_at, request), authority, _| {
+        self.invoke_scoped_capability_once(
+            (grant, id, expires_at, request),
+            move |storage, (grant, id, expires_at, request), authority, _| {
                 let dispatch = dispatch.clone();
                 async move {
                     let user = authority.revalidate(&grant).await?;
@@ -2550,7 +2720,7 @@ where
                     dispatch(accepted).await
                 }
             },
-        }
+        )
     }
     /// Persist an export/delete request after recent self proof and pass its
     /// receipt to an application-owned acceptance hook. No inventory or worker
@@ -2576,10 +2746,9 @@ where
         Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
     {
         let accept = Arc::new(accept);
-        identity! {
-            identity: self,
-            invoke_capability_once((grant, id, expires_at, request)),
-            native: move |storage, _, (grant, id, expires_at, request), authority, _| {
+        self.invoke_scoped_capability_once(
+            (grant, id, expires_at, request),
+            move |storage, (grant, id, expires_at, request), authority, _| {
                 let accept = accept.clone();
                 async move {
                     let user = authority.revalidate_recent(&grant).await?;
@@ -2593,7 +2762,7 @@ where
                     accept(accepted).await
                 }
             },
-        }
+        )
     }
     /// Inspect this owner's durable job request/status under current self authority.
     /// Corruption/availability remain failures, distinct from absent status.
@@ -2608,20 +2777,21 @@ where
         M: Fn(IdentityError) -> E,
         S: JobSelection,
     {
-        identity! {
-        identity: self, invoke_capability_once((grant, id)), native: |storage, _, (grant, id), authority, _| async move {
-                        let user = authority.revalidate(&grant).await?;
-                        let repository = storage.job_store()?;
-                        if repository.domain() != RequestDomain::Job {
-                            return Err(IdentityError::Configuration("job request domain"));
-                        }
-                        let state = repository
-                            .find(user.id(), id, authority.clock().now())
-                            .await?;
-                        authority.revalidate(&grant).await?;
-                        Ok(state)
-                    },
-        }
+        self.invoke_scoped_capability_once(
+            (grant, id),
+            |storage, (grant, id), authority, _| async move {
+                let user = authority.revalidate(&grant).await?;
+                let repository = storage.job_store()?;
+                if repository.domain() != RequestDomain::Job {
+                    return Err(IdentityError::Configuration("job request domain"));
+                }
+                let state = repository
+                    .find(user.id(), id, authority.clock().now())
+                    .await?;
+                authority.revalidate(&grant).await?;
+                Ok(state)
+            },
+        )
     }
     /// Apply a selected native authorization policy before a route or route collection.
     /// Only this definition's privately verified grant supplies identity. Principal claims
@@ -2645,25 +2815,47 @@ where
         let policy = Arc::new(policy);
         move |request| {
             let policy = policy.clone();
-            identity! {
-                identity: definition,
-                invoke_once(request),
-                native: move |native, request, authority, policies| {
+            let has_actor =
+                request.with_extensions(|extensions| extensions.get::<SelfGrant>().is_some());
+            if !has_actor {
+                return definition.invoke_scoped_once(request, move |_request, _, _| {
+                    let policy = policy.clone();
+                    async move { map_authorization_decision(policy.authorize(None).await) }
+                });
+            }
+            definition.invoke_non_password_once(
+                request,
+                move |native, request, authority, policies| {
                     let policy = policy.clone();
                     async move {
-                        use identity_rs::identity::axum::AuthorizationDecision;
                         let actor = request
                             .with_extensions(|extensions| extensions.get::<SelfGrant>().cloned());
                         let principal = if let Some(actor) = &actor {
-                            let verified = authority.revalidate(actor).await?;
-                            let user = current_user(native.user_manager(), verified).await?;
-                            Some(
+                            let claims = if let Some(cached) =
+                                authority.cached_request_user(&request, actor, true)?
+                            {
                                 policies
                                     .principal_policy()?
-                                    .create(native.user_manager(), &user)
+                                    .create(native.user_manager(), &cached)
                                     .await
-                                    .map_err(IdentityError::Native)?,
-                            )
+                                    .map_err(IdentityError::Native)?
+                            } else {
+                                let epoch_before = authority.current_user_epoch();
+                                let loaded = revalidate_manager_user(
+                                    &authority,
+                                    native.user_manager(),
+                                    actor,
+                                )
+                                .await?;
+                                let claims = policies
+                                    .principal_policy()?
+                                    .create(native.user_manager(), &loaded)
+                                    .await
+                                    .map_err(IdentityError::Native)?;
+                                authority.cache_request_user(&request, loaded, epoch_before, true);
+                                claims
+                            };
+                            Some(claims)
                         } else {
                             None
                         };
@@ -2671,18 +2863,10 @@ where
                         if let Some(actor) = &actor {
                             authority.revalidate(actor).await?;
                         }
-                        match decision {
-                            AuthorizationDecision::Allowed => Ok(()),
-                            AuthorizationDecision::Challenged => {
-                                Err(IdentityError::Policy(http::StatusCode::UNAUTHORIZED))
-                            }
-                            AuthorizationDecision::Forbidden => {
-                                Err(IdentityError::Policy(http::StatusCode::FORBIDDEN))
-                            }
-                        }
+                        map_authorization_decision(decision)
                     }
                 },
-            }
+            )
         }
     }
     /// Trusted cookie authentication stage for Web/Server policy composition.
@@ -2743,57 +2927,24 @@ where
     {
         let definition = self.clone();
         move |request: effect_server::Request| {
-            let authentication_request = match request.try_clone() {
-                Ok(request) => request,
-                Err(error) => {
-                    return effect::effect_from_result! {
-                        once; result: Err(definition.map_error(IdentityError::Input(
-                            effect_server::ServerError::Memory(error),
-                        ))),
-                    };
-                }
-            };
-            let program = match bytes {
+            if request.headers().get(http::header::COOKIE).is_none()
+                && (bytes.is_none() || definition.is_prepared())
+                && definition.policies().principal_policy().is_ok()
+                && definition.policies().ticket_service().is_ok()
+            {
+                return effect_sync! { body: || false, };
+            }
+            match bytes {
                 Some(bytes) => {
-                    let admit = definition.prepared_header_admission(
-                        authentication_request,
-                        http::header::COOKIE,
-                        bytes,
-                    );
+                    let admit =
+                        definition.prepared_header_admission(request, http::header::COOKIE, bytes);
                     let definition = definition.clone();
                     effect! { bind; program: admit, body: move |(request, admission)| {
-                        definition.authenticate_cookie_from(CookieHeaderSource::Request(request), Some(admission))
+                        definition.authenticate_cookie_request(request, Some(admission))
                     }, }
                 }
-                None => definition.authenticate_cookie_from(
-                    CookieHeaderSource::Request(authentication_request),
-                    None,
-                ),
-            };
-            effect_map! { program: program, map: move |outcome| {
-                let (authenticated, header) = match outcome {
-                    CookieAuthentication::Missing => (false, None),
-                    CookieAuthentication::Rejected { removal } => (false, Some(removal)),
-                    CookieAuthentication::Authenticated { actor, renewal, .. } => {
-                        request.insert_extension(actor);
-                        (true, renewal)
-                    }
-                };
-                if let Some(header) = header {
-                    request.with_extensions(|extensions| {
-                        if let Some(headers) =
-                            extensions.get::<effect_server::ResponseHeaders>()
-                        {
-                            headers
-                                .0
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .append(http::header::SET_COOKIE, header);
-                        }
-                    });
-                }
-                authenticated
-            }, }
+                None => definition.authenticate_cookie_request(request, None),
+            }
         }
     }
     /// Authenticate access credentials with the selected D18 provider and the actual
@@ -2832,6 +2983,11 @@ where
     {
         let definition = self.clone();
         move |request| {
+            if definition.is_prepared()
+                && request.headers().get(http::header::AUTHORIZATION).is_none()
+            {
+                return effect_sync! { body: || false, };
+            }
             let admit =
                 definition.prepared_header_admission(request, http::header::AUTHORIZATION, bytes);
             let definition = definition.clone();
@@ -2846,7 +3002,7 @@ where
     fn authenticate_selected_bearer<E, R>(
         &self,
         request: effect_server::Request,
-        admission: Option<PreparedIdentityInvocation<S::Backend>>,
+        admission: Option<PreparedNonPasswordInvocation<S::Backend>>,
     ) -> Effect<bool, E, R>
     where
         E: Send + 'static,
@@ -2857,36 +3013,35 @@ where
         P: TokenSelection,
         P::Provider: UserTokenProvider<IdentityUser>,
     {
-        let operation = |native: C::Native,
-                         request: effect_server::Request,
-                         authority: IdentityAuthority<S::Backend>,
-                         policies: Arc<P>| async move {
-            let values = request.headers().get_all(http::header::AUTHORIZATION);
-            if values.iter().count() > 1 {
-                return Err(IdentityError::Policy(http::StatusCode::BAD_REQUEST));
+        let user_id = match selected_bearer_preflight(&request) {
+            SelectedBearerPreflight::Ignore => return effect_sync! { body: || false, },
+            SelectedBearerPreflight::Reject(error) => {
+                let definition = self.clone();
+                return effect_try_sync! {
+                    once;
+                    body: move || Err(error),
+                    on_error: move |error| definition.map_error(error),
+                };
             }
-            let Some(header) = values.iter().next() else {
+            SelectedBearerPreflight::Parsed(user_id) => user_id,
+        };
+        let operation = move |native: C::Native,
+                              request: effect_server::Request,
+                              authority: IdentityAuthority<S::Backend>,
+                              policies: Arc<P>| async move {
+            let Some(header) = request.headers().get(http::header::AUTHORIZATION) else {
                 return Ok(false);
             };
             let Ok(text) = header.to_str() else {
                 return Ok(false);
             };
-            let Some((scheme, token)) = text.split_once(' ') else {
+            let Some((_, token)) = text.split_once(' ') else {
                 return Ok(false);
             };
-            if !scheme.eq_ignore_ascii_case("Bearer") {
-                return Ok(false);
-            }
-            let parsed = match identity_rs::identity::tokens::parse_bearer_token(token) {
-                Ok(parsed) => parsed,
-                Err(identity_rs::identity::tokens::BearerTokenError::InvalidToken) => {
-                    return Ok(false);
-                }
-                Err(error) => return Err(IdentityError::Bearer(error)),
-            };
+            let epoch_before = authority.current_user_epoch();
             let Some(user) = native
                 .user_manager()
-                .find_by_id(&parsed.user_id())
+                .find_by_id(&user_id)
                 .await
                 .map_err(IdentityError::Native)?
             else {
@@ -2900,7 +3055,8 @@ where
             .await
             {
                 Ok(true) => {
-                    let actor = authority.verify_user_grant(&user).await?;
+                    let actor = authority.bind_verified_user(&user, epoch_before).await?;
+                    authority.cache_request_user(&request, user, epoch_before, true);
                     request.insert_extension(actor);
                     Ok(true)
                 }
@@ -2911,16 +3067,14 @@ where
             }
         };
         if let Some(admission) = admission {
-            identity! {
-                identity: self, invoke_prepared_once(admission, request), native: operation,
-            }
+            self.invoke_non_password_prepared_once(admission, request, operation)
         } else {
-            identity! { identity: self, invoke_once(request), native: operation }
+            self.invoke_non_password_once(request, operation)
         }
     }
 
-    /// Enforce prepared authentication header bounds before the selected workflow
-    /// receives credential input.
+    /// Enforce prepared authentication header bounds inline before the selected workflow
+    /// receives credential input, without boxing a future or claiming password permits.
     fn prepared_header_admission<E, R>(
         &self,
         request: effect_server::Request,
@@ -2929,7 +3083,7 @@ where
     ) -> Effect<
         (
             effect_server::Request,
-            PreparedIdentityInvocation<S::Backend>,
+            PreparedNonPasswordInvocation<S::Backend>,
         ),
         E,
         R,
@@ -2940,27 +3094,20 @@ where
         M: Fn(IdentityError) -> E,
     {
         let definition = self.clone();
-        effect_future! {
-            exit_with_context;
-            body: move |_: Arc<R>, _| {
-                let definition = definition.clone();
-                let request = request.try_clone();
-                let header = header.clone();
-                async move {
-                    let request = match request {
-                        Ok(request) => request,
-                        Err(error) => return Exit::Fail(definition.map_error(IdentityError::Input(
-                            effect_server::ServerError::Memory(error),
-                        ))),
-                    };
-                    let result = identity! { identity: &definition, reserve_prepared_invocation(), }.and_then(|admission| {
+        effect_sync! {
+            exit_once;
+            body: move || {
+                let result = definition
+                    .reserve_prepared_non_password_invocation()
+                    .and_then(|admission| {
                         check_auth_header(&request, &header, bytes)?;
                         Ok((request, admission))
                     });
-                    match result {
-                        Ok(admission) => Exit::Success(admission),
-                        Err(error) => error.into_exit().map_error(|error| definition.map_error(error)),
-                    }
+                match result {
+                    Ok(admission) => Exit::Success(admission),
+                    Err(error) => error
+                        .into_exit()
+                        .map_error(|error| definition.map_error(error)),
                 }
             },
         }
@@ -2983,36 +3130,37 @@ where
         P::Browser: BrowserComponents<S::Backend>,
         P::Provider: UserTokenProvider<IdentityUser>,
     {
-        identity! {
-        identity: self, invoke_once((pending, headers)), native: |_, (pending, headers), authority, policies| async move {
-                        authority.validate_pending(&pending).await?;
-                        if pending.external.is_some() {
-                            return Err(IdentityError::Configuration(
-                                "external pending metadata requires its native external transport",
-                            ));
-                        }
-                        let browser = policies
-                            .browser_security()?
-                            .bind_browser(authority.backend().clone(), authority.clock())?;
-                        browser
-                            .authorize(&headers)
-                            .await
-                            .map_err(IdentityError::Policy)?;
-                        let binding = browser
-                            .pending_binding(&headers)
-                            .await
-                            .map_err(IdentityError::Policy)?;
-                        let proof = pending
-                            .native()?
-                            .protect_external_pending(policies.token_provider()?, &binding)
-                            .await
-                            .map_err(IdentityError::Bearer)?;
-                        browser
-                            .retain_pending(&headers, proof)
-                            .await
-                            .map_err(IdentityError::Policy)
-                    },
-        }
+        self.invoke_scoped_once(
+            (pending, headers),
+            |(pending, headers), authority, policies| async move {
+                authority.validate_pending(&pending).await?;
+                if pending.external.is_some() {
+                    return Err(IdentityError::Configuration(
+                        "external pending metadata requires its native external transport",
+                    ));
+                }
+                let browser = policies
+                    .browser_security()?
+                    .bind_browser(authority.backend().clone(), authority.clock())?;
+                browser
+                    .authorize(&headers)
+                    .await
+                    .map_err(IdentityError::Policy)?;
+                let binding = browser
+                    .pending_binding(&headers)
+                    .await
+                    .map_err(IdentityError::Policy)?;
+                let proof = pending
+                    .native()?
+                    .protect_external_pending(policies.token_provider()?, &binding)
+                    .await
+                    .map_err(IdentityError::Bearer)?;
+                browser
+                    .retain_pending(&headers, proof)
+                    .await
+                    .map_err(IdentityError::Policy)
+            },
+        )
     }
     /// Atomically consume one native browser-bound primary proof and invoke native
     /// purpose/current-account/admission verification before minting pending authority.
@@ -3030,35 +3178,33 @@ where
         P::Browser: BrowserComponents<S::Backend>,
         P::Provider: UserTokenProvider<IdentityUser>,
     {
-        identity! {
-        identity: self, invoke_once(headers), native: |native, headers, authority, policies| async move {
-                    let browser = policies
-                        .browser_security()?
-                        .bind_browser(authority.backend().clone(), authority.clock())?;
-                    browser
-                        .authorize(&headers)
-                        .await
-                        .map_err(IdentityError::Policy)?;
-                    let Some((binding, proof)) = browser
-                        .take_pending(&headers)
-                        .await
-                        .map_err(IdentityError::Policy)?
-                    else {
-                        return Ok(None);
-                    };
-                    let Some(pending) = native
-                        .resume_external_pending(policies.token_provider()?, &proof, &binding)
-                        .await
-                        .map_err(IdentityError::Native)?
-                    else {
-                        return Ok(None);
-                    };
-                    let session = identity_rs::identity::SignInSession::from_verified(
-                        identity_rs::identity::AuthenticationOutcome::AdditionalFactorRequired(pending),
-                    );
-                    Ok(Some(authority.pending(Arc::new(session))?))
-                },
-        }
+        self.invoke_non_password_once(headers, |native, headers, authority, policies| async move {
+            let browser = policies
+                .browser_security()?
+                .bind_browser(authority.backend().clone(), authority.clock())?;
+            browser
+                .authorize(&headers)
+                .await
+                .map_err(IdentityError::Policy)?;
+            let Some((binding, proof)) = browser
+                .take_pending(&headers)
+                .await
+                .map_err(IdentityError::Policy)?
+            else {
+                return Ok(None);
+            };
+            let Some(pending) = native
+                .resume_external_pending(policies.token_provider()?, &proof, &binding)
+                .await
+                .map_err(IdentityError::Native)?
+            else {
+                return Ok(None);
+            };
+            let session = identity_rs::identity::SignInSession::from_verified(
+                identity_rs::identity::AuthenticationOutcome::AdditionalFactorRequired(pending),
+            );
+            Ok(Some(authority.pending(Arc::new(session))?))
+        })
     }
     /// Issue the selected native server-backed browser context and synchronizer
     /// material. Native response/body ownership and narrowed SQL outcomes survive
@@ -3075,19 +3221,17 @@ where
         P::Browser: BrowserComponents<S::Backend>,
         P::Service: CookieSessionService,
     {
-        identity! {
-        identity: self, invoke_once(headers), native: |_, headers, authority, policies| async move {
-                    let browser = policies
-                        .browser_security()?
-                        .bind_browser(authority.backend().clone(), authority.clock())?;
-                    if browser.auth_cookie_name() != policies.ticket_service()?.cookie_name() {
-                        return Err(IdentityError::Configuration(
-                            "browser authentication cookie mismatch",
-                        ));
-                    }
-                    Ok(browser.issue(&headers).await)
-                },
-        }
+        self.invoke_scoped_once(headers, |headers, authority, policies| async move {
+            let browser = policies
+                .browser_security()?
+                .bind_browser(authority.backend().clone(), authority.clock())?;
+            if browser.auth_cookie_name() != policies.ticket_service()?.cookie_name() {
+                return Err(IdentityError::Configuration(
+                    "browser authentication cookie mismatch",
+                ));
+            }
+            Ok(browser.issue(&headers).await)
+        })
     }
     /// Selected native CSRF factory retains the same original SQL failure carrier
     /// as the whole workflow, including browser context errors narrowed to status.
@@ -3103,27 +3247,25 @@ where
     {
         let definition = self.clone();
         move |request: effect_server::Request| {
-            identity! {
-            identity: definition, invoke_once(request), native: |_, request, authority, policies| async move {
-                            if request.method() == http::Method::GET
-                                || request.method() == http::Method::HEAD
-                                || request.method() == http::Method::OPTIONS
-                            {
-                                return Ok(true);
-                            }
-                            let actor = request
-                                .with_extensions(|extensions| extensions.get::<SelfGrant>().cloned())
-                                .ok_or(IdentityError::Unauthorized)?;
-                            let browser = policies
-                                .browser_security()?
-                                .bind_browser(authority.backend().clone(), authority.clock())?;
-                            let grant = authority
-                                .protect_request(&actor, &request, &browser)
-                                .await?;
-                            request.insert_extension(grant);
-                            Ok(true)
-                        },
+            if matches!(
+                *request.method(),
+                http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+            ) {
+                return effect_sync! { body: || true, };
             }
+            definition.invoke_scoped_once(request, |request, authority, policies| async move {
+                let actor = request
+                    .with_extensions(|extensions| extensions.get::<SelfGrant>().cloned())
+                    .ok_or(IdentityError::Unauthorized)?;
+                let browser = policies
+                    .browser_security()?
+                    .bind_browser(authority.backend().clone(), authority.clock())?;
+                let grant = authority
+                    .protect_request_cached(&actor, &request, &browser)
+                    .await?;
+                request.insert_extension(grant);
+                Ok(true)
+            })
         }
     }
     /// Remove the exact selected cookie and native browser context after current
@@ -3143,41 +3285,42 @@ where
         P::Service: CookieSessionService,
         P::Browser: BrowserComponents<S::Backend>,
     {
-        identity! {
-        identity: self, invoke_once((grant, headers)), native: |native, (grant, headers), authority, policies| async move {
-                        let user = current_user(native.user_manager(), authority.revalidate(&grant).await?)
-                            .await?;
-                        let browser = policies
-                            .browser_security()?
-                            .bind_browser(authority.backend().clone(), authority.clock())?;
-                        if browser.auth_cookie_name() != policies.ticket_service()?.cookie_name() {
-                            return Err(IdentityError::Configuration(
-                                "browser authentication cookie mismatch",
-                            ));
-                        }
-                        browser
-                            .authorize(&headers)
-                            .await
-                            .map_err(IdentityError::Policy)?;
-                        acknowledged(
-                            native
-                                .user_manager()
-                                .remove_authentication_token(
-                                    &user,
-                                    &identity_rs::identity::tokens::bearer_login_provider(),
-                                    &identity_rs::identity::tokens::refresh_token_name(),
-                                )
-                                .await,
-                        )?;
-                        browser
-                            .invalidate(&headers)
-                            .await
-                            .map_err(IdentityError::Policy)?;
-                        policies
-                            .ticket_service()?
-                            .sign_out_cookie()
-                            .map_err(IdentityError::Ticket)
-                    },
-        }
+        self.invoke_non_password_once(
+            (grant, headers),
+            |native, (grant, headers), authority, policies| async move {
+                let user =
+                    revalidate_manager_user(&authority, native.user_manager(), &grant).await?;
+                let browser = policies
+                    .browser_security()?
+                    .bind_browser(authority.backend().clone(), authority.clock())?;
+                if browser.auth_cookie_name() != policies.ticket_service()?.cookie_name() {
+                    return Err(IdentityError::Configuration(
+                        "browser authentication cookie mismatch",
+                    ));
+                }
+                browser
+                    .authorize(&headers)
+                    .await
+                    .map_err(IdentityError::Policy)?;
+                acknowledged(
+                    native
+                        .user_manager()
+                        .remove_authentication_token(
+                            &user,
+                            &identity_rs::identity::tokens::bearer_login_provider(),
+                            &identity_rs::identity::tokens::refresh_token_name(),
+                        )
+                        .await,
+                )?;
+                browser
+                    .invalidate(&headers)
+                    .await
+                    .map_err(IdentityError::Policy)?;
+                policies
+                    .ticket_service()?
+                    .sign_out_cookie()
+                    .map_err(IdentityError::Ticket)
+            },
+        )
     }
 }

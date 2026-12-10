@@ -128,18 +128,45 @@ impl PlayButtonProps {
 #[must_use]
 /// Renders play button markup. Emits client-side event bindings for its controls.
 pub fn PlayButton(props: &PlayButtonProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let button_size = match props.size {
+        shared::SIZE_SM => "w-12 h-12",
+        shared::SIZE_MD => "w-16 h-16",
+        shared::SIZE_LG => "w-20 h-20",
+        shared::SIZE_XL => "w-24 h-24",
+        _ => "",
+    };
+    let icon_size = match props.size {
+        shared::SIZE_SM => "w-6 h-6",
+        shared::SIZE_MD => "w-8 h-8",
+        shared::SIZE_LG => "w-10 h-10",
+        shared::SIZE_XL => "w-12 h-12",
+        _ => "",
+    };
     html! {
         button
             type="button"
-            class=(props.build_button_classes())
+            class=(shared::render_classes(&[
+                "rounded-full flex items-center justify-center transition-transform cursor-pointer hover:scale-110",
+                button_size,
+                props.class.as_str(),
+            ]))
             aria-label=(shared::default_strings().play_video_aria_label)
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            data-on:click=[shared::attr_or(attrs, "data-on:click", &props.on_click)]
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
-            svg class=(props.build_icon_classes()) fill="currentColor" viewBox="0 0 20 20" aria-hidden="true" {
+            svg
+                class=(maud::display(format_args!(
+                    "{icon_size}{}text-{}",
+                    if icon_size.is_empty() { "" } else { " " },
+                    props.color,
+                )))
+                fill="currentColor"
+                viewBox="0 0 20 20"
+                aria-hidden="true"
+            {
                 path d="M6.3 2.841A1.5 1.5 0 004 4.11V15.89a1.5 1.5 0 002.3 1.269l9.344-5.89a1.5 1.5 0 000-2.538L6.3 2.84z" {}
             }
         }

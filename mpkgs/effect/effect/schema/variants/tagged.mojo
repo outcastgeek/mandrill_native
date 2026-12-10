@@ -737,15 +737,14 @@ struct TaggedEnumCodec[Branches: EnumBranches](
                 SchemaIssueKind.type_mismatch, 0, ValueKind.object, value.kind()
             )
         if self.policy.unknown_fields.rejects:
-            for index in range(value.count()):
-                var field = value.child(index)
+            var cursor = value.view().first_child()
+            while cursor:
+                var field = cursor.value()
+                var field_name = field.member_name()
                 if not _equal(
-                    field.member_name(), self.tag_field.as_span()
-                ) and not _equal(
-                    field.member_name(), self.content_field.as_span()
-                ):
+                    field_name, self.tag_field.as_span()
+                ) and not _equal(field_name, self.content_field.as_span()):
                     var issue = SchemaIssue(SchemaIssueKind.unknown_field)
-                    var field_name = field.member_name()
                     try:
                         issue.detail = IssueSegment.owned_field(
                             field_name, self.memory
@@ -753,6 +752,7 @@ struct TaggedEnumCodec[Branches: EnumBranches](
                     except error:
                         raise SchemaIssue.backing(error)
                     raise issue^
+                cursor = field.next_sibling()
         var discriminator = value.field(self.tag_field.as_span())
         if not discriminator:
             var issue = SchemaIssue(SchemaIssueKind.missing_field)

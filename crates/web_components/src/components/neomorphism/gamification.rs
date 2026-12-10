@@ -4,6 +4,7 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
+#[cfg(test)]
 use crate::components::shared;
 use crate::components::unstyled::gamification as base;
 use maud::Markup;
@@ -152,90 +153,36 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addScoreBadgeClasses(props: &ScoreBadgeProps) -> ScoreBadgeProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `ScoreBadge` using the base markup with this family's styling applied.
 pub fn ScoreBadge(props: &ScoreBadgeProps) -> Markup {
-    let neo_props = addScoreBadgeClasses(props);
-    base::ScoreBadge(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addStatusBadgeClasses(props: &StatusBadgeProps) -> StatusBadgeProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_score_badge_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `StatusBadge` using the base markup with this family's styling applied.
 pub fn StatusBadge(props: &StatusBadgeProps) -> Markup {
-    let neo_props = addStatusBadgeClasses(props);
-    base::StatusBadge(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addDifficultyBadgeClasses(props: &DifficultyBadgeProps) -> DifficultyBadgeProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_status_badge_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `DifficultyBadge` using the base markup with this family's styling applied.
 pub fn DifficultyBadge(props: &DifficultyBadgeProps) -> Markup {
-    let neo_props = addDifficultyBadgeClasses(props);
-    base::DifficultyBadge(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addGradientStatCardClasses(props: &GradientStatCardProps) -> GradientStatCardProps {
-    let mut props = props.clone();
-    props.class =
-        shared::build_classes(&[props.class.as_str(), "neomorph-flat neomorph-hover-lift"]);
-    props
+    base::render_difficulty_badge_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `GradientStatCard` using the base markup with this family's styling applied.
 pub fn GradientStatCard(props: &GradientStatCardProps) -> Markup {
-    let neo_props = addGradientStatCardClasses(props);
-    base::GradientStatCard(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addItemCardClasses(props: &ItemCardProps) -> ItemCardProps {
-    let mut props = props.clone();
-    props.class =
-        shared::build_classes(&[props.class.as_str(), "neomorph-flat neomorph-hover-lift"]);
-    props
+    base::render_gradient_stat_card_with_extra_class(props, "neomorph-flat neomorph-hover-lift")
 }
 
 #[must_use]
 /// Renders `ItemCard` using the base markup with this family's styling applied.
 pub fn ItemCard(props: &ItemCardProps) -> Markup {
-    let neo_props = addItemCardClasses(props);
-    base::ItemCard(&neo_props)
+    base::render_item_card_with_extra_class(props, "neomorph-flat neomorph-hover-lift")
 }
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addLockedItemCardClasses(props: &LockedItemCardProps) -> LockedItemCardProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addActionItemCardClasses(props: &ActionItemCardProps) -> ActionItemCardProps {
@@ -250,83 +197,51 @@ fn addActionItemCardClasses(props: &ActionItemCardProps) -> ActionItemCardProps 
 #[must_use]
 /// Renders `LockedItemCard` using the base markup with this family's styling applied.
 pub fn LockedItemCard(props: &LockedItemCardProps) -> Markup {
-    let neo_props = addLockedItemCardClasses(props);
-    base::LockedItemCard(&neo_props)
+    base::render_locked_item_card_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `ActionItemCard` using the base markup with this family's styling applied.
 pub fn ActionItemCard(props: &ActionItemCardProps, children: Markup) -> Markup {
-    let neo_props = addActionItemCardClasses(props);
-    base::ActionItemCard(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addStarRatingClasses(props: &StarRatingProps) -> StarRatingProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_action_item_card_with_extra_class(
+        props,
+        "neomorph-flat neomorph-hover-lift",
+        children,
+    )
 }
 
 #[must_use]
 /// Renders `StarRating` using the base markup with this family's styling applied.
 pub fn StarRating(props: &StarRatingProps) -> Markup {
-    let neo_props = addStarRatingClasses(props);
-    base::StarRating(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addFileItemCardClasses(props: &FileItemCardProps) -> FileItemCardProps {
-    let mut props = props.clone();
-    props.class =
-        shared::build_classes(&[props.class.as_str(), "neomorph-flat neomorph-hover-lift"]);
-    props
+    base::render_star_rating_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `FileItemCard` using the base markup with this family's styling applied.
 pub fn FileItemCard(props: &FileItemCardProps) -> Markup {
-    let neo_props = addFileItemCardClasses(props);
-    base::FileItemCard(&neo_props)
+    base::render_file_item_card_with_extra_class(props, "neomorph-flat neomorph-hover-lift")
 }
 
 #[must_use]
 /// Renders `FileItemCardWithAction` using the base markup with this family's styling applied.
 pub fn FileItemCardWithAction(props: &FileItemCardProps, children: Markup) -> Markup {
-    let neo_props = addFileItemCardClasses(props);
-    base::FileItemCardWithAction(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNotificationPillClasses(props: &NotificationPillProps) -> NotificationPillProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_file_item_card_with_action_with_extra_class(
+        props,
+        "neomorph-flat neomorph-hover-lift",
+        children,
+    )
 }
 
 #[must_use]
 /// Renders `NotificationPill` using the base markup with this family's styling applied.
 pub fn NotificationPill(props: &NotificationPillProps) -> Markup {
-    let neo_props = addNotificationPillClasses(props);
-    base::NotificationPill(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addLevelUpOverlayClasses(props: &LevelUpOverlayProps) -> LevelUpOverlayProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_notification_pill_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `LevelUpOverlay` using the base markup with this family's styling applied.
 pub fn LevelUpOverlay(props: &LevelUpOverlayProps, children: Markup) -> Markup {
-    let neo_props = addLevelUpOverlayClasses(props);
-    base::LevelUpOverlay(&neo_props, children)
+    base::render_level_up_overlay_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[cfg(test)]

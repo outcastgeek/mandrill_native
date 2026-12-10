@@ -265,6 +265,10 @@ fn matches_atom(value: PreparedJsonValue<'_>, expected: &[u8]) -> bool {
     value.len() == expected.len() && atom_bytes(value).eq(expected.iter().copied().map(Some))
 }
 
+fn cmp_atom(expected: &[u8], value: PreparedJsonValue<'_>) -> std::cmp::Ordering {
+    expected.iter().copied().map(Some).cmp(atom_bytes(value))
+}
+
 impl<A: Send + Sync + 'static> AtomRef<A> {
     /// Export one consistent value/revision using prepared wire storage.
     pub fn export_prepared<R: Send + Sync + 'static>(
@@ -748,9 +752,8 @@ impl<R: Send + Sync + 'static> PreparedHydrationSet<R> {
             let binding = self
                 .bindings
                 .as_slice()
-                .iter()
-                .position(|binding| matches_atom(atom, binding.atom.as_bytes()))
-                .ok_or(HydrationError::UnknownAtom)?;
+                .binary_search_by(|binding| cmp_atom(binding.atom.as_bytes(), atom))
+                .map_err(|_| HydrationError::UnknownAtom)?;
             if previous.iter().any(|input| input.binding == Some(binding)) {
                 return Err(HydrationError::DuplicateRecord.into());
             }

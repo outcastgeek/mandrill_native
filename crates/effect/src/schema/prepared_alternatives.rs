@@ -41,7 +41,12 @@ pub(super) enum Budget {
     /// Invocation-wide issue accounting shared by nested child contexts.
     Shared(/** Invocation-wide issue accounting shared by nested child contexts. */ IssueBudget),
     /// Local bounded issue accounting used without a shared invocation root.
-    Local { /** Shared or local resource counter charged by this invocation. */ spent: usize, /** Logical upper bound on this invocation's cumulative resource use. */ maximum: usize },
+    Local {
+        /** Shared or local resource counter charged by this invocation. */
+        spent: usize,
+        /** Logical upper bound on this invocation's cumulative resource use. */
+        maximum: usize,
+    },
 }
 impl Budget {
     /// Creates the typed descriptor or cursor from its supplied owners without invoking deferred child codec callbacks.

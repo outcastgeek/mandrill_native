@@ -99,14 +99,17 @@ impl MinimalFeatureLinkProps {
 #[must_use]
 /// Renders minimal feature link markup.
 pub fn MinimalFeatureLink(props: &MinimalFeatureLinkProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         a
             href=(&props.href)
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "group flex items-start gap-3 py-4 px-3 -mx-2 rounded-md transition-colors duration-150",
+                props.class.as_str(),
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             div class="flex-shrink-0 w-6 h-6 mt-0.5 transition-colors duration-150" {
                 span class="text-xl leading-none" { (&props.icon) }

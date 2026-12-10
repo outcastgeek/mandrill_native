@@ -153,7 +153,10 @@ impl<F> Retained<F> {
 /// One-shot callback stored either on the ordinary heap or in an explicitly reserved runtime frame.
 pub enum Once<A: 'static, B: 'static> {
     /// Ordinary system-allocated storage for this operation.
-    System(#[doc = "Boxed callback whose drop is managed by the system drain."] FlatDrop<Box<dyn FnOnce(A) -> B + Send>>),
+    System(
+        #[doc = "Boxed callback whose drop is managed by the system drain."]
+        FlatDrop<Box<dyn FnOnce(A) -> B + Send>>,
+    ),
     /// Concrete runtime-frame storage paired with its matching typed invocation functions.
     Reserved {
         /// Exclusive frame initialized with the concrete callback payload.
@@ -364,7 +367,10 @@ impl<A: 'static, B: 'static> Once<A, B> {
 /// Pending asynchronous work backed by an ordinary boxed future or an explicitly reserved frame.
 pub enum Pending {
     /// Ordinary system-allocated storage for this operation.
-    System(#[doc = "Pinned future in ordinary owned storage."] Pin<Box<dyn Future<Output = Step> + Send>>),
+    System(
+        #[doc = "Pinned future in ordinary owned storage."]
+        Pin<Box<dyn Future<Output = Step> + Send>>,
+    ),
     /// Concrete runtime-frame storage paired with its matching typed invocation functions.
     Reserved {
         /// Frame retaining the future at its pinned address.

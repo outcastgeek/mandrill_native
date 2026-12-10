@@ -415,9 +415,9 @@ pub unsafe extern "C" fn asgi_extensions_add_demo_tag(
             return Ok(());
         }
         // SAFETY: caller passed valid non-null pointers to slices and `list`.
-        let (Some(name), Some(tag)) =
-            (unsafe { (*header_name).as_bytes() }, unsafe { (*static_tag).as_bytes() })
-        else {
+        let (Some(name), Some(tag)) = (unsafe { (*header_name).as_bytes() }, unsafe {
+            (*static_tag).as_bytes()
+        }) else {
             return Ok(());
         };
         if let Some(hook) = DemoHeaderTagHook::new(extension_id, name, tag) {
@@ -476,14 +476,8 @@ pub unsafe extern "C" fn asgi_host_start(
             return Ok(core::ptr::null_mut());
         }
         // SAFETY: validated non-null pointers and slice.
-        let (runtime, cap, vtable, addr_bytes) = unsafe {
-            (
-                &*rt,
-                *capacities,
-                *app,
-                (*bind_addr).as_bytes(),
-            )
-        };
+        let (runtime, cap, vtable, addr_bytes) =
+            unsafe { (&*rt, *capacities, *app, (*bind_addr).as_bytes()) };
         let Some(addr_bytes) = addr_bytes else {
             write_status(AsgiStatus::Invalid);
             return Ok(core::ptr::null_mut());
@@ -779,8 +773,10 @@ pub unsafe extern "C" fn asgi_bridge_try_receive(
         };
         let mut event = AsgiReceiveEvent::default();
         let status = inv.try_receive(&mut event);
-        // SAFETY: caller supplied writable `out_event`.
-        unsafe { out_event.write(event) };
+        if status == AsgiStatus::Ok {
+            // SAFETY: caller supplied writable `out_event`.
+            unsafe { out_event.write(event) };
+        }
         Ok(status.as_i32())
     })
     .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
@@ -863,9 +859,7 @@ pub unsafe extern "C" fn asgi_bridge_send_http_body_static(
         };
         let slice = unsafe { *static_bytes };
         let st = match &inv.body {
-            InvocationBody::Http(h) => unsafe {
-                h.send_http_body_static(slice, more_body != 0)
-            },
+            InvocationBody::Http(h) => unsafe { h.send_http_body_static(slice, more_body != 0) },
             InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
         };
         Ok(st.as_i32())

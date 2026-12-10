@@ -135,7 +135,7 @@ where
     };
     let build = effect_try_sync! {
         body: move || {
-            let mut result = PreparedAttachmentRows { rows: rows.batches.try_checkout()? };
+            let mut result = PreparedAttachmentRows { rows: rows.batches.checkout()? };
             let selected = inputs.collect(request.as_ref().and(form.as_deref()), normalize_role.as_deref())?;
             let inputs = selected.iter();
             if inputs.len() > result.rows.capacity() {
@@ -192,7 +192,7 @@ where
     let admit_error = on_memory.clone();
     let admit = effect_try_sync! {
         body: move || {
-            let output = PreparedAttachmentRows { rows: output.batches.try_checkout()? };
+            let output = PreparedAttachmentRows { rows: output.batches.checkout()? };
             let inputs = inputs.collect(request.as_ref().and(form.as_deref()), input_normalizer.as_deref())?;
             if inputs.iter().len() > output.rows.capacity() {
                 return Err(MemoryError::NoSlot);
@@ -322,10 +322,10 @@ pub fn reserve_attachment_list(
 ) -> Result<PreparedAttachmentListBatch, MemoryError> {
     Ok(PreparedAttachmentListBatch {
         records: PreparedAttachmentRows {
-            rows: records.batches.try_checkout()?,
+            rows: records.batches.checkout()?,
         },
         output: PreparedAttachmentRows {
-            rows: output.batches.try_checkout()?,
+            rows: output.batches.checkout()?,
         },
     })
 }

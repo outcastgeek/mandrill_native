@@ -72,7 +72,13 @@ struct EncodingBytes(JsonOutput, Movable, Sized, Writer):
             var grown = max(total, 4)
             if previous <= Int.max // 2:
                 grown = max(grown, previous * 2)
-            self._values.reserve_capacity(self._memory, grown)
+            try:
+                self._values.reserve_capacity(self._memory, grown)
+            except error:
+                if grown > total:
+                    self._values.reserve_capacity(self._memory, total)
+                else:
+                    raise error^
 
     def reserve_exact(mut self, total: Int) raises MemoryError:
         """Admit an exact known-size payload before the first byte is copied."""

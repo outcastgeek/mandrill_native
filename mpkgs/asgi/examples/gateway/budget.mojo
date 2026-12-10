@@ -56,6 +56,10 @@ comptime RUST_WEBSOCKET_BYTES = 4 * MB
 comptime RUST_BRIDGE_BYTES = 4 * MB
 comptime RUST_PROCESS_BYTES = 0
 
+# Consumer-selected stack scratch budget for `/memory` JSON telemetry formatting
+# (158 literal JSON bytes + 7 * 20 max Int64 decimal digits = 298 B upper bound).
+comptime MEMORY_JSON_STACK_BUF_BYTES = 384
+
 comptime GatewayBlueprint = MemoryBudgetBlueprint[
     ROOT_BUDGET_BYTES,
     64,

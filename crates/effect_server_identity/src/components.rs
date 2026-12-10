@@ -29,12 +29,38 @@ use std::{num::NonZeroUsize, sync::Arc};
 mod prepared_crypto;
 pub use prepared_crypto::{PreparedIdentityCrypto, PreparedPasswordWork};
 
+/// Private password-work retention state carried by a retained native component.
+enum RetainedPermit {
+    /// Ordinary retained component without a prepared password-crypto restriction.
+    None,
+    /// Admitted password-worker quota following retained native aliases.
+    Admitted(
+        #[doc = "Invocation worker quota following retained native aliases."]
+        SharedValue<PreparedSemaphorePermit>,
+    ),
+    /// Non-password invocation marker that fails closed if password hashing/verification is attempted.
+    PasswordWorkDisallowed,
+}
+impl RetainedPermit {
+    /// Share retained invocation quota ownership without cloning application payloads.
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        match self {
+            Self::None => Ok(Self::None),
+            Self::Admitted(permit) => Ok(Self::Admitted(permit.try_clone()?)),
+            Self::PasswordWorkDisallowed => Ok(Self::PasswordWorkDisallowed),
+        }
+    }
+}
+
 /// Retained explicitly selected service with optional invocation ownership.
-pub struct Retained<T>(#[doc = "Original explicitly selected native component generation."] Arc<T>, #[doc = "Optional invocation worker quota following retained native aliases."] Option<SharedValue<PreparedSemaphorePermit>>);
+pub struct Retained<T>(
+    #[doc = "Original explicitly selected native component generation."] Arc<T>,
+    #[doc = "Optional invocation worker quota following retained native aliases."] RetainedPermit,
+);
 impl<T> Retained<T> {
     /// Retain one explicitly selected generation for both native composition and D18.
     pub fn new(service: T) -> Self {
-        Self(Arc::new(service), None)
+        Self(Arc::new(service), RetainedPermit::None)
     }
     /// Borrow its original native component without reacquiring a default.
     #[must_use]
@@ -49,10 +75,7 @@ impl<T> Retained<T> {
     ///
     /// Returns a memory error if retained invocation quota ownership cannot be shared.
     pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
-        Ok(Self(
-            self.0.clone(),
-            self.1.as_ref().map(SharedValue::try_clone).transpose()?,
-        ))
+        Ok(Self(self.0.clone(), self.1.try_clone()?))
     }
 }
 
@@ -168,10 +191,16 @@ impl<U: identity_rs::identity::principal::UserClaimsPrincipalSource<IdentityUser
         user: &'a IdentityUser,
     ) -> Result<identity_rs::identity::principal::ClaimsPrincipal, IdentityResult> {
         use identity_rs::identity::principal::UserClaimsPrincipalFactory;
-        identity_rs::identity::principal::DefaultUserClaimsPrincipalFactory::new(users)
-            .with_options(self.options.clone())
-            .create(user)
-            .await
+        let factory =
+            identity_rs::identity::principal::DefaultUserClaimsPrincipalFactory::new(users);
+        if is_default_claims_options(&self.options) {
+            factory.create(user).await
+        } else {
+            factory
+                .with_options(self.options.clone())
+                .create(user)
+                .await
+        }
     }
     /// Borrow the original native claim mapping shared by issuance and validation.
     fn claims_options(&self) -> &identity_rs::identity::principal::ClaimsIdentityOptions {
@@ -403,6 +432,9 @@ impl<T: PasswordHasher<IdentityUser>> PasswordHasher<IdentityUser> for Retained<
         user: &IdentityUser,
         password: &str,
     ) -> Result<PasswordHashString, PasswordHashError> {
+        if matches!(self.1, RetainedPermit::PasswordWorkDisallowed) {
+            return Err(PasswordHashError::RandomBytesUnavailable);
+        }
         self.0.hash_password(user, password)
     }
     /// Delegate native format/cost/constant-time verification rather than reimplementing it.
@@ -412,6 +444,9 @@ impl<T: PasswordHasher<IdentityUser>> PasswordHasher<IdentityUser> for Retained<
         hash: &str,
         password: &str,
     ) -> PasswordVerificationResult {
+        if matches!(self.1, RetainedPermit::PasswordWorkDisallowed) {
+            return PasswordVerificationResult::Failed;
+        }
         self.0.verify_hashed_password(user, hash, password)
     }
 }
@@ -531,7 +566,7 @@ impl<
     fn bind(&self, backend: B) -> Self::Store {
         identity_rs::identity::protection::ProtectedPersonalDataStore::new(
             backend,
-            Retained(self.protector.0.clone(), None),
+            Retained(self.protector.0.clone(), RetainedPermit::None),
         )
     }
 }
@@ -549,8 +584,10 @@ pub struct NativeUserComponents<SS, UV, PH, PV, LN, D, AP, SP> {
     normalizer: Retained<LN>,
     /// Native interface explicitly requires Clone for its error vocabulary.
     errors: D,
-    /// Immutable native eligibility/capability/expiry policy.
-    options: IdentityOptions,
+    /// Immutable native eligibility/capability/expiry policy shared without repeated clones.
+    options: Arc<IdentityOptions>,
+    /// Precomputed fast path when `options` equals `IdentityOptions::default()`.
+    is_default_options: bool,
     /// Native compatible selected authenticator secret generator.
     generator: fn() -> Result<AuthenticatorKey, ()>,
     /// Selected native finite blocking-work bound.
@@ -562,7 +599,9 @@ pub struct NativeUserComponents<SS, UV, PH, PV, LN, D, AP, SP> {
     /// Application admission restriction, selected once.
     admission: Retained<SP>,
     /// Selected native authentication scheme identity.
-    scheme: String,
+    scheme: Arc<str>,
+    /// Precomputed fast path when `scheme` equals `DEFAULT_AUTHENTICATION_SCHEME`.
+    is_default_scheme: bool,
 }
 impl<SS, UV: UserValidator<IdentityUser>, PH, PV: PasswordValidator<IdentityUser>, LN, D, AP, SP>
     NativeUserComponents<SS, UV, PH, PV, LN, D, AP, SP>
@@ -591,6 +630,9 @@ impl<SS, UV: UserValidator<IdentityUser>, PH, PV: PasswordValidator<IdentityUser
         }
         validator.configure_options(&options.user);
         password_validator.configure_options(options.password);
+        let is_default_options = options == IdentityOptions::default();
+        let is_default_scheme =
+            scheme == identity_rs::identity::ticket::DEFAULT_AUTHENTICATION_SCHEME;
         Ok(Self {
             store,
             validator: Retained::new(validator),
@@ -598,13 +640,15 @@ impl<SS, UV: UserValidator<IdentityUser>, PH, PV: PasswordValidator<IdentityUser
             password_validator: Retained::new(password_validator),
             normalizer: Retained::new(normalizer),
             errors,
-            options,
+            options: Arc::new(options),
+            is_default_options,
             generator,
             password_concurrency,
             prepared_crypto: None,
             authenticator: Retained::new(authenticator),
             admission: Retained::new(admission),
-            scheme,
+            scheme: Arc::from(scheme),
+            is_default_scheme,
         })
     }
 
@@ -674,12 +718,16 @@ where
         let mut hasher = self.hasher.try_clone().map_err(component_memory_error)?;
         match (&self.prepared_crypto, work) {
             (Some(owner), Some(work)) => {
-                hasher.1 = Some(work.admitted_hasher(owner, self.password_concurrency)?);
+                hasher.1 = work.into_permit(owner, self.password_concurrency)?.map_or(
+                    RetainedPermit::PasswordWorkDisallowed,
+                    RetainedPermit::Admitted,
+                );
             }
+            (None, Some(work)) if !work.is_admitted() => {}
             (None, None) => {}
             (Some(_), None) | (None, Some(_)) => return Err(IdentityError::WrongConfiguration),
         }
-        let users = UserManager::with_components_and_error_describer(
+        let mut users = UserManager::with_components_and_error_describer(
             self.store.bind(backend),
             self.validator.try_clone().map_err(component_memory_error)?,
             hasher,
@@ -692,20 +740,48 @@ where
             self.errors.clone(),
         )
         .with_utc_now(clock.callable())
-        .with_authenticator_key_generator(self.generator)
-        .with_password_work_limit(self.password_concurrency)
-        .map_err(IdentityError::Native)?
-        .with_options(self.options.clone())
-        .map_err(IdentityError::Native)?;
-        Ok(SignInManager::new(users)
+        .with_authenticator_key_generator(self.generator);
+        if self.password_concurrency.get() != 2 {
+            users = users
+                .with_password_work_limit(self.password_concurrency)
+                .map_err(IdentityError::Native)?;
+        }
+        if self.is_default_options {
+            users
+                .validate_configuration()
+                .map_err(IdentityError::Native)?;
+        } else {
+            users = users
+                .with_options((*self.options).clone())
+                .map_err(IdentityError::Native)?;
+        }
+        let mut sign_in = SignInManager::new(users)
             .with_authenticator_token_provider(
                 self.authenticator
                     .try_clone()
                     .map_err(component_memory_error)?,
             )
-            .with_sign_in_policy(self.admission.try_clone().map_err(component_memory_error)?)
-            .with_authentication_scheme(self.scheme.clone()))
+            .with_sign_in_policy(self.admission.try_clone().map_err(component_memory_error)?);
+        if !self.is_default_scheme {
+            sign_in = sign_in.with_authentication_scheme(self.scheme.as_ref());
+        }
+        Ok(sign_in)
     }
+}
+
+/// Report whether claim mappings match `ClaimsIdentityOptions::default()` without allocating.
+fn is_default_claims_options(
+    options: &identity_rs::identity::principal::ClaimsIdentityOptions,
+) -> bool {
+    use identity_rs::identity::principal::{
+        DEFAULT_EMAIL_CLAIM_TYPE, DEFAULT_ROLE_CLAIM_TYPE, DEFAULT_SECURITY_STAMP_CLAIM_TYPE,
+        DEFAULT_USER_ID_CLAIM_TYPE, DEFAULT_USER_NAME_CLAIM_TYPE,
+    };
+    options.role_claim_type == DEFAULT_ROLE_CLAIM_TYPE
+        && options.user_name_claim_type == DEFAULT_USER_NAME_CLAIM_TYPE
+        && options.user_id_claim_type == DEFAULT_USER_ID_CLAIM_TYPE
+        && options.email_claim_type == DEFAULT_EMAIL_CLAIM_TYPE
+        && options.security_stamp_claim_type == DEFAULT_SECURITY_STAMP_CLAIM_TYPE
 }
 
 /// Preserve component retention failure as a server input memory error.

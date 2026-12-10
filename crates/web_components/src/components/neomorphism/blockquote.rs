@@ -50,24 +50,31 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Returns the neomorphic class prefix for the blockquote variant.
+fn neomorph_blockquote_class(variant: &str) -> &'static str {
+    match variant {
+        shared::VARIANT_PRIMARY => "neomorph-flat shadow-md",
+        "accent" => "neomorph-raised",
+        _ => "neomorph-concave",
+    }
+}
+
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &BlockquoteProps) -> BlockquoteProps {
     let mut props = props.clone();
-    let neomorph_class = match props.variant {
-        shared::VARIANT_PRIMARY => "neomorph-flat shadow-md",
-        "accent" => "neomorph-raised",
-        _ => "neomorph-concave",
-    };
-    props.class = shared::build_classes(&[neomorph_class, props.class.as_str()]);
+    props.class = shared::build_classes(&[
+        neomorph_blockquote_class(props.variant),
+        props.class.as_str(),
+    ]);
     props
 }
 
 #[must_use]
 /// Renders `Blockquote` using the base markup with this family's styling applied.
 pub fn Blockquote(props: &BlockquoteProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Blockquote(&neo_props, children)
+    base::render_blockquote_with_prefix(props, neomorph_blockquote_class(props.variant), children)
 }
 
 #[must_use]

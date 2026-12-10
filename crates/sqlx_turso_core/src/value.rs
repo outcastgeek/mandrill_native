@@ -81,9 +81,17 @@ pub enum TextValue {
     ),
 }
 impl TextValue {
-    /// Validate a span against frozen row bytes and retain their owner; invalid bounds are rejected.
-    pub(crate) fn prepared(owner: Owner<RowBytes>, range: Range<usize>) -> Option<Self> {
-        let text = std::str::from_utf8(owner.0.get(range)?).ok()?;
+    /// Retain a byte span whose UTF-8 validity was already established during row capture.
+    ///
+    /// # Safety
+    /// `range` must reference valid UTF-8 bytes within `owner`.
+    pub(crate) unsafe fn prepared_validated(
+        owner: Owner<RowBytes>,
+        range: Range<usize>,
+    ) -> Option<Self> {
+        let bytes = owner.0.get(range)?;
+        // SAFETY: caller guarantees `range` spans bytes copied directly from valid UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(bytes) };
         let projection = NonNull::from(text);
         Some(Self::Prepared(PreparedSpan { owner, projection }))
     }
@@ -344,20 +352,14 @@ impl<'r> TursoValueRef<'r> {
     }
 
     /// Read numeric storage for floating-point decoding, accepting `INTEGER` or `REAL` cells.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "SQLite INTEGER-to-REAL conversion rounds signed 64-bit integers to binary64"
+    )]
     fn real(self) -> Result<f64, BoxDynError> {
         match &self.value.kind {
             TursoValueKind::Real(value) => Ok(*value),
-            TursoValueKind::Integer(value) => {
-                let [high0, high1, high2, high3, low0, low1, low2, low3] = value.to_be_bytes();
-                let high = i32::from_be_bytes([high0, high1, high2, high3]);
-                let low = u32::from_be_bytes([low0, low1, low2, low3]);
-                // Each term is exact; only the final sum rounds to binary64.
-                Ok(f64::mul_add(
-                    f64::from(high),
-                    4_294_967_296.0,
-                    f64::from(low),
-                ))
-            }
+            TursoValueKind::Integer(value) => Ok(*value as f64),
             TursoValueKind::Null | TursoValueKind::Text(_) | TursoValueKind::Blob(_) => {
                 Err(Box::new(TursoAdapterError::unsupported(
                     "decoding non-real Turso value as float",
@@ -608,58 +610,14 @@ macro_rules! impl_float_type {
 
 impl_float_type!(f32, f64);
 
-// IEEE round-to-nearest, ties-to-even, without an intermediate floating cast.
-/// Reject a finite f64 value that would overflow the narrower floating-point representation.
-fn narrow_real(value: f64) -> f32 {
-    let [head, second, third, fourth, fifth, ..] = value.to_be_bytes();
-    let sign = u32::from(head & 0x80) << 24;
-    let exponent = (u16::from(head & 0x7f) << 4) | u16::from(second >> 4);
-    let fraction = value.to_bits() & 0x000f_ffff_ffff_ffff;
-    if exponent == 0x7ff {
-        let payload = if fraction == 0 {
-            0
-        } else {
-            let high = u32::from_be_bytes([head, second, third, fourth]);
-            ((high & 0x000f_ffff) << 3) | u32::from(fifth >> 5) | 0x0040_0000
-        };
-        return f32::from_bits(sign | 0x7f80_0000 | payload);
-    }
-    if exponent < 873 {
-        return f32::from_bits(sign);
-    }
-    if exponent > 1150 {
-        return f32::from_bits(sign | 0x7f80_0000);
-    }
-    let normal = exponent >= 897;
-    // The surviving finite range gives shifts 29 or 30..=53, so every
-    // shift and mask below is representable and includes a rounding bit.
-    let shift = if normal {
-        29
-    } else {
-        u32::from(926 - exponent)
-    };
-    let significand = (1_u64 << 52) | fraction;
-    let retained = significand >> shift;
-    let discarded = significand & ((1_u64 << shift) - 1);
-    let halfway = 1_u64 << (shift - 1);
-    let rounded =
-        retained + u64::from(discarded > halfway || (discarded == halfway && retained & 1 != 0));
-    // At most 24 retained bits plus a carry remain after the right shift.
-    let [_, _, _, _, lower0, lower1, lower2, lower3] = rounded.to_be_bytes();
-    let rounded = u32::from_be_bytes([lower0, lower1, lower2, lower3]);
-    let base = if normal {
-        u32::from(exponent - 897) << 23
-    } else {
-        0
-    };
-    // Carry naturally produces the smallest normal or infinity at the edges.
-    f32::from_bits(sign | (base + rounded))
-}
-
 impl<'r> Decode<'r, Turso> for f32 {
     /// Round a native real or integer cell to binary32.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "SQLite REAL decoding to f32 uses IEEE round-to-nearest-even narrowing"
+    )]
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
-        Ok(narrow_real(value.real()?))
+        Ok(value.real()? as Self)
     }
 }
 
@@ -886,19 +844,18 @@ macro_rules! impl_decimal_type {
         #[cfg(feature = $feature)]
         impl<'r> Decode<'r, Turso> for $ty {
             fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
-                let encoded = match &value.value.kind {
+                match &value.value.kind {
                     TursoValueKind::Text(text) => {
-                        Cow::Borrowed(text.strip_prefix("decimal:").unwrap_or(text))
+                        Ok(text.strip_prefix("decimal:").unwrap_or(text).parse()?)
                     }
-                    TursoValueKind::Integer(integer) => Cow::Owned(integer.to_string()),
-                    TursoValueKind::Real(real) => Cow::Owned(real.to_string()),
+                    TursoValueKind::Integer(integer) => Ok(Self::from(*integer)),
+                    TursoValueKind::Real(real) => Ok(real.to_string().parse()?),
                     TursoValueKind::Null | TursoValueKind::Blob(_) => {
-                        return Err(Box::new(TursoAdapterError::unsupported(
+                        Err(Box::new(TursoAdapterError::unsupported(
                             "decoding non-numeric Turso value as decimal",
-                        )));
+                        )))
                     }
-                };
-                Ok(encoded.parse()?)
+                }
             }
         }
     };
@@ -1273,15 +1230,17 @@ impl Encode<'_, Turso> for chrono::NaiveTime {
 impl<'r> Decode<'r, Turso> for chrono::NaiveTime {
     /// Parse the time of day using the supported native time formats.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
-        let sqlite_time_formats = ["%T.f", "%T%.f", "%R", "%RZ", "%T%.fZ", "%R%:z", "%T%.f%:z"];
+        const SQLITE_TIME_FORMATS: [&str; 7] =
+            ["%T.f", "%T%.f", "%R", "%RZ", "%T%.fZ", "%R%:z", "%T%.f%:z"];
 
-        for format in sqlite_time_formats {
-            if let Ok(time) = Self::parse_from_str(value.text()?, format) {
+        let text = value.text()?;
+        for format in SQLITE_TIME_FORMATS {
+            if let Ok(time) = Self::parse_from_str(text, format) {
                 return Ok(time);
             }
         }
 
-        Err(format!("invalid time: {}", value.text()?).into())
+        Err(format!("invalid time: {text}").into())
     }
 }
 
@@ -1304,31 +1263,39 @@ fn decode_chrono_datetime(
 fn decode_chrono_datetime_from_text(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     use chrono::{Offset, TimeZone};
 
+    const SPACE_FORMATS: [(&str, bool); 6] = [
+        ("%F %T%.f", false),
+        ("%F %R", false),
+        ("%F %RZ", false),
+        ("%F %R%:z", true),
+        ("%F %T%.fZ", false),
+        ("%F %T%.f%:z", true),
+    ];
+    const T_FORMATS: [(&str, bool); 6] = [
+        ("%FT%R", false),
+        ("%FT%RZ", false),
+        ("%FT%R%:z", true),
+        ("%FT%T%.f", false),
+        ("%FT%T%.fZ", false),
+        ("%FT%T%.f%:z", true),
+    ];
+
     if let Ok(datetime) = chrono::DateTime::parse_from_rfc3339(value) {
         return Some(datetime);
     }
 
-    let sqlite_datetime_formats = [
-        "%F %T%.f",
-        "%F %R",
-        "%F %RZ",
-        "%F %R%:z",
-        "%F %T%.fZ",
-        "%F %T%.f%:z",
-        "%FT%R",
-        "%FT%RZ",
-        "%FT%R%:z",
-        "%FT%T%.f",
-        "%FT%T%.fZ",
-        "%FT%T%.f%:z",
-    ];
+    let formats = if value.as_bytes().contains(&b'T') {
+        &T_FORMATS
+    } else {
+        &SPACE_FORMATS
+    };
 
-    for format in sqlite_datetime_formats {
-        if let Ok(datetime) = chrono::DateTime::parse_from_str(value, format) {
-            return Some(datetime);
-        }
-
-        if let Ok(datetime) = chrono::NaiveDateTime::parse_from_str(value, format) {
+    for &(format, has_offset) in formats {
+        if has_offset {
+            if let Ok(datetime) = chrono::DateTime::parse_from_str(value, format) {
+                return Some(datetime);
+            }
+        } else if let Ok(datetime) = chrono::NaiveDateTime::parse_from_str(value, format) {
             return Some(chrono::Utc.fix().from_utc_datetime(&datetime));
         }
     }
@@ -1510,19 +1477,24 @@ impl Encode<'_, Turso> for time::Time {
 impl<'r> Decode<'r, Turso> for time::Time {
     /// Parse the allowed times of day, including values without seconds.
     fn decode(value: TursoValueRef<'r>) -> Result<Self, BoxDynError> {
-        let sqlite_time_formats = [
-            format_description!("[hour]:[minute]:[second].[subsecond]"),
-            format_description!("[hour]:[minute]:[second]"),
-            format_description!("[hour]:[minute]"),
-        ];
-
-        for format in sqlite_time_formats {
-            if let Ok(time) = Self::parse(value.text()?, &format) {
+        let text = value.text()?;
+        if text.as_bytes().contains(&b'.') {
+            let format = format_description!("[hour]:[minute]:[second].[subsecond]");
+            if let Ok(time) = Self::parse(text, &format) {
+                return Ok(time);
+            }
+        } else {
+            let with_seconds = format_description!("[hour]:[minute]:[second]");
+            if let Ok(time) = Self::parse(text, &with_seconds) {
+                return Ok(time);
+            }
+            let hour_minute = format_description!("[hour]:[minute]");
+            if let Ok(time) = Self::parse(text, &hour_minute) {
                 return Ok(time);
             }
         }
 
-        Err(format!("invalid time: {}", value.text()?).into())
+        Err(format!("invalid time: {text}").into())
     }
 }
 
@@ -1572,14 +1544,15 @@ fn decode_time_primitive_datetime(
 fn decode_time_primitive_datetime_from_text(
     value: &str,
 ) -> Result<time::PrimitiveDateTime, BoxDynError> {
-    let default_format =
-        format_description!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond]");
-    if let Ok(datetime) = time::PrimitiveDateTime::parse(value, &default_format) {
-        return Ok(datetime);
+    if value.as_bytes().contains(&b'T') {
+        let t_format =
+            format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond]");
+        return Ok(time::PrimitiveDateTime::parse(value, &t_format)?);
     }
 
-    let t_format = format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond]");
-    Ok(time::PrimitiveDateTime::parse(value, &t_format)?)
+    let default_format =
+        format_description!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond]");
+    Ok(time::PrimitiveDateTime::parse(value, &default_format)?)
 }
 
 impl_encode_for_option!(Turso);

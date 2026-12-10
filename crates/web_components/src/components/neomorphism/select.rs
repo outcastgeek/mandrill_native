@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::select as base;
 use maud::Markup;
 
@@ -25,18 +24,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &SelectProps) -> SelectProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-input appearance-none"]);
-    props
-}
-
-#[must_use]
 /// Renders `Select` using the base markup with this family's styling applied.
 pub fn Select(props: &SelectProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Select(&neo_props)
+    base::render_select_with_extra_class(props, "neomorph-input appearance-none")
 }
 
 #[cfg(test)]

@@ -129,7 +129,11 @@ impl DocumentStorage {
     }
     /// Borrows a checked UTF-8 span from the retained input or document text backing.
     fn text(&self, span: TextSpan) -> Option<&str> {
-        std::str::from_utf8(self.text.as_slice().get(span.start..span.end)?).ok()
+        let bytes = self.text.as_slice().get(span.start..span.end)?;
+        // SAFETY: Every write to `DocumentStorage::text` appends valid `&str` bytes
+        // (or copies an already-validated `TextSpan`), and every `TextSpan` records
+        // exact start/end UTF-8 boundaries.
+        Some(unsafe { std::str::from_utf8_unchecked(bytes) })
     }
     /// Borrows the arena node at the selected index, returning absence for invalid identity.
     fn node(&self, index: usize) -> Option<&ManagedNode> {
@@ -489,6 +493,28 @@ impl<'a> PreparedJsonValue<'a> {
     pub(crate) const fn node_index(self) -> usize {
         self.index
     }
+    /// Reborrow another retained node from the same owned document backing.
+    pub(crate) const fn value_at(self, index: usize) -> Self {
+        Self {
+            storage: self.storage,
+            index,
+        }
+    }
+    /// Compute this node's zero-based position within its parent array via its parent link.
+    pub(crate) fn array_index_in_parent(self) -> Option<usize> {
+        let parent_index = self.storage.node(self.index)?.parent?;
+        let parent = self.storage.node(parent_index)?;
+        let mut index = 0usize;
+        let mut sibling = parent.first;
+        while let Some(candidate) = sibling {
+            if candidate == self.index {
+                return Some(index);
+            }
+            sibling = self.storage.node(candidate)?.next;
+            index = index.checked_add(1)?;
+        }
+        None
+    }
     /// Encode only this borrowed subtree through the supplied writer.
     ///
     /// # Errors
@@ -603,9 +629,15 @@ pub struct PreparedJsonParserPool {
 /// Ordinary or physically prepared byte-counting writer authority selected by the reader.
 enum CountingWriters {
     /// Native ownership or allocation backend preserving ordinary behavior.
-    Ordinary(/** Selected writer state retained through this operation's completion. */ Arc<super::super::super::PreparedJsonWriterPool>),
+    Ordinary(
+        /** Selected writer state retained through this operation's completion. */
+        Arc<super::super::super::PreparedJsonWriterPool>,
+    ),
     /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
-    Prepared(/** Selected writer state retained through this operation's completion. */ crate::memory::SharedFrameValue<super::super::super::PreparedJsonWriterPool>),
+    Prepared(
+        /** Selected writer state retained through this operation's completion. */
+        crate::memory::SharedFrameValue<super::super::super::PreparedJsonWriterPool>,
+    ),
 }
 
 impl std::ops::Deref for CountingWriters {
@@ -649,11 +681,20 @@ impl PreparedJsonParseReservation {
 /// Failure while admitting, writing, or parsing a prepared JSON write stage.
 pub enum PreparedWriteStageError {
     /// Physical storage could not admit the write stage.
-    Admission(/** Structured issue from reserving actual parser/writer ownership before callback execution. */ SchemaIssue),
+    Admission(
+        /** Structured issue from reserving actual parser/writer ownership before callback execution. */
+         SchemaIssue,
+    ),
     /// The selected writer refused or failed while producing JSON.
-    Write(/** Structured issue returned by the direct writer witness or its selected output backing. */ SchemaIssue),
+    Write(
+        /** Structured issue returned by the direct writer witness or its selected output backing. */
+         SchemaIssue,
+    ),
     /// The produced JSON failed parsing or representation validation.
-    Parse(/** Structured issue returned while parsing retained writer bytes into the admitted document. */ SchemaIssue),
+    Parse(
+        /** Structured issue returned while parsing retained writer bytes into the admitted document. */
+         SchemaIssue,
+    ),
 }
 impl PreparedJsonParserCapacity {
     /// Actual selected-region components; counting-writer backing is separately supplied.
@@ -815,7 +856,7 @@ impl PreparedJsonParserPool {
         policy: ParsePolicy,
     ) -> Result<PreparedJsonParseReservation, crate::memory::MemoryError> {
         let document = PreparedJsonDocument {
-            storage: guard_document(self.documents.try_checkout()?),
+            storage: guard_document(self.documents.checkout()?),
             root: 0,
         };
         let writer = self
@@ -1226,9 +1267,13 @@ pub enum AssemblyKind<'a> {
     /// A JSON boolean scalar.
     Bool(/** Boolean payload represented by this JSON node. */ bool),
     /// A validated JSON number token.
-    Number(/** Borrowed exact number spelling retained by the surrounding managed document. */ &'a str),
+    Number(
+        /** Borrowed exact number spelling retained by the surrounding managed document. */ &'a str,
+    ),
     /// A UTF-8 JSON string value.
-    String(/** Borrowed decoded string text, or the selected string-shape mismatch error. */ &'a str),
+    String(
+        /** Borrowed decoded string text, or the selected string-shape mismatch error. */ &'a str,
+    ),
     /// An ordered JSON array and its child values.
     Array,
     /// A JSON object retaining its property names and child values.
@@ -1974,13 +2019,14 @@ impl Arena<'_> {
     }
     /// Borrows a checked UTF-8 span from the retained input or document text backing.
     fn text(&self, span: TextSpan) -> Result<&str, SchemaIssue> {
-        std::str::from_utf8(
-            self.text
-                .as_slice()
-                .get(span.start..span.end)
-                .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?,
-        )
-        .map_err(|_| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))
+        let bytes = self
+            .text
+            .as_slice()
+            .get(span.start..span.end)
+            .ok_or_else(|| SchemaIssue::new(SchemaIssueKind::InvalidDefinition))?;
+        // SAFETY: Every write to `Arena::text` appends valid `&str` bytes (or copies
+        // an already-validated `TextSpan`), and every `TextSpan` records exact UTF-8 boundaries.
+        Ok(unsafe { std::str::from_utf8_unchecked(bytes) })
     }
     /// Adds one node/field definition after its selected capacity and definition checks.
     fn add(&mut self, kind: ManagedKind) -> Result<usize, SchemaIssue> {

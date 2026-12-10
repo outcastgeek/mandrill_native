@@ -129,13 +129,22 @@ pub const fn int_to_string(i: i32) -> &'static str {
 #[must_use]
 /// Renders company logos grid markup.
 pub fn CompanyLogosGrid(props: &CompanyLogosGridProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let extra = props.class.trim();
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(maud::display(format_args!(
+                "grid grid-cols-{} md:grid-cols-{} lg:grid-cols-{} gap-{} items-center justify-items-center{}{}",
+                int_to_string(props.columns_sm),
+                int_to_string(props.columns_md),
+                int_to_string(props.columns),
+                props.gap,
+                if extra.is_empty() { "" } else { " " },
+                extra,
+            )))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @for logo in &props.logos {
                 (CompanyLogo(logo))

@@ -1,4 +1,5 @@
 """Typed reusable descriptions; optimistic commit and observed-cell retry."""
+from std.atomic import Ordering
 from std.utils.lock import BlockingScopedLock, BlockingSpinLock
 from std.utils import Variant
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
@@ -858,7 +859,9 @@ struct _Atomic[Value: Movable & Deinitable, DomainError: Movable & Deinitable](
                             state[].waiters.value()[].previous = waiting
                         state[].waiters = waiting
                         waiting[].linked = True
-                        waiting[].notified_epoch = state[].epoch
+                        waiting[].notified_epoch = state[].epoch.load[
+                            ordering=Ordering.relaxed
+                        ]()
                     try:
                         context._arm_wake(waiting[].wake)
                     except error:

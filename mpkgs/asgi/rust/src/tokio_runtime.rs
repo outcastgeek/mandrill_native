@@ -118,8 +118,8 @@ impl AsgiRustRuntime {
             .map_err(AsgiStatus::from_memory)?;
 
         let workers = usize::try_from(config.worker_threads).map_err(|_| AsgiStatus::Config)?;
-        let max_blocking = usize::try_from(config.max_blocking_threads.max(1))
-            .map_err(|_| AsgiStatus::Config)?;
+        let max_blocking =
+            usize::try_from(config.max_blocking_threads.max(1)).map_err(|_| AsgiStatus::Config)?;
         let raw_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
             .max_blocking_threads(max_blocking)
@@ -170,8 +170,7 @@ impl AsgiRustRuntime {
         }
         let prepared_clock = None;
 
-        let host_cancellation =
-            Cancellation::try_new().map_err(AsgiStatus::from_memory)?;
+        let host_cancellation = Cancellation::try_new().map_err(AsgiStatus::from_memory)?;
 
         let signal_stop = if config.install_os_signal_cancel != 0 {
             Some(install_os_signal_listener(&runtime, &host_cancellation)?)
@@ -224,11 +223,15 @@ impl Drop for AsgiRustRuntime {
     }
 }
 
+struct TimerState {
+    done: AtomicBool,
+    cancelled: AtomicBool,
+    wake: MojoWakeSlot,
+}
+
 /// Non-blocking timer bridge backed by `effect_tokio`'s runtime, waking Mojo via `ReturnWaker`.
 pub struct AsgiRustTimer {
-    done: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
-    wake: Arc<MojoWakeSlot>,
+    state: Arc<TimerState>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -240,31 +243,30 @@ impl AsgiRustTimer {
         mojo_wake_ctx: *mut c_void,
         mojo_wake_fn: AsgiWakeFn,
     ) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new(MojoWakeSlot::new());
-        wake.set(MojoWaker::new(mojo_wake_ctx, mojo_wake_fn));
-        let done_task = Arc::clone(&done);
-        let wake_task = Arc::clone(&wake);
+        let state = Arc::new(TimerState {
+            done: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            wake: MojoWakeSlot::new(),
+        });
+        state.wake.set(MojoWaker::new(mojo_wake_ctx, mojo_wake_fn));
+        let task_state = Arc::clone(&state);
         let handle = rt.runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(duration_ms)).await;
-            done_task.store(true, Ordering::Release);
-            wake_task.notify();
+            task_state.done.store(true, Ordering::Release);
+            task_state.wake.notify();
         });
         Self {
-            done,
-            cancelled,
-            wake,
+            state,
             handle: Some(handle),
         }
     }
 
     #[must_use]
     pub fn poll_status(&self) -> AsgiStatus {
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.state.cancelled.load(Ordering::Acquire) {
             return AsgiStatus::Cancelled;
         }
-        if self.done.load(Ordering::Acquire) {
+        if self.state.done.load(Ordering::Acquire) {
             AsgiStatus::Ok
         } else {
             AsgiStatus::Pending
@@ -272,8 +274,8 @@ impl AsgiRustTimer {
     }
 
     pub fn cancel(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.wake.clear();
+        self.state.cancelled.store(true, Ordering::Release);
+        self.state.wake.clear();
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
@@ -286,11 +288,15 @@ impl Drop for AsgiRustTimer {
     }
 }
 
+struct BlockingState {
+    done: AtomicBool,
+    result: AtomicI32,
+    wake: MojoWakeSlot,
+}
+
 /// Non-blocking blocking-pool job bridge backed by `effect_tokio`'s blocking executor.
 pub struct AsgiRustBlocking {
-    done: Arc<AtomicBool>,
-    result: Arc<AtomicI32>,
-    wake: Arc<MojoWakeSlot>,
+    state: Arc<BlockingState>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -319,35 +325,33 @@ impl AsgiRustBlocking {
         mojo_wake_ctx: *mut c_void,
         mojo_wake_fn: AsgiWakeFn,
     ) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(AtomicI32::new(0));
-        let wake = Arc::new(MojoWakeSlot::new());
-        wake.set(MojoWaker::new(mojo_wake_ctx, mojo_wake_fn));
-        let done_task = Arc::clone(&done);
-        let result_task = Arc::clone(&result);
-        let wake_task = Arc::clone(&wake);
+        let state = Arc::new(BlockingState {
+            done: AtomicBool::new(false),
+            result: AtomicI32::new(0),
+            wake: MojoWakeSlot::new(),
+        });
+        state.wake.set(MojoWaker::new(mojo_wake_ctx, mojo_wake_fn));
+        let task_state = Arc::clone(&state);
         let job = SendJob {
             ctx: job_ctx,
             job_fn,
         };
         let handle = rt.runtime.spawn_blocking(move || {
             let code = job.run();
-            result_task.store(code, Ordering::Release);
-            done_task.store(true, Ordering::Release);
-            wake_task.notify();
+            task_state.result.store(code, Ordering::Release);
+            task_state.done.store(true, Ordering::Release);
+            task_state.wake.notify();
         });
         Self {
-            done,
-            result,
-            wake,
+            state,
             handle: Some(handle),
         }
     }
 
     #[must_use]
     pub fn poll_result(&self) -> Option<i32> {
-        if self.done.load(Ordering::Acquire) {
-            Some(self.result.load(Ordering::Acquire))
+        if self.state.done.load(Ordering::Acquire) {
+            Some(self.state.result.load(Ordering::Acquire))
         } else {
             None
         }
@@ -356,7 +360,7 @@ impl AsgiRustBlocking {
 
 impl Drop for AsgiRustBlocking {
     fn drop(&mut self) {
-        self.wake.clear();
+        self.state.wake.clear();
         // Blocking jobs cannot be forcibly killed safely; drop join handle cleanly.
         drop(self.handle.take());
     }

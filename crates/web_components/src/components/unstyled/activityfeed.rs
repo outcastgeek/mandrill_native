@@ -309,17 +309,23 @@ fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> 
     shared::attr_value(attrs, name)
 }
 
-#[must_use]
-/// Renders activity item markup. Emits client-side event bindings for its controls.
-pub fn ActivityItem(props: &ActivityItemProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders activity item markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_activity_item_with_extra_class(
+    props: &ActivityItemProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "flex items-center gap-3 p-3 rounded-lg hover:bg-muted transition-colors duration-150",
+        props.class.as_str(),
+        extra_class,
+    ];
     if props.href.is_empty() {
         html! {
             div
                 id=[shared::optional_attr(&props.id)]
-                class=(props.build_classes())
-                data-testid=[attr(&attrs, "data-testid")]
-                data-on:click=[attr(&attrs, "data-on:click")]
+                class=(shared::render_classes(&class_parts))
+                data-testid=[attr(&props.attributes, "data-testid")]
+                data-on:click=[attr(&props.attributes, "data-on:click")]
             {
                 (activityItemContent(props))
             }
@@ -329,14 +335,20 @@ pub fn ActivityItem(props: &ActivityItemProps) -> Markup {
             a
                 href=(&props.href)
                 id=[shared::optional_attr(&props.id)]
-                class=(props.build_classes())
-                data-testid=[attr(&attrs, "data-testid")]
-                data-on:click=[attr(&attrs, "data-on:click")]
+                class=(shared::render_classes(&class_parts))
+                data-testid=[attr(&props.attributes, "data-testid")]
+                data-on:click=[attr(&props.attributes, "data-on:click")]
             {
                 (activityItemContent(props))
             }
         }
     }
+}
+
+#[must_use]
+/// Renders activity item markup. Emits client-side event bindings for its controls.
+pub fn ActivityItem(props: &ActivityItemProps) -> Markup {
+    render_activity_item_with_extra_class(props, "")
 }
 
 #[must_use]
@@ -350,7 +362,13 @@ pub fn activityItemContent(props: &ActivityItemProps) -> Markup {
             img src=(&props.avatar_src) alt=(&props.username) class="w-8 h-8 rounded-full object-cover flex-shrink-0";
         } @else {
             div class="w-8 h-8 rounded-full bg-accent flex items-center justify-center text-accent-foreground text-xs font-medium flex-shrink-0" {
-                (props.get_avatar_initial())
+                @if !props.avatar_initial.is_empty() {
+                    (&props.avatar_initial)
+                } @else if let Some(ch) = props.username.chars().next() {
+                    (maud::display(ch))
+                } @else {
+                    "?"
+                }
             }
         }
         div class="flex-1 min-w-0" {
@@ -371,29 +389,43 @@ pub fn activityItemContent(props: &ActivityItemProps) -> Markup {
     }
 }
 
-#[must_use]
-/// Renders activity feed markup. Emits client-side event bindings for its controls.
-pub fn ActivityFeed(
+/// Renders activity feed markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_activity_feed_with_extra_class(
     props: &ActivityFeedProps,
+    extra_class: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "flex flex-col rounded-xl border border-border",
+        props.class.as_str(),
+        extra_class,
+    ];
+    let title = if props.title.is_empty() {
+        "Activity"
+    } else {
+        props.title.as_str()
+    };
+    let empty_message = if props.empty_message.is_empty() {
+        "Waiting for activity"
+    } else {
+        props.empty_message.as_str()
+    };
     html! {
         div
-            class=(props.build_classes())
-            data-testid=[attr(&attrs, "data-testid")]
-            data-on:click=[attr(&attrs, "data-on:click")]
+            class=(shared::render_classes(&class_parts))
+            data-testid=[attr(&props.attributes, "data-testid")]
+            data-on:click=[attr(&props.attributes, "data-on:click")]
         {
             div class="flex items-center justify-between p-4 border-b border-border" {
-                h3 class="font-semibold" { (feedTitle(props)) }
+                h3 class="font-semibold" { (title) }
                 @if props.online_count > 0 {
                     div class="flex items-center gap-2 text-sm text-muted-foreground" {
                         span class="relative flex h-2 w-2" {
                             span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-success opacity-75" {}
                             span class="relative inline-flex rounded-full h-2 w-2 bg-success" {}
                         }
-                        span { (formatOnlineCount(props.online_count)) }
+                        span { (props.online_count) " online" }
                     }
                 }
             }
@@ -403,7 +435,7 @@ pub fn ActivityFeed(
             div class="flex-1 overflow-y-auto p-2 space-y-1 min-h-[200px]" {
                 @if props.items.is_empty() {
                     div class="flex flex-col items-center justify-center h-full text-muted-foreground py-8" {
-                        p class="text-sm" { (feedEmptyMessage(props)) }
+                        p class="text-sm" { (empty_message) }
                     }
                 } @else {
                     @for item in &props.items {
@@ -426,6 +458,15 @@ pub fn ActivityFeed(
             (children)
         }
     }
+}
+
+#[must_use]
+/// Renders activity feed markup. Emits client-side event bindings for its controls.
+pub fn ActivityFeed(
+    props: &ActivityFeedProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    render_activity_feed_with_extra_class(props, "", children)
 }
 
 #[must_use]

@@ -2,7 +2,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::components::ComponentInfo;
+use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
@@ -253,10 +253,34 @@ pub fn buildRotateExpression(props: &LanguageSelectorProps) -> String {
     format!("${}Open ? 'rotate-180' : ''", signal_id(props))
 }
 
+/// Formats a language option's click handler expression directly without allocating.
+struct OptionClickExpr<'a> {
+    /// Optional change handler function name.
+    on_change: &'a str,
+    /// Language code argument passed to `on_change`.
+    code: &'a str,
+    /// Signal identifier prefix.
+    id: &'a str,
+}
+
+impl std::fmt::Display for OptionClickExpr<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.on_change.is_empty() {
+            write!(f, "${}Open = false", self.id)
+        } else {
+            write!(
+                f,
+                "{}('{}'); ${}Open = false",
+                self.on_change, self.code, self.id
+            )
+        }
+    }
+}
+
 /// Computes chevron for the component's markup or client-side bindings.
-fn chevron(props: &LanguageSelectorProps) -> Markup {
+fn chevron_for_id(id: &str) -> Markup {
     html! {
-        svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="transition-transform" data-class=(buildRotateExpression(props)) {
+        svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="transition-transform" data-class=(maud::display(format_args!("${id}Open ? 'rotate-180' : ''"))) {
             polyline points="6 9 12 15 18 9" {}
         }
     }
@@ -272,54 +296,79 @@ fn checkmark() -> Markup {
 }
 
 #[must_use]
-/// Renders language selector markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
-pub fn LanguageSelector(props: &LanguageSelectorProps) -> Markup {
-    let current = props.get_current_language();
+/// Renders language selector markup with optional extra classes appended.
+pub(crate) fn render_language_selector_with_extra_class(
+    props: &LanguageSelectorProps,
+    extra_class: &str,
+) -> Markup {
+    let (current_flag, current_name) = props
+        .languages
+        .iter()
+        .find(|language| language.code == props.current_language)
+        .or_else(|| props.languages.first())
+        .map_or(("", "English"), |language| {
+            (language.flag.as_str(), language.name.as_str())
+        });
+    let id = signal_id(props);
+    let dropdown_class = if props.drop_up {
+        "absolute z-50 min-w-[150px] rounded-md border border-border bg-background text-foreground shadow-lg transition-all duration-200 bottom-full mb-1"
+    } else {
+        "absolute z-50 min-w-[150px] rounded-md border border-border bg-background text-foreground shadow-lg transition-all duration-200 mt-1"
+    };
     html! {
         div
-            class=(buildLanguageSelectorClasses(props))
-            data-signals=(buildSignals(props))
-            data-on:click__outside=(buildCloseExpression(props))
+            class=(shared::render_classes(&[
+                "language-selector relative inline-block",
+                props.class.as_str(),
+                extra_class,
+            ]))
+            data-signals=(maud::display(format_args!("{{{id}Open: false}}")))
+            data-on:click__outside=(maud::display(format_args!("${id}Open = false")))
         {
             button
                 type="button"
                 class="inline-flex items-center gap-2 px-3 py-2 rounded-md border border-border bg-background text-foreground hover:bg-muted transition-colors duration-150"
-                data-on:click=(buildToggleExpression(props))
+                data-on:click=(maud::display(format_args!("${id}Open = !${id}Open")))
                 aria-haspopup="listbox"
-                data-attr:aria-expanded=(buildOpenExpression(props))
+                data-attr:aria-expanded=(maud::display(format_args!("${id}Open")))
             {
                 @if props.show_flags {
-                    span class="text-base" { (&current.flag) }
+                    span class="text-base" { (current_flag) }
                 }
                 @if !props.compact {
-                    span class="text-sm" { (&current.name) }
+                    span class="text-sm" { (current_name) }
                 }
-                (chevron(props))
+                (chevron_for_id(id))
             }
             div
-                data-show=(buildOpenExpression(props))
+                data-show=(maud::display(format_args!("${id}Open")))
                 style="display: none"
-                class=(dropdownClasses(props))
+                class=(dropdown_class)
                 role="listbox"
             {
                 @for language in &props.languages {
+                    @let is_current = language.code == props.current_language;
                     button
                         type="button"
-                        class=(getLanguageItemClasses(&language.code, &props.current_language))
-                        role="option"
-                        aria-selected=(if language.code == props.current_language { "true" } else { "false" })
-                        data-on:click=(if props.on_change.is_empty() {
-                            buildCloseExpression(props)
+                        class=(if is_current {
+                            "flex items-center gap-2 w-full px-3 py-2 text-left hover:bg-muted transition-colors duration-150 bg-muted/50"
                         } else {
-                            format!("{}('{}'); {}", props.on_change, language.code, buildCloseExpression(props))
+                            "flex items-center gap-2 w-full px-3 py-2 text-left hover:bg-muted transition-colors duration-150"
                         })
+                        role="option"
+                        aria-selected=(if is_current { "true" } else { "false" })
+                        data-on:click=(maud::display(OptionClickExpr {
+                            on_change: props.on_change.as_str(),
+                            code: language.code.as_str(),
+                            id,
+                        }))
                         data-lang=(&language.code)
                     {
                         @if props.show_flags {
                             span class="text-base" { (&language.flag) }
                         }
                         span class="text-sm" { (&language.name) }
-                        @if language.code == props.current_language {
+                        @if is_current {
                             (checkmark())
                         }
                     }
@@ -327,6 +376,12 @@ pub fn LanguageSelector(props: &LanguageSelectorProps) -> Markup {
             }
         }
     }
+}
+
+#[must_use]
+/// Renders language selector markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
+pub fn LanguageSelector(props: &LanguageSelectorProps) -> Markup {
+    render_language_selector_with_extra_class(props, "")
 }
 
 #[must_use]

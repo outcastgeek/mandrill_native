@@ -110,15 +110,23 @@ impl MegaMenuFooterProps {
 #[must_use]
 /// Renders mega menu footer markup.
 pub fn MegaMenuFooter(props: &MegaMenuFooterProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let link_class_parts = [
+        "text-sm font-medium transition-colors duration-150",
+        props.link_class.as_str(),
+    ];
+    let link_classes = shared::render_classes(&link_class_parts);
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "w-full px-4 py-3 flex items-center gap-6",
+                props.class.as_str(),
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @for link in &props.links {
-                a href=(&link.href) class=(props.build_link_classes()) {
+                a href=(&link.href) class=(link_classes) {
                     (&link.text)
                 }
             }

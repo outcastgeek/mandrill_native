@@ -277,20 +277,37 @@ pub const fn colSpanClass(span: i32) -> &'static str {
 }
 
 #[must_use]
-/// Renders grid markup. Emits client-side event bindings for its controls.
-pub fn Grid(props: &GridProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders grid markup with optional extra classes appended.
+pub(crate) fn render_grid_with_extra_class(
+    props: &GridProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     if props.is_auto_mode() {
+        let min_width = if props.min_item_width.is_empty() {
+            "250px"
+        } else {
+            props.min_item_width.as_str()
+        };
         html! {
             div
-                class=(shared::build_classes(&["grid", gapClass(props.gap), props.class.as_str()]))
-                style=(props.auto_grid_style())
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
-                role=[shared::attr_value(&attrs, "role")]
-                data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-                data-show=[shared::attr_value(&attrs, "data-show")]
+                class=(shared::render_classes(&[
+                    "grid",
+                    gapClass(props.gap),
+                    props.class.as_str(),
+                    extra_class,
+                ]))
+                style=(maud::display(format_args!(
+                    "grid-template-columns: repeat({}, minmax({min_width}, 1fr))",
+                    props.auto_mode
+                )))
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+                role=[shared::attr_value(attrs, "role")]
+                data-on:click=[shared::attr_value(attrs, "data-on:click")]
+                data-show=[shared::attr_value(attrs, "data-show")]
             {
                 (children)
             }
@@ -302,7 +319,7 @@ pub fn Grid(props: &GridProps, children: impl std::borrow::Borrow<Markup>) -> Ma
         let xl = gridColsXLClass(props.cols_xl);
         html! {
             div
-                class=(shared::build_classes(&[
+                class=(shared::render_classes(&[
                     "grid",
                     gridColsClass(props.cols),
                     sm.as_str(),
@@ -311,17 +328,24 @@ pub fn Grid(props: &GridProps, children: impl std::borrow::Borrow<Markup>) -> Ma
                     xl.as_str(),
                     gapClass(props.gap),
                     props.class.as_str(),
+                    extra_class,
                 ]))
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
-                role=[shared::attr_value(&attrs, "role")]
-                data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-                data-show=[shared::attr_value(&attrs, "data-show")]
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+                role=[shared::attr_value(attrs, "role")]
+                data-on:click=[shared::attr_value(attrs, "data-on:click")]
+                data-show=[shared::attr_value(attrs, "data-show")]
             {
                 (children)
             }
         }
     }
+}
+
+#[must_use]
+/// Renders grid markup. Emits client-side event bindings for its controls.
+pub fn Grid(props: &GridProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_grid_with_extra_class(props, children, "")
 }
 
 #[must_use]
@@ -391,7 +415,7 @@ pub fn GridItem(
     let children = children.borrow();
     let class = class.into();
     html! {
-        div class=(shared::build_classes(&[colSpanClass(col_span), class.as_str()])) {
+        div class=(shared::render_classes(&[colSpanClass(col_span), class.as_str()])) {
             (children)
         }
     }

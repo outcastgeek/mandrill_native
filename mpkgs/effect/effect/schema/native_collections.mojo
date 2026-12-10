@@ -284,9 +284,20 @@ struct _State[
                 self.budget.record(self.before, scan.count)
                 try:
                     if len(self.errors) == self.errors.capacity():
-                        self.errors.reserve_capacity(
-                            self.memory, _checked_add(len(self.errors), 1)
-                        )
+                        var required = _checked_add(len(self.errors), 1)
+                        var cap = self.errors.capacity()
+                        var grown = required
+                        if cap <= Int.max // 2:
+                            grown = max(required, cap * 2)
+                        try:
+                            self.errors.reserve_capacity(self.memory, grown)
+                        except error:
+                            if grown > required:
+                                self.errors.reserve_capacity(
+                                    self.memory, required
+                                )
+                            else:
+                                raise error^
                     self.errors.append(issue^)
                 except error:
                     raise SchemaIssue.backing(error)

@@ -2,7 +2,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::components::ComponentInfo;
+use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
 use std::collections::BTreeMap;
 
@@ -148,30 +148,51 @@ pub fn buildLoadingBarClasses(props: &LoadingBarProps) -> String {
 }
 
 #[must_use]
-/// Renders loading bar markup.
-pub fn LoadingBar(props: &LoadingBarProps) -> Markup {
+/// Renders loading bar markup with optional extra classes appended.
+pub(crate) fn render_loading_bar_with_extra_class(
+    props: &LoadingBarProps,
+    extra_class: &str,
+) -> Markup {
     html! {
-        div class=(buildLoadingBarClasses(props)) {
+        div class=(shared::render_classes(&[
+            "loading-bar flex items-center",
+            props.get_size_classes(),
+            props.class.as_str(),
+            extra_class,
+        ])) {
             div class="relative w-full bg-muted rounded-full overflow-hidden" {
                 @if props.progress < 0 {
                     div
-                        class=(format!("h-full {} animate-indeterminate", props.get_variant_classes()))
+                        class=(shared::render_classes(&[
+                            "h-full",
+                            props.get_variant_classes(),
+                            "animate-indeterminate",
+                        ]))
                         style="width: 30%"
                     {}
                 } @else {
                     div
-                        class=(format!("h-full transition-all duration-300 {}", props.get_variant_classes()))
-                        style=(format!("width: {}%", props.progress))
+                        class=(shared::render_classes(&[
+                            "h-full transition-all duration-300",
+                            props.get_variant_classes(),
+                        ]))
+                        style=(maud::display(format_args!("width: {}%", props.progress)))
                     {}
                 }
             }
             @if props.show_label && props.progress >= 0 {
                 span class="ml-2 text-sm text-muted-foreground" {
-                    (format!("{}%", props.progress))
+                    (props.progress) "%"
                 }
             }
         }
     }
+}
+
+#[must_use]
+/// Renders loading bar markup.
+pub fn LoadingBar(props: &LoadingBarProps) -> Markup {
+    render_loading_bar_with_extra_class(props, "")
 }
 
 #[must_use]

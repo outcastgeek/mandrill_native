@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::bottomnav as base;
 use maud::Markup;
 
@@ -35,33 +34,15 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addItemNeomorphClasses(props: &BottomNavItemProps) -> BottomNavItemProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `BottomNavItem` using the base markup with this family's styling applied.
 pub fn BottomNavItem(props: &BottomNavItemProps, children: Markup) -> Markup {
-    let neo_props = addItemNeomorphClasses(props);
-    base::BottomNavItem(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNavNeomorphClasses(props: &BottomNavProps) -> BottomNavProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_bottom_nav_item_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[must_use]
 /// Renders `BottomNav` using the base markup with this family's styling applied.
 pub fn BottomNav(props: &BottomNavProps, children: Markup) -> Markup {
-    let neo_props = addNavNeomorphClasses(props);
-    base::BottomNav(&neo_props, children)
+    base::render_bottom_nav_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[cfg(test)]

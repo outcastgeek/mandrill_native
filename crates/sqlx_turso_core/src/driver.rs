@@ -237,7 +237,7 @@ impl TursoDriver {
         Ok(())
     }
 
-    /// Reuse shared in-memory state under its initialization mutex or create an isolated database.
+    /// Reuse shared in-memory state via lock-free once-initialization or create an isolated database.
     async fn memory_database(options: &TursoConnectOptions) -> Result<turso::Database, Error> {
         if !options.get_shared_cache() {
             return Self::build_database(options, ":memory:").await;
@@ -246,15 +246,11 @@ impl TursoDriver {
         let memory = options
             .memory_state()
             .ok_or_else(|| Error::Protocol("missing in-memory database state".into()))?;
-        let mut database = memory.database.lock().await;
-
-        if let Some(database) = database.as_ref() {
-            return Ok(database.clone());
-        }
-
-        let created = Self::build_database(options, ":memory:").await?;
-        *database = Some(created.clone());
-        Ok(created)
+        memory
+            .database
+            .get_or_try_init(|| Self::build_database(options, ":memory:"))
+            .await
+            .cloned()
     }
 
     /// Apply local IO, encryption, and experimental builder settings before native database creation.

@@ -169,7 +169,7 @@ impl PreparedValidationResults {
     /// # Errors
     /// Returns a memory error if no prepared result slot is available.
     pub fn reserve(&self) -> Result<ValidationResultReservation, MemoryError> {
-        let mut storage = self.slots.try_checkout()?;
+        let mut storage = self.slots.checkout()?;
         storage.issues.clear();
         storage.arguments.clear();
         storage.text.clear();

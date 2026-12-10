@@ -1,4 +1,5 @@
 """Sticky cancellation generations, broadcast observers and admitted trees."""
+from std.atomic import Atomic, Ordering
 from std.builtin._coroutine import AnyCoroutine, _suspend_async
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from std.sys import size_of
@@ -75,10 +76,13 @@ struct _Forward(Movable):
         self.target = target^
 
 
+comptime _STATE_REQUESTED: Int64 = 1
+comptime _STATE_CLOSED: Int64 = 2
+
+
 struct _State(Movable, UnsafeAuditedCapture):
     var gate: BlockingSpinLock
-    var requested: Bool
-    var closed: Bool
+    var _flags: Atomic[Int64]
     var parent: Optional[Cancellation]
     var work: Optional[Cancellation]
     var ordinary: Optional[PreparedValues[_ChildLink]]
@@ -104,8 +108,7 @@ struct _State(Movable, UnsafeAuditedCapture):
         var observers: Optional[SlotPool[_Observer]] = None,
     ):
         self.gate = BlockingSpinLock()
-        self.requested = False
-        self.closed = False
+        self._flags = Atomic[Int64](0)
         self.parent = None
         self.work = None
         self.ordinary = None
@@ -117,6 +120,39 @@ struct _State(Movable, UnsafeAuditedCapture):
         self.linkable = linkable
         self.head = None
         self.forward = None
+
+    @inline(.always)
+    def is_requested_acquire(self) -> Bool:
+        return (
+            self._flags.load[ordering=Ordering.acquire]() & _STATE_REQUESTED
+        ) != 0
+
+    @inline(.always)
+    def is_requested_locked(self) -> Bool:
+        return (
+            self._flags.load[ordering=Ordering.relaxed]() & _STATE_REQUESTED
+        ) != 0
+
+    @inline(.always)
+    def is_closed_locked(self) -> Bool:
+        return (
+            self._flags.load[ordering=Ordering.relaxed]() & _STATE_CLOSED
+        ) != 0
+
+    @inline(.always)
+    def mark_requested_locked(mut self):
+        var flags = self._flags.load[ordering=Ordering.relaxed]()
+        self._flags.store[ordering=Ordering.release](flags | _STATE_REQUESTED)
+
+    @inline(.always)
+    def mark_closed_locked(mut self):
+        var flags = self._flags.load[ordering=Ordering.relaxed]()
+        self._flags.store[ordering=Ordering.release](flags | _STATE_CLOSED)
+
+    @inline(.always)
+    def clear_requested_exclusive(mut self):
+        var flags = self._flags.load[ordering=Ordering.relaxed]()
+        self._flags.store[ordering=Ordering.relaxed](flags & _STATE_CLOSED)
 
     def unlink_observer(
         mut self, observer: Pointer[_Observer, MutUntrackedOrigin]
@@ -208,11 +244,15 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
         self._unsafe_state = unsafe_state^
 
     @staticmethod
+    def _make_ordinary_state(var memory: PreparedMemory) -> _State:
+        return _State(memory^)
+
+    @staticmethod
     def prepare(memory: PreparedMemory) raises MemoryError -> Self:
-        var retained = memory.try_clone()
-        var reserved = memory.reserve[_State]()
         return Self(
-            unsafe_state=reserved^.initialize(_State(retained^)).share()
+            unsafe_state=memory._reserve_shared_with_memory[
+                _State, Self._make_ordinary_state
+            ]()
         )
 
     @staticmethod
@@ -225,21 +265,19 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
     def try_clone(self) raises MemoryError -> Self:
         return Self(unsafe_state=self._unsafe_state.try_clone())
 
+    @inline(.always)
     def is_requested(self) -> Bool:
         var state = self._unsafe_state._unsafe_mut_pointer()
-        var requested: Bool
-        with BlockingScopedLock(state[].gate):
-            requested = state[].requested
+        var requested = state[].is_requested_acquire()
         _ = self._unsafe_state
         return requested
 
     def reserve_prepared_wait_owned(
         self,
     ) raises MemoryError -> OwnedCancellationWait:
+        # prepared_observers is immutable after _State initialization.
         var state = self._unsafe_state._unsafe_mut_pointer()
-        var prepared: Bool
-        with BlockingScopedLock(state[].gate):
-            prepared = state[].prepared_observers
+        var prepared = state[].prepared_observers
         _ = self._unsafe_state
         if not prepared:
             raise MemoryError(MemoryError.MissingRuntimeStorage)
@@ -297,7 +335,7 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
                 )
                 var state = self._unsafe_state._unsafe_mut_pointer()
                 with BlockingScopedLock(state[].gate):
-                    if not state[].requested:
+                    if not state[].is_requested_locked():
                         var pointer = ordinary._unsafe_mut_pointer()
                         pointer[].next = state[].head
                         pointer[].linked = True
@@ -314,10 +352,13 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
         self,
     ) raises MemoryError -> Optional[SharedSlot[_Observer]]:
         var state = self._unsafe_state._unsafe_mut_pointer()
+        if state[].is_requested_acquire():
+            _ = self._unsafe_state
+            return None
         var record: Optional[SharedSlot[_Observer]] = None
         var refusal: Optional[MemoryError] = None
         with BlockingScopedLock(state[].gate):
-            if not state[].requested:
+            if not state[].is_requested_locked():
                 try:
                     if state[].prepared_observers:
                         if not state[].observers:
@@ -331,9 +372,7 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
                         record = (
                             state[]
                             .ordinary_memory.value()
-                            .reserve[_Observer]()
-                            .initialize(_Observer())
-                            .share()
+                            ._reserve_shared[_Observer](_Observer())
                         )
                     var pointer = record.value()._unsafe_mut_pointer()
                     pointer[].previous = None
@@ -356,16 +395,14 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
     ) raises MemoryError -> CancellationForwardRegistration:
         var source = self.try_clone()
         var retained_target = target.try_clone()
-        var record = memory.reserve[_Forward]().initialize(
+        var record = memory._reserve_shared[_Forward](
             _Forward(retained_target^)
         )
         var state = self._unsafe_state._unsafe_mut_pointer()
-        var pointer = Pointer[_Forward, MutUntrackedOrigin](
-            unsafe_from_address=record.address()
-        )
+        var pointer = record._unsafe_mut_pointer()
         var requested: Bool
         with BlockingScopedLock(state[].gate):
-            requested = state[].requested
+            requested = state[].is_requested_locked()
             if not requested:
                 pointer[].next = state[].forward
                 if state[].forward:
@@ -374,11 +411,11 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
                 state[].forward = pointer
         _ = self._unsafe_state
         if requested:
-            var pending: Optional[_RunWake] = record.value().target.take()
+            var pending: Optional[_RunWake] = pointer[].target.take()
             if case .some(wake) = pending:
                 wake.notify()
         return CancellationForwardRegistration(
-            unsafe_source=source^, unsafe_record=record^
+            unsafe_source=source^, unsafe_shared_record=record^
         )
 
     def _detach_parent(self) -> Optional[Self]:
@@ -403,7 +440,7 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
                 unsafe_from_address=cell.address()
             )
             var parent = _detach_parent_at(pointer)
-            cell.value().requested = False
+            cell.value().clear_requested_exclusive()
             cell.value().work = None
             cell.value().ordinary = None
             cell.value().selected = None
@@ -426,7 +463,7 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
         var requested: Bool
         var refusal: Optional[MemoryError] = None
         with BlockingScopedLock(state[].gate):
-            requested = state[].requested
+            requested = state[].is_requested_locked()
             if not requested:
                 try:
                     if not state[].ordinary:
@@ -472,16 +509,25 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
     def close(self):
         var state = self._unsafe_state._unsafe_mut_pointer()
         with BlockingScopedLock(state[].gate):
-            state[].closed = True
+            state[].mark_closed_locked()
         _ = self._unsafe_state
 
     def request(self) -> Bool:
         var state = self._unsafe_state._unsafe_mut_pointer()
+        if (
+            state[]._flags.load[ordering=Ordering.acquire]()
+            & (_STATE_REQUESTED | _STATE_CLOSED)
+        ) != 0:
+            _ = self._unsafe_state
+            return False
         var first: Bool
         with BlockingScopedLock(state[].gate):
-            first = not state[].closed and not state[].requested
+            first = (
+                not state[].is_closed_locked()
+                and not state[].is_requested_locked()
+            )
             if first:
-                state[].requested = True
+                state[].mark_requested_locked()
         _ = self._unsafe_state
         if not first:
             return False
@@ -592,8 +638,9 @@ struct _Propagation(Movable):
         var state = child._unsafe_state._unsafe_mut_pointer()
         var first: Bool
         with BlockingScopedLock(state[].gate):
-            first = not state[].requested
-            state[].requested = True
+            first = not state[].is_requested_locked()
+            if first:
+                state[].mark_requested_locked()
             if first and self.pending:
                 state[].work = self.pending.take()
         _ = child._unsafe_state
@@ -698,9 +745,11 @@ struct OwnedCancellationWait(Movable, UnsafeAuditedCapture):
     def audit_capture():
         pass  # The token and pinned observer own every native registration.
 
+    @inline(.always)
     def is_ready(self) -> Bool:
         return self._token.is_requested()
 
+    @inline(.always)
     def poll(self) -> Bool:
         return self.is_ready()
 
@@ -730,7 +779,7 @@ struct OwnedCancellationWait(Movable, UnsafeAuditedCapture):
         var state = self._token._unsafe_state._unsafe_mut_pointer()
         var ready: Bool
         with BlockingScopedLock(state[].gate):
-            ready = state[].requested
+            ready = state[].is_requested_locked()
             if not ready and self._record:
                 if self._record.value()._unsafe_mut_pointer()[].driver:
                     previous = (
@@ -750,7 +799,7 @@ struct OwnedCancellationWait(Movable, UnsafeAuditedCapture):
         var state = self._token._unsafe_state._unsafe_mut_pointer()
         var ready: Bool
         with BlockingScopedLock(state[].gate):
-            ready = state[].requested
+            ready = state[].is_requested_locked()
             if not ready and self._record:
                 self._record.value()._unsafe_mut_pointer()[].handle = handle
         _ = self._token._unsafe_state
@@ -943,7 +992,7 @@ struct PreparedCancellationBank(Movable, UnsafeAuditedCapture):
         var requested: Bool
         var refusal: Optional[MemoryError] = None
         with BlockingScopedLock(state[].gate):
-            requested = state[].requested
+            requested = state[].is_requested_locked()
             if not requested:
                 try:
                     if not state[].selected:
@@ -988,7 +1037,7 @@ struct PreparedCancellationBank(Movable, UnsafeAuditedCapture):
         var root = parent.try_child(roots)
         var state = root._unsafe_state._unsafe_mut_pointer()
         with BlockingScopedLock(state[].gate):
-            if not state[].requested:
+            if not state[].is_requested_locked():
                 state[].selected = links.take()
         _ = root._unsafe_state
         _ = links^
@@ -1072,13 +1121,12 @@ struct CancellationWait[token_origin: Origin](Movable):
         self._state = unsafe_state
         self._record = unsafe_record^
 
+    @inline(.always)
     def is_ready(self) -> Bool:
         var state = Pointer[_State, MutUntrackedOrigin](
             unsafe_from_address=Int(self._state)
         )
-        var ready: Bool
-        with BlockingScopedLock(state[].gate):
-            ready = state[].requested
+        var ready = state[].is_requested_acquire()
         _ = self._state
         return ready
 
@@ -1109,7 +1157,7 @@ struct CancellationWait[token_origin: Origin](Movable):
         )
         var ready: Bool
         with BlockingScopedLock(state[].gate):
-            ready = state[].requested
+            ready = state[].is_requested_locked()
             if not ready and self._record:
                 self._record.value()._unsafe_mut_pointer()[].handle = handle
         _ = self._state
@@ -1333,7 +1381,7 @@ struct PreparedCancellation(Movable, UnsafeAuditedCapture):
                 var links = self._bank._links.value().try_checkout_nonblocking()
                 var state = child_token._unsafe_state._unsafe_mut_pointer()
                 with BlockingScopedLock(state[].gate):
-                    if not state[].requested:
+                    if not state[].is_requested_locked():
                         state[].selected = links^
             except:
                 pass

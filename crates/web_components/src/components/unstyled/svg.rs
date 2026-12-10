@@ -301,29 +301,58 @@ pub fn SVG(props: &SVGProps) -> Markup {
     if !props.should_render() {
         return html! {};
     }
-    let container_attrs = props.build_container_attributes();
-    let image_attrs = props.build_image_attributes();
+    let container_attrs = &props.container_attributes;
+    let image_attrs = &props.attributes;
+    let container_aria_hidden = if props.decorative {
+        Some("true")
+    } else {
+        attr(container_attrs, "aria-hidden")
+    };
+    let image_aria_hidden = if props.decorative {
+        Some("true")
+    } else {
+        attr(image_attrs, "aria-hidden")
+    };
+    let resolved_src = props.src.trim();
+    let resolved_alt = if props.decorative {
+        ""
+    } else if !props.alt.trim().is_empty() {
+        props.alt.trim()
+    } else {
+        props.title.trim()
+    };
+    let title = if !props.decorative && !props.title.trim().is_empty() {
+        Some(props.title.trim())
+    } else {
+        attr(image_attrs, "title")
+    };
     html! {
         span
-            class=(props.build_container_classes())
-            aria-hidden=[attr(&container_attrs, "aria-hidden")]
-            id=[attr(&container_attrs, "id")]
-            data-testid=[attr(&container_attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "inline-flex shrink-0 items-center justify-center overflow-hidden",
+                props.container_class.as_str(),
+            ]))
+            aria-hidden=[container_aria_hidden]
+            id=[attr(container_attrs, "id")]
+            data-testid=[attr(container_attrs, "data-testid")]
         {
             img
-                class=(props.build_image_classes())
-                src=[attr(&image_attrs, "src")]
-                alt=(props.resolved_alt())
-                title=[attr(&image_attrs, "title")]
-                width=[attr(&image_attrs, "width")]
-                height=[attr(&image_attrs, "height")]
-                loading=[attr(&image_attrs, "loading")]
-                decoding=[attr(&image_attrs, "decoding")]
-                fetchpriority=[attr(&image_attrs, "fetchpriority")]
-                aria-hidden=[attr(&image_attrs, "aria-hidden")]
-                id=[attr(&image_attrs, "id")]
-                data-testid=[attr(&image_attrs, "data-testid")]
-                data-icon=[attr(&image_attrs, "data-icon")]
+                class=(shared::render_classes(&[
+                    "block shrink-0 object-contain",
+                    props.class.as_str(),
+                ]))
+                src=(resolved_src)
+                alt=(resolved_alt)
+                title=[title]
+                width=[shared::attr_or(image_attrs, "width", &props.width)]
+                height=[shared::attr_or(image_attrs, "height", &props.height)]
+                loading=(props.resolved_loading())
+                decoding=(props.resolved_decoding())
+                fetchpriority=[shared::attr_or(image_attrs, "fetchpriority", props.fetch_priority.trim())]
+                aria-hidden=[image_aria_hidden]
+                id=[attr(image_attrs, "id")]
+                data-testid=[attr(image_attrs, "data-testid")]
+                data-icon=[attr(image_attrs, "data-icon")]
             {}
         }
     }

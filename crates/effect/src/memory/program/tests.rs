@@ -135,7 +135,9 @@ fn activation_respects_prepared_reuse_policy() {
 }
 
 /// Raw pointer wrapper whose private protocol establishes transfer ownership across test threads.
-struct SendPointer(#[doc = "Typed value retained by this memory capability or diagnostic."] *mut u8);
+struct SendPointer(
+    #[doc = "Typed value retained by this memory capability or diagnostic."] *mut u8,
+);
 // SAFETY: tests transfer unique ownership, never dereference across threads.
 unsafe impl Send for SendPointer {}
 impl SendPointer {

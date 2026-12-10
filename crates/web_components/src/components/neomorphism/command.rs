@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::command as base;
 use maud::Markup;
 
@@ -48,78 +47,33 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addCommandClasses(props: &CommandProps) -> CommandProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `Command` using the base markup with this family's styling applied.
 pub fn Command(props: &CommandProps, children: Markup) -> Markup {
-    let neo_props = addCommandClasses(props);
-    base::Command(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addInputClasses(props: &CommandInputProps) -> CommandInputProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-inset"]);
-    props
+    base::render_command_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[must_use]
 /// Renders `CommandInput` using the base markup with this family's styling applied.
 pub fn CommandInput(props: &CommandInputProps) -> Markup {
-    let neo_props = addInputClasses(props);
-    base::CommandInput(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addListClasses(props: &CommandListProps) -> CommandListProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_command_input_with_extra_class(props, "neomorph-inset")
 }
 
 #[must_use]
 /// Renders `CommandList` using the base markup with this family's styling applied.
 pub fn CommandList(props: &CommandListProps, children: Markup) -> Markup {
-    let neo_props = addListClasses(props);
-    base::CommandList(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addGroupClasses(props: &CommandGroupProps) -> CommandGroupProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_command_list_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[must_use]
 /// Renders `CommandGroup` using the base markup with this family's styling applied.
 pub fn CommandGroup(props: &CommandGroupProps, children: Markup) -> Markup {
-    let neo_props = addGroupClasses(props);
-    base::CommandGroup(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addItemClasses(props: &CommandItemProps) -> CommandItemProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-hover-lift"]);
-    props
+    base::render_command_group_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[must_use]
 /// Renders `CommandItem` using the base markup with this family's styling applied.
 pub fn CommandItem(props: &CommandItemProps, children: Markup) -> Markup {
-    let neo_props = addItemClasses(props);
-    base::CommandItem(&neo_props, children)
+    base::render_command_item_with_extra_class(props, "neomorph-hover-lift", children)
 }
 
 #[cfg(test)]

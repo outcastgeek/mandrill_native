@@ -186,7 +186,7 @@ impl PreparedShortcodeRenderer {
                     if let Err(error) = check_shortcode(&token, &options, storage.limits) {
                         return Exit::Fail(memory_error(error));
                     }
-                    let mut output = match storage.output.try_checkout() {
+                    let mut output = match storage.output.checkout() {
                         Ok(output) => output,
                         Err(error) => return Exit::Fail(memory_error(error)),
                     };

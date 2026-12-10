@@ -113,18 +113,39 @@ impl TursoTypeInfo {
         })
     }
 
+    /// Return a static slice for common exact-case `SQLite`/Turso declared type names.
+    pub(crate) fn static_name(name: &str) -> Option<&'static str> {
+        match name {
+            "NULL" => Some("NULL"),
+            "INT" => Some("INT"),
+            "INTEGER" => Some("INTEGER"),
+            "BIGINT" => Some("BIGINT"),
+            "SMALLINT" => Some("SMALLINT"),
+            "TINYINT" => Some("TINYINT"),
+            "REAL" => Some("REAL"),
+            "FLOAT" => Some("FLOAT"),
+            "DOUBLE" => Some("DOUBLE"),
+            "DOUBLE PRECISION" => Some("DOUBLE PRECISION"),
+            "TEXT" => Some("TEXT"),
+            "BLOB" => Some("BLOB"),
+            "NUMERIC" => Some("NUMERIC"),
+            "DECIMAL" => Some("DECIMAL"),
+            "BOOLEAN" => Some("BOOLEAN"),
+            "BOOL" => Some("BOOL"),
+            "DATE" => Some("DATE"),
+            "TIME" => Some("TIME"),
+            "DATETIME" => Some("DATETIME"),
+            "TIMESTAMP" => Some("TIMESTAMP"),
+            "ANY" => Some("ANY"),
+            _ => None,
+        }
+    }
+
     /// Intern common storage classes as static names and retain other names in shared storage.
     pub(crate) fn from_borrowed_name(name: &str) -> Self {
         Self {
-            name: match name {
-                "NULL" => TypeName::Static("NULL"),
-                "INT" => TypeName::Static("INT"),
-                "INTEGER" => TypeName::Static("INTEGER"),
-                "REAL" => TypeName::Static("REAL"),
-                "TEXT" => TypeName::Static("TEXT"),
-                "BLOB" => TypeName::Static("BLOB"),
-                name => TypeName::Shared(Arc::from(name)),
-            },
+            name: Self::static_name(name)
+                .map_or_else(|| TypeName::Shared(Arc::from(name)), TypeName::Static),
         }
     }
 

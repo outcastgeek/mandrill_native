@@ -4,6 +4,7 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
+#[cfg(test)]
 use crate::components::shared;
 use crate::components::unstyled::code as base;
 use maud::{Markup, html};
@@ -49,6 +50,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &CodeProps) -> CodeProps {
@@ -65,8 +67,12 @@ fn addNeomorphClasses(props: &CodeProps) -> CodeProps {
 #[must_use]
 /// Renders `Code` using the base markup with this family's styling applied.
 pub fn Code(props: &CodeProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Code(&neo_props, children)
+    let prefix = if props.inline {
+        "neomorph-concave-sm"
+    } else {
+        "neomorph-concave shadow-inner"
+    };
+    base::render_code_with_prefix(props, prefix, children)
 }
 
 #[must_use]

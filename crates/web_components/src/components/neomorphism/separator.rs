@@ -63,18 +63,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &SeparatorProps) -> SeparatorProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-divider"]);
-    props
-}
-
-#[must_use]
 /// Renders `Separator` using the base markup with this family's styling applied.
 pub fn Separator(props: &SeparatorProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Separator(&neo_props)
+    base::render_separator_with_extra_class(props, "neomorph-divider")
 }
 
 #[must_use]

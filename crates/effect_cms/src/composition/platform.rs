@@ -121,7 +121,9 @@ pub const fn compose_platform<
     T: Send + 'static,
     X: Send + 'static,
     R: Send + Sync + 'static,
->(dependencies: Dependencies<E, A, T, X, R>) -> Platform<E, A, T, X, R> {
+>(
+    dependencies: Dependencies<E, A, T, X, R>,
+) -> Platform<E, A, T, X, R> {
     Platform { dependencies }
 }
 impl<

@@ -18,6 +18,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, Any, CorsLayer, ExposeHeaders};
 
+/// Standard RFC 7239 Forwarded header name.
+static FORWARDED: HeaderName = http::header::FORWARDED;
+/// Legacy X-Forwarded-For proxy chain header name.
+static X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+/// Legacy X-Forwarded-Proto transport scheme header name.
+static X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+/// Legacy X-Forwarded-Host authority header name.
+static X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
 /// Prepared absolute HTTP(S) origin without credentials, path, query or fragment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
@@ -220,33 +229,8 @@ impl TrustedForwarding {
             });
         }
         let (client, scheme, authority) = match self.header {
-            ForwardedHeader::Legacy => {
-                let chain = header_list(headers, "x-forwarded-for", self.hops)?;
-                let scheme = header_list(headers, "x-forwarded-proto", self.hops)?.next_back();
-                let authority = header_list(headers, "x-forwarded-host", self.hops)?.next_back();
-                (
-                    self.follow_chain(peer.ip(), chain.rev().map(Ok))?,
-                    scheme,
-                    authority,
-                )
-            }
-            ForwardedHeader::Standard => {
-                let entries = header_list(headers, "forwarded", self.hops)?;
-                // Validate all entries in wire order before following only the trusted suffix.
-                let mut last = None;
-                for entry in entries {
-                    last = Some(forwarded_entry(entry)?);
-                }
-                let chain = header_items(headers, "forwarded")
-                    .rev()
-                    .map(|entry| forwarded_entry(entry).map(|value| value.client));
-                let client = self.follow_chain(peer.ip(), chain)?;
-                (
-                    client,
-                    last.and_then(|entry| entry.scheme),
-                    last.and_then(|entry| entry.authority),
-                )
-            }
+            ForwardedHeader::Legacy => self.resolve_legacy(peer.ip(), headers)?,
+            ForwardedHeader::Standard => self.resolve_standard(peer.ip(), headers)?,
         };
         let scheme = scheme
             .map(|value| match value {
@@ -272,28 +256,112 @@ impl TrustedForwarding {
         })
     }
 
-    /// Walk forwarded addresses only while each preceding hop is an explicitly
-    /// trusted peer; stop interpreting the chain at the first untrusted address.
-    fn follow_chain<'a>(
+    /// Single-pass parser for legacy `X-Forwarded-For` / `Proto` / `Host` headers.
+    fn resolve_legacy<'a>(
         &self,
-        mut client: IpAddr,
-        addresses: impl Iterator<Item = Result<&'a str, WebError>>,
-    ) -> Result<IpAddr, WebError> {
-        for address in addresses {
-            if !self.peers.contains(&client) {
-                break;
+        peer: IpAddr,
+        headers: &'a HeaderMap,
+    ) -> Result<(IpAddr, Option<&'a str>, Option<&'a str>), WebError> {
+        let mut client = peer;
+        let mut count = 0_usize;
+        let mut follow = true;
+        let mut address_invalid = false;
+        for header in headers.get_all(&X_FORWARDED_FOR).into_iter().rev() {
+            let header = header
+                .to_str()
+                .map_err(|_| WebError::Metadata(X_FORWARDED_FOR.as_str().into()))?;
+            for value in header.rsplit(',') {
+                let value = value.trim();
+                if count == self.hops.get() || value.is_empty() {
+                    return Err(WebError::Metadata(X_FORWARDED_FOR.as_str().into()));
+                }
+                count += 1;
+                if follow {
+                    if !self.peers.contains(&client) {
+                        follow = false;
+                    } else if let Ok(next) = parse_forwarded_ip(value) {
+                        client = next;
+                    } else {
+                        follow = false;
+                        address_invalid = true;
+                    }
+                }
             }
-            let address = address?;
-            client = address
-                .strip_prefix('[')
-                .and_then(|value| value.strip_suffix(']'))
-                .unwrap_or(address)
-                .parse::<IpAddr>()
-                .or_else(|_| address.parse::<SocketAddr>().map(|a| a.ip()))
-                .map_err(|_| WebError::Metadata("forwarded client address".into()))?;
         }
-        Ok(client)
+        let scheme = header_last(headers, &X_FORWARDED_PROTO, self.hops)?;
+        let authority = header_last(headers, &X_FORWARDED_HOST, self.hops)?;
+        if address_invalid {
+            return Err(WebError::Metadata("forwarded client address".into()));
+        }
+        Ok((client, scheme, authority))
     }
+
+    /// Single-pass reverse parser for RFC 7239 `Forwarded` headers.
+    fn resolve_standard<'a>(
+        &self,
+        peer: IpAddr,
+        headers: &'a HeaderMap,
+    ) -> Result<(IpAddr, Option<&'a str>, Option<&'a str>), WebError> {
+        let mut client = peer;
+        let mut count = 0_usize;
+        let mut follow = true;
+        let mut address_invalid = false;
+        let mut entry_error: Option<WebError> = None;
+        let mut last_scheme = None;
+        let mut last_authority = None;
+        for header in headers.get_all(&FORWARDED).into_iter().rev() {
+            let header = header
+                .to_str()
+                .map_err(|_| WebError::Metadata(FORWARDED.as_str().into()))?;
+            for raw in header.rsplit(',') {
+                let raw = raw.trim();
+                if count == self.hops.get() || raw.is_empty() {
+                    return Err(WebError::Metadata(FORWARDED.as_str().into()));
+                }
+                match forwarded_entry(raw) {
+                    Ok(entry) => {
+                        if count == 0 {
+                            last_scheme = entry.scheme;
+                            last_authority = entry.authority;
+                        }
+                        if follow {
+                            if !self.peers.contains(&client) {
+                                follow = false;
+                            } else if let Ok(next) = parse_forwarded_ip(entry.client) {
+                                client = next;
+                            } else {
+                                follow = false;
+                                address_invalid = true;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        entry_error = Some(error);
+                        follow = false;
+                    }
+                }
+                count += 1;
+            }
+        }
+        if let Some(error) = entry_error {
+            return Err(error);
+        }
+        if address_invalid {
+            return Err(WebError::Metadata("forwarded client address".into()));
+        }
+        Ok((client, last_scheme, last_authority))
+    }
+}
+
+/// Parse one forwarded IP or bracketed IPv6 / socket address into an `IpAddr`.
+fn parse_forwarded_ip(address: &str) -> Result<IpAddr, WebError> {
+    address
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(address)
+        .parse::<IpAddr>()
+        .or_else(|_| address.parse::<SocketAddr>().map(|addr| addr.ip()))
+        .map_err(|_| WebError::Metadata("forwarded client address".into()))
 }
 
 #[derive(Clone, Copy)]
@@ -362,39 +430,28 @@ fn forwarded_value(value: &str) -> Result<&str, WebError> {
     }
     Ok(value)
 }
-/// Read a bounded comma-separated native header list before interpreting addresses.
-fn header_list<'a>(
+/// Validate a bounded comma-separated native header list in one pass and return its last value.
+fn header_last<'a>(
     headers: &'a HeaderMap,
-    name: &'static str,
+    name: &'static HeaderName,
     maximum: NonZeroUsize,
-) -> Result<impl DoubleEndedIterator<Item = &'a str>, WebError> {
-    let mut count = 0;
+) -> Result<Option<&'a str>, WebError> {
+    let mut count = 0_usize;
+    let mut last = None;
     for header in headers.get_all(name) {
         let header = header
             .to_str()
-            .map_err(|_| WebError::Metadata(name.into()))?;
+            .map_err(|_| WebError::Metadata(name.as_str().into()))?;
         for value in header.split(',') {
-            if count == maximum.get() || value.trim().is_empty() {
-                return Err(WebError::Metadata(name.into()));
+            let value = value.trim();
+            if count == maximum.get() || value.is_empty() {
+                return Err(WebError::Metadata(name.as_str().into()));
             }
             count += 1;
+            last = Some(value);
         }
     }
-    Ok(header_items(headers, name))
-}
-
-/// Iterate native comma-separated header items in their original wire-field order.
-fn header_items<'a>(
-    headers: &'a HeaderMap,
-    name: &'static str,
-) -> impl DoubleEndedIterator<Item = &'a str> {
-    headers.get_all(name).into_iter().flat_map(|header| {
-        header
-            .to_str()
-            .ok()
-            .into_iter()
-            .flat_map(|value| value.split(',').map(str::trim))
-    })
+    Ok(last)
 }
 /// Prepared HSTS policy. Max age is explicitly supplied in whole seconds.
 #[derive(Clone, Copy)]
@@ -734,26 +791,26 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Security<E, R> {
         if let Some(defaults) = &self.browser_defaults {
             headers
                 .try_insert(
-                    "x-content-type-options",
+                    http::header::X_CONTENT_TYPE_OPTIONS,
                     HeaderValue::from_static("nosniff"),
                 )
                 .map_err(|_| {
                     WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
                 })?;
             headers
-                .try_insert("referrer-policy", defaults.referrer.clone())
+                .try_insert(http::header::REFERRER_POLICY, defaults.referrer.clone())
                 .map_err(|_| {
                     WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
                 })?;
             headers
-                .try_insert("x-frame-options", defaults.frame.clone())
+                .try_insert(http::header::X_FRAME_OPTIONS, defaults.frame.clone())
                 .map_err(|_| {
                     WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
                 })?;
         }
         if let Some(csp) = &self.csp {
             headers
-                .try_insert("content-security-policy", bind_csp(csp)?)
+                .try_insert(http::header::CONTENT_SECURITY_POLICY, bind_csp(csp)?)
                 .map_err(|_| {
                     WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
                 })?;

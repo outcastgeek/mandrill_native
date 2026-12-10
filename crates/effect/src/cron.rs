@@ -730,7 +730,7 @@ impl Cron {
         if after > through {
             return Err(CronEvalError::ReversedWindow.into());
         }
-        let mut occurrences = output.try_checkout().map_err(PreparedCronError::Memory)?;
+        let mut occurrences = output.checkout().map_err(PreparedCronError::Memory)?;
         self.scan_occurrences(after, through, zone, transitions, budget, |occurrence| {
             occurrences
                 .try_push(occurrence)

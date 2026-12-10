@@ -158,21 +158,19 @@ impl PreparedMemoryConfigSource {
             .state()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = state
-            .entries
-            .as_mut_slice()
-            .iter_mut()
-            .find(|entry| entry.matches(path))
-        {
-            let old = entry.value.replace(value);
-            drop(state);
-            return Ok(old);
+        let mut vacant = None;
+        for (index, entry) in state.entries.as_mut_slice().iter_mut().enumerate() {
+            if entry.value.is_none() {
+                if vacant.is_none() {
+                    vacant = Some(index);
+                }
+            } else if entry.matches(path) {
+                let old = entry.value.replace(value);
+                drop(state);
+                return Ok(old);
+            }
         }
-        let Some(entry) = state
-            .entries
-            .as_mut_slice()
-            .iter_mut()
-            .find(|entry| entry.value.is_none())
+        let Some(entry) = vacant.and_then(|index| state.entries.as_mut_slice().get_mut(index))
         else {
             return Err((MemoryError::NoSlot, value));
         };

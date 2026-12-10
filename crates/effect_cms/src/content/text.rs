@@ -104,12 +104,18 @@ pub fn tags_to_json(raw: &str) -> String {
     if raw.trim().is_empty() {
         return "[]".to_owned();
     }
-    let tags = split_delimited_values(raw);
-    let mut encoded = String::from("[");
-    for (index, tag) in tags.iter().enumerate() {
-        if index > 0 {
+    let mut encoded = String::with_capacity(raw.len().saturating_add(4));
+    encoded.push('[');
+    let mut first = true;
+    for tag in raw
+        .split(['\n', '\r', ',', ';'])
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !first {
             encoded.push(',');
         }
+        first = false;
         push_json_string(&mut encoded, tag);
     }
     encoded.push(']');
@@ -125,7 +131,7 @@ pub fn sanitize_html(html: &str) -> String {
 /// Derive a stable slug from a title.
 #[must_use]
 pub fn slugify(title: &str) -> String {
-    let mut slug = String::with_capacity(title.len());
+    let mut slug = String::with_capacity(title.len().min(SLUG_MAX_CHARS + 1));
     let mut separator_pending = false;
     for character in title
         .chars()
@@ -137,11 +143,17 @@ pub fn slugify(title: &str) -> String {
             }
             separator_pending = false;
             slug.push(character);
+            if slug.len() >= SLUG_MAX_CHARS {
+                break;
+            }
         } else {
             separator_pending = true;
         }
     }
-    slug.chars().take(SLUG_MAX_CHARS).collect()
+    if slug.len() > SLUG_MAX_CHARS {
+        slug.truncate(SLUG_MAX_CHARS);
+    }
+    slug
 }
 
 /// Build a filename from a slug and an extension.
@@ -170,18 +182,11 @@ pub fn slug_filename(slug: &str, extension: &str, fallback: &str) -> String {
 /// Split newline-, comma- and semicolon-separated values.
 #[must_use]
 pub fn split_delimited_values(raw: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut current = String::new();
-    for character in raw.chars() {
-        if matches!(character, '\n' | '\r' | ',' | ';') {
-            push_trimmed(&mut values, &current);
-            current.clear();
-            continue;
-        }
-        current.push(character);
-    }
-    push_trimmed(&mut values, &current);
-    values
+    raw.split(['\n', '\r', ',', ';'])
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Encode one keyed text object.
@@ -243,39 +248,56 @@ pub fn delimited_json_text_pairs(
     if first_key.is_empty() && second_key.is_empty() {
         return "[]".to_owned();
     }
-    let first_values = split_delimited_values(first_raw);
-    let second_values = split_delimited_values(second_raw);
+    let first_values: Vec<&str> = first_raw
+        .split(['\n', '\r', ',', ';'])
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    let second_values: Vec<&str> = second_raw
+        .split(['\n', '\r', ',', ';'])
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
     let max_len = first_values.len().max(second_values.len());
     if max_len == 0 {
         return "[]".to_owned();
     }
-    let mut records: Vec<BTreeMap<&str, &str>> = Vec::new();
+    let estimated = first_raw
+        .len()
+        .saturating_add(second_raw.len())
+        .saturating_add(max_len.saturating_mul(first_key.len() + second_key.len() + 12))
+        .saturating_add(2);
+    let mut encoded = String::with_capacity(estimated);
+    encoded.push('[');
     for index in 0..max_len {
-        let first = string_at(&first_values, index);
-        let second = string_at(&second_values, index);
-        if first.is_empty() && second.is_empty() {
-            continue;
-        }
-        // One string map is built per record, so two equal keys
-        // keep the second value instead of emitting a duplicate JSON member.
-        let mut record: BTreeMap<&str, &str> = BTreeMap::new();
-        if !first_key.is_empty() && !first.is_empty() {
-            record.insert(first_key, first);
-        }
-        if !second_key.is_empty() && !second.is_empty() {
-            record.insert(second_key, second);
-        }
-        records.push(record);
-    }
-    if records.is_empty() {
-        return "[]".to_owned();
-    }
-    let mut encoded = String::from("[");
-    for (index, record) in records.iter().enumerate() {
         if index > 0 {
             encoded.push(',');
         }
-        encoded.push_str(&json_object(record));
+        let first = first_values.get(index).copied().unwrap_or("");
+        let second = second_values.get(index).copied().unwrap_or("");
+        let has_first = !first_key.is_empty() && !first.is_empty();
+        let has_second = !second_key.is_empty() && !second.is_empty();
+        encoded.push('{');
+        // Match map insertion semantics in sorted key order: equal keys keep the second value.
+        match (has_first, has_second) {
+            (false, false) => {}
+            (true, false) => push_json_pair(&mut encoded, first_key, first),
+            (false, true) => push_json_pair(&mut encoded, second_key, second),
+            (true, true) => match first_key.cmp(second_key) {
+                std::cmp::Ordering::Equal => push_json_pair(&mut encoded, second_key, second),
+                std::cmp::Ordering::Less => {
+                    push_json_pair(&mut encoded, first_key, first);
+                    encoded.push(',');
+                    push_json_pair(&mut encoded, second_key, second);
+                }
+                std::cmp::Ordering::Greater => {
+                    push_json_pair(&mut encoded, second_key, second);
+                    encoded.push(',');
+                    push_json_pair(&mut encoded, first_key, first);
+                }
+            },
+        }
+        encoded.push('}');
     }
     encoded.push(']');
     encoded
@@ -297,28 +319,16 @@ pub fn json_text_pair_values(raw: &str, first_key: &str, second_key: &str) -> (S
     let Some(document) = crate::json_text::normalize_json_string_tokens(raw.as_bytes()) else {
         return (String::new(), String::new());
     };
-    let payload: Vec<BTreeMap<String, String>> =
-        match serde_json::from_slice::<Vec<Option<BTreeMap<String, Option<String>>>>>(&document) {
-            // A string-map collection accepts a `null` record and a `null` member;
-            // both are the zero value there, so they are dropped here before the
-            // shared blank-dropping loop.
-            Ok(payload) => payload
-                .into_iter()
-                .flatten()
-                .map(|record| {
-                    record
-                        .into_iter()
-                        .filter_map(|(key, value)| value.map(|value| (key, value)))
-                        .collect()
-                })
-                .collect(),
-            Err(_) => return (String::new(), String::new()),
-        };
+    let Ok(payload) =
+        serde_json::from_slice::<Vec<Option<BTreeMap<String, Option<String>>>>>(&document)
+    else {
+        return (String::new(), String::new());
+    };
     let mut first_values: Vec<String> = Vec::new();
     let mut second_values: Vec<String> = Vec::new();
-    for item in &payload {
+    for item in payload.into_iter().flatten() {
         if !first_key.is_empty()
-            && let Some(value) = item.get(first_key)
+            && let Some(value) = item.get(first_key).and_then(std::option::Option::as_deref)
         {
             let value = value.trim();
             if !value.is_empty() {
@@ -326,7 +336,7 @@ pub fn json_text_pair_values(raw: &str, first_key: &str, second_key: &str) -> (S
             }
         }
         if !second_key.is_empty()
-            && let Some(value) = item.get(second_key)
+            && let Some(value) = item.get(second_key).and_then(std::option::Option::as_deref)
         {
             let value = value.trim();
             if !value.is_empty() {
@@ -337,32 +347,11 @@ pub fn json_text_pair_values(raw: &str, first_key: &str, second_key: &str) -> (S
     (first_values.join("\n"), second_values.join("\n"))
 }
 
-/// Append one trimmed value when it is not blank.
-fn push_trimmed(values: &mut Vec<String>, value: &str) {
-    let trimmed = value.trim();
-    if !trimmed.is_empty() {
-        values.push(trimmed.to_owned());
-    }
-}
-
-/// The trimmed value at an index, or the empty string.
-fn string_at(values: &[String], index: usize) -> &str {
-    values.get(index).map_or_default(|value| value.trim())
-}
-
-/// Encode one JSON object with its members in sorted key order.
-fn json_object(pairs: &BTreeMap<&str, &str>) -> String {
-    let mut encoded = String::from("{");
-    for (index, (key, value)) in pairs.iter().enumerate() {
-        if index > 0 {
-            encoded.push(',');
-        }
-        push_json_string(&mut encoded, key);
-        encoded.push(':');
-        push_json_string(&mut encoded, value);
-    }
-    encoded.push('}');
-    encoded
+/// Append one JSON object member.
+fn push_json_pair(encoded: &mut String, key: &str, value: &str) {
+    push_json_string(encoded, key);
+    encoded.push(':');
+    push_json_string(encoded, value);
 }
 
 /// Append one JSON-encoded string.

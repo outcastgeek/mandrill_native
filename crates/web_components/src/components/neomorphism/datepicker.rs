@@ -24,16 +24,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &DatePickerProps) -> DatePickerProps {
-    props.clone()
-}
-
-#[must_use]
 /// Renders `DatePicker` using the base markup with this family's styling applied.
 pub fn DatePicker(props: &DatePickerProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::DatePicker(&neo_props)
+    base::DatePicker(props)
 }
 
 #[cfg(test)]

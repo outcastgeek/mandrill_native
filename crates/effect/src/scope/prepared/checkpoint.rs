@@ -43,11 +43,7 @@ struct Resume<E: Send + 'static> {
 }
 impl<E: Send + 'static> ConsumeWithFrame<(), Step> for Entry<E> {
     /// Dispatches the next LIFO finalizer while recycling this `Entry` slot into `Resume`.
-    fn consume_with_frame(
-        mut self,
-        entry_frame: FrameReservation<'static, Self>,
-        (): (),
-    ) -> Step {
+    fn consume_with_frame(mut self, entry_frame: FrameReservation<'static, Self>, (): ()) -> Step {
         match self.work.pop() {
             Some(finalizer) => {
                 let entry = entry_frame.into_recycled();

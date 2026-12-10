@@ -12,7 +12,7 @@ use effect::memory::{
 };
 use effect::{
     Cancellation, Defect, Effect, EffectEnvironment, Exit, SharedValue, effect, effect_future,
-    effect_retry, effect_try_blocking, effect_try_sync, memory, schedule,
+    effect_retry, effect_try_blocking, effect_try_sync, memory, schedule, service,
 };
 use std::alloc::{Allocator, Layout, System};
 use std::fmt;
@@ -285,9 +285,15 @@ struct Workspace {
 /// Ordinary or process-region ownership of the managed application workspace.
 enum WorkspaceOwner {
     /// Use the ordinary system-backed representation retained here.
-    System(#[doc = "Managed input and output workspace retained through application execution."] Arc<Workspace>),
+    System(
+        #[doc = "Managed input and output workspace retained through application execution."]
+        Arc<Workspace>,
+    ),
     /// Use ownership retained in a caller-provisioned region frame.
-    Regional(#[doc = "Managed input and output workspace retained through application execution."] effect::memory::SharedFrameValue<Workspace>),
+    Regional(
+        #[doc = "Managed input and output workspace retained through application execution."]
+        effect::memory::SharedFrameValue<Workspace>,
+    ),
 }
 
 impl std::ops::Deref for WorkspaceOwner {
@@ -527,26 +533,23 @@ fn load_samples(
         storage: storage;
         let owner = Arc::clone(&owner);
         let selected = retain.clone()?;
-        let (files, retries, delay) = effect_future! {
-            with_env; storage: &selected,
-            body: |environment: Arc<AppEnv>, _| async move {
-                let retries = environment.retries;
-                let delay = environment.retry_delay;
-                (environment, retries, delay)
-            },
+        let (retries, delay) = service! {
+            storage: &selected,
+            env |environment: &AppEnv| { (environment.retries, environment.retry_delay) },
         }?;
         let load_storage = effect! { retain_construction; storage: &selected, }?;
         let input = effect_future! {
             exit_with_context;
             storage: &selected,
             body: move |environment: Arc<AppEnv>, context| {
-                let owners = (|| {
-                    Ok::<_, MemoryError>((load_storage.try_clone()?, Arc::clone(&files)))
-                })().map_err(|error| load_storage.capacity_error(error));
+                let storage = load_storage
+                    .try_clone()
+                    .map_err(|error| load_storage.capacity_error(error));
+                let files = Arc::clone(&environment);
                 let owner = Arc::clone(&owner);
                 async move {
-                    let (storage, files) = match owners {
-                        Ok(owners) => owners,
+                    let storage = match storage {
+                        Ok(storage) => storage,
                         Err(error) => return Exit::Fail(error),
                     };
                     let failure = match owner.workspace.input_errors.reserve() {

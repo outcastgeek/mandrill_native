@@ -42,7 +42,7 @@ impl<K: Ord, V> Map<K, V> {
         match self {
             Self::Ordinary(_) => Ok(()),
             Self::Regional(values)
-                if self.contains_key(key) || values.len() < values.capacity() =>
+                if values.len() < values.capacity() || self.contains_key(key) =>
             {
                 Ok(())
             }
@@ -50,7 +50,6 @@ impl<K: Ord, V> Map<K, V> {
         }
     }
     pub(crate) fn insert(&mut self, key: K, value: V) -> Result<Option<V>, MemoryError> {
-        self.admit(&key)?;
         match self {
             Self::Ordinary(values) => Ok(values.insert(key, value)),
             Self::Regional(values) => match values
@@ -66,14 +65,15 @@ impl<K: Ord, V> Map<K, V> {
                     value,
                 ))),
                 Err(index) => {
-                    // Complete preflight above and exclusive metadata ownership
-                    // prove capacity; no user callback occurs between these steps.
+                    if values.len() == values.capacity() {
+                        return Err(MemoryError::NoSlot);
+                    }
                     values.push_reserved((key, value));
-                    values
-                        .as_mut_slice()
-                        .get_mut(index..)
-                        .ok_or(MemoryError::NoSlot)?
-                        .rotate_right(1);
+                    if let Some(tail) = values.as_mut_slice().get_mut(index..)
+                        && tail.len() > 1
+                    {
+                        tail.rotate_right(1);
+                    }
                     Ok(None)
                 }
             },
@@ -139,10 +139,10 @@ pub(super) enum Set<K: 'static> {
     Regional(LeasedSet<K>),
 }
 impl<K: Ord + 'static> Set<K> {
-    pub(super) fn pop_first(&mut self) -> Option<K> {
+    pub(super) fn pop_last(&mut self) -> Option<K> {
         match self {
-            Self::Ordinary(values) => values.pop_first(),
-            Self::Regional(values) => values.values.remove_first(),
+            Self::Ordinary(values) => values.pop_last(),
+            Self::Regional(values) => values.values.pop(),
         }
     }
     pub(super) fn try_clone(&self) -> Result<Self, MemoryError>
@@ -153,7 +153,7 @@ impl<K: Ord + 'static> Set<K> {
             Self::Ordinary(values) => Ok(Self::Ordinary(values.clone())),
             Self::Regional(values) => {
                 let pool = values.pool.try_clone()?;
-                let mut copy = pool.try_checkout()?;
+                let mut copy = pool.checkout()?;
                 for value in values.values.as_slice() {
                     copy.push(value.clone()).map_err(|_| MemoryError::NoSlot)?;
                 }
@@ -172,7 +172,7 @@ impl<K: Ord + 'static> Set<K> {
         match self {
             Self::Ordinary(_) => Ok(()),
             Self::Regional(values)
-                if self.contains(key) || values.values.len() < values.values.capacity() =>
+                if values.values.len() < values.values.capacity() || self.contains(key) =>
             {
                 Ok(())
             }
@@ -180,19 +180,20 @@ impl<K: Ord + 'static> Set<K> {
         }
     }
     pub(super) fn insert(&mut self, key: K) -> Result<bool, MemoryError> {
-        self.admit(&key)?;
         match self {
             Self::Ordinary(values) => Ok(values.insert(key)),
             Self::Regional(values) => match values.values.as_slice().binary_search(&key) {
                 Ok(_) => Ok(false),
                 Err(index) => {
+                    if values.values.len() == values.values.capacity() {
+                        return Err(MemoryError::NoSlot);
+                    }
                     values.values.push_reserved(key);
-                    values
-                        .values
-                        .as_mut_slice()
-                        .get_mut(index..)
-                        .ok_or(MemoryError::NoSlot)?
-                        .rotate_right(1);
+                    if let Some(tail) = values.values.as_mut_slice().get_mut(index..)
+                        && tail.len() > 1
+                    {
+                        tail.rotate_right(1);
+                    }
                     Ok(true)
                 }
             },
@@ -242,7 +243,7 @@ impl<K: 'static> Iterator for SetIntoIter<K> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Ordinary(values) => values.next(),
-            Self::Regional(values) => values.values.remove_first(),
+            Self::Regional(values) => values.values.pop(),
         }
     }
 }
@@ -252,7 +253,10 @@ impl<K: 'static> IntoIterator for Set<K> {
     fn into_iter(self) -> Self::IntoIter {
         match self {
             Self::Ordinary(values) => SetIntoIter::Ordinary(values.into_iter()),
-            Self::Regional(values) => SetIntoIter::Regional(values),
+            Self::Regional(mut values) => {
+                values.values.as_mut_slice().reverse();
+                SetIntoIter::Regional(values)
+            }
         }
     }
 }

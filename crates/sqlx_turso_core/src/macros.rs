@@ -181,45 +181,53 @@ fn datetime_type_path(
     }
 }
 
+#[cfg(feature = "chrono")]
 /// Resolve a declared temporal type into its chrono Rust type path.
 fn chrono_type_path(info: &TursoTypeInfo) -> Option<Result<&'static str, TypeCheckingError>> {
-    let _ = info;
-    #[cfg(feature = "chrono")]
+    if <sqlx_core::types::chrono::NaiveDate as Type<Turso>>::type_info() == *info
+        || info.has_date_affinity()
     {
-        if <sqlx_core::types::chrono::NaiveDate as Type<Turso>>::type_info() == *info
-            || info.has_date_affinity()
-        {
-            return Some(Ok("::sqlx_turso::sqlx::types::chrono::NaiveDate"));
-        }
+        return Some(Ok("::sqlx_turso::sqlx::types::chrono::NaiveDate"));
+    }
 
-        if <sqlx_core::types::chrono::NaiveDateTime as Type<Turso>>::type_info() == *info
-            || info.has_datetime_affinity()
-        {
-            return Some(Ok("::sqlx_turso::sqlx::types::chrono::NaiveDateTime"));
-        }
+    if <sqlx_core::types::chrono::NaiveDateTime as Type<Turso>>::type_info() == *info
+        || info.has_datetime_affinity()
+    {
+        return Some(Ok("::sqlx_turso::sqlx::types::chrono::NaiveDateTime"));
     }
 
     None
 }
 
+#[cfg(not(feature = "chrono"))]
+/// Return no chrono mapping when the `chrono` feature is disabled.
+const fn chrono_type_path(
+    _info: &TursoTypeInfo,
+) -> Option<Result<&'static str, TypeCheckingError>> {
+    None
+}
+
+#[cfg(feature = "time")]
 /// Resolve a declared temporal type into its time Rust type path.
 fn time_type_path(info: &TursoTypeInfo) -> Option<Result<&'static str, TypeCheckingError>> {
-    let _ = info;
-    #[cfg(feature = "time")]
+    if <sqlx_core::types::time::Date as Type<Turso>>::type_info() == *info
+        || info.has_date_affinity()
     {
-        if <sqlx_core::types::time::Date as Type<Turso>>::type_info() == *info
-            || info.has_date_affinity()
-        {
-            return Some(Ok("::sqlx_turso::sqlx::types::time::Date"));
-        }
-
-        if <sqlx_core::types::time::PrimitiveDateTime as Type<Turso>>::type_info() == *info
-            || info.has_datetime_affinity()
-        {
-            return Some(Ok("::sqlx_turso::sqlx::types::time::PrimitiveDateTime"));
-        }
+        return Some(Ok("::sqlx_turso::sqlx::types::time::Date"));
     }
 
+    if <sqlx_core::types::time::PrimitiveDateTime as Type<Turso>>::type_info() == *info
+        || info.has_datetime_affinity()
+    {
+        return Some(Ok("::sqlx_turso::sqlx::types::time::PrimitiveDateTime"));
+    }
+
+    None
+}
+
+#[cfg(not(feature = "time"))]
+/// Return no time mapping when the `time` feature is disabled.
+const fn time_type_path(_info: &TursoTypeInfo) -> Option<Result<&'static str, TypeCheckingError>> {
     None
 }
 

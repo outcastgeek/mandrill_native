@@ -398,6 +398,40 @@ fn ordinary_named_decoder(
     field_names: &[&Ident],
     decoded: impl Iterator<Item = TokenStream>,
 ) -> TokenStream {
+    let field_literals: Vec<String> = field_names.iter().map(ToString::to_string).collect();
+    let unknown_check = match field_literals.as_slice() {
+        [] => quote! {
+            if let Some(key) = object.keys().next() {
+                return Err(#effect::SchemaIssue::new(
+                    #effect::SchemaIssueKind::UnknownField(
+                        ::std::sync::Arc::from(key.as_str()),
+                    )
+                ));
+            }
+        },
+        [single] => quote! {
+            for key in object.keys() {
+                if key.as_str() != #single {
+                    return Err(#effect::SchemaIssue::new(
+                        #effect::SchemaIssueKind::UnknownField(
+                            ::std::sync::Arc::from(key.as_str()),
+                        )
+                    ));
+                }
+            }
+        },
+        fields => quote! {
+            for key in object.keys() {
+                if !matches!(key.as_str(), #(#fields)|*) {
+                    return Err(#effect::SchemaIssue::new(
+                        #effect::SchemaIssueKind::UnknownField(
+                            ::std::sync::Arc::from(key.as_str()),
+                        )
+                    ));
+                }
+            }
+        },
+    };
     quote! {
         move |encoded| {
             let #effect::JsonValue::Object(object) = encoded else {
@@ -408,22 +442,63 @@ fn ordinary_named_decoder(
                     }
                 ));
             };
-            if __effect_schema_policy.unknown_fields
-                == #effect::UnknownFields::Reject {
-                for key in object.keys() {
-                    if ![#(stringify!(#field_names)),*]
-                        .contains(&key.as_str()) {
-                        return Err(#effect::SchemaIssue::new(
-                            #effect::SchemaIssueKind::UnknownField(
-                                ::std::sync::Arc::from(key.as_str()),
-                            )
-                        ));
-                    }
-                }
+            if __effect_schema_policy.unknown_fields == #effect::UnknownFields::Reject {
+                #unknown_check
             }
             #(#decoded)*
             Ok(#enum_path::#name { #(#field_names),* })
         }
+    }
+}
+
+/// Emit linear-time unknown-field rejection for a prepared named-variant payload before field decoding.
+fn prepared_unknown_check(names: &[&Ident], effect: &TokenStream) -> TokenStream {
+    let name_literals: Vec<String> = names.iter().map(ToString::to_string).collect();
+    match name_literals.as_slice() {
+        [] => quote_spanned! {Span::mixed_site()=>
+            if let Some(__item) = __view.first_child() {
+                let __key = __item
+                    .property_name()
+                    .ok_or_else(|| #effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidDefinition))?;
+                return Err(#effect::prepared_unknown_field(
+                    __context,
+                    __decode_output.issue_memory(),
+                    __key,
+                ));
+            }
+        },
+        [single] => quote_spanned! {Span::mixed_site()=>
+            let mut __child = __view.first_child();
+            while let Some(__item) = __child {
+                let __key = __item
+                    .property_name()
+                    .ok_or_else(|| #effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidDefinition))?;
+                if __key != #single {
+                    return Err(#effect::prepared_unknown_field(
+                        __context,
+                        __decode_output.issue_memory(),
+                        __key,
+                    ));
+                }
+                __child = __item.next_sibling();
+            }
+        },
+        fields => quote_spanned! {Span::mixed_site()=>
+            let mut __child = __view.first_child();
+            while let Some(__item) = __child {
+                let __key = __item
+                    .property_name()
+                    .ok_or_else(|| #effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidDefinition))?;
+                if !matches!(__key, #(#fields)|*) {
+                    return Err(#effect::prepared_unknown_field(
+                        __context,
+                        __decode_output.issue_memory(),
+                        __key,
+                    ));
+                }
+                __child = __item.next_sibling();
+            }
+        },
     }
 }
 
@@ -496,6 +571,7 @@ fn prepared_named_payload(
     let encode=names.iter().zip(codecs).zip(&encode_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>__object.insert(stringify!(#n),||{let __context=__context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.encode_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))})?;));
     let validate=names.iter().zip(&val).zip(&validate_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>{let __context=__context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.validate_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?;}));
     let write_fields=names.iter().zip(&wr).zip(&write_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>__writer.property(stringify!(#n))?;#c.write_into(#n,__writer).map_err(|e|__writer.issue_at(e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?;));
+    let unknown_check = prepared_unknown_check(&names, effect);
     let prep = quote_spanned! {Span::mixed_site()=>
         let __ast=#effect::SchemaAst::object(vec![#(#properties),*],#policy.unknown_fields)?;
         let __has_validator=true #(&& #codecs.has_type_validator())*;
@@ -505,7 +581,7 @@ fn prepared_named_payload(
         let __decode_output=#output.clone();
         let __codec=#effect::PureCodec::with_context_ast(__ast,move|__encoded: &#effect::SharedPreparedJsonValue,__context|{
             let __view=__encoded.view(); if !matches!(__view.kind(),Some(#effect::PreparedJsonKind::Object)){return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::TypeMismatch{expected:#effect::ValueKind::Record,actual:#effect::prepared_view_kind(__view)?}));}
-            if #policy.unknown_fields==#effect::UnknownFields::Reject {let mut __child=__view.first_child();while let Some(__item)=__child{let __key=__item.property_name().ok_or_else(||#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidDefinition))?;if ![#(stringify!(#names)),*].contains(&__key){return Err(#effect::prepared_unknown_field(__context,__decode_output.issue_memory(),__key));}__child=__item.next_sibling();}}
+            if #policy.unknown_fields==#effect::UnknownFields::Reject { #unknown_check }
             #(#decode)* Ok(#enum_path::#name{#(#names),*})
         },move|__value: &#enum_path,__context|{let #enum_path::#name{#(#names),*}=__value else{return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidTag));};let __active=__context.map_or(#policy,|c|c.policy().parse);let mut __object=__output.admit_object(__active)?;#(#encode)* __object.finish()});
         let __codec=if __has_validator{__codec.with_context_type_validator(move|__value,__context|{let #enum_path::#name{#(#names),*}=__value else{return Err(#effect::SchemaIssue::new(#effect::SchemaIssueKind::InvalidTag));};#(#validate)* Ok(())})}else{__codec};

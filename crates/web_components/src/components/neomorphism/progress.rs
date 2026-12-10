@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::progress as base;
 use maud::Markup;
 
@@ -58,25 +57,15 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &ProgressProps) -> ProgressProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-concave"]);
-    props
-}
-
-#[must_use]
 /// Renders `Progress` using the base markup with this family's styling applied.
 pub fn Progress(props: &ProgressProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Progress(&neo_props)
+    base::render_progress_with_extra_class(props, props.show_label, "neomorph-concave")
 }
 
 #[must_use]
 /// Renders `ProgressWithLabel` using the base markup with this family's styling applied.
 pub fn ProgressWithLabel(props: &ProgressProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::ProgressWithLabel(&neo_props)
+    base::render_progress_with_extra_class(props, true, "neomorph-concave")
 }
 
 #[cfg(test)]

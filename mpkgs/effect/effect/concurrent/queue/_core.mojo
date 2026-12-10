@@ -388,7 +388,7 @@ struct _Guard[T: Movable & Deinitable, origin: ImmOrigin]:
         if self.state[].discarded:
             discarded = self.state[].discarded.take()
         _ = self.state[].gate.unlock(self.token)
-        _ = self.owner[].value().gate.counter.load()
+        _ = self.owner[]._unsafe_index
         _notify_notices(notices^)
         _retire[Self.T](discarded^)
 
@@ -1359,11 +1359,33 @@ struct PreparedQueueOffer[T: Movable & Deinitable](
                     _enqueue(state, record, True)
             else:
                 record[].failed = True
-            _ = lock
+            if record[].completed:
+                _ = lock^
+                self._unsafe_done = True
+                self._unsafe_record = None
+                return Outcome[NoneType, QueueError].success(None)
+            if record[].failed or (
+                context.interrupted()
+                or self._unsafe_interrupted
+                or record[].is_interrupted()
+            ):
+                var failed = record[].failed
+                var interrupted = record[].interrupted
+                if record[].queued:
+                    _unlink(state, record, True)
+                _ = lock^
+                self._unsafe_done = True
+                self._unsafe_record = None
+                return Outcome[NoneType, QueueError].failure(
+                    self.cancelled() if interrupted
+                    or not failed else _error(QueueError.shutdown)
+                )
+            _ = lock^
+            return None
         var record = Pointer(to=self._unsafe_record.value().value())
         var lock = _Guard(state, Pointer(to=self._unsafe_state).as_imm())
         if record[].completed:
-            _ = lock
+            _ = lock^
             self._unsafe_done = True
             self._unsafe_record = None
             return Outcome[NoneType, QueueError].success(None)
@@ -1376,13 +1398,14 @@ struct PreparedQueueOffer[T: Movable & Deinitable](
             var interrupted = record[].interrupted
             if record[].queued:
                 _unlink(state, record, True)
-            _ = lock
+            _ = lock^
             self._unsafe_done = True
             self._unsafe_record = None
             return Outcome[NoneType, QueueError].failure(
                 self.cancelled() if interrupted
                 or not failed else _error(QueueError.shutdown)
             )
+        _ = lock^
         return None
 
     def request_interrupt(mut self):
@@ -1540,7 +1563,7 @@ struct PreparedQueueTake[T: Movable & Deinitable](
         var lock = _Guard(state, Pointer(to=self._unsafe_state).as_imm())
         if record[].completed:
             var item = record[].item.take()
-            _ = lock
+            _ = lock^
             self._unsafe_finish()
             return Outcome[Self.A, QueueError].success(
                 PreparedQueueItem[Self.T](unsafe_cell=item^)
@@ -1554,7 +1577,7 @@ struct PreparedQueueTake[T: Movable & Deinitable](
             var interrupted = record[].interrupted
             if record[].queued:
                 _unlink(state, record, False)
-            _ = lock
+            _ = lock^
             self._unsafe_finish()
             return Outcome[Self.A, QueueError].failure(
                 self.cancelled() if interrupted
@@ -1566,7 +1589,7 @@ struct PreparedQueueTake[T: Movable & Deinitable](
             if state[].head and not state[].takers:
                 var item = _remove(state)
                 _promote(state)
-                _ = lock
+                _ = lock^
                 self._unsafe_finish()
                 return Outcome[Self.A, QueueError].success(
                     PreparedQueueItem[Self.T](unsafe_cell=item^)
@@ -1577,18 +1600,19 @@ struct PreparedQueueTake[T: Movable & Deinitable](
                 var item = offer[].item.take()
                 offer[].completed = True
                 _notify_waiter(state, offer)
-                _ = lock
+                _ = lock^
                 self._unsafe_finish()
                 return Outcome[Self.A, QueueError].success(
                     PreparedQueueItem[Self.T](unsafe_cell=item^)
                 )
             if state[].closed:
-                _ = lock
+                _ = lock^
                 self._unsafe_finish()
                 return Outcome[Self.A, QueueError].failure(
                     _error(QueueError.shutdown)
                 )
             _enqueue(state, record, False)
+        _ = lock^
         return None
 
     def request_interrupt(mut self):

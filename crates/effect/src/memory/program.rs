@@ -6,7 +6,7 @@ use std::alloc::{Allocator, GlobalAlloc, Layout};
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Region identity used by the global process allocator.
 const PROCESS_ROOT: RegionId = RegionId::named("program.process");
@@ -480,63 +480,68 @@ trait Bootstrap: Sync {
 /// (>4096), undersized backing, or exhaustion returns null. This capability
 /// intentionally exposes no reusable mutable slice.
 pub struct StaticBootstrap<const N: usize> {
-    /// Atomic gate serializing mutable allocation and ownership metadata.
-    locked: AtomicBool,
-    /// Initialized payload state or initialized-prefix count used by destruction.
-    initialized: UnsafeCell<bool>,
+    /// One-way initialization state: `0` uninitialized, `1` initializing, `2` ready.
+    state: AtomicU8,
     /// Original allocator retained for matching final deallocation.
     allocator: UnsafeCell<Option<RegionAllocator<'static>>>,
     /// Retained byte backing charged to the selected memory region.
     bytes: UnsafeCell<[MaybeUninit<u8>; N]>,
 }
-// SAFETY: the lock serializes initialization and allocator access. bytes are
-// exclusively handed to borrowed storage once, then accessed through its owner.
+// SAFETY: `allocator` is written once under the 0 -> 1 `state` CAS and published
+// with Release (`state = 2`); readers use Acquire. `bytes` is exclusively handed
+// to borrowed storage once during initialization, then accessed through its
+// synchronized `RegionAllocator`.
 unsafe impl<const N: usize> Sync for StaticBootstrap<N> {}
 impl<const N: usize> StaticBootstrap<N> {
     #[must_use]
     /// Create the fixed static bootstrap block before any allocation is attempted.
     pub const fn new() -> Self {
         Self {
-            locked: AtomicBool::new(false),
-            initialized: UnsafeCell::new(false),
+            state: AtomicU8::new(0),
             allocator: UnsafeCell::new(None),
             bytes: UnsafeCell::new([MaybeUninit::uninit(); N]),
         }
     }
-    /// Wait for the short exclusive metadata gate; this does not wait for free payload capacity.
-    fn lock(&self) -> BootstrapGuard<'_, N> {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            std::hint::spin_loop();
+    /// Return the published bootstrap allocator, initializing it once on first use.
+    fn allocator(&'static self) -> Option<&'static RegionAllocator<'static>> {
+        if self.state.load(Ordering::Acquire) != 2 {
+            self.initialize();
         }
-        BootstrapGuard(self)
+        // SAFETY: `state == 2` is published with Release after writing
+        // `allocator` once; it remains immutable for the process lifetime.
+        unsafe { (&*self.allocator.get()).as_ref() }
     }
-    /// Initialize the selected startup backing before publishing the allocator capability.
+    /// Initialize the selected startup backing once before publishing the allocator capability.
     fn initialize(&'static self) {
-        // SAFETY: caller holds the bootstrap lock; initialized is never reset.
-        unsafe {
-            if *self.initialized.get() {
-                return;
+        if self
+            .state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire)
+            .is_ok()
+        {
+            // SAFETY: this thread holds the exclusive 0 -> 1 initialization claim;
+            // no reader accesses `allocator` or `bytes` until `state == 2`.
+            unsafe {
+                let region = RegionId(0);
+                let partitions = [Partition {
+                    id: region,
+                    capacity: Bytes::new(N),
+                }];
+                let prepared = MemoryPlan::new(Bytes::new(N), &partitions)
+                    .and_then(|plan| {
+                        plan.policy(MemoryPolicy::BoundedAllocation)
+                            .alignment(PROGRAM_ALIGNMENT)
+                    })
+                    .and_then(|plan| plan.metadata(region))
+                    .and_then(|plan| plan.prepare_borrowed(&mut *self.bytes.get()));
+                if let Ok(prepared) = prepared {
+                    *self.allocator.get() = prepared.seal().allocator(region).ok();
+                }
             }
-            *self.initialized.get() = true;
-            let region = RegionId(0);
-            let partitions = [Partition {
-                id: region,
-                capacity: Bytes::new(N),
-            }];
-            let prepared = MemoryPlan::new(Bytes::new(N), &partitions)
-                .and_then(|plan| {
-                    plan.policy(MemoryPolicy::BoundedAllocation)
-                        .alignment(PROGRAM_ALIGNMENT)
-                })
-                .and_then(|plan| plan.metadata(region))
-                .and_then(|plan| plan.prepare_borrowed(&mut *self.bytes.get()));
-            if let Ok(prepared) = prepared {
-                *self.allocator.get() = prepared.seal().allocator(region).ok();
-            }
+            self.state.store(2, Ordering::Release);
+            return;
+        }
+        while self.state.load(Ordering::Acquire) == 1 {
+            std::hint::spin_loop();
         }
     }
 }
@@ -546,14 +551,6 @@ impl<const N: usize> Default for StaticBootstrap<N> {
         Self::new()
     }
 }
-/// Exclusive bootstrap allocator gate released when the guard leaves scope.
-struct BootstrapGuard<'a, const N: usize>(#[doc = "Typed value retained by this memory capability or diagnostic."] &'a StaticBootstrap<N>);
-impl<const N: usize> Drop for BootstrapGuard<'_, N> {
-    /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
-    fn drop(&mut self) {
-        self.0.locked.store(false, Ordering::Release);
-    }
-}
 impl<const N: usize> Bootstrap for StaticBootstrap<N> {
     /// Calculate the fixed physical backing required by this bootstrap or listener configuration.
     fn storage_bytes(&self) -> usize {
@@ -561,10 +558,7 @@ impl<const N: usize> Bootstrap for StaticBootstrap<N> {
     }
     /// Allocate from the selected region or bootstrap domain while preserving its layout and lifecycle admission rules.
     fn allocate(&'static self, layout: Layout) -> *mut u8 {
-        let _guard = self.lock();
-        self.initialize();
-        // SAFETY: lock guards initialization and access; allocator stays retained.
-        unsafe { (&*self.allocator.get()).as_ref() }
+        self.allocator()
             .and_then(|allocator| allocator.allocate(layout).ok())
             .map_or(ptr::null_mut(), |p| p.cast::<u8>().as_ptr())
     }
@@ -578,7 +572,9 @@ impl<const N: usize> Bootstrap for StaticBootstrap<N> {
     /// # Safety
     /// The pointer and layout must describe a live allocation from this exact region or allocator; it must no longer be accessed and must be returned exactly once.
     unsafe fn deallocate(&'static self, pointer: *mut u8, layout: Layout) {
-        let _guard = self.lock();
+        if self.state.load(Ordering::Acquire) != 2 {
+            return;
+        }
         // SAFETY: matching pointer implies successful initialization; retained
         // allocator and bootstrap backing remain alive for the process lifetime.
         if let Some(allocator) = unsafe { (&*self.allocator.get()).as_ref() } {

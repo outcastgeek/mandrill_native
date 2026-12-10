@@ -6,6 +6,7 @@ use crate::{
     Defect, Effect, Exit, LibraryDefect, NativeContext, ResourceBinding, ResourceValue, Scope,
 };
 use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
@@ -108,7 +109,10 @@ pub enum MacroCheckpoint<E: Send + 'static> {
     /// Ordinary system-allocated storage for this operation.
     System(#[doc = "Entry index marking the checkpoint in the ordinary scope."] usize),
     /// Representation backed by explicitly prepared storage.
-    Prepared(#[doc = "Exclusive frame retaining the admitted checkpoint controls."] crate::memory::PinnedValue<'static, StoredCheckpoint<E>>),
+    Prepared(
+        #[doc = "Exclusive frame retaining the admitted checkpoint controls."]
+        crate::memory::PinnedValue<'static, StoredCheckpoint<E>>,
+    ),
 }
 impl<E: Send + 'static> MacroCheckpoint<E> {
     /// Required work-frame layout for the prepared checkpoint's exclusive owner.
@@ -392,6 +396,116 @@ async fn evaluate<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static
     });
     runtime::evaluate_composed(program, env, context).await
 }
+/// Zero-overhead future selecting either an admitted inner future or a refused capacity failure.
+enum ReadyOrPending<P, E> {
+    /// Admitted inner future polled directly in place.
+    Pending(P),
+    /// Deferred capacity refusal mapped lazily on first poll.
+    Refused {
+        /// Application error mapper for refused capacity admission.
+        mapper: fn(crate::memory::MemoryError) -> E,
+        /// Underlying memory error observed during admission.
+        error: crate::memory::MemoryError,
+    },
+    /// Terminal state after the exit has been delivered.
+    Done,
+}
+
+impl<P, A, E> Future for ReadyOrPending<P, E>
+where
+    P: Future<Output = Exit<A, E>>,
+    A: Send + 'static,
+    E: Send + 'static,
+{
+    /// Terminal `Exit<A, E>` produced by either the inner future or deferred capacity refusal.
+    type Output = Exit<A, E>;
+
+    /// Poll the admitted future in place or materialize the deferred capacity failure.
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `Pending(P)` is structurally pinned once created and only replaced
+        // via `Pin::set` after completion; `Refused` and `Done` are `Unpin`.
+        let this = unsafe { self.get_unchecked_mut() };
+        match this {
+            Self::Pending(pending) => {
+                // SAFETY: `pending` remains pinned at its final address until `Pin::set(Done)`.
+                match unsafe { Pin::new_unchecked(pending) }.poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(outcome) => {
+                        // SAFETY: `Pin::set` drops `P` in place before switching variants.
+                        unsafe { Pin::new_unchecked(this) }.set(Self::Done);
+                        Poll::Ready(outcome)
+                    }
+                }
+            }
+            Self::Refused { mapper, error } => {
+                let (mapper, error) = (*mapper, *error);
+                *this = Self::Done;
+                Poll::Ready(runtime::capacity_failure(mapper, error))
+            }
+            Self::Done => Poll::Ready(Exit::Die(Defect::from(
+                LibraryDefect::MissingInterpreterOutcome,
+            ))),
+        }
+    }
+}
+
+/// Zero-overhead future for a one-shot workflow factory, overlapping startup and polling states.
+#[allow(clippy::large_enum_variant)]
+enum OnceWorkflow<F, P, E: Send + 'static, R: Send + Sync + 'static> {
+    /// Deferred startup state before the first poll invokes the one-shot factory.
+    Init {
+        /// One-shot workflow factory invoked on first poll.
+        factory: F,
+        /// Macro context transferred into the factory on first poll.
+        context: MacroContext<E, R>,
+    },
+    /// Active workflow future polled in place.
+    Pending(P),
+    /// Terminal or already-consumed state.
+    Consumed,
+}
+
+impl<A, E, R, F, P> Future for OnceWorkflow<F, P, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    F: FnOnce(MacroContext<E, R>) -> P,
+    P: Future<Output = Exit<A, E>>,
+{
+    /// Terminal `Exit<A, E>` produced by the one-shot workflow.
+    type Output = Exit<A, E>;
+
+    /// Invoke the one-shot factory lazily on first poll and drive its future in place.
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: only `Pending(P)` is structurally pinned; `Init` is consumed before
+        // `Pending(P)` is placed at its final address and pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        if matches!(this, Self::Init { .. }) {
+            let Self::Init { factory, context } = std::mem::replace(this, Self::Consumed) else {
+                return Poll::Ready(Exit::Die(LibraryDefect::WorkflowConsumed.into()));
+            };
+            *this = Self::Pending(factory(context));
+        }
+        match this {
+            Self::Pending(pending) => {
+                // SAFETY: `pending` remains pinned at its final address until `Pin::set(Consumed)`.
+                match unsafe { Pin::new_unchecked(pending) }.poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(outcome) => {
+                        // SAFETY: `Pin::set` drops `P` in place before switching variants.
+                        unsafe { Pin::new_unchecked(this) }.set(Self::Consumed);
+                        Poll::Ready(outcome)
+                    }
+                }
+            }
+            Self::Init { .. } | Self::Consumed => {
+                Poll::Ready(Exit::Die(LibraryDefect::WorkflowConsumed.into()))
+            }
+        }
+    }
+}
+
 /// Native control flow with caller-selected construction and scope storage.
 pub fn async_workflow_with_storage<A, E, R, F>(
     storage: &crate::EffectConstruction<R, E>,
@@ -406,13 +520,13 @@ where
 {
     let factory = crate::internal::destruction::MetadataLock::new(Some(factory));
     reusable_macro_scoped_in(storage, scopes, move |context| {
-        let factory = factory.lock().take();
-        async move {
-            let Some(factory) = factory else {
-                return Exit::Die(LibraryDefect::WorkflowConsumed.into());
-            };
-            factory(context).await
-        }
+        factory
+            .lock()
+            .take()
+            .map_or(OnceWorkflow::Consumed, |factory| OnceWorkflow::Init {
+                factory,
+                context,
+            })
     })
 }
 
@@ -435,12 +549,12 @@ where
     };
     let on_capacity = storage.on_capacity;
     reusable_scoped_in(storage, scopes, move |context| {
-        let prepared = context.into_macro(&selected).map(&factory);
-        async move {
-            match prepared {
-                Ok(pending) => pending.await,
-                Err(error) => runtime::capacity_failure(on_capacity, error),
-            }
+        match context.into_macro(&selected).map(&factory) {
+            Ok(pending) => ReadyOrPending::Pending(pending),
+            Err(error) => ReadyOrPending::Refused {
+                mapper: on_capacity,
+                error,
+            },
         }
     })
 }
@@ -571,19 +685,16 @@ where
 {
     let mapper = storage.on_capacity;
     Effect::scoped_future_with_storage(storage, scopes, move |env, native, scope| {
-        let pending = native.into_admitted().map(|context| {
+        match native.into_admitted().map(|context| {
             factory(StoredMacroContext {
                 env,
                 context,
                 scope,
                 on_capacity: mapper,
             })
-        });
-        async move {
-            match pending {
-                Ok(pending) => pending.await,
-                Err(error) => runtime::capacity_failure(mapper, error),
-            }
+        }) {
+            Ok(pending) => ReadyOrPending::Pending(pending),
+            Err(error) => ReadyOrPending::Refused { mapper, error },
         }
     })
 }

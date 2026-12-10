@@ -286,27 +286,51 @@ impl SelectProps {
 #[must_use]
 /// Renders select markup.
 pub fn Select(props: &SelectProps) -> Markup {
-    render_select::<&str>(props, None)
+    render_select::<&str>(props, "", None)
+}
+
+/// Renders `Select` with an optional extra class appended without cloning props.
+pub(crate) fn render_select_with_extra_class(props: &SelectProps, extra_class: &str) -> Markup {
+    render_select::<&str>(props, extra_class, None)
 }
 
 /// Render an additional borrowed/formatted attribute without an owned value copy.
 #[must_use]
 pub fn SelectWithAttribute<V: maud::Render>(props: &SelectProps, name: &str, value: &V) -> Markup {
-    render_select(props, Some((name, value)))
+    render_select(props, "", Some((name, value)))
 }
 /// Render select for the component's rendered output.
-fn render_select<V: maud::Render>(props: &SelectProps, extra: Option<(&str, &V)>) -> Markup {
+fn render_select<V: maud::Render>(
+    props: &SelectProps,
+    extra_class: &str,
+    extra: Option<(&str, &V)>,
+) -> Markup {
     let mut attrs = props.build_attributes();
     attrs.remove("disabled");
     attrs.remove("required");
-    let slots = crate::html_spread::AttributeSlots::default();
-    let markup = crate::html! {
+    let size_class = match props.size {
+        shared::SIZE_SM => "h-8 text-xs",
+        shared::SIZE_LG => "h-12 text-lg",
+        _ => "h-10",
+    };
+    let class_parts = [
+        "flex w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-colors duration-150",
+        size_class,
+        if props.error {
+            "border-destructive focus-visible:ring-destructive"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
+    crate::html! {
         div class=(props.build_wrapper_classes()) {
             select
-                class=(props.build_classes())
+                class=(shared::render_classes(&class_parts))
                 disabled[props.input.disabled]
                 required[props.input.required]
-                data-web-components-spread=(slots.spread_rendered(crate::html_spread::override_attribute(&attrs, extra)))
+                s=[crate::html_spread::spread_rendered_opt(crate::html_spread::override_attribute(&attrs, extra))]
             {
                 @if !props.placeholder.is_empty() {
                     option value="" disabled[props.placeholder_disabled] selected[props.value.is_empty()] {
@@ -328,8 +352,7 @@ fn render_select<V: maud::Render>(props: &SelectProps, extra: Option<(&str, &V)>
                 p class="mt-1 text-sm text-destructive" role="alert" { (&props.error_message) }
             }
         }
-    };
-    slots.finish(markup)
+    }
 }
 
 #[must_use]

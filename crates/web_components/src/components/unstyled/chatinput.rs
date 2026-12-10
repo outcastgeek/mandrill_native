@@ -495,27 +495,38 @@ fn arrow_up_icon() -> Markup {
     }
 }
 
-/// Computes icon button classes for the selected configuration.
-fn icon_button_classes(props: &ButtonProps) -> String {
-    let mut icon_props = props.clone();
-    icon_props.class = shared::build_classes(&[props.class.as_str(), "aspect-square p-0"]);
-    icon_props.build_classes()
+/// Resolves the `data-on:input` expression for auto-resize and optional character counting without `BTreeMap` allocation.
+fn auto_resize_input_js(props: &ChatInputProps) -> std::borrow::Cow<'static, str> {
+    if props.show_char_count && props.max_length > 0 {
+        std::borrow::Cow::Owned(format!(
+            "{}; var cc = document.getElementById('char-count-{}'); if(cc) cc.textContent = evt.target.value.length + ' / {}'",
+            autoResizeJS(),
+            props.get_name(),
+            props.max_length
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(autoResizeJS())
+    }
 }
 
 /// Computes submit icon button for the component's markup or client-side bindings.
-fn submit_icon_button(props: &ChatInputProps, data_show: Option<&str>) -> Markup {
-    let button_props = ButtonProps::default()
-        .with_type("submit")
+fn submit_icon_button(props: &ChatInputProps, loading_signal: Option<&str>) -> Markup {
+    let label = if props.submit_button_text.is_empty() {
+        "Send"
+    } else {
+        props.submit_button_text.as_str()
+    };
+    let button_classes = ButtonProps::default()
         .with_variant(shared::VARIANT_PRIMARY)
         .with_size(shared::SIZE_XS)
-        .with_aria_label(props.get_submit_button_text())
-        .with_class("absolute right-2.5 bottom-2.5 w-8 h-8 rounded-full");
+        .with_class("absolute right-2.5 bottom-2.5 w-8 h-8 rounded-full aspect-square p-0")
+        .build_classes();
     html! {
         button
             type="submit"
-            class=(icon_button_classes(&button_props))
-            aria-label=(props.get_submit_button_text())
-            data-show=[data_show]
+            class=(button_classes)
+            aria-label=(label)
+            data-show=[loading_signal.map(|signal| shared::prefixed("!$", signal))]
         {
             (arrow_up_icon())
         }
@@ -524,22 +535,27 @@ fn submit_icon_button(props: &ChatInputProps, data_show: Option<&str>) -> Markup
 
 /// Computes stop icon button for the component's markup or client-side bindings.
 fn stop_icon_button(props: &ChatInputProps) -> Markup {
-    let button_props = ButtonProps::default()
-        .with_type("button")
+    let label = if props.stop_button_text.is_empty() {
+        "Stop"
+    } else {
+        props.stop_button_text.as_str()
+    };
+    let button_classes = ButtonProps::default()
         .with_variant(shared::VARIANT_DESTRUCTIVE)
         .with_size(shared::SIZE_XS)
-        .with_aria_label(props.get_stop_button_text())
         .with_loading(true)
-        .with_class("absolute right-2.5 bottom-2.5 w-8 h-8 rounded-full");
+        .with_class("absolute right-2.5 bottom-2.5 w-8 h-8 rounded-full aspect-square p-0")
+        .build_classes();
+    let signal = props.get_loading_signal();
     html! {
         button
             type="button"
-            class=(icon_button_classes(&button_props))
+            class=(button_classes)
             disabled
-            aria-label=(props.get_stop_button_text())
+            aria-label=(label)
             aria-busy="true"
-            data-show=(format!("${}", props.get_loading_signal()))
-            data-on:click=(format!("${} = false", props.get_loading_signal()))
+            data-show=(maud::display(format_args!("${signal}")))
+            data-on:click=(maud::display(format_args!("${signal} = false")))
             style="display:none"
         {
             (loadingSpinner())
@@ -547,15 +563,36 @@ fn stop_icon_button(props: &ChatInputProps) -> Markup {
     }
 }
 
-#[must_use]
-/// Renders chat input markup. Emits client-side event bindings for its controls.
-pub fn ChatInput(props: &ChatInputProps) -> Markup {
+/// Renders chat input markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_chat_input_with_extra_class(
+    props: &ChatInputProps,
+    extra_class: &str,
+) -> Markup {
     let form_attrs = &props.attributes;
     let textarea_attrs = &props.textarea_attributes;
-    let auto_attrs = buildAutoResizeAndCharCountAttrs(props);
-    let ds_attrs = props.build_datastar_textarea_attrs();
+    let container_classes = [
+        "flex-shrink-0 bg-background border-t border-border px-3 py-2",
+        if props.sticky_bottom {
+            "sticky bottom-0"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
+    let textarea_classes = [
+        "w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 text-sm rounded-[var(--radius)] resize-none border border-input bg-input p-3 pr-12",
+        props.textarea_class.as_str(),
+    ];
+    let placeholder = if props.placeholder.is_empty() {
+        "Type a message..."
+    } else {
+        props.placeholder.as_str()
+    };
+    let on_input = auto_resize_input_js(props);
+    let loading_signal = props.get_loading_signal();
     html! {
-        div class=(props.build_container_classes()) {
+        div class=(shared::render_classes(&container_classes)) {
             form
                 method="POST"
                 class="w-full"
@@ -570,32 +607,24 @@ pub fn ChatInput(props: &ChatInputProps) -> Markup {
                 div class="relative" {
                     textarea
                         name=(props.get_name())
-                        placeholder=(props.get_placeholder())
-                        aria-label=(props.get_placeholder())
+                        placeholder=(placeholder)
+                        aria-label=(placeholder)
                         rows=(props.get_rows())
-                        class=(shared::build_classes(&[
-                            "w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 text-sm rounded-[var(--radius)] resize-none border border-input bg-input p-3 pr-12",
-                            props.textarea_class.as_str(),
-                        ]))
+                        class=(shared::render_classes(&textarea_classes))
                         style=(props.build_textarea_style())
                         required[props.submission.required]
-                        maxlength=[if props.max_length > 0 { Some(props.max_length.to_string()) } else { None }]
+                        maxlength=[if props.max_length > 0 { Some(props.max_length) } else { None }]
                         data-on:keydown=[if props.submission.disable_enter_submit { None } else { Some("if(evt.key === 'Enter' && !evt.shiftKey) { evt.preventDefault(); if(evt.target.value.trim()) evt.target.form.requestSubmit(); }") }]
-                        data-on:input=[shared::attr_value(&auto_attrs, "data-on:input")]
-                        data-bind=[shared::attr_value(&ds_attrs, "data-bind")]
-                        data-attr:disabled=[shared::attr_value(&ds_attrs, "data-attr:disabled")]
+                        data-on:input=(on_input.as_ref())
+                        data-bind=(props.get_data_model())
+                        data-attr:disabled=[props.show_loading_state.then(|| shared::prefixed("$", loading_signal))]
                         id=[shared::attr_value(textarea_attrs, "id")]
                         data-testid=[shared::attr_value(textarea_attrs, "data-testid")]
                     {
                         (&props.value)
                     }
                     @if props.show_loading_state {
-                        ({
-                            let data_show = Some(format!("!${}", props.get_loading_signal()));
-                            let markup = submit_icon_button(props, data_show.as_deref());
-                            drop(data_show);
-                            markup
-                        })
+                        (submit_icon_button(props, Some(loading_signal)))
                         (stop_icon_button(props))
                     } @else {
                         (submit_icon_button(props, None))
@@ -612,8 +641,8 @@ pub fn ChatInput(props: &ChatInputProps) -> Markup {
                         span {}
                     }
                     @if props.show_char_count && props.max_length > 0 {
-                        p id=(charCountID(props)) class="text-[11px] text-muted-foreground" {
-                            (format!("0 / {}", props.max_length))
+                        p id=(maud::display(format_args!("char-count-{}", props.get_name()))) class="text-[11px] text-muted-foreground" {
+                            "0 / " (props.max_length)
                         }
                     }
                 }
@@ -623,27 +652,51 @@ pub fn ChatInput(props: &ChatInputProps) -> Markup {
 }
 
 #[must_use]
-/// Renders simple chat input markup. Emits client-side event bindings for its controls.
-pub fn SimpleChatInput(props: &ChatInputProps) -> Markup {
-    let auto_attrs = buildAutoResizeAndCharCountAttrs(props);
-    let ds_attrs = props.build_datastar_textarea_attrs();
+/// Renders chat input markup. Emits client-side event bindings for its controls.
+pub fn ChatInput(props: &ChatInputProps) -> Markup {
+    render_chat_input_with_extra_class(props, "")
+}
+
+/// Renders simple chat input markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_simple_chat_input_with_extra_class(
+    props: &ChatInputProps,
+    extra_class: &str,
+) -> Markup {
+    let container_classes = if props.class.is_empty() && extra_class.is_empty() {
+        ["w-full", ""]
+    } else {
+        [props.class.as_str(), extra_class]
+    };
+    let textarea_classes = [
+        "w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 text-sm rounded-[var(--radius)] resize-none border border-input bg-input py-2.5 px-3",
+        props.textarea_class.as_str(),
+    ];
+    let placeholder = if props.placeholder.is_empty() {
+        "Type a message..."
+    } else {
+        props.placeholder.as_str()
+    };
+    let submit_text = if props.submit_button_text.is_empty() {
+        "Send"
+    } else {
+        props.submit_button_text.as_str()
+    };
+    let on_input = auto_resize_input_js(props);
+    let loading_signal = props.get_loading_signal();
     html! {
-        div class=(simpleChatInputContainerClass(props)) {
+        div class=(shared::render_classes(&container_classes)) {
             div class="space-y-3" {
                 div class="relative w-full" {
                     textarea
                         name=(props.get_name())
-                        placeholder=(props.get_placeholder())
+                        placeholder=(placeholder)
                         rows=(props.get_rows())
-                        class=(shared::build_classes(&[
-                            "w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 text-sm rounded-[var(--radius)] resize-none border border-input bg-input py-2.5 px-3",
-                            props.textarea_class.as_str(),
-                        ]))
+                        class=(shared::render_classes(&textarea_classes))
                         style=(props.build_textarea_style())
                         required[props.submission.required]
-                        data-on:input=[shared::attr_value(&auto_attrs, "data-on:input")]
-                        data-bind=[shared::attr_value(&ds_attrs, "data-bind")]
-                        data-attr:disabled=[shared::attr_value(&ds_attrs, "data-attr:disabled")]
+                        data-on:input=(on_input.as_ref())
+                        data-bind=(props.get_data_model())
+                        data-attr:disabled=[props.show_loading_state.then(|| shared::prefixed("$", loading_signal))]
                     {
                         (&props.value)
                     }
@@ -654,10 +707,16 @@ pub fn SimpleChatInput(props: &ChatInputProps) -> Markup {
                     .with_size(shared::SIZE_MD)
                     .with_full_width(true)
                     .with_class("flex items-center justify-center gap-2"),
-                    html! { (props.get_submit_button_text()) }))
+                    html! { (submit_text) }))
             }
         }
     }
+}
+
+#[must_use]
+/// Renders simple chat input markup. Emits client-side event bindings for its controls.
+pub fn SimpleChatInput(props: &ChatInputProps) -> Markup {
+    render_simple_chat_input_with_extra_class(props, "")
 }
 
 #[cfg(test)]

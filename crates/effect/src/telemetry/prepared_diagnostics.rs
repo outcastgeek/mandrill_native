@@ -261,7 +261,7 @@ impl PreparedDiagnostics {
             }
         }
         let incomplete = std::mem::DropGuard::new((), |()| self.state().discard());
-        let mut message = self.core.messages.try_checkout()?;
+        let mut message = self.core.messages.checkout()?;
         message.clear();
         write(&mut message)?;
         std::mem::DropGuard::dismiss(incomplete);
@@ -301,7 +301,7 @@ impl PreparedDiagnostics {
     /// Returns the snapshot-page checkout error before removing queued events
     /// if a complete drain page cannot be reserved.
     pub fn try_drain(&self) -> Result<PreparedDiagnosticSnapshot, MemoryError> {
-        let mut entries = self.core.snapshots.try_checkout()?;
+        let mut entries = self.core.snapshots.checkout()?;
         let mut state = self.state();
         while let Some(event) = state.entries.pop_front() {
             entries.push_reserved(event);

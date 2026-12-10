@@ -67,7 +67,10 @@ pub enum FinalizerBatch<E: Send + 'static> {
         next_sequence: usize,
     },
     /// Counted prepared backing retaining the selected physical generation.
-    Prepared(/** Owned payload whose lifetime is retained by this variant or adapter. */ PreparedBatch<E>),
+    Prepared(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */
+        PreparedBatch<E>,
+    ),
 }
 impl<E: Send + 'static> FinalizerBatch<E> {
     #[cfg(test)]

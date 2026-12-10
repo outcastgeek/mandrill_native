@@ -172,6 +172,7 @@ struct _Header:
     var bounded: Bool
     var owned: Bool
     var persistent: Bool
+    var stride_shift: UInt8
     var pool_owners: Int
     var free_head: Int
     var active_cells: Int
@@ -205,6 +206,29 @@ comptime _HeaderPointer = Pointer[_Header, MutUntrackedOrigin]
 comptime _RecordPointer = Pointer[_Record, MutUntrackedOrigin]
 
 
+@inline(.always)
+def _power_of_two_shift(value: Int) -> UInt8:
+    if value <= 0 or (value & (value - 1)) != 0:
+        return UInt8(0)
+    var shift: UInt8 = 0
+    var v = value
+    while v > 1:
+        v >>= 1
+        shift += 1
+    return shift
+
+
+@inline(.always)
+def _cells_for_size(header: _HeaderPointer, size: Int) -> Int:
+    if size == 0:
+        return 1
+    var shift = header[].stride_shift
+    if shift != 0:
+        return ((size - 1) >> Int(shift)) + 1
+    return ((size - 1) // header[].stride) + 1
+
+
+@inline(.always)
 def _record(header: _HeaderPointer, index: Int) -> _RecordPointer:
     return _RecordPointer(
         unsafe_from_address=Int(header)
@@ -213,6 +237,7 @@ def _record(header: _HeaderPointer, index: Int) -> _RecordPointer:
     )
 
 
+@inline(.always)
 def _data(header: _HeaderPointer, index: Int) -> _BytePointer:
     return _BytePointer(
         unsafe_from_address=Int(header)
@@ -221,6 +246,7 @@ def _data(header: _HeaderPointer, index: Int) -> _BytePointer:
     )
 
 
+@inline(.always)
 def _count_reason(header: _HeaderPointer, code: Int):
     var count = header[].rejection_reasons[code]
     header[].rejection_reasons[code] = count + Int(count < _MAX)
@@ -234,6 +260,7 @@ def _retain(header: _HeaderPointer) raises MemoryError:
     header[].owners += 1
 
 
+@inline(.always)
 def _lock(header: _HeaderPointer) -> Int:
     # Standard-library lock stores its state in this charged header. On the
     # pinned host, its SpinWaiter is a caller-owned word with no heap state.
@@ -243,6 +270,7 @@ def _lock(header: _HeaderPointer) -> Int:
     return key
 
 
+@inline(.always)
 def _unlock(header: _HeaderPointer, key: Int):
     _ = header[].gate.unlock(key)
 
@@ -251,10 +279,12 @@ struct _Gate:
     var header: _HeaderPointer
     var token: Int
 
+    @inline(.always)
     def __init__(out self, header: _HeaderPointer):
         self.header = header
         self.token = _lock(header)
 
+    @inline(.always)
     def __init__(
         out self, *, unsafe_locked_header: _HeaderPointer, unsafe_token: Int
     ):
@@ -275,21 +305,60 @@ struct _Gate:
             return None
         return Self(unsafe_locked_header=header, unsafe_token=key)
 
+    @inline(.always)
     def __deinit__(deinit self):
         _unlock(self.header, self.token)
 
 
-def _release(var header: _HeaderPointer):
+@inline(.always)
+def _return_cells_locked(header: _HeaderPointer, index: Int) -> Int:
+    # Caller holds header lock and has unique custody of this cell span.
+    var record = _record(header, index)
+    var span = record[].span
+    header[].active -= 1
+    header[].active_cells -= span
+    header[].payload -= record[].bytes
+    if record[].shared:
+        header[].retained -= record[].bytes
+        header[].retained_cells -= span
+    record[].bytes = 0
+    record[].shared = False
+    if span == 1:
+        record[].owners = 0
+        record[].next = header[].free_head
+        header[].free_head = index
+    else:
+        for offset in range(span):
+            var freed = _record(header, index + offset)
+            freed[].owners = 0
+            freed[].next = header[].free_head
+            header[].free_head = index + offset
+        record[].span = 1
+    if header[].return_listeners:
+        return header[].return_listeners.value().capacity()
+    return 0
+
+
+@inline(.always)
+def _rollback_slot_locked(header: _HeaderPointer, index: Int):
+    # Internal: undo a single-cell uninitialized reservation under header lock.
+    var record = _record(header, index)
+    header[].active -= 1
+    header[].active_cells -= 1
+    header[].payload -= record[].bytes
+    record[].bytes = 0
+    record[].shared = False
+    record[].owners = 0
+    record[].span = 1
+    record[].next = header[].free_head
+    header[].free_head = index
+    header[].owners -= 1
+
+
+def _retire_header_after_zero(
+    var header: _HeaderPointer, var listeners: Optional[ReturnListenerPool]
+):
     while True:
-        var key = _lock(header)
-        header[].owners -= 1
-        var release = header[].owners == 0
-        var listeners: Optional[ReturnListenerPool] = None
-        if release:
-            listeners = _take_return_bank(header[])
-        _unlock(header, key)
-        if not release:
-            return
         # No other handle exists; every initialized idle pool value retires.
         for offset in range(header[].capacity):
             var index = header[].capacity - offset - 1
@@ -302,7 +371,9 @@ def _release(var header: _HeaderPointer):
         # The final watched owner cannot coexist with a live subscription.
         # Retire this preinitialized bank outside the watched gate, before its
         # header backing can disappear. Parent/footer links were copied above.
-        _ = listeners^
+        var retired_listeners = listeners^
+        listeners = None
+        _ = retired_listeners^
         if header[].owned:
             _free_backing(header.unsafe_bitcast[UInt8]())
         if parent == 0:
@@ -311,7 +382,19 @@ def _release(var header: _HeaderPointer):
         if parent_slot >= 0:
             # A nested plan consumed the exclusive, uninitialized byte lease.
             # Return its cells and retire the lease's header count in this loop.
-            _return_cells(header, parent_slot)
+            var key = _lock(header)
+            var listener_count = _return_cells_locked(header, parent_slot)
+            if listener_count == 0:
+                header[].owners -= 1
+                var release = header[].owners == 0
+                if release:
+                    listeners = _take_return_bank(header[])
+                _unlock(header, key)
+                if not release:
+                    return
+                continue
+            _unlock(header, key)
+            _notify_returns_with_count(header, listener_count)
         elif parent_slot < -1:
             # An initialized ordinary footer owns this plan's backing. Its
             # payload must retire before the frame cell returns. All child
@@ -327,7 +410,44 @@ def _release(var header: _HeaderPointer):
             _unlock(header, footer_key)
             if initialized:
                 destroy(_data(header, index))
-            _return_cells(header, index)
+            var key = _lock(header)
+            var listener_count = _return_cells_locked(header, index)
+            if listener_count == 0:
+                header[].owners -= 1
+                var release = header[].owners == 0
+                if release:
+                    listeners = _take_return_bank(header[])
+                _unlock(header, key)
+                if not release:
+                    return
+                continue
+            _unlock(header, key)
+            _notify_returns_with_count(header, listener_count)
+        var key = _lock(header)
+        header[].owners -= 1
+        var release = header[].owners == 0
+        if release:
+            listeners = _take_return_bank(header[])
+        _unlock(header, key)
+        if not release:
+            return
+
+
+@inline(.always)
+def _release_locked(header: _HeaderPointer, key: Int):
+    header[].owners -= 1
+    var release = header[].owners == 0
+    var listeners: Optional[ReturnListenerPool] = None
+    if release:
+        listeners = _take_return_bank(header[])
+    _unlock(header, key)
+    if release:
+        _retire_header_after_zero(header, listeners^)
+
+
+def _release(var header: _HeaderPointer):
+    var key = _lock(header)
+    _release_locked(header, key)
 
 
 def _allocation_root(var header: _HeaderPointer) -> _HeaderPointer:
@@ -340,52 +460,62 @@ def _allocation_root(var header: _HeaderPointer) -> _HeaderPointer:
 def _return_cells(header: _HeaderPointer, index: Int):
     # Caller has unique custody and no outstanding observer can access payload.
     var key = _lock(header)
-    var record = _record(header, index)
-    header[].active -= 1
-    header[].active_cells -= record[].span
-    header[].payload -= record[].bytes
-    if record[].shared:
-        header[].retained -= record[].bytes
-        header[].retained_cells -= record[].span
-    record[].bytes = 0
-    record[].shared = False
-    for offset in range(record[].span):
-        var freed = _record(header, index + offset)
-        freed[].owners = 0
-        freed[].next = header[].free_head
-        header[].free_head = index + offset
-    record[].span = 1
+    var listener_count = _return_cells_locked(header, index)
     _unlock(header, key)
     # Publish physical reuse before detaching and dispatching any readiness.
     # The returning lease still retains this header through notification.
-    _notify_returns(header)
+    if listener_count > 0:
+        _notify_returns_with_count(header, listener_count)
+
+
+@inline(.always)
+def _finish_return_locked(header: _HeaderPointer, key: Int, index: Int):
+    var listener_count = _return_cells_locked(header, index)
+    if listener_count == 0:
+        _release_locked(header, key)
+        return
+    _unlock(header, key)
+    _notify_returns_with_count(header, listener_count)
+    _release(header)
 
 
 def _finish_return(header: _HeaderPointer, index: Int):
-    _return_cells(header, index)
-    _release(header)
+    var key = _lock(header)
+    _finish_return_locked(header, key, index)
 
 
 def _return(header: _HeaderPointer, index: Int):
     var key = _lock(header)
     var record = _record(header, index)
     record[].owners -= 1
-    var retiring = record[].owners == 0
+    if record[].owners > 0:
+        _release_locked(header, key)
+        return
     var initialized = record[].initialized and (
         not header[].persistent or header[].closed
     )
-    if retiring:
+    if initialized:
         # -1 prevents concurrent/reentrant checkout until destruction finishes.
         record[].owners = -1
-        if initialized:
-            record[].initialized = False
-    _unlock(header, key)
-    if retiring:
-        if initialized:
-            record[].drop(_data(header, index))
+        record[].initialized = False
+        var drop_fn = record[].drop
+        _unlock(header, key)
+        drop_fn(_data(header, index))
         _finish_return(header, index)
-    else:
-        _release(header)
+        return
+    _finish_return_locked(header, key, index)
+
+
+def _return_trivial(header: _HeaderPointer, index: Int):
+    var key = _lock(header)
+    var record = _record(header, index)
+    record[].owners -= 1
+    if record[].owners > 0:
+        _release_locked(header, key)
+        return
+    if not header[].persistent or header[].closed:
+        record[].initialized = False
+    _finish_return_locked(header, key, index)
 
 
 def _retire_idle_pool_values(header: _HeaderPointer):
@@ -500,6 +630,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
                 bounded,
                 True,
                 False,
+                _power_of_two_shift(stride),
                 0,
                 0 if capacity else -1,
                 0,
@@ -567,30 +698,25 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             raise MemoryError(MemoryError.Busy)
         return self._reserve_with_gate[T](gate.take())
 
-    def _reserve_with_gate[
+    def _reserve_slot_locked[
         T: Movable & Deinitable
-    ](self, var gate: _Gate) raises MemoryError -> Reservation[T]:
-        # Both admission paths own exactly one guard through every return.
+    ](self) raises MemoryError -> Int:
+        # Internal: caller MUST hold _Gate(self._unsafe_header).
         var header = self._unsafe_header
         header[].attempts += Int(header[].attempts < _MAX)
         if header[].closed:
             header[].refusals += Int(header[].refusals < _MAX)
-
             _count_reason(header, MemoryError.Closed)
-            _ = gate
             raise MemoryError(MemoryError.Closed)
         if header[].sealed and not header[].bounded and not header[].persistent:
             header[].refusals += Int(header[].refusals < _MAX)
-
             _count_reason(header, MemoryError.Sealed)
-            _ = gate
             raise MemoryError(MemoryError.Sealed)
         try:
             self._validate_slot_layout[T]()
         except error:
             header[].refusals += Int(header[].refusals < _MAX)
             _count_reason(header, error.code)
-            _ = gate
             raise error^
         while header[].free_head != -1:
             var index = header[].free_head
@@ -603,20 +729,262 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
                 record[].generation += 1
                 record[].bytes = size_of[T]()
                 header[].active += 1
-                header[].active_cells += record[].span
+                header[].active_cells += 1
                 if header[].active_cells > header[].peak_cells:
                     header[].peak_cells = header[].active_cells
                 header[].payload += size_of[T]()
                 if header[].payload > header[].peak:
                     header[].peak = header[].payload
-                _ = gate
-                return Reservation[T](unsafe_header=header, unsafe_index=index)
+                return index
             header[].free_head = record[].next
         header[].refusals += Int(header[].refusals < _MAX)
-
         _count_reason(header, MemoryError.NoSlot)
-        _ = gate
         raise MemoryError(MemoryError.NoSlot)
+
+    def _reserve_with_gate[
+        T: Movable & Deinitable
+    ](self, var gate: _Gate) raises MemoryError -> Reservation[T]:
+        # Both admission paths own exactly one guard through every return.
+        var index = self._reserve_slot_locked[T]()
+        _ = gate^
+        return Reservation[T](
+            unsafe_header=self._unsafe_header, unsafe_index=index
+        )
+
+    def _reserve_shared[
+        T: Movable & Deinitable
+    ](self, var value: T) raises MemoryError -> SharedSlot[T]:
+        """Internal: reserve, initialize, and share one slot under 1 gate lock.
+        """
+        var header = self._unsafe_header
+        var key = _lock(header)
+        var index: Int
+        try:
+            index = self._reserve_slot_locked[T]()
+        except error:
+            # Unlock before destroying `value`: ASAP destruction would otherwise
+            # drop `value` at the top of `except` while holding `header`'s gate,
+            # self-deadlocking if `value` holds handles into this same pool.
+            _unlock(header, key)
+            _ = value^
+            raise error^
+        var record = _record(header, index)
+        Pointer[T, MutUntrackedOrigin](
+            unsafe_from_address=Int(_data(header, index))
+        ).unsafe_write(value^)
+        record[].drop = _destroy[T]
+        record[].initialized = True
+        record[].shared = True
+        header[].retained += record[].bytes
+        header[].retained_cells += 1
+        _unlock(header, key)
+        return SharedSlot[T](unsafe_header=header, unsafe_index=index)
+
+    def _reserve_shared_with_memory[
+        T: Movable & Deinitable,
+        make: def(var PreparedMemory) thin -> T,
+    ](self) raises MemoryError -> SharedSlot[T]:
+        """Internal: clone self, reserve, initialize, and share under 1 lock."""
+        var header = self._unsafe_header
+        var key = _lock(header)
+        try:
+            _retain(header)
+        except error:
+            _unlock(header, key)
+            raise error^
+        var index: Int
+        try:
+            index = self._reserve_slot_locked[T]()
+        except error:
+            header[].owners -= 1
+            _unlock(header, key)
+            raise error^
+        var record = _record(header, index)
+        Pointer[T, MutUntrackedOrigin](
+            unsafe_from_address=Int(_data(header, index))
+        ).unsafe_write(make(PreparedMemory(unsafe_header=header)))
+        record[].drop = _destroy[T]
+        record[].initialized = True
+        record[].shared = True
+        header[].retained += record[].bytes
+        header[].retained_cells += 1
+        _unlock(header, key)
+        return SharedSlot[T](unsafe_header=header, unsafe_index=index)
+
+    def _reserve_shared_pair[
+        T: Movable & Deinitable
+    ](self, var value: T) raises MemoryError -> Tuple[
+        SharedSlot[T], SharedSlot[T]
+    ]:
+        """Internal: reserve, initialize, share, and clone once under 1 lock."""
+        var header = self._unsafe_header
+        var key = _lock(header)
+        var index: Int
+        try:
+            index = self._reserve_slot_locked[T]()
+        except error:
+            _unlock(header, key)
+            _ = value^
+            raise error^
+        try:
+            _retain(header)
+        except error:
+            _rollback_slot_locked(header, index)
+            _unlock(header, key)
+            _ = value^
+            raise error^
+        var record = _record(header, index)
+        Pointer[T, MutUntrackedOrigin](
+            unsafe_from_address=Int(_data(header, index))
+        ).unsafe_write(value^)
+        record[].drop = _destroy[T]
+        record[].initialized = True
+        record[].shared = True
+        record[].owners = 2
+        header[].retained += record[].bytes
+        header[].retained_cells += 1
+        _unlock(header, key)
+        return (
+            SharedSlot[T](unsafe_header=header, unsafe_index=index),
+            SharedSlot[T](unsafe_header=header, unsafe_index=index),
+        )
+
+    def _reserve_run_admission[
+        A: Movable & Deinitable,
+        B: Movable & Deinitable,
+        C: Movable & Deinitable,
+    ](self, var shared_b_value: B) raises MemoryError -> Tuple[
+        Reservation[A], SharedSlot[B], SharedSlot[B], Reservation[C]
+    ]:
+        """Internal: batch 3 slot reservations + shared B + clone under 1 lock.
+        """
+        var header = self._unsafe_header
+        var key = _lock(header)
+        var idx_a: Int
+        try:
+            idx_a = self._reserve_slot_locked[A]()
+        except error:
+            _unlock(header, key)
+            _ = shared_b_value^
+            raise error^
+        var idx_b: Int
+        try:
+            idx_b = self._reserve_slot_locked[B]()
+        except error:
+            _rollback_slot_locked(header, idx_a)
+            _unlock(header, key)
+            _ = shared_b_value^
+            raise error^
+        var idx_c: Int
+        try:
+            idx_c = self._reserve_slot_locked[C]()
+        except error:
+            _rollback_slot_locked(header, idx_b)
+            _rollback_slot_locked(header, idx_a)
+            _unlock(header, key)
+            _ = shared_b_value^
+            raise error^
+        try:
+            _retain(header)
+        except error:
+            _rollback_slot_locked(header, idx_c)
+            _rollback_slot_locked(header, idx_b)
+            _rollback_slot_locked(header, idx_a)
+            _unlock(header, key)
+            _ = shared_b_value^
+            raise error^
+        var rec_b = _record(header, idx_b)
+        Pointer[B, MutUntrackedOrigin](
+            unsafe_from_address=Int(_data(header, idx_b))
+        ).unsafe_write(shared_b_value^)
+        rec_b[].drop = _destroy[B]
+        rec_b[].initialized = True
+        rec_b[].shared = True
+        rec_b[].owners = 2
+        header[].retained += rec_b[].bytes
+        header[].retained_cells += 1
+        _unlock(header, key)
+        return (
+            Reservation[A](unsafe_header=header, unsafe_index=idx_a),
+            SharedSlot[B](unsafe_header=header, unsafe_index=idx_b),
+            SharedSlot[B](unsafe_header=header, unsafe_index=idx_b),
+            Reservation[C](unsafe_header=header, unsafe_index=idx_c),
+        )
+
+    def _reserve_run_admission_with_memory[
+        A: Movable & Deinitable,
+        B: Movable & Deinitable,
+        C: Movable & Deinitable,
+    ](self, var shared_b_value: B) raises MemoryError -> Tuple[
+        Reservation[A],
+        SharedSlot[B],
+        SharedSlot[B],
+        Reservation[C],
+        PreparedMemory,
+        PreparedMemory,
+    ]:
+        """Internal: batch run admission + 2 memory clones under 1 lock."""
+        var header = self._unsafe_header
+        var key = _lock(header)
+        var idx_a: Int
+        try:
+            idx_a = self._reserve_slot_locked[A]()
+        except error:
+            _unlock(header, key)
+            _ = shared_b_value^
+            raise error^
+        var idx_b: Int
+        try:
+            idx_b = self._reserve_slot_locked[B]()
+        except error:
+            _rollback_slot_locked(header, idx_a)
+            _unlock(header, key)
+            _ = shared_b_value^
+            raise error^
+        var idx_c: Int
+        try:
+            idx_c = self._reserve_slot_locked[C]()
+        except error:
+            _rollback_slot_locked(header, idx_b)
+            _rollback_slot_locked(header, idx_a)
+            _unlock(header, key)
+            _ = shared_b_value^
+            raise error^
+        var retained_extra = 0
+        try:
+            _retain(header)
+            retained_extra += 1
+            _retain(header)
+            retained_extra += 1
+            _retain(header)
+            retained_extra += 1
+        except error:
+            header[].owners -= retained_extra
+            _rollback_slot_locked(header, idx_c)
+            _rollback_slot_locked(header, idx_b)
+            _rollback_slot_locked(header, idx_a)
+            _unlock(header, key)
+            _ = shared_b_value^
+            raise error^
+        var rec_b = _record(header, idx_b)
+        Pointer[B, MutUntrackedOrigin](
+            unsafe_from_address=Int(_data(header, idx_b))
+        ).unsafe_write(shared_b_value^)
+        rec_b[].drop = _destroy[B]
+        rec_b[].initialized = True
+        rec_b[].shared = True
+        rec_b[].owners = 2
+        header[].retained += rec_b[].bytes
+        header[].retained_cells += 1
+        _unlock(header, key)
+        return (
+            Reservation[A](unsafe_header=header, unsafe_index=idx_a),
+            SharedSlot[B](unsafe_header=header, unsafe_index=idx_b),
+            SharedSlot[B](unsafe_header=header, unsafe_index=idx_b),
+            Reservation[C](unsafe_header=header, unsafe_index=idx_c),
+            PreparedMemory(unsafe_header=header),
+            PreparedMemory(unsafe_header=header),
+        )
 
     def allocate_bytes(
         self, size: Int, alignment: Int = 1
@@ -659,11 +1027,96 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
         return None
 
     @staticmethod
+    def _allocate_cells_locked(
+        header: _HeaderPointer,
+        size: Int,
+        alignment: Int,
+        retained: Bool = False,
+    ) raises MemoryError -> Int:
+        # Caller holds _Gate(header) and has validated the byte request.
+        var cells = _cells_for_size(header, size)
+        var first = -1
+        if cells == 1:
+            while header[].free_head != -1:
+                var index = header[].free_head
+                var record = _record(header, index)
+                if record[].generation != _MAX:
+                    _retain(header)
+                    header[].free_head = record[].next
+                    record[].next = alignment
+                    record[].owners = 1
+                    record[].span = 1
+                    record[].generation += 1
+                    record[].bytes = size
+                    record[].initialized = False
+                    record[].shared = retained
+                    header[].active += 1
+                    header[].active_cells += 1
+                    if header[].active_cells > header[].peak_cells:
+                        header[].peak_cells = header[].active_cells
+                    header[].payload += size
+                    if header[].payload > header[].peak:
+                        header[].peak = header[].payload
+                    if retained:
+                        header[].retained += size
+                        header[].retained_cells += 1
+                    first = index
+                    break
+                header[].free_head = record[].next
+        else:
+            var consecutive = 0
+            for index in range(header[].capacity):
+                var record = _record(header, index)
+                if record[].owners == 0 and record[].generation < _MAX:
+                    consecutive += 1
+                else:
+                    consecutive = 0
+                if consecutive == cells:
+                    _retain(header)
+                    first = index + 1 - cells
+                    for offset in range(cells):
+                        _record(header, first + offset)[].owners = -2
+                    var head = _record(header, first)
+                    head[].next = alignment
+                    head[].owners = 1
+                    head[].span = cells
+                    head[].generation += 1
+                    head[].bytes = size
+                    head[].initialized = False
+                    head[].shared = retained
+                    # Rebuild the intrusive free list, excluding every admitted cell.
+                    header[].free_head = -1
+                    for offset in range(header[].capacity):
+                        var candidate = header[].capacity - offset - 1
+                        var item = _record(header, candidate)
+                        if item[].owners == 0:
+                            item[].next = header[].free_head
+                            header[].free_head = candidate
+                    header[].active += 1
+                    header[].active_cells += cells
+                    if header[].active_cells > header[].peak_cells:
+                        header[].peak_cells = header[].active_cells
+                    header[].payload += size
+                    if header[].payload > header[].peak:
+                        header[].peak = header[].payload
+                    if retained:
+                        header[].retained += size
+                        header[].retained_cells += cells
+                    break
+        if first == -1:
+            header[].refusals += Int(header[].refusals < _MAX)
+            _count_reason(header, MemoryError.NoSlot)
+            raise MemoryError(MemoryError.NoSlot, size)
+        return first
+
+    @staticmethod
     def _allocate_region_bytes(
         header: _HeaderPointer,
         size: Int,
         alignment: Int,
         preparation: Bool,
+        *,
+        retained: Bool = False,
     ) raises MemoryError -> Optional[BufferLease]:
         """Admit a phase-specific byte request; an empty payload uses no cell.
 
@@ -672,7 +1125,11 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
         """
         if size != 0:
             return Self._allocate_bytes_in(
-                header, size, alignment, preparation=preparation
+                header,
+                size,
+                alignment,
+                preparation=preparation,
+                retained=retained,
             )
         var gate = _Gate(header)
         header[].attempts += Int(header[].attempts < _MAX)
@@ -683,10 +1140,56 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             var reason = error.take()
             header[].refusals += Int(header[].refusals < _MAX)
             _count_reason(header, reason.code)
-            _ = gate
+            _ = gate^
             raise reason^
-        _ = gate
+        _ = gate^
         return None
+
+    @staticmethod
+    def _retain_and_allocate_region_bytes(
+        header: _HeaderPointer,
+        size: Int,
+        alignment: Int,
+        preparation: Bool,
+    ) raises MemoryError -> Tuple[PreparedMemory, Optional[BufferLease]]:
+        """Retain the region owner and admit phase-specific bytes under 1 lock.
+        """
+        var gate = _Gate(header)
+        _retain(header)
+        header[].attempts += Int(header[].attempts < _MAX)
+        var error = Self._byte_request_error(
+            header, size, alignment, preparation
+        )
+        if error:
+            var reason = error.take()
+            header[].owners -= 1
+            header[].refusals += Int(header[].refusals < _MAX)
+            _count_reason(header, reason.code)
+            _ = gate^
+            raise reason^
+        if size == 0:
+            _ = gate^
+            return (PreparedMemory(unsafe_header=header), None)
+        var first: Int
+        try:
+            first = Self._allocate_cells_locked(header, size, alignment)
+        except refusal:
+            header[].owners -= 1
+            _ = gate^
+            raise refusal^
+        _ = gate^
+        # Byte payloads are zeroed outside the gate before publication, also on reuse.
+        unsafe_memset_zero(_data(header, first), size)
+        return (
+            PreparedMemory(unsafe_header=header),
+            Optional(
+                BufferLease(
+                    unsafe_bytes=ErasedLease(
+                        unsafe_header=header, unsafe_index=first
+                    )
+                )
+            ),
+        )
 
     @staticmethod
     def _allocate_bytes_in(
@@ -695,6 +1198,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
         alignment: Int,
         *,
         preparation: Optional[Bool] = None,
+        retained: Bool = False,
     ) raises MemoryError -> BufferLease:
         # The caller retains this header through admission.
         var gate = _Gate(header)
@@ -706,68 +1210,28 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             var reason = error.take()
             header[].refusals += Int(header[].refusals < _MAX)
             _count_reason(header, reason.code)
-            _ = gate
+            _ = gate^
             raise reason^
-        var cells = size // header[].stride + Int(size % header[].stride != 0)
-        if cells == 0:
-            cells = 1
-        var consecutive = 0
-        for index in range(header[].capacity):
-            var record = _record(header, index)
-            if record[].owners == 0 and record[].generation < _MAX:
-                consecutive += 1
-            else:
-                consecutive = 0
-            if consecutive == cells:
-                _retain(header)
-                var first = index + 1 - cells
-                for offset in range(cells):
-                    _record(header, first + offset)[].owners = -2
-                var head = _record(header, first)
-                head[].next = alignment
-                head[].owners = 1
-                head[].span = cells
-                head[].generation += 1
-                head[].bytes = size
-                head[].initialized = False
-                head[].shared = False
-                # Rebuild the intrusive free list, excluding every admitted cell.
-                header[].free_head = -1
-                for offset in range(header[].capacity):
-                    var candidate = header[].capacity - offset - 1
-                    var item = _record(header, candidate)
-                    if item[].owners == 0:
-                        item[].next = header[].free_head
-                        header[].free_head = candidate
-                header[].active += 1
-                header[].active_cells += cells
-                if header[].active_cells > header[].peak_cells:
-                    header[].peak_cells = header[].active_cells
-                header[].payload += size
-                if header[].payload > header[].peak:
-                    header[].peak = header[].payload
-                # Byte payloads are zeroed before publication, also on reuse.
-                unsafe_memset_zero(_data(header, first), size)
-                _ = gate
-                return BufferLease(
-                    unsafe_bytes=ErasedLease(
-                        unsafe_header=header, unsafe_index=first
-                    )
-                )
-        header[].refusals += Int(header[].refusals < _MAX)
-
-        _count_reason(header, MemoryError.NoSlot)
-        _ = gate
-        raise MemoryError(MemoryError.NoSlot, size)
+        var first = Self._allocate_cells_locked(
+            header, size, alignment, retained
+        )
+        _ = gate^
+        # Byte payloads are zeroed outside the gate before publication, also on reuse.
+        if size > 0:
+            unsafe_memset_zero(_data(header, first), size)
+        return BufferLease(
+            unsafe_bytes=ErasedLease(unsafe_header=header, unsafe_index=first)
+        )
 
     def try_clone(self) raises MemoryError -> Self:
         """Retain the same allocation authority for a projected environment."""
         var gate = _Gate(self._unsafe_header)
         _retain(self._unsafe_header)
         var result = Self(unsafe_header=self._unsafe_header)
-        _ = gate
+        _ = gate^
         return result^
 
+    @inline(.always)
     def same_backing(self, other: Self) -> Bool:
         """Whether two service views retain the identical physical owner."""
         return self._unsafe_header == other._unsafe_header
@@ -785,6 +1249,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             return True
         return _allocation_root(self._unsafe_header) == _allocation_root(header)
 
+    @inline(.always)
     def identity(self) -> Int:
         return Int(self._unsafe_header)
 
@@ -1022,8 +1487,12 @@ struct SlotLease[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._unsafe_index = unsafe_index
 
     def __deinit__(deinit self):
-        _return(self._unsafe_header, self._unsafe_index)
+        comptime if conforms_to(Self.T, TrivialRegisterPassable):
+            _return_trivial(self._unsafe_header, self._unsafe_index)
+        else:
+            _return(self._unsafe_header, self._unsafe_index)
 
+    @inline(.always)
     def value(ref self) -> ref[self] Self.T:
         return Pointer[Self.T, origin_of(self)](
             unsafe_from_address=Int(
@@ -1031,9 +1500,11 @@ struct SlotLease[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             )
         )[]
 
+    @inline(.always)
     def address(self) -> Int:
         return Int(_data(self._unsafe_header, self._unsafe_index))
 
+    @inline(.always)
     def generation(self) -> Int:
         return _record(self._unsafe_header, self._unsafe_index)[].generation
 
@@ -1107,8 +1578,12 @@ struct SharedSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._unsafe_index = unsafe_index
 
     def __deinit__(deinit self):
-        _return(self._unsafe_header, self._unsafe_index)
+        comptime if conforms_to(Self.T, TrivialRegisterPassable):
+            _return_trivial(self._unsafe_header, self._unsafe_index)
+        else:
+            _return(self._unsafe_header, self._unsafe_index)
 
+    @inline(.always)
     def value(self) -> ref[self] Self.T:
         return Pointer[Self.T, origin_of(self)](
             unsafe_from_address=Int(
@@ -1215,21 +1690,18 @@ struct SharedSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         """
         var header = self._unsafe_header
         var index = self._unsafe_index
-        var gate = _Gate(header)
+        _ = self._unsafe_header
+        _ = self._unsafe_index
+        var key = _lock(header)
         var record = _record(header, index)
-        var last = record[].owners == 1
-        if last:
+        if record[].owners == 1:
             record[].shared = False
             header[].retained -= record[].bytes
             header[].retained_cells -= record[].span
-        else:
-            record[].owners -= 1
-        _ = gate^
-        _ = self._unsafe_header
-        _ = self._unsafe_index
-        if last:
+            _unlock(header, key)
             return SlotLease[Self.T](unsafe_header=header, unsafe_index=index)
-        _release(header)
+        record[].owners -= 1
+        _release_locked(header, key)
         return None
 
     def into_inner(deinit self) -> Optional[Self.T]:
@@ -1241,38 +1713,36 @@ struct SharedSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         """
         var header = self._unsafe_header
         var index = self._unsafe_index
-        var key = _lock(header)
-        var record = _record(header, index)
-        var last = record[].owners == 1
-        var extract = last and not header[].persistent
-        var destroy = (
-            last
-            and header[].persistent
-            and header[].closed
-            and record[].initialized
-        )
-        record[].owners -= 1
-        if last:
-            record[].owners = -1
-        if extract or destroy:
-            record[].initialized = False
-        _unlock(header, key)
         _ = self._unsafe_header
         _ = self._unsafe_index
+        var key = _lock(header)
+        var record = _record(header, index)
+        if record[].owners != 1:
+            record[].owners -= 1
+            _release_locked(header, key)
+            return None
+        var extract = not header[].persistent
+        var destroy = (
+            header[].persistent and header[].closed and record[].initialized
+        )
+        if not extract and not destroy:
+            _finish_return_locked(header, key, index)
+            return None
+        record[].owners = -1
+        record[].initialized = False
+        var drop_fn = record[].drop
+        _unlock(header, key)
         if extract:
             var value = Pointer[Self.T, MutUntrackedOrigin](
                 unsafe_from_address=Int(_data(header, index))
             ).unsafe_take_pointee()
             _finish_return(header, index)
             return Optional(value^)
-        if last:
-            if destroy:
-                record[].drop(_data(header, index))
-            _finish_return(header, index)
-        else:
-            _release(header)
+        drop_fn(_data(header, index))
+        _finish_return(header, index)
         return None
 
+    @inline(.always)
     def _unsafe_mut_pointer(self) -> Pointer[Self.T, MutUntrackedOrigin]:
         """Internal: caller must synchronize every access across aliases."""
         return Pointer[Self.T, MutUntrackedOrigin](
@@ -1370,10 +1840,14 @@ struct WeakSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         """
         var header = self._unsafe_header
         var index = self._unsafe_index
-        var gate = _Gate(header)
+        var generation = self._unsafe_generation
+        _ = self._unsafe_header
+        _ = self._unsafe_index
+        _ = self._unsafe_generation
+        var key = _lock(header)
         var record = _record(header, index)
         var live = (
-            record[].generation == self._unsafe_generation
+            record[].generation == generation
             and record[].owners > 0
             and record[].initialized
             and record[].shared
@@ -1382,13 +1856,9 @@ struct WeakSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             # The counted weak backing owner becomes this strong owner. Since
             # it was not already strong, record owners cannot overflow here.
             record[].owners += 1
-        _ = gate^
-        _ = self._unsafe_header
-        _ = self._unsafe_index
-        _ = self._unsafe_generation
-        if live:
+            _unlock(header, key)
             return SharedSlot[Self.T](unsafe_header=header, unsafe_index=index)
-        _release(header)
+        _release_locked(header, key)
         return None
 
 
@@ -1417,6 +1887,7 @@ struct ErasedLease(Movable, UnsafeAuditedCapture):
     def __deinit__(deinit self):
         _return(self._unsafe_header, self._unsafe_index)
 
+    @inline(.always)
     def _unsafe_data(self) -> _BytePointer:
         """Internal unsafe pointer: caller must match the constructor's type."""
         return _data(self._unsafe_header, self._unsafe_index)
@@ -1869,6 +2340,7 @@ struct Region[Tag: AnyType](Movable):
         self._memory.seal()
         return self._memory^
 
+    @inline(.always)
     def select(ref self, key: RegionKey[Self.Tag]) -> ref[self] PreparedMemory:
         return self._memory
 
@@ -1886,6 +2358,7 @@ struct PhysicalPoolLease[T: Movable & Deinitable](
         """Recursively validate the retained payload before stored erasure."""
         require_owned_capture[Self.T]()
 
+    @inline(.always)
     def value(ref self) -> ref[self] Self.T:
         return self._lease.value()
 
@@ -1906,9 +2379,11 @@ struct PhysicalPoolLease[T: Movable & Deinitable](
         """
         self._lease^._unsafe_erase()._unsafe_transfer_to_plan(plan)
 
+    @inline(.always)
     def address(self) -> Int:
         return self._lease.address()
 
+    @inline(.always)
     def generation(self) -> Int:
         return self._lease.generation()
 
@@ -1979,6 +2454,7 @@ struct BorrowedMemory[origin: MutOrigin](Movable):
                 bounded,
                 False,
                 False,
+                _power_of_two_shift(stride),
                 0,
                 0 if capacity else -1,
                 0,
@@ -2103,7 +2579,7 @@ struct UninitializedSlot(Movable, UnsafeAuditedCapture):
             and not record[].shared
             and record[].span > 0
             and record[].bytes >= size_of[T]()
-            and Int(_data(header, index)) % align_of[T]() == 0
+            and (Int(_data(header, index)) & (align_of[T]() - 1)) == 0
         )
         _ = gate^
         _ = self._unsafe_header
@@ -2139,16 +2615,19 @@ struct BufferLease(Movable, Sized, UnsafeAuditedCapture):
         """
         self._unsafe_lease = unsafe_bytes^
 
+    @inline(.always)
     def __len__(self) -> Int:
         return _record(
             self._unsafe_lease._unsafe_header, self._unsafe_lease._unsafe_index
         )[].bytes
 
+    @inline(.always)
     def get(self, index: Int) raises MemoryError -> UInt8:
         if index < 0 or index >= len(self):
             raise MemoryError(MemoryError.InvalidRange, index, len(self))
         return self._unsafe_lease._unsafe_data()[unsafe_offset=index]
 
+    @inline(.always)
     def set(mut self, index: Int, value: UInt8) raises MemoryError:
         if index < 0 or index >= len(self):
             raise MemoryError(MemoryError.InvalidRange, index, len(self))
@@ -2157,6 +2636,7 @@ struct BufferLease(Movable, Sized, UnsafeAuditedCapture):
     def fill(mut self, value: UInt8):
         unsafe_memset(self._unsafe_lease._unsafe_data(), value, len(self))
 
+    @inline(.always)
     def address(self) -> Int:
         return Int(self._unsafe_lease._unsafe_data())
 
@@ -2195,6 +2675,7 @@ struct SharedErasedLease(Movable, UnsafeAuditedCapture):
     def __deinit__(deinit self):
         _return(self._unsafe_header, self._unsafe_index)
 
+    @inline(.always)
     def _unsafe_data(self) -> _BytePointer:
         """Unsafe: caller matches exact T and synchronizes mutation."""
         return _data(self._unsafe_header, self._unsafe_index)
@@ -2218,6 +2699,7 @@ struct SealedRegion[Tag: AnyType](Movable):
     def __init__(out self, var region: Region[Self.Tag]):
         self._memory = region^._seal_backing()
 
+    @inline(.always)
     def select(ref self, key: RegionKey[Self.Tag]) -> ref[self] PreparedMemory:
         return self._memory
 
@@ -2599,6 +3081,7 @@ struct ReturnListenerPool(Movable, UnsafeAuditedCapture):
             count, size_of[_ReturnListener](), alignment
         )
 
+    @inline(.always)
     def capacity(self) -> Int:
         return self._pool._unsafe_memory._unsafe_header[].capacity
 
@@ -2691,14 +3174,7 @@ def _take_return_bank(mut header: _Header) -> Optional[ReturnListenerPool]:
     return bank^
 
 
-def _notify_returns(header: _HeaderPointer):
-    # The returning lease or close caller retains the watched header. A root
-    # plan's close also scans fixed child-header metadata in its retained arena.
-    var count = 0
-    var gate = _Gate(header)
-    if header[].return_listeners:
-        count = header[].return_listeners.value().capacity()
-    _ = gate^
+def _notify_returns_with_count(header: _HeaderPointer, count: Int):
     for index in range(count):
         var target: Optional[ReturnWaker] = None
         var watched = _Gate(header)
@@ -2718,3 +3194,15 @@ def _notify_returns(header: _HeaderPointer):
         _ = watched^
         if target:
             target.value().notify()
+
+
+def _notify_returns(header: _HeaderPointer):
+    # The returning lease or close caller retains the watched header. A root
+    # plan's close also scans fixed child-header metadata in its retained arena.
+    var count = 0
+    var gate = _Gate(header)
+    if header[].return_listeners:
+        count = header[].return_listeners.value().capacity()
+    _ = gate^
+    if count > 0:
+        _notify_returns_with_count(header, count)

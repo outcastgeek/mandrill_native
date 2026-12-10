@@ -174,13 +174,14 @@ impl<'a, T> Owner<'a, T> {
     }
     /// Wait for the short exclusive metadata gate; this does not wait for free payload capacity.
     fn lock(&self) -> Locked<'_, '_, T> {
-        while self
-            .header()
-            .locked
+        let locked = &self.header().locked;
+        while locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            std::hint::spin_loop();
+            while locked.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
         }
         Locked { owner: self }
     }
@@ -256,6 +257,11 @@ impl<'a, T> Owner<'a, T> {
     /// Wake every prepared return observer outside the slot gate while preserving the first panic.
     fn notify_returns(&self) {
         if let Some(listeners) = &self.header().listeners {
+            // `listeners` is private to this header; its own handle holds 1
+            // reference and each active `ReturnSubscription` holds 1 more.
+            if listeners.owner.header().references.load(Ordering::Acquire) <= 1 {
+                return;
+            }
             let propagate = !std::thread::panicking();
             let mut first = None;
             for index in 0..listeners.capacity() {
@@ -1368,6 +1374,19 @@ pub mod prepared_notification {
         fn change(&self, close: bool) {
             let mut closed = self.state.closed.lock();
             *closed |= close;
+            // `self.state.listeners` is private to this state; its own handle
+            // holds 1 reference and each active `Registration` holds 1 more.
+            if self
+                .state
+                .listeners
+                .owner
+                .header()
+                .references
+                .load(Ordering::Acquire)
+                <= 1
+            {
+                return;
+            }
             for index in 0..self.state.listeners.capacity() {
                 // SAFETY: every slot is initialized for the pool lifetime; this
                 // private pool never mutably dereferences a listener lease.
@@ -1453,7 +1472,9 @@ pub mod prepared_notification {
             }
         }
         /// Test owner triggering notification during destructor execution.
-        struct NotifyOnDrop<'a>(#[doc = "Typed value retained by this memory capability or diagnostic."] &'a Event);
+        struct NotifyOnDrop<'a>(
+            #[doc = "Typed value retained by this memory capability or diagnostic."] &'a Event,
+        );
         impl Drop for NotifyOnDrop<'_> {
             /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
             fn drop(&mut self) {

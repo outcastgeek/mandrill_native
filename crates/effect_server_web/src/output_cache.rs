@@ -6,7 +6,7 @@
 //! acquire a finite witness through this constructor.
 
 use crate::WebError;
-use crate::{effect_die, effect_map, effect_map_error, effect_sync, effect_try_sync};
+use crate::{effect_die, effect_map, effect_map_error, effect_try_sync};
 use effect::cache;
 use effect::memory::{
     Buffer, BufferLease, BufferView, Bytes, MemoryError, PreparedMemory, RegionId, SlotLease,
@@ -334,14 +334,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
     fn render_admitted(
         &self,
         key: Arc<OutputKey>,
-        renderers: ProviderAdmission,
+        renderers: &ProviderAdmission,
         maximum: usize,
         errors: OutputErrors<E>,
     ) -> Effect<FiniteReply, E, R> {
         let render = self.render.clone();
         let on_capacity = errors.clone();
-        let program = crate::admission::independent(
-            &renderers,
+        crate::admission::independent(
+            renderers,
             move || {
                 let errors = errors.clone();
                 effect! {
@@ -364,9 +364,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
                 }
             },
             move |_| renderer_capacity_error(&on_capacity),
-        );
-        drop(renderers);
-        program
+        )
     }
 
     /// Select a renderer whose terminal result is the Server finite witness. An
@@ -389,26 +387,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
         mut headers: http::HeaderMap,
         render: impl Fn(Arc<OutputKey>) -> Effect<String, E, R> + Send + Sync + 'static,
     ) -> Result<Self, WebError> {
-        let witness = FiniteReply {
-            status: http::StatusCode::OK,
-            headers: headers.clone(),
-            bytes: bytes::Bytes::new(),
-        };
-        if !response_cacheable(&witness) {
-            return Err(WebError::Configuration("finite text cache metadata".into()));
-        }
-        let mut vary = Vec::new();
-        for value in headers.get_all(http::header::VARY) {
-            let value = value
-                .to_str()
-                .map_err(|_| WebError::Configuration("finite text Vary".into()))?;
-            for name in value.split(',') {
-                vary.push(
-                    HeaderName::from_bytes(name.trim().as_bytes())
-                        .map_err(|_| WebError::Configuration("finite text Vary".into()))?,
-                );
-            }
-        }
+        let vary =
+            validate_cacheable_headers(&headers, "finite text cache metadata", "finite text Vary")?;
         headers
             .try_insert(
                 http::header::CONTENT_TYPE,
@@ -417,6 +397,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
             .map_err(|_| {
                 WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
             })?;
+        let headers = Arc::new(headers);
         Ok(Self {
             render: Arc::new(move |key| {
                 let headers = headers.clone();
@@ -424,13 +405,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
                     program: render(key), map: move |text| {
                     FiniteReply {
                         status: http::StatusCode::OK,
-                        headers: headers.clone(),
+                        headers: headers.as_ref().clone(),
                         bytes: bytes::Bytes::from(text),
                     }
                 }, }
             }),
             cacheable: true,
-            vary: vary.into(),
+            vary,
         })
     }
     /// Safe finite encoded representation with fixed checked metadata. This source
@@ -445,40 +426,24 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
         render: impl Fn(Arc<OutputKey>) -> Effect<bytes::Bytes, E, R> + Send + Sync + 'static,
     ) -> Result<Self, WebError> {
         headers.insert(http::header::CONTENT_TYPE, media);
-        let witness = FiniteReply {
-            status: http::StatusCode::OK,
-            headers: headers.clone(),
-            bytes: bytes::Bytes::new(),
-        };
-        if !response_cacheable(&witness) {
-            return Err(WebError::Configuration(
-                "finite encoded cache metadata".into(),
-            ));
-        }
-        let mut vary = Vec::new();
-        for value in headers.get_all(http::header::VARY) {
-            let value = value
-                .to_str()
-                .map_err(|_| WebError::Configuration("finite encoded Vary".into()))?;
-            for name in value.split(',') {
-                vary.push(
-                    HeaderName::from_bytes(name.trim().as_bytes())
-                        .map_err(|_| WebError::Configuration("finite encoded Vary".into()))?,
-                );
-            }
-        }
+        let vary = validate_cacheable_headers(
+            &headers,
+            "finite encoded cache metadata",
+            "finite encoded Vary",
+        )?;
+        let headers = Arc::new(headers);
         Ok(Self {
             render: Arc::new(move |key| {
                 let headers = headers.clone();
                 effect_map! {
                     program: render(key), map: move |bytes| FiniteReply {
                     status: http::StatusCode::OK,
-                    headers: headers.clone(),
+                    headers: headers.as_ref().clone(),
                     bytes,
                 }, }
             }),
             cacheable: true,
-            vary: vary.into(),
+            vary,
         })
     }
 
@@ -494,60 +459,75 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
         write: impl Fn(A, &mut PreparedOutputWriter<'_>) -> Result<(), E> + Send + Sync + 'static,
     ) -> Result<PreparedFiniteSource<E, R>, WebError> {
         headers.insert(http::header::CONTENT_TYPE, media);
-        let witness = FiniteReply {
-            status: http::StatusCode::OK,
-            headers,
-            bytes: bytes::Bytes::new(),
-        };
-        if !response_cacheable(&witness) {
-            return Err(WebError::Configuration(
-                "finite encoded cache metadata".into(),
-            ));
-        }
-        let vary = fixed_vary(&witness.headers, "finite encoded Vary")?;
-        let headers = Arc::new(witness.headers);
-        let prepare_model = Arc::new(prepare_model);
+        let vary = validate_cacheable_headers(
+            &headers,
+            "finite encoded cache metadata",
+            "finite encoded Vary",
+        )?;
+        let headers = Arc::new(headers);
         let write = Arc::new(write);
         Ok(PreparedFiniteSource {
             vary,
             render: Arc::new(move |key, output, maximum, errors| {
-                let key = effect_sync! { once; body { key }, };
-                let output = effect_sync! { once; body { output }, };
-                let prepare_model = prepare_model.clone();
                 let write = write.clone();
                 let headers = headers.clone();
+                let output = Mutex::new(Some(output));
                 effect! {
-                    let output = output.clone();
-                    let key = key.clone();
-                    let prepare_model = prepare_model.clone();
-                    let write = write.clone();
-                    let headers = headers.clone();
-                    let errors = errors.clone();
-                    let output = output?;
-                    let key = key?;
-                    let model = prepare_model(key)?;
-                    effect_try_sync! {
-                        once;
-                        body: move || {
-                            let mut output = output;
-                            let maximum = maximum.min(output.output.capacity().get());
-                            let mut writer = PreparedOutputWriter { output: &mut output.output, maximum, failure: None };
-                            write(model, &mut writer)?;
-                            if let Some(error) = writer.failure {
-                                return Err(errors(error));
-                            }
-                            let view = BufferView::new(output.output.share());
-                            Ok(FiniteReply {
-                                status: http::StatusCode::OK,
-                                headers: headers.as_ref().clone(),
-                                bytes: bytes::Bytes::from_owner(view),
-                            })
-                        },
-                        on_error: ::core::convert::identity,
-                    }?
+                    bind;
+                    program: prepare_model(key),
+                    body: move |model| {
+                        let write = write.clone();
+                        let headers = headers.clone();
+                        let errors = errors.clone();
+                        let Some(mut output) = output
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                        else {
+                            return effect_die! {
+                                defect: effect::Defect::from(effect::LibraryDefect::SyncCallbackConsumed),
+                            };
+                        };
+                        effect_try_sync! {
+                            once;
+                            body: move || {
+                                let maximum = maximum.min(output.output.capacity().get());
+                                let mut writer = PreparedOutputWriter {
+                                    output: &mut output.output,
+                                    maximum,
+                                    failure: None,
+                                };
+                                write(model, &mut writer)?;
+                                if let Some(error) = writer.failure {
+                                    return Err(errors(error));
+                                }
+                                let view = BufferView::new(output.output.share());
+                                Ok(FiniteReply {
+                                    status: http::StatusCode::OK,
+                                    headers: headers.as_ref().clone(),
+                                    bytes: bytes::Bytes::from_owner(view),
+                                })
+                            },
+                            on_error: ::core::convert::identity,
+                        }
+                    },
                 }
             }),
         })
+    }
+}
+
+/// Extract the cloned `FiniteReply` from a shared cache lookup result, preserving defects.
+fn unwrap_cached_reply<E: Send + 'static, R: Send + Sync + 'static>(
+    lookup: Effect<SharedValue<FiniteReply>, SharedValue<E>, R>,
+) -> Effect<FiniteReply, SharedValue<E>, R> {
+    effect! {
+        bind;
+        program: lookup,
+        body: move |value| match value.with(Clone::clone) {
+            Ok(reply) => effect::effect_from_result! { once; result: Ok(reply), },
+            Err(defect) => effect_die! { defect: defect, },
+        },
     }
 }
 
@@ -558,22 +538,51 @@ fn renderer_capacity_error<E>(errors: &OutputErrors<E>) -> E {
     ))
 }
 
-/// Parse fixed Vary fields into native names, preserving typed configuration failures.
-fn fixed_vary(
+/// Validate fixed cacheability and parse Vary header names in a single header pass.
+fn validate_cacheable_headers(
     headers: &http::HeaderMap,
-    error: &'static str,
+    metadata_error: &'static str,
+    vary_error: &'static str,
 ) -> Result<Arc<[HeaderName]>, WebError> {
+    if headers.contains_key(http::header::SET_COOKIE)
+        || headers
+            .get_all(http::header::CACHE_CONTROL)
+            .iter()
+            .any(|value| {
+                value.to_str().map_or(true, |text| {
+                    text.split(',').any(|part| {
+                        part.trim().split('=').next().is_some_and(|name| {
+                            ["no-store", "private", "no-cache"]
+                                .iter()
+                                .any(|excluded| name.eq_ignore_ascii_case(excluded))
+                        })
+                    })
+                })
+            })
+    {
+        return Err(WebError::Configuration(metadata_error.into()));
+    }
     let mut vary = Vec::new();
+    let mut invalid_vary = false;
     for value in headers.get_all(http::header::VARY) {
-        let value = value
-            .to_str()
-            .map_err(|_| WebError::Configuration(error.into()))?;
-        for name in value.split(',') {
-            vary.push(
-                HeaderName::from_bytes(name.trim().as_bytes())
-                    .map_err(|_| WebError::Configuration(error.into()))?,
-            );
+        let Ok(text) = value.to_str() else {
+            return Err(WebError::Configuration(metadata_error.into()));
+        };
+        for name in text.split(',') {
+            let trimmed = name.trim();
+            if trimmed == "*" {
+                return Err(WebError::Configuration(metadata_error.into()));
+            }
+            if !invalid_vary {
+                match HeaderName::from_bytes(trimmed.as_bytes()) {
+                    Ok(header) => vary.push(header),
+                    Err(_) => invalid_vary = true,
+                }
+            }
         }
+    }
+    if invalid_vary {
+        return Err(WebError::Configuration(vary_error.into()));
     }
     Ok(vary.into())
 }
@@ -588,7 +597,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedFiniteSource<E, R> {
         maximum: usize,
         errors: OutputErrors<E>,
     ) -> Result<Effect<FiniteReply, E, R>, WebError> {
-        let renderer = renderers.try_checkout().map_err(WebError::Memory)?;
+        let renderer = renderers.checkout().map_err(WebError::Memory)?;
         let output = input
             .request
             .take_prepared_output_buffer()
@@ -715,93 +724,88 @@ impl<E: Send + 'static, R: HasClock + HasTaskSpawner + HasRequest + Send + Sync 
         errors: impl Fn(WebError) -> E + Send + Sync + 'static,
     ) -> Effect<Self, SharedValue<E>, R> {
         let errors: OutputErrors<E> = Arc::new(errors);
-        let valid = policy.validate().map_err({
-            let errors = errors.clone();
-            move |error| SharedValue::new(errors(error))
+        let policy = policy.validate().and_then(|policy| {
+            if source
+                .vary
+                .iter()
+                .any(|name| !policy.vary_headers.contains(name))
+            {
+                return Err(WebError::Configuration(
+                    "output Vary missing key dimension".into(),
+                ));
+            }
+            Ok(policy)
         });
+        let policy = match policy {
+            Ok(policy) => policy,
+            Err(error) => {
+                return effect_try_sync! {
+                    body: move || Err(SharedValue::new(errors(error.clone()))),
+                };
+            }
+        };
         let source = Arc::new(source);
+        let load_source = source.clone();
+        let maximum = policy.response_bytes.get();
+        let check_error = errors.clone();
+        let admission_error = errors.clone();
+        let maximum_active = policy.maximum_active;
+        let renderers = ProviderAdmission::new(AdmissionCapacity::Bounded(maximum_active));
+        let load_renderers = match renderers.try_clone() {
+            Ok(owner) => owner,
+            Err(error) => return effect_die! { defect: effect::Defect::from(error), },
+        };
+        let cache = cache! {
+            scope: scope,
+            config: CacheConfig {
+                equal: Arc::new(|left, right| left == right),
+                ttl: Some(policy.retain),
+                capacity: CacheCapacity::Bounded(policy.entries),
+                cache_failure: Arc::new(|_| false),
+            },
+            options: CacheOptions {
+                ttl: CacheTtl::Fixed(Some(policy.retain)),
+                admission: CacheAdmission::Bounded {
+                    maximum: maximum_active,
+                    capacity_error: Arc::new(move || renderer_capacity_error(&admission_error)),
+                },
+            },
+            load_shared: move |key| {
+                load_source.render_admitted(key, &load_renderers, maximum, check_error.clone())
+            },
+        };
         let gate = Arc::new(gate);
         let authenticated = Arc::new(authenticated);
         let partition = Arc::new(partition);
         effect! {
-        bind;
-        program: effect::effect_from_result! { once; result: valid, },
-        body: move |policy| {
-                   if source
-                       .vary
-                       .iter()
-                       .any(|name| !policy.vary_headers.contains(name))
-                   {
-                       return effect::effect_from_result! {
-                           once;
-                           result: Err(SharedValue::new(errors(
-                                   WebError::Configuration("output Vary missing key dimension".into()),
-                               ))),
-                       };
-                   }
-                   let load_source = source.clone();
-                   let maximum = policy.response_bytes.get();
-                   let check_error = errors.clone();
-                   let admission_error = errors.clone();
-                   let maximum_active = policy.maximum_active;
-                   let renderers = ProviderAdmission::new(AdmissionCapacity::Bounded(maximum_active));
-                   let load_renderers = match renderers.try_clone() {
-                       Ok(owner) => owner,
-                       Err(error) => return effect_die! { defect: effect::Defect::from(error), },
-                   };
-                   let cache_scope = match scope.try_clone() {
-                       Ok(scope) => scope,
-                       Err(error) => return effect_die! { defect: effect::Defect::from(error), },
-                   };
-                   effect! {
-                       bind;
-                       program: cache! {
-                       scope: cache_scope,
-                       config: CacheConfig {
-                           equal: Arc::new(|left, right| left == right),
-                           ttl: Some(policy.retain),
-                           capacity: CacheCapacity::Bounded(policy.entries),
-                           cache_failure: Arc::new(|_| false),
-                       },
-                       options: CacheOptions {
-                           ttl: CacheTtl::Fixed(Some(policy.retain)),
-                           admission: CacheAdmission::Bounded {
-                               maximum: maximum_active,
-                               capacity_error: Arc::new(move || renderer_capacity_error(&admission_error)),
-                           },
-                       },
-                       load_shared: move |key| {
-                           match load_renderers.try_clone() {
-                               Ok(owner) => load_source.render_admitted(key, owner, maximum, check_error.clone()),
-                               Err(error) => effect::effect_from_result! { once; result: Err(check_error(WebError::Memory(error))), },
-                           }
-                       },
-                   }, body: {
-                       let source = source.clone();
-                       let gate = gate.clone();
-                       let authenticated = authenticated.clone();
-                       let partition = partition.clone();
-                       let errors = errors.clone();
-                       move |cache| {
-                           let renderers = match renderers.try_clone() {
-                               Ok(owner) => owner,
-                               Err(error) => return effect::effect_from_result! { once; result: Err(SharedValue::new(errors(WebError::Memory(error)))), },
-                           };
-                           effect_sync! { once; body: {
-                               let source = source.as_ref().clone();
-                               let policy = policy.clone();
-                               let gate = gate.clone();
-                               let authenticated = authenticated.clone();
-                               let partition = partition.clone();
-                               let errors = errors.clone();
-                               move || Self {
-                                   cache: CacheBackend::Ordinary { cache, source, renderers },
-                                   policy, gate, authenticated, partition, errors,
-                               }
-                           }, }
-                       }
-                   }, }
-               },
+            bind;
+            program: cache,
+            body: move |cache| {
+                let renderers = match renderers.try_clone() {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        return effect::effect_from_result! {
+                            once;
+                            result: Err(SharedValue::new(errors(WebError::Memory(error)))),
+                        };
+                    }
+                };
+                effect::effect_from_result! {
+                    once;
+                    result: Ok(Self {
+                        cache: CacheBackend::Ordinary {
+                            cache,
+                            source: source.as_ref().clone(),
+                            renderers,
+                        },
+                        policy: policy.clone(),
+                        gate: gate.clone(),
+                        authenticated: authenticated.clone(),
+                        partition: partition.clone(),
+                        errors: errors.clone(),
+                    }),
+                }
+            },
         }
     }
 
@@ -894,77 +898,107 @@ impl<E: Send + 'static, R: HasClock + HasTaskSpawner + HasRequest + Send + Sync 
     /// finite cache only for eligible GET/HEAD unauthenticated cookie-free requests.
     pub fn reply(&self) -> Effect<Reply<SharedValue<E>, R>, SharedValue<E>, R> {
         let owner = match self.try_clone() {
-            Ok(owner) => owner,
+            Ok(owner) => Arc::new(owner),
             Err(error) => {
                 return effect::effect_from_result! { once; result: Err(self.selection_error(WebError::Memory(error))), };
             }
         };
         effect! {
-            let retained_owner = owner.try_clone().map_err(|error| owner.selection_error(WebError::Memory(error)));
-            let owner = effect::effect_from_result! { once; result: retained_owner, }?;
-            let request = server! { request; }?;
-            let aliases = (|| Ok::<_, MemoryError>((
-                request.try_clone()?, owner.try_clone()?, request.try_clone()?, owner.cache.try_clone()?,
-            )))().map_err(|error| owner.selection_error(WebError::Memory(error)));
-            let (gate_request, key_owner, request_for_key, backend) = effect::effect_from_result! { once; result: aliases, }?;
+            let owner = Arc::clone(&owner);
+            let gate_request = server! { request; }?;
             effect_map_error! { program: (owner.gate)(gate_request), map: SharedValue::new, }?;
+            let key_owner = Arc::clone(&owner);
             let selected = service! {
-                env |env: &R| { key_owner.key(env, &request_for_key) },
+                env |env: &R| {
+                    key_owner
+                        .key(env, env.request())
+                        .map_err(|error| key_owner.selection_error(error))
+                },
             }?;
-            let selected = selected.map_err(|error| owner.selection_error(error));
-            let selected = effect::effect_from_result! { once; result: selected, }?;
-            let finite = match (backend, selected) {
-                (CacheBackend::Ordinary { cache, .. }, AuthorizedOutput::Ordinary(AuthorizedKey { key, cacheable: true })) => {
-                    let value = effect::cache! { cache: cache, get: key, }?;
-                    match value.with(Clone::clone) {
-                        Ok(reply) => reply,
-                        Err(defect) => effect_die! { defect: defect, }?,
-                    }
-                }
-                (CacheBackend::Ordinary { source, renderers, .. }, AuthorizedOutput::Ordinary(AuthorizedKey { key, cacheable: false })) => {
-                    let render = source.render_admitted(
-                        Arc::new(key), renderers, owner.policy.response_bytes.get(), owner.errors.clone(),
-                    );
-                    effect_map_error! { program: render, map: SharedValue::new, }?
-                }
-                (CacheBackend::Prepared { cache, refusals, .. }, AuthorizedOutput::Prepared { input, identity: Some(identity) }) => {
-                    let key_cache = cache.try_clone().map_err(|error| refusals.memory(error));
-                    let key_cache = effect::effect_from_result! { once; result: key_cache, }?;
-                    let key = effect_try_sync! {
-                        once;
-                        body: {
-                            let cache = key_cache;
-                            move || {
-                                cache.prepare_key(PreparedOutputKey { identity, input: Mutex::new(Some(input)) })
-                                    .map_err(|(error, abandoned)| {
-                                        drop(abandoned);
-                                        refusals.memory(error)
-                                    })
-                            }
-                        },
-                        on_error: ::core::convert::identity,
-                    }?;
-                    let value = cache.get_prepared(key)?;
-                    match value.with(Clone::clone) {
-                        Ok(reply) => reply,
-                        Err(defect) => effect_die! { defect: defect, }?,
-                    }
-                }
-                (CacheBackend::Prepared { source, renderers, .. }, AuthorizedOutput::Prepared { input, identity: None }) => {
-                    let reserved = source.render_for(input, &renderers, owner.policy.response_bytes.get(), owner.errors.clone());
-                    let render = effect_try_sync! {
-                        once;
-                        body: move || reserved,
-                        on_error: move |error| owner.selection_error(error),
-                    }?;
-                    effect_map_error! {
-                        program: render,
-                        map: SharedValue::new,
-                    }?
-                }
-                _ => effect_die! { defect: effect::Defect::from(effect::LibraryDefect::PreparedConstructionUnbound), }?,
-            };
+            let finite = owner.resolve_finite(selected)?;
             reply! { finite(finite) }
+        }
+    }
+
+    /// Resolve an authorized output selection against the selected cache backend or bypass renderer.
+    fn resolve_finite(
+        &self,
+        selected: Result<AuthorizedOutput, SharedValue<E>>,
+    ) -> Effect<FiniteReply, SharedValue<E>, R> {
+        let selected = match selected {
+            Ok(selected) => selected,
+            Err(error) => {
+                return effect::effect_from_result! { once; result: Err(error), };
+            }
+        };
+        match (&self.cache, selected) {
+            (
+                CacheBackend::Ordinary { cache, .. },
+                AuthorizedOutput::Ordinary(AuthorizedKey {
+                    key,
+                    cacheable: true,
+                }),
+            ) => unwrap_cached_reply(effect::cache! { cache: cache, get: key, }),
+            (
+                CacheBackend::Ordinary {
+                    source, renderers, ..
+                },
+                AuthorizedOutput::Ordinary(AuthorizedKey {
+                    key,
+                    cacheable: false,
+                }),
+            ) => {
+                let render = source.render_admitted(
+                    Arc::new(key),
+                    renderers,
+                    self.policy.response_bytes.get(),
+                    self.errors.clone(),
+                );
+                effect_map_error! { program: render, map: SharedValue::new, }
+            }
+            (
+                CacheBackend::Prepared {
+                    cache, refusals, ..
+                },
+                AuthorizedOutput::Prepared {
+                    input,
+                    identity: Some(identity),
+                },
+            ) => match cache.prepare_key(PreparedOutputKey {
+                identity,
+                input: Mutex::new(Some(input)),
+            }) {
+                Ok(key) => unwrap_cached_reply(cache.get_prepared(key)),
+                Err((error, abandoned)) => {
+                    drop(abandoned);
+                    effect::effect_from_result! { once; result: Err(refusals.memory(error)), }
+                }
+            },
+            (
+                CacheBackend::Prepared {
+                    source, renderers, ..
+                },
+                AuthorizedOutput::Prepared {
+                    input,
+                    identity: None,
+                },
+            ) => match source.render_for(
+                input,
+                renderers,
+                self.policy.response_bytes.get(),
+                self.errors.clone(),
+            ) {
+                Ok(render) => effect_map_error! { program: render, map: SharedValue::new, },
+                Err(error) => {
+                    effect::effect_from_result! { once; result: Err(self.selection_error(error)), }
+                }
+            },
+            (CacheBackend::Ordinary { .. }, AuthorizedOutput::Prepared { .. })
+            | (CacheBackend::Prepared { .. }, AuthorizedOutput::Ordinary(_)) => {
+                effect_die! {
+                    defect: effect::Defect::from(effect::LibraryDefect::PreparedConstructionUnbound),
+                }
+            }
         }
     }
 
@@ -984,47 +1018,50 @@ impl<E: Send + 'static, R: HasClock + HasTaskSpawner + HasRequest + Send + Sync 
 
     /// Produce the authorized identity before lookup or renderer construction.
     fn key(&self, env: &R, request: &Request) -> Result<AuthorizedOutput, WebError> {
-        let declared = request
-            .with_extensions(|extensions| extensions.get::<RootOutputCache>().cloned())
-            .ok_or_else(|| WebError::Configuration("output cache root selection".into()))?;
-        if declared.definition.policy(&self.policy.name)? != self.policy {
-            return Err(WebError::Configuration(
-                "output policy differs from root selection".into(),
-            ));
-        }
+        request.with_extensions(|extensions| {
+            let declared = extensions
+                .get::<RootOutputCache>()
+                .ok_or_else(|| WebError::Configuration("output cache root selection".into()))?;
+            if declared.definition.policy_ref(&self.policy.name)? != &self.policy {
+                return Err(WebError::Configuration(
+                    "output policy differs from root selection".into(),
+                ));
+            }
+            Ok(())
+        })?;
         let partition = (self.partition)(env, request)?;
         if partition.namespace.is_empty() {
             return Err(WebError::Configuration("output partition namespace".into()));
         }
-        let bytes = key_payload_bytes(&self.policy, &partition, request);
-        if bytes.is_none_or(|bytes| bytes > self.policy.key_bytes.get()) {
+        let mut bytes = base_key_payload_bytes(&self.policy, &partition, request)
+            .ok_or_else(|| WebError::Configuration("output key byte bound".into()))?;
+        let key_limit = self.policy.key_bytes.get();
+        if bytes > key_limit {
             return Err(WebError::Configuration("output key byte bound".into()));
         }
-        let cacheable = (self.policy.vary_query || request.uri().query().is_none())
-            && self.cache.cacheable()
-            && matches!(*request.method(), Method::GET | Method::HEAD)
-            && !(self.authenticated)(env)
-            && !request.headers().contains_key(http::header::AUTHORIZATION)
-            && !request.headers().contains_key(http::header::COOKIE);
         match &self.cache {
             CacheBackend::Ordinary { .. } => {
-                let headers = self
-                    .policy
-                    .vary_headers
-                    .iter()
-                    .map(|name| {
-                        (
-                            name.clone(),
-                            request
-                                .headers()
-                                .get_all(name)
-                                .iter()
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .into(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                let mut headers = Vec::with_capacity(self.policy.vary_headers.len());
+                for name in self.policy.vary_headers.iter() {
+                    bytes = bytes
+                        .checked_add(name.as_str().len())
+                        .ok_or_else(|| WebError::Configuration("output key byte bound".into()))?;
+                    let mut values = Vec::new();
+                    for value in request.headers().get_all(name) {
+                        bytes = bytes.checked_add(value.as_bytes().len()).ok_or_else(|| {
+                            WebError::Configuration("output key byte bound".into())
+                        })?;
+                        if bytes > key_limit {
+                            return Err(WebError::Configuration("output key byte bound".into()));
+                        }
+                        values.push(value.clone());
+                    }
+                    if bytes > key_limit {
+                        return Err(WebError::Configuration("output key byte bound".into()));
+                    }
+                    headers.push((name.clone(), values.into()));
+                }
+                let cacheable = self.is_request_cacheable(env, request);
                 Ok(AuthorizedOutput::Ordinary(AuthorizedKey {
                     key: OutputKey {
                         policy: self.policy.name.clone(),
@@ -1037,8 +1074,22 @@ impl<E: Send + 'static, R: HasClock + HasTaskSpawner + HasRequest + Send + Sync 
                 }))
             }
             CacheBackend::Prepared { keys, .. } => {
+                for name in self.policy.vary_headers.iter() {
+                    bytes = bytes
+                        .checked_add(name.as_str().len())
+                        .ok_or_else(|| WebError::Configuration("output key byte bound".into()))?;
+                    for value in request.headers().get_all(name) {
+                        bytes = bytes.checked_add(value.as_bytes().len()).ok_or_else(|| {
+                            WebError::Configuration("output key byte bound".into())
+                        })?;
+                    }
+                    if bytes > key_limit {
+                        return Err(WebError::Configuration("output key byte bound".into()));
+                    }
+                }
+                let cacheable = self.is_request_cacheable(env, request);
                 let identity = if cacheable {
-                    let mut identity = keys.try_checkout().map_err(WebError::Memory)?;
+                    let mut identity = keys.checkout().map_err(WebError::Memory)?;
                     identity.clear();
                     write_identity(&mut identity, &self.policy, &partition, request)
                         .map_err(WebError::Memory)?;
@@ -1057,6 +1108,16 @@ impl<E: Send + 'static, R: HasClock + HasTaskSpawner + HasRequest + Send + Sync 
                 })
             }
         }
+    }
+
+    /// Evaluate conservative shared-cache eligibility for the current request.
+    fn is_request_cacheable(&self, env: &R, request: &Request) -> bool {
+        (self.policy.vary_query || request.uri().query().is_none())
+            && self.cache.cacheable()
+            && matches!(*request.method(), Method::GET | Method::HEAD)
+            && !(self.authenticated)(env)
+            && !request.headers().contains_key(http::header::AUTHORIZATION)
+            && !request.headers().contains_key(http::header::COOKIE)
     }
     /// Reuse Server's protocol-order validator handling on a finite reply. Callers
     /// must keep mutation preconditions in `gate` so hits cannot bypass them.
@@ -1080,8 +1141,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> OutputCache<E, R> {
     }
 }
 
-/// Sum raw key payload bytes from explicit policy and request dimensions with checked arithmetic.
-fn key_payload_bytes(
+/// Sum non-header key payload bytes from explicit policy and request dimensions.
+fn base_key_payload_bytes(
     policy: &FiniteOutputPolicy,
     partition: &OutputPartition,
     request: &Request,
@@ -1094,12 +1155,6 @@ fn key_payload_bytes(
         .checked_add(partition.namespace.len())?;
     for value in partition.dimensions.iter() {
         bytes = bytes.checked_add(value.len())?;
-    }
-    for name in policy.vary_headers.iter() {
-        bytes = bytes.checked_add(name.as_str().len())?;
-        for value in request.headers().get_all(name) {
-            bytes = bytes.checked_add(value.as_bytes().len())?;
-        }
     }
     Some(bytes)
 }
@@ -1138,44 +1193,26 @@ fn write_identity(
     length(output, policy.vary_headers.len())?;
     for name in policy.vary_headers.iter() {
         field(output, name.as_str().as_bytes())?;
-        let values = request.headers().get_all(name);
-        length(output, values.iter().count())?;
-        for value in values {
+        let count_offset = output.len();
+        length(output, 0)?;
+        let mut count = 0_usize;
+        for value in request.headers().get_all(name) {
+            count = count
+                .checked_add(1)
+                .ok_or(MemoryError::ArithmeticOverflow)?;
             field(output, value.as_bytes())?;
         }
+        let encoded_count = u64::try_from(count).map_err(|_| MemoryError::ArithmeticOverflow)?;
+        let count_end = count_offset
+            .checked_add(8)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let target = output
+            .as_mut_slice()
+            .get_mut(count_offset..count_end)
+            .ok_or(MemoryError::InvalidRange)?;
+        target.copy_from_slice(&encoded_count.to_be_bytes());
     }
     Ok(())
-}
-
-/// Native conservative fixed-metadata eligibility. Dynamic native metadata uses
-/// the advanced bypass source and never enters shared/retained cache ownership.
-fn response_cacheable(reply: &FiniteReply) -> bool {
-    reply.status == http::StatusCode::OK
-        && !reply.headers.contains_key(http::header::SET_COOKIE)
-        && !reply
-            .headers
-            .get_all(http::header::CACHE_CONTROL)
-            .iter()
-            .any(|value| {
-                value.to_str().map_or(true, |text| {
-                    text.split(',').any(|part| {
-                        part.trim().split('=').next().is_some_and(|name| {
-                            ["no-store", "private", "no-cache"]
-                                .iter()
-                                .any(|excluded| name.eq_ignore_ascii_case(excluded))
-                        })
-                    })
-                })
-            })
-        && !reply
-            .headers
-            .get_all(http::header::VARY)
-            .iter()
-            .any(|value| {
-                value
-                    .to_str()
-                    .map_or(true, |text| text.split(',').any(|part| part.trim() == "*"))
-            })
 }
 
 /// Validated named finite-output policy definitions. This is immutable configuration
@@ -1213,17 +1250,20 @@ impl OutputCacheDefinition {
             policies: checked.into(),
         })
     }
+    /// Borrow a checked named policy without cloning it.
+    fn policy_ref(&self, name: &str) -> Result<&FiniteOutputPolicy, WebError> {
+        self.policies
+            .iter()
+            .find(|policy| policy.name.as_ref() == name)
+            .ok_or_else(|| WebError::Configuration("unknown output cache policy".into()))
+    }
     /// Select a checked named policy for a finite source's scoped core acquisition.
     /// Unknown names fail; there is no implicit unnamed/private/stream fallback.
     ///
     /// # Errors
     /// Returns a configuration error if no policy has the requested name.
     pub fn policy(&self, name: &str) -> Result<FiniteOutputPolicy, WebError> {
-        self.policies
-            .iter()
-            .find(|policy| policy.name.as_ref() == name)
-            .cloned()
-            .ok_or_else(|| WebError::Configuration("unknown output cache policy".into()))
+        self.policy_ref(name).cloned()
     }
 }
 /// Explicit root output-cache selection. The safe configuration form is distinct

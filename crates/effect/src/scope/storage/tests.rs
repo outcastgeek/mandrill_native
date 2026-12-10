@@ -72,7 +72,10 @@ impl Future for Deferred {
     }
 }
 /// One-shot fixture starting the deferred cleanup future.
-struct DeferredAction(/** Owned payload whose lifetime is retained by this variant or adapter. */ FutureReservation<Deferred, (), Failure>);
+struct DeferredAction(
+    /** Owned payload whose lifetime is retained by this variant or adapter. */
+    FutureReservation<Deferred, (), Failure>,
+);
 impl Consume<Finish<(), Failure>, Step> for DeferredAction {
     /// Consumes this one-shot transition and transfers its admitted captures into the next cleanup or terminal step.
     fn consume(self, finish: Finish<(), Failure>) -> Step {

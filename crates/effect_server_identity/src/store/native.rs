@@ -7,8 +7,8 @@ use super::schema::{collection_limit_sql, collection_lookahead_sql, recovery_loo
 use identity_rs::identity::{
     StoreError,
     models::{
-        AuthTokenName, AuthTokenValue, AuthenticatorKey, ConcurrencyStamp, EmailAddress,
-        IdentityClaim, IdentityRole, IdentityUser, LoginProvider, NewRole, NewUser,
+        AuthTokenName, AuthTokenValue, AuthenticatorKey, ClaimType, ClaimValue, ConcurrencyStamp,
+        EmailAddress, IdentityClaim, IdentityRole, IdentityUser, LoginProvider, NewRole, NewUser,
         NormalizedEmailAddress, NormalizedUserName, PasskeyChallenge, PasskeyChallengePurpose,
         PasskeyChallengeState, PasskeyCredentialId, PhoneNumber, ProviderKey, RecoveryCode,
         RecoveryCodeHash, RoleId, RoleUpdate, UserId, UserLoginInfo, UserPasskeyInfo, UserUpdate,
@@ -23,7 +23,7 @@ use identity_rs::identity::{
 use time::OffsetDateTime;
 
 use super::error::provider_category;
-use super::executor::{StoreConnection, StoreRows};
+use super::executor::{StoreConnection, StoreRows, UuidText};
 use effect_sql::{SqlError, kernel::NativeOperation, sql};
 use identity_rs::identity::store::{BrowserContext, BrowserContextStore, RolePage, UserPage};
 use sqlx::Row;
@@ -58,42 +58,30 @@ impl UserStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { new_user, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<IdentityUser, StoreError> = async move {
-        let require_unique = new_user.require_unique_email();
-        let user = new_user.into_user();
-        let normalized_user_name = user
-            .normalized_user_name()
-            .cloned()
-            .ok_or(StoreError::CorruptStoredData)?;
-        let normalized_email = user.normalized_email().map(ToString::to_string);
-        let payload = connection.encode_security(&user)?;
+                let Self { security, new_user } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<IdentityUser, StoreError> = async {
+                    let require_unique = new_user.require_unique_email();
+                    let user = new_user.into_user();
+                    let normalized_user_name = user
+                        .normalized_user_name()
+                        .ok_or(StoreError::CorruptStoredData)?;
+                    let id_text = UuidText::from_uuid(user.id().as_uuid());
+                    let payload = connection.encode_security(&user)?;
 
+                    let mut protected = connection
+                        .query("SELECT 1 FROM effect_identity_protected_users LIMIT 1", ())
+                        .await
+                        .map_err(provider_category)?;
+                    if protected.next().is_some() {
+                        return Err(StoreError::ConstraintViolation);
+                    }
 
+                    validate_email_claim(&connection, &user, require_unique).await?;
 
-        let mut protected = connection
-            .query("SELECT COUNT(*) FROM effect_identity_protected_users", ())
-            .await
-            .map_err(provider_category)?;
-        let count = protected
-            .next()
-            .await
-            .map_err(provider_category)?
-            .ok_or(StoreError::CorruptStoredData)?
-            .try_get::<i64, _>(0)
-            .map_err(|_| StoreError::CorruptStoredData)?;
-        consume_rows(&mut protected).await?;
-        if count > 0 {
-            return Err(StoreError::ConstraintViolation);
-        }
-
-        validate_email_claim(&connection, &user, require_unique).await?;
-
-        connection
-            .execute(
-                "
+                    connection
+                        .execute(
+                            "
                 INSERT INTO effect_identity_users (
                     id,
                     normalized_user_name,
@@ -102,34 +90,35 @@ impl UserStore for SqlxIdentityStore {
                     payload
                 ) VALUES (?1, ?2, ?3, ?4, ?5)
                 ",
-                (
-                    user.id().to_string(),
-                    normalized_user_name.to_string(),
-                    normalized_email,
-                    user.concurrency_stamp().to_string(),
-                    payload,
-                ),
-            )
-            .await
-            .map_err(provider_category)?;
+                            (
+                                id_text,
+                                normalized_user_name.as_str(),
+                                user.normalized_email().map(NormalizedEmailAddress::as_str),
+                                user.concurrency_stamp().as_str(),
+                                payload,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
 
-        connection
-            .execute(
-                "INSERT INTO effect_identity_user_email_policy (user_id, require_unique) VALUES (?1, ?2)",
-                (user.id().to_string(), i64::from(require_unique)),
-            )
-            .await
-            .map_err(provider_category)?;
+                    connection
+                        .execute(
+                            "INSERT INTO effect_identity_user_email_policy (user_id, require_unique) VALUES (?1, ?2)",
+                            (id_text, i64::from(require_unique)),
+                        )
+                        .await
+                        .map_err(provider_category)?;
 
-        Ok(user)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    Ok(user)
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, new_user }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, new_user }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Commits the native command in one operation-owned SQL transaction; acknowledgment failure remains typed.
     async fn update_user(&self, update: UserUpdate) -> Result<IdentityUser, StoreError> {
@@ -149,32 +138,58 @@ impl UserStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { update, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<IdentityUser, StoreError> = async move {
-        let updated_user = update.user();
-        updated_user.validate().map_err(|_| StoreError::CorruptStoredData)?;
-        let id = updated_user.id();
-        let expected = update.expected_concurrency_stamp();
-        let existing = find_user_by_id(&connection,&id).await?.ok_or(StoreError::NotFound)?;
-        if existing.concurrency_stamp()!=expected { return Err(StoreError::TransactionConflict); }
-        let normalized_name=updated_user.normalized_user_name().ok_or(StoreError::CorruptStoredData)?;
-        validate_email_claim(&connection,updated_user,false).await?;
-        let revision=ConcurrencyStamp::new();
-        let payload=serialize_refreshed_user(&connection, updated_user,&revision)?;
-        let changed=connection.execute("UPDATE effect_identity_users SET normalized_user_name=?1,normalized_email=?2,concurrency_stamp=?3,payload=?4 WHERE id=?5 AND concurrency_stamp=?6",
-            (normalized_name.as_str(),updated_user.normalized_email().map(ToString::to_string),revision.to_string(),payload,id.to_string(),expected.to_string())).await.map_err(provider_category)?;
-        ensure_rows_changed(changed,StoreError::TransactionConflict)?;
-        find_user_by_id(&connection,&id).await?.ok_or(StoreError::CorruptStoredData)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                let Self { security, update } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<IdentityUser, StoreError> = async {
+                    let updated_user = update.user();
+                    updated_user
+                        .validate()
+                        .map_err(|_| StoreError::CorruptStoredData)?;
+                    let id = updated_user.id();
+                    let id_text = UuidText::from_uuid(id.as_uuid());
+                    let expected = update.expected_concurrency_stamp();
+                    let mut rows = connection
+                        .query(
+                            "SELECT concurrency_stamp FROM effect_identity_users WHERE id = ?1 LIMIT 1",
+                            (id_text,),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    let existing_row = rows.next().ok_or(StoreError::NotFound)?;
+                    if row_str_at(&existing_row, 0)? != expected.as_str() {
+                        return Err(StoreError::TransactionConflict);
+                    }
+                    let normalized_name = updated_user
+                        .normalized_user_name()
+                        .ok_or(StoreError::CorruptStoredData)?;
+                    validate_email_claim(&connection, updated_user, false).await?;
+                    let refreshed = updated_user.clone().with_refreshed_concurrency_stamp();
+                    let payload = connection.encode_security(&refreshed)?;
+                    let changed = connection
+                        .execute(
+                            "UPDATE effect_identity_users SET normalized_user_name=?1,normalized_email=?2,concurrency_stamp=?3,payload=?4 WHERE id=?5 AND concurrency_stamp=?6",
+                            (
+                                normalized_name.as_str(),
+                                refreshed.normalized_email().map(NormalizedEmailAddress::as_str),
+                                refreshed.concurrency_stamp().as_str(),
+                                payload,
+                                id_text,
+                                expected.as_str(),
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    ensure_rows_changed(changed, StoreError::TransactionConflict)?;
+                    Ok(refreshed)
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, update }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, update }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Commits the native command in one operation-owned SQL transaction; acknowledgment failure remains typed.
     async fn delete_user(&self, id: &UserId) -> Result<(), StoreError> {
@@ -194,14 +209,13 @@ impl UserStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     connection
                         .execute(
                             "DELETE FROM effect_identity_users WHERE id = ?1",
-                            (id.to_string(),),
+                            (UuidText::from_uuid(id.as_uuid()),),
                         )
                         .await
                         .map_err(provider_category)?;
@@ -209,12 +223,13 @@ impl UserStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Reads bounded native state through one operation-owned SQL lease; absence and backend failures remain distinct.
     async fn find_user_by_id(&self, id: &UserId) -> Result<Option<IdentityUser>, StoreError> {
@@ -234,12 +249,11 @@ impl UserStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
                 let result: Result<Option<IdentityUser>, StoreError> =
-                    async move { find_user_by_id(&connection, id).await }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    find_user_by_id(&connection, id).await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -268,23 +282,23 @@ impl UserStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
-                    normalized_name, ..
+                    security,
+                    normalized_name,
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<IdentityUser>, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<IdentityUser>, StoreError> = async {
                     let mut rows = connection
-            .query(
-                "SELECT payload FROM effect_identity_users WHERE normalized_user_name = ?1",
-                (normalized_name.to_string(),),
-            )
-            .await
-            .map_err(provider_category)?;
+                        .query(
+                            "SELECT payload FROM effect_identity_users WHERE normalized_user_name = ?1",
+                            (normalized_name.as_str(),),
+                        )
+                        .await
+                        .map_err(provider_category)?;
 
-                    read_optional_user(&mut rows).await
+                    read_optional_user(&mut rows)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, normalized_name }, }
@@ -313,23 +327,23 @@ impl UserStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
-                    normalized_email, ..
+                    security,
+                    normalized_email,
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<IdentityUser>, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<IdentityUser>, StoreError> = async {
                     let mut rows = connection
-            .query(
-                "SELECT payload FROM effect_identity_users WHERE normalized_email = ?1 LIMIT 2",
-                (normalized_email.to_string(),),
-            )
-            .await
-            .map_err(provider_category)?;
+                        .query(
+                            "SELECT payload FROM effect_identity_users WHERE normalized_email = ?1 LIMIT 2",
+                            (normalized_email.as_str(),),
+                        )
+                        .await
+                        .map_err(provider_category)?;
 
-                    read_unique_user(&mut rows).await
+                    read_unique_user(&mut rows)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, normalized_email }, }
@@ -362,25 +376,29 @@ impl QueryableUserStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { after, limit, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<UserPage, StoreError> = async move {
+                let Self {
+                    security,
+                    after,
+                    limit,
+                } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<UserPage, StoreError> = async {
                     if usize::from(limit.get()) > super::schema::NATIVE_COLLECTION_LIMIT {
                         return Err(StoreError::ConstraintViolation);
                     }
 
+                    let after_text = after.map(|id| UuidText::from_uuid(id.as_uuid()));
                     let mut rows = connection
-            .query(
-                "SELECT payload FROM effect_identity_users WHERE id > ?1 ORDER BY id LIMIT ?2",
-                (
-                    after.map_or_else(String::new, |id| id.to_string()),
-                    i64::from(limit.get()) + 1,
-                ),
-            )
-            .await
-            .map_err(provider_category)?;
-                    let mut users = read_users(&mut rows).await?;
+                        .query(
+                            "SELECT payload FROM effect_identity_users WHERE id > ?1 ORDER BY id LIMIT ?2",
+                            (
+                                after_text.as_ref().map_or("", UuidText::as_str),
+                                i64::from(limit.get()) + 1,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    let mut users = read_users(&mut rows)?;
                     let next = if users.len() > usize::from(limit.get()) {
                         users.pop();
                         users.last().map(IdentityUser::id)
@@ -390,7 +408,7 @@ impl QueryableUserStore for SqlxIdentityStore {
                     UserPage::new(users, next)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, after, limit }, }
@@ -417,10 +435,9 @@ impl UserEmailStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<EmailAddress>, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<EmailAddress>, StoreError> = async {
                     let user = find_user_by_id(&connection, id)
                         .await?
                         .ok_or(StoreError::NotFound)?;
@@ -428,7 +445,7 @@ impl UserEmailStore for SqlxIdentityStore {
                     Ok(user.email().cloned())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -465,10 +482,9 @@ impl UserEmailStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<NormalizedEmailAddress>, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<NormalizedEmailAddress>, StoreError> = async {
                     let user = find_user_by_id(&connection, id)
                         .await?
                         .ok_or(StoreError::NotFound)?;
@@ -476,7 +492,7 @@ impl UserEmailStore for SqlxIdentityStore {
                     Ok(user.normalized_email().cloned())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -505,23 +521,23 @@ impl UserEmailStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
-                    normalized_email, ..
+                    security,
+                    normalized_email,
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<IdentityUser>, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<IdentityUser>, StoreError> = async {
                     let mut rows = connection
-            .query(
-                "SELECT payload FROM effect_identity_users WHERE normalized_email = ?1 LIMIT 2",
-                (normalized_email.to_string(),),
-            )
-            .await
-            .map_err(provider_category)?;
+                        .query(
+                            "SELECT payload FROM effect_identity_users WHERE normalized_email = ?1 LIMIT 2",
+                            (normalized_email.as_str(),),
+                        )
+                        .await
+                        .map_err(provider_category)?;
 
-                    read_unique_user(&mut rows).await
+                    read_unique_user(&mut rows)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, normalized_email }, }
@@ -558,10 +574,9 @@ impl UserEmailStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<bool, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<bool, StoreError> = async {
                     let user = find_user_by_id(&connection, id)
                         .await?
                         .ok_or(StoreError::NotFound)?;
@@ -569,7 +584,7 @@ impl UserEmailStore for SqlxIdentityStore {
                     Ok(user.email_confirmed())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -608,10 +623,9 @@ impl UserPhoneNumberStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<PhoneNumber>, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<PhoneNumber>, StoreError> = async {
                     let user = find_user_by_id(&connection, id)
                         .await?
                         .ok_or(StoreError::NotFound)?;
@@ -619,7 +633,7 @@ impl UserPhoneNumberStore for SqlxIdentityStore {
                     Ok(user.phone_number().cloned())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -653,10 +667,9 @@ impl UserPhoneNumberStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<bool, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<bool, StoreError> = async {
                     let user = find_user_by_id(&connection, id)
                         .await?
                         .ok_or(StoreError::NotFound)?;
@@ -664,7 +677,7 @@ impl UserPhoneNumberStore for SqlxIdentityStore {
                     Ok(user.phone_number_confirmed())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -710,37 +723,39 @@ impl UserRoleStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     normalized_role_name,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
+                    ensure_user_exists(&connection, id).await?;
+                    let role_id =
+                        find_role_id_by_normalized_name(&connection, &normalized_role_name)
+                            .await?
+                            .ok_or(StoreError::NotFound)?;
 
-        ensure_user_exists(&connection, id).await?;
-        let role_id = find_role_id_by_normalized_name(&connection, &normalized_role_name)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-
-        let inserted = connection
-            .execute(
-                collection_limit_sql!("
+                    let inserted = connection
+                        .execute(
+                            collection_limit_sql!("
                 INSERT INTO effect_identity_user_roles (user_id, role_id)
                 SELECT ?1, ?2 WHERE (SELECT COUNT(*) FROM effect_identity_user_roles WHERE user_id=?1)<","
                 "),
-                (id.to_string(), role_id.to_string()),
-            )
-            .await
-            .map_err(provider_category)?;
-        if inserted != 1 {
-            return Err(StoreError::ConstraintViolation);
-        }
+                            (
+                                UuidText::from_uuid(id.as_uuid()),
+                                UuidText::from_uuid(role_id.as_uuid()),
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    if inserted != 1 {
+                        return Err(StoreError::ConstraintViolation);
+                    }
 
-        Ok(())
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    Ok(())
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -778,13 +793,12 @@ impl UserRoleStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     normalized_role_name,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let Some(role_id) =
                         find_role_id_by_normalized_name(&connection, normalized_role_name).await?
@@ -799,7 +813,10 @@ impl UserRoleStore for SqlxIdentityStore {
                  WHERE user_id = ?1
                    AND role_id = ?2
                 ",
-                            (id.to_string(), role_id.to_string()),
+                            (
+                                UuidText::from_uuid(id.as_uuid()),
+                                UuidText::from_uuid(role_id.as_uuid()),
+                            ),
                         )
                         .await
                         .map_err(provider_category)?;
@@ -807,7 +824,7 @@ impl UserRoleStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -838,10 +855,9 @@ impl UserRoleStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Vec<NormalizedUserName>, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Vec<NormalizedUserName>, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
 
                     let mut rows = connection
@@ -856,13 +872,13 @@ impl UserRoleStore for SqlxIdentityStore {
                                 "
                 "
                             ),
-                            (id.to_string(),),
+                            (UuidText::from_uuid(id.as_uuid()),),
                         )
                         .await
                         .map_err(provider_category)?;
 
                     let mut roles = Vec::new();
-                    while let Some(row) = rows.next().await.map_err(provider_category)? {
+                    while let Some(row) = rows.next() {
                         if roles.len() >= super::schema::NATIVE_COLLECTION_LIMIT {
                             return Err(StoreError::CorruptStoredData);
                         }
@@ -875,7 +891,7 @@ impl UserRoleStore for SqlxIdentityStore {
                     Ok(roles)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -907,37 +923,36 @@ impl UserRoleStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     normalized_role_name,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<bool, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<bool, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
 
                     let mut rows = connection
                         .query(
                             "
-                SELECT ur.user_id
+                SELECT 1
                   FROM effect_identity_user_roles ur
                   JOIN effect_identity_roles r ON r.id = ur.role_id
                  WHERE ur.user_id = ?1
                    AND r.normalized_name = ?2
                  LIMIT 1
                 ",
-                            (id.to_string(), normalized_role_name.to_string()),
+                            (
+                                UuidText::from_uuid(id.as_uuid()),
+                                normalized_role_name.as_str(),
+                            ),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    rows.next()
-                        .await
-                        .map(|row| row.is_some())
-                        .map_err(provider_category)
+                    Ok(rows.next().is_some())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -978,30 +993,40 @@ impl UserRoleStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     normalized_role_name,
                     after,
                     limit,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<identity_rs::identity::store::UserPage, StoreError> = async move {
-        if usize::from(limit.get()) > super::schema::NATIVE_COLLECTION_LIMIT {
-            return Err(StoreError::ConstraintViolation);
-        }
+                let connection = StoreConnection::new(native, security);
+                let result: Result<identity_rs::identity::store::UserPage, StoreError> = async {
+                    if usize::from(limit.get()) > super::schema::NATIVE_COLLECTION_LIMIT {
+                        return Err(StoreError::ConstraintViolation);
+                    }
 
-        let mut rows = connection.query("SELECT u.payload FROM effect_identity_user_roles ur JOIN effect_identity_roles r ON r.id=ur.role_id JOIN effect_identity_users u ON u.id=ur.user_id WHERE r.normalized_name=?1 AND u.id > ?2 ORDER BY u.id LIMIT ?3", (normalized_role_name.to_string(), after.map_or_else(String::new, |id| id.to_string()), i64::from(limit.get())+1)).await.map_err(provider_category)?;
-        let mut users = read_users(&mut rows).await?;
-        let next = if users.len() > usize::from(limit.get()) {
-            users.pop();
-            users.last().map(IdentityUser::id)
-        } else {
-            None
-        };
-        UserPage::new(users, next)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    let after_text = after.map(|id| UuidText::from_uuid(id.as_uuid()));
+                    let mut rows = connection
+                        .query(
+                            "SELECT u.payload FROM effect_identity_user_roles ur JOIN effect_identity_roles r ON r.id=ur.role_id JOIN effect_identity_users u ON u.id=ur.user_id WHERE r.normalized_name=?1 AND u.id > ?2 ORDER BY u.id LIMIT ?3",
+                            (
+                                normalized_role_name.as_str(),
+                                after_text.as_ref().map_or("", UuidText::as_str),
+                                i64::from(limit.get()) + 1,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    let mut users = read_users(&mut rows)?;
+                    let next = if users.len() > usize::from(limit.get()) {
+                        users.pop();
+                        users.last().map(IdentityUser::id)
+                    } else {
+                        None
+                    };
+                    UserPage::new(users, next)
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -1035,10 +1060,9 @@ impl UserClaimStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Vec<IdentityClaim>, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Vec<IdentityClaim>, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let mut rows = connection
                         .query(
@@ -1051,15 +1075,15 @@ impl UserClaimStore for SqlxIdentityStore {
                                 "
                 "
                             ),
-                            (id.to_string(),),
+                            (UuidText::from_uuid(id.as_uuid()),),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    read_claims(&mut rows).await
+                    read_claims(&mut rows)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -1090,31 +1114,29 @@ impl UserClaimStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, claims, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let Self {
+                    security,
+                    id,
+                    claims,
+                } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     if claims.len() > super::schema::NATIVE_COLLECTION_LIMIT {
                         return Err(StoreError::ConstraintViolation);
                     }
 
                     ensure_user_exists(&connection, id).await?;
 
+                    let id_text = UuidText::from_uuid(id.as_uuid());
                     let mut count_rows = connection
                         .query(
                             "SELECT COUNT(*) FROM effect_identity_user_claims WHERE user_id=?1",
-                            (id.to_string(),),
+                            (id_text,),
                         )
                         .await
                         .map_err(provider_category)?;
-                    let count = count_rows
-                        .next()
-                        .await
-                        .map_err(provider_category)?
-                        .ok_or(StoreError::CorruptStoredData)?
-                        .try_get::<i64, _>(0)
-                        .map_err(provider_category)?;
-                    consume_rows(&mut count_rows).await?;
+                    let count_row = count_rows.next().ok_or(StoreError::CorruptStoredData)?;
+                    let count = row_integer_at(&count_row, 0)?;
                     if !(0..=super::schema::NATIVE_COLLECTION_LIMIT as i64).contains(&count)
                         || usize::try_from(count).map_err(|_| StoreError::CorruptStoredData)?
                             + claims.len()
@@ -1123,13 +1145,13 @@ impl UserClaimStore for SqlxIdentityStore {
                         return Err(StoreError::ConstraintViolation);
                     }
                     for claim in claims {
-                        insert_user_claim(&connection, id, &claim).await?;
+                        insert_user_claim(&connection, id_text, &claim).await?;
                     }
 
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, claims }, }
@@ -1164,14 +1186,13 @@ impl UserClaimStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     claim,
                     replacement,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     connection
                         .execute(
@@ -1184,11 +1205,11 @@ impl UserClaimStore for SqlxIdentityStore {
                    AND claim_value = ?5
                 ",
                             (
-                                replacement.claim_type().to_string(),
-                                replacement.claim_value().to_string(),
-                                id.to_string(),
-                                claim.claim_type().to_string(),
-                                claim.claim_value().to_string(),
+                                replacement.claim_type().as_str(),
+                                replacement.claim_value().as_str(),
+                                UuidText::from_uuid(id.as_uuid()),
+                                claim.claim_type().as_str(),
+                                claim.claim_value().as_str(),
                             ),
                         )
                         .await
@@ -1197,7 +1218,7 @@ impl UserClaimStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -1235,16 +1256,20 @@ impl UserClaimStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, claims, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let Self {
+                    security,
+                    id,
+                    claims,
+                } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     if claims.len() > super::schema::NATIVE_COLLECTION_LIMIT {
                         return Err(StoreError::ConstraintViolation);
                     }
 
                     ensure_user_exists(&connection, id).await?;
 
+                    let id_text = UuidText::from_uuid(id.as_uuid());
                     for claim in claims {
                         connection
                             .execute(
@@ -1255,9 +1280,9 @@ impl UserClaimStore for SqlxIdentityStore {
                        AND claim_value = ?3
                     ",
                                 (
-                                    id.to_string(),
-                                    claim.claim_type().to_string(),
-                                    claim.claim_value().to_string(),
+                                    id_text,
+                                    claim.claim_type().as_str(),
+                                    claim.claim_value().as_str(),
                                 ),
                             )
                             .await
@@ -1267,7 +1292,7 @@ impl UserClaimStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, claims }, }
@@ -1302,30 +1327,41 @@ impl UserClaimStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     claim,
                     after,
                     limit,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<identity_rs::identity::store::UserPage, StoreError> = async move {
-        if usize::from(limit.get()) > super::schema::NATIVE_COLLECTION_LIMIT {
-            return Err(StoreError::ConstraintViolation);
-        }
+                let connection = StoreConnection::new(native, security);
+                let result: Result<identity_rs::identity::store::UserPage, StoreError> = async {
+                    if usize::from(limit.get()) > super::schema::NATIVE_COLLECTION_LIMIT {
+                        return Err(StoreError::ConstraintViolation);
+                    }
 
-        let mut rows = connection.query("SELECT DISTINCT u.payload, u.id FROM effect_identity_user_claims uc JOIN effect_identity_users u ON u.id=uc.user_id WHERE uc.claim_type=?1 AND uc.claim_value=?2 AND u.id > ?3 ORDER BY u.id LIMIT ?4", (claim.claim_type().to_string(), claim.claim_value().to_string(), after.map_or_else(String::new, |id| id.to_string()), i64::from(limit.get())+1)).await.map_err(provider_category)?;
-        let mut users = read_users(&mut rows).await?;
-        let next = if users.len() > usize::from(limit.get()) {
-            users.pop();
-            users.last().map(IdentityUser::id)
-        } else {
-            None
-        };
-        UserPage::new(users, next)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    let after_text = after.map(|id| UuidText::from_uuid(id.as_uuid()));
+                    let mut rows = connection
+                        .query(
+                            "SELECT DISTINCT u.payload, u.id FROM effect_identity_user_claims uc JOIN effect_identity_users u ON u.id=uc.user_id WHERE uc.claim_type=?1 AND uc.claim_value=?2 AND u.id > ?3 ORDER BY u.id LIMIT ?4",
+                            (
+                                claim.claim_type().as_str(),
+                                claim.claim_value().as_str(),
+                                after_text.as_ref().map_or("", UuidText::as_str),
+                                i64::from(limit.get()) + 1,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    let mut users = read_users(&mut rows)?;
+                    let next = if users.len() > usize::from(limit.get()) {
+                        users.pop();
+                        users.last().map(IdentityUser::id)
+                    } else {
+                        None
+                    };
+                    UserPage::new(users, next)
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -1361,15 +1397,17 @@ impl UserLoginStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, login, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
-
-        ensure_user_exists(&connection, id).await?;
-        let inserted = connection
-            .execute(
-                collection_limit_sql!("
+                let Self {
+                    security,
+                    id,
+                    login,
+                } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
+                    ensure_user_exists(&connection, id).await?;
+                    let inserted = connection
+                        .execute(
+                            collection_limit_sql!("
                 INSERT INTO effect_identity_user_logins (
                     user_id,
                     login_provider,
@@ -1377,23 +1415,23 @@ impl UserLoginStore for SqlxIdentityStore {
                     provider_display_name
                 ) SELECT ?1, ?2, ?3, ?4 WHERE (SELECT COUNT(*) FROM effect_identity_user_logins WHERE user_id=?1)<","
                 "),
-                (
-                    id.to_string(),
-                    login.login_provider().to_string(),
-                    login.provider_key().to_string(),
-                    login.provider_display_name().map(ToOwned::to_owned),
-                ),
-            )
-            .await
-            .map_err(provider_category)?;
-        if inserted != 1 {
-            return Err(StoreError::ConstraintViolation);
-        }
+                            (
+                                UuidText::from_uuid(id.as_uuid()),
+                                login.login_provider().as_str(),
+                                login.provider_key().as_str(),
+                                login.provider_display_name(),
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    if inserted != 1 {
+                        return Err(StoreError::ConstraintViolation);
+                    }
 
-        Ok(())
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    Ok(())
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, login }, }
@@ -1428,14 +1466,13 @@ impl UserLoginStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     login_provider,
                     provider_key,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let changed = connection
                         .execute(
@@ -1446,9 +1483,9 @@ impl UserLoginStore for SqlxIdentityStore {
                    AND provider_key = ?3
                 ",
                             (
-                                id.to_string(),
-                                login_provider.to_string(),
-                                provider_key.to_string(),
+                                UuidText::from_uuid(id.as_uuid()),
+                                login_provider.as_str(),
+                                provider_key.as_str(),
                             ),
                         )
                         .await
@@ -1461,10 +1498,10 @@ impl UserLoginStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! {
+        let outcome = sql! {
             transaction_operation; kernel: self.kernel, operation: Operation {
                 security: self.security_scope()?,
                 id,
@@ -1472,8 +1509,9 @@ impl UserLoginStore for SqlxIdentityStore {
                 provider_key,
             },
         }
-        .await
-        .map_err(|error| self.narrow(error))
+        .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Reads bounded native state through one operation-owned SQL lease; absence and backend failures remain distinct.
     async fn get_user_logins(&self, id: &UserId) -> Result<Vec<UserLoginInfo>, StoreError> {
@@ -1493,10 +1531,9 @@ impl UserLoginStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Vec<UserLoginInfo>, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Vec<UserLoginInfo>, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let mut rows = connection
                         .query(
@@ -1509,15 +1546,15 @@ impl UserLoginStore for SqlxIdentityStore {
                                 "
                 "
                             ),
-                            (id.to_string(),),
+                            (UuidText::from_uuid(id.as_uuid()),),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    read_logins(&mut rows).await
+                    read_logins(&mut rows)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -1549,13 +1586,12 @@ impl UserLoginStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     login_provider,
                     provider_key,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<IdentityUser>, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<IdentityUser>, StoreError> = async {
                     let mut rows = connection
                         .query(
                             "
@@ -1565,15 +1601,15 @@ impl UserLoginStore for SqlxIdentityStore {
                  WHERE ul.login_provider = ?1
                    AND ul.provider_key = ?2
                 ",
-                            (login_provider.to_string(), provider_key.to_string()),
+                            (login_provider.as_str(), provider_key.as_str()),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    read_optional_user(&mut rows).await
+                    read_optional_user(&mut rows)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -1616,14 +1652,13 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     login_provider,
                     name,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<AuthTokenValue>, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<AuthTokenValue>, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let mut rows = connection
                         .query(
@@ -1634,12 +1669,16 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                    AND login_provider = ?2
                    AND name = ?3
                 ",
-                            (id.to_string(), login_provider.to_string(), name.to_string()),
+                            (
+                                UuidText::from_uuid(id.as_uuid()),
+                                login_provider.as_str(),
+                                name.as_str(),
+                            ),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    let Some(row) = rows.next().await.map_err(provider_category)? else {
+                    let Some(row) = rows.next() else {
                         return Ok(None);
                     };
 
@@ -1647,12 +1686,11 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                         .map(AuthTokenValue::parse)
                         .transpose()
                         .map_err(|_| StoreError::CorruptStoredData)?;
-                    consume_rows(&mut rows).await?;
 
                     Ok(value)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -1697,24 +1735,29 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     login_provider,
                     name,
                     value,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
-
-        ensure_user_exists(&connection, id).await?;
-        let Some(value)=value else {
-            connection.execute("DELETE FROM effect_identity_user_tokens WHERE user_id=?1 AND login_provider=?2 AND name=?3",(id.to_string(),login_provider.as_str(),name.as_str())).await.map_err(provider_category)?;
-            return Ok(());
-        };
-        connection
-            .execute(
-                "
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
+                    ensure_user_exists(&connection, id).await?;
+                    let id_text = UuidText::from_uuid(id.as_uuid());
+                    let Some(value) = value else {
+                        connection
+                            .execute(
+                                "DELETE FROM effect_identity_user_tokens WHERE user_id=?1 AND login_provider=?2 AND name=?3",
+                                (id_text, login_provider.as_str(), name.as_str()),
+                            )
+                            .await
+                            .map_err(provider_category)?;
+                        return Ok(());
+                    };
+                    connection
+                        .execute(
+                            "
                 INSERT INTO effect_identity_user_tokens (
                     user_id,
                     login_provider,
@@ -1724,20 +1767,20 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                 ON CONFLICT(user_id, login_provider, name)
                 DO UPDATE SET value = excluded.value
                 ",
-                (
-                    id.to_string(),
-                    login_provider.to_string(),
-                    name.to_string(),
-                    value.to_string(),
-                ),
-            )
-            .await
-            .map_err(provider_category)?;
+                            (
+                                id_text,
+                                login_provider.as_str(),
+                                name.as_str(),
+                                value.as_str(),
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
 
-        Ok(())
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    Ok(())
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -1786,16 +1829,15 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     login_provider,
                     name,
                     expected_value,
                     new_value,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<bool, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<bool, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let affected_rows = connection
                         .execute(
@@ -1808,11 +1850,11 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                    AND value = ?5
                 ",
                             (
-                                new_value.to_string(),
-                                id.to_string(),
-                                login_provider.to_string(),
-                                name.to_string(),
-                                expected_value.to_string(),
+                                new_value.as_str(),
+                                UuidText::from_uuid(id.as_uuid()),
+                                login_provider.as_str(),
+                                name.as_str(),
+                                expected_value.as_str(),
                             ),
                         )
                         .await
@@ -1821,7 +1863,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                     Ok(affected_rows > 0)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -1865,14 +1907,13 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     login_provider,
                     name,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     connection
                         .execute(
@@ -1882,7 +1923,11 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                    AND login_provider = ?2
                    AND name = ?3
                 ",
-                            (id.to_string(), login_provider.to_string(), name.to_string()),
+                            (
+                                UuidText::from_uuid(id.as_uuid()),
+                                login_provider.as_str(),
+                                name.as_str(),
+                            ),
                         )
                         .await
                         .map_err(provider_category)?;
@@ -1890,7 +1935,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -1930,81 +1975,20 @@ impl UserPasskeyStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, passkey, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
-        passkey.validate()?;
-
-
-        ensure_user_exists(&connection, id).await?;
-
-        let credential_bytes = passkey.credential_id().as_bytes().to_vec();
-        let mut rows = connection
-            .query(
-                "
-                SELECT payload
-                  FROM effect_identity_user_passkeys
-                 WHERE credential_id = ?1
-                ",
-                (credential_bytes.as_slice(),),
-            )
-            .await
-            .map_err(provider_category)?;
-        let existing = read_optional_user_passkey(&mut rows).await?;
-
-        if let Some(existing) = existing {
-            if existing.user_id() != *id {
-                return Err(StoreError::ConstraintViolation);
-            }
-
-            let expected_payload = connection.encode_security(&existing)?;
-            let existing = existing.with_display_from_info(&passkey);
-            let payload = connection.encode_security(&existing)?;
-            let changed = connection
-                .execute(
-                    "UPDATE effect_identity_user_passkeys SET payload = ?2 WHERE credential_id = ?1 AND payload = ?3",
-                    (credential_bytes, payload, expected_payload),
-                )
-                .await
-                .map_err(provider_category)?;
-            if changed != 1 {
-                return Err(StoreError::TransactionConflict);
-            }
-
-            rotate_security_stamp(&connection, id, false).await?;
-            return Ok(());
-        }
-
-        let user_passkey = StoredPasskey::new(*id, passkey);
-        let payload = connection.encode_security(&user_passkey)?;
-        let inserted = connection
-            .execute(
-                collection_limit_sql!("
-                INSERT INTO effect_identity_user_passkeys (
-                    user_id,
-                    credential_id,
-                    payload
-                ) SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM effect_identity_user_passkeys WHERE user_id=?1)<","
-                "),
-                (id.to_string(), credential_bytes, payload),
-            )
-            .await
-            .map_err(provider_category)?;
-        if inserted != 1 {
-            return Err(StoreError::ConstraintViolation);
-        }
-
-        rotate_security_stamp(&connection, id, false).await?;
-        Ok(())
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                let Self {
+                    security,
+                    id,
+                    passkey,
+                } = self;
+                let connection = StoreConnection::new(native, security);
+                let result = upsert_passkey(&connection, id, passkey).await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, passkey }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, passkey }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Commits the native command in one operation-owned SQL transaction; acknowledgment failure remains typed.
     async fn update_passkey_if_matches(
@@ -2034,33 +2018,43 @@ impl UserPasskeyStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     expected,
                     updated,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<bool, StoreError> = async move {
-        updated.validate()?;
-        let updated = if updated.revision() == expected.revision() {
-            let name = updated.name().cloned();
-            updated.with_name(name)
-        } else {
-            updated
-        };
-        if expected.credential_id() != updated.credential_id() {
-            return Err(StoreError::ConstraintViolation);
-        }
+                let connection = StoreConnection::new(native, security);
+                let result: Result<bool, StoreError> = async {
+                    updated.validate()?;
+                    let updated = if updated.revision() == expected.revision() {
+                        let name = updated.name().cloned();
+                        updated.with_name(name)
+                    } else {
+                        updated
+                    };
+                    if expected.credential_id() != updated.credential_id() {
+                        return Err(StoreError::ConstraintViolation);
+                    }
 
-        let old_payload = serialize_expected_passkey(&connection, *id, expected)?;
-        let new_payload = connection.encode_security(&StoredPasskey::new(*id, updated))?;
-        let changed = connection.execute("UPDATE effect_identity_user_passkeys SET payload = ?1 WHERE user_id = ?2 AND credential_id = ?3 AND payload = ?4",
-            (new_payload, id.to_string(), expected.credential_id().as_bytes(), old_payload)).await.map_err(provider_category)?;
-        Ok(changed == 1)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    let old_payload = serialize_expected_passkey(&connection, *id, expected)?;
+                    let new_payload =
+                        connection.encode_security(&StoredPasskey::new(*id, updated))?;
+                    let changed = connection
+                        .execute(
+                            "UPDATE effect_identity_user_passkeys SET payload = ?1 WHERE user_id = ?2 AND credential_id = ?3 AND payload = ?4",
+                            (
+                                new_payload,
+                                UuidText::from_uuid(id.as_uuid()),
+                                expected.credential_id().as_bytes(),
+                                old_payload,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    Ok(changed == 1)
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -2099,11 +2093,12 @@ impl UserPasskeyStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
-                    id, credential_id, ..
+                    security,
+                    id,
+                    credential_id,
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<UserPasskeyInfo>, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<UserPasskeyInfo>, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let mut rows = connection
                         .query(
@@ -2113,17 +2108,16 @@ impl UserPasskeyStore for SqlxIdentityStore {
                  WHERE user_id = ?1
                    AND credential_id = ?2
                 ",
-                            (id.to_string(), credential_id.as_bytes()),
+                            (UuidText::from_uuid(id.as_uuid()), credential_id.as_bytes()),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    Ok(read_optional_user_passkey(&mut rows)
-                        .await?
-                        .map(|passkey| passkey.into_user_passkey_info()))
+                    Ok(read_optional_user_passkey(&mut rows)?
+                        .map(StoredPasskey::into_user_passkey_info))
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, credential_id }, }
@@ -2148,10 +2142,9 @@ impl UserPasskeyStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Vec<UserPasskeyInfo>, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Vec<UserPasskeyInfo>, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let mut rows = connection
                         .query(
@@ -2164,15 +2157,15 @@ impl UserPasskeyStore for SqlxIdentityStore {
                                 "
                 "
                             ),
-                            (id.to_string(),),
+                            (UuidText::from_uuid(id.as_uuid()),),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    read_user_passkeys(&mut rows, id).await
+                    read_user_passkeys(&mut rows, id)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -2200,10 +2193,12 @@ impl UserPasskeyStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { credential_id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<IdentityUser>, StoreError> = async move {
+                let Self {
+                    security,
+                    credential_id,
+                } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<IdentityUser>, StoreError> = async {
                     let mut rows = connection
                         .query(
                             "
@@ -2217,10 +2212,10 @@ impl UserPasskeyStore for SqlxIdentityStore {
                         .await
                         .map_err(provider_category)?;
 
-                    read_optional_user(&mut rows).await
+                    read_optional_user(&mut rows)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, credential_id }, }
@@ -2252,11 +2247,12 @@ impl UserPasskeyStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
-                    id, credential_id, ..
+                    security,
+                    id,
+                    credential_id,
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let changed = connection
                         .execute(
@@ -2265,7 +2261,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
                  WHERE user_id = ?1
                    AND credential_id = ?2
                 ",
-                            (id.to_string(), credential_id.as_bytes()),
+                            (UuidText::from_uuid(id.as_uuid()), credential_id.as_bytes()),
                         )
                         .await
                         .map_err(provider_category)?;
@@ -2276,12 +2272,13 @@ impl UserPasskeyStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, credential_id }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, credential_id }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
 }
 impl PasskeyChallengeStore for SqlxIdentityStore {
@@ -2309,13 +2306,12 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     challenge_state,
                     policy,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     challenge_state.validate()?;
                     let now = (policy.utc_now)();
                     if challenge_state.expires_at() <= now {
@@ -2335,11 +2331,7 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
                         )
                         .await
                         .map_err(provider_category)?;
-                    let row = count
-                        .next()
-                        .await
-                        .map_err(provider_category)?
-                        .ok_or(StoreError::CorruptStoredData)?;
+                    let row = count.next().ok_or(StoreError::CorruptStoredData)?;
                     if usize::try_from(row_integer_at(&row, 0)?)
                         .map_err(|_| StoreError::CorruptStoredData)?
                         >= policy.challenge_capacity.get()
@@ -2371,7 +2363,7 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -2412,14 +2404,13 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     challenge,
                     purpose,
                     now,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<PasskeyChallengeState>, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<PasskeyChallengeState>, StoreError> = async {
                     let mut rows = connection
                         .query(
                             "
@@ -2431,13 +2422,7 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
                         )
                         .await
                         .map_err(provider_category)?;
-                    let challenge_state =
-                        match read_optional_passkey_challenge_state(&mut rows).await {
-                            Ok(challenge_state) => challenge_state,
-                            Err(error) => {
-                                return Err(error);
-                            }
-                        };
+                    let challenge_state = read_optional_passkey_challenge_state(&mut rows)?;
 
                     connection
                         .execute(
@@ -2460,7 +2445,7 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
                     Ok(Some(challenge_state))
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -2495,10 +2480,9 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { now, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let Self { security, now } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     connection
                         .execute(
                             "
@@ -2513,7 +2497,7 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, now }, }
@@ -2543,10 +2527,9 @@ impl UserLockoutStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<OffsetDateTime>, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<OffsetDateTime>, StoreError> = async {
                     let user = find_user_by_id(&connection, id)
                         .await?
                         .ok_or(StoreError::NotFound)?;
@@ -2554,7 +2537,7 @@ impl UserLockoutStore for SqlxIdentityStore {
                     Ok(user.lockout_end())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -2588,19 +2571,12 @@ impl UserLockoutStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<u32, StoreError> = async move {
-                    let user = match find_user_by_id(&connection, id).await {
-                        Ok(Some(user)) => user,
-                        Ok(None) => {
-                            return Err(StoreError::NotFound);
-                        }
-                        Err(error) => {
-                            return Err(error);
-                        }
-                    };
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<u32, StoreError> = async {
+                    let user = find_user_by_id(&connection, id)
+                        .await?
+                        .ok_or(StoreError::NotFound)?;
                     let expected = user.concurrency_stamp().clone();
                     let access_failed_count = user.access_failed_count().saturating_add(1);
                     let updated_user = user
@@ -2611,12 +2587,13 @@ impl UserLockoutStore for SqlxIdentityStore {
                     Ok(access_failed_count)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Uses the selected native account/token operation; no hidden provider is acquired.
     async fn reset_access_failed_count(&self, id: &UserId) -> Result<IdentityUser, StoreError> {
@@ -2641,10 +2618,9 @@ impl UserLockoutStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<u32, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<u32, StoreError> = async {
                     let user = find_user_by_id(&connection, id)
                         .await?
                         .ok_or(StoreError::NotFound)?;
@@ -2652,7 +2628,7 @@ impl UserLockoutStore for SqlxIdentityStore {
                     Ok(user.access_failed_count())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -2677,10 +2653,9 @@ impl UserLockoutStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<bool, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<bool, StoreError> = async {
                     let user = find_user_by_id(&connection, id)
                         .await?
                         .ok_or(StoreError::NotFound)?;
@@ -2688,7 +2663,7 @@ impl UserLockoutStore for SqlxIdentityStore {
                     Ok(user.lockout_enabled())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -2724,10 +2699,9 @@ impl UserTwoFactorStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<bool, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<bool, StoreError> = async {
                     let user = find_user_by_id(&connection, id)
                         .await?
                         .ok_or(StoreError::NotFound)?;
@@ -2735,7 +2709,7 @@ impl UserTwoFactorStore for SqlxIdentityStore {
                     Ok(user.two_factor_enabled())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -2769,7 +2743,7 @@ impl UserAuthenticatorKeyStore for SqlxIdentityStore {
 
         self.get_authentication_token(id, &provider, &name)
             .await?
-            .map(|value| AuthenticatorKey::parse(value.to_string()))
+            .map(|value| AuthenticatorKey::parse(value.as_str()))
             .transpose()
             .map_err(|_| StoreError::CorruptStoredData)
     }
@@ -2797,36 +2771,55 @@ impl UserAuthenticatorKeyStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, key, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
-
-
-        ensure_user_exists(&connection, id).await?;
-        let mut rows=connection.query("SELECT value FROM effect_identity_user_tokens WHERE user_id=?1 AND login_provider=?2 AND name=?3",(id.to_string(),AUTHENTICATOR_STORE_LOGIN_PROVIDER,AUTHENTICATOR_KEY_TOKEN_NAME)).await.map_err(provider_category)?;
-        let replacing = rows.next().await.map_err(provider_category)?.is_some();
-        consume_rows(&mut rows).await?;
-        connection.execute("INSERT INTO effect_identity_user_tokens(user_id,login_provider,name,value) VALUES (?1,?2,?3,?4) ON CONFLICT(user_id,login_provider,name) DO UPDATE SET value=excluded.value",(id.to_string(),AUTHENTICATOR_STORE_LOGIN_PROVIDER,AUTHENTICATOR_KEY_TOKEN_NAME,key.to_string())).await.map_err(provider_category)?;
-        if replacing {
-            connection
-                .execute(
-                    "DELETE FROM effect_identity_user_recovery_code_hashes WHERE user_id=?1",
-                    (id.to_string(),),
-                )
-                .await
-                .map_err(provider_category)?;
-            rotate_security_stamp(&connection, id, true).await?;
-        }
-        Ok(())
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                let Self { security, id, key } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
+                    ensure_user_exists(&connection, id).await?;
+                    let id_text = UuidText::from_uuid(id.as_uuid());
+                    let mut rows = connection
+                        .query(
+                            "SELECT 1 FROM effect_identity_user_tokens WHERE user_id=?1 AND login_provider=?2 AND name=?3 LIMIT 1",
+                            (
+                                id_text,
+                                AUTHENTICATOR_STORE_LOGIN_PROVIDER,
+                                AUTHENTICATOR_KEY_TOKEN_NAME,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    let replacing = rows.next().is_some();
+                    connection
+                        .execute(
+                            "INSERT INTO effect_identity_user_tokens(user_id,login_provider,name,value) VALUES (?1,?2,?3,?4) ON CONFLICT(user_id,login_provider,name) DO UPDATE SET value=excluded.value",
+                            (
+                                id_text,
+                                AUTHENTICATOR_STORE_LOGIN_PROVIDER,
+                                AUTHENTICATOR_KEY_TOKEN_NAME,
+                                key.as_str(),
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    if replacing {
+                        connection
+                            .execute(
+                                "DELETE FROM effect_identity_user_recovery_code_hashes WHERE user_id=?1",
+                                (id_text,),
+                            )
+                            .await
+                            .map_err(provider_category)?;
+                        rotate_security_stamp(&connection, id, true).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, key }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, key }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Commits the native command in one operation-owned SQL transaction; acknowledgment failure remains typed.
     async fn reset_authenticator_key(&self, id: &UserId) -> Result<(), StoreError> {
@@ -2846,31 +2839,40 @@ impl UserAuthenticatorKeyStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
-
-
-        ensure_user_exists(&connection, id).await?;
-        connection.execute("DELETE FROM effect_identity_user_tokens WHERE user_id=?1 AND login_provider=?2 AND name=?3",(id.to_string(),AUTHENTICATOR_STORE_LOGIN_PROVIDER,AUTHENTICATOR_KEY_TOKEN_NAME)).await.map_err(provider_category)?;
-        connection
-            .execute(
-                "DELETE FROM effect_identity_user_recovery_code_hashes WHERE user_id=?1",
-                (id.to_string(),),
-            )
-            .await
-            .map_err(provider_category)?;
-        rotate_security_stamp(&connection, id, true).await?;
-        Ok(())
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
+                    ensure_user_exists(&connection, id).await?;
+                    let id_text = UuidText::from_uuid(id.as_uuid());
+                    connection
+                        .execute(
+                            "DELETE FROM effect_identity_user_tokens WHERE user_id=?1 AND login_provider=?2 AND name=?3",
+                            (
+                                id_text,
+                                AUTHENTICATOR_STORE_LOGIN_PROVIDER,
+                                AUTHENTICATOR_KEY_TOKEN_NAME,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    connection
+                        .execute(
+                            "DELETE FROM effect_identity_user_recovery_code_hashes WHERE user_id=?1",
+                            (id_text,),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    rotate_security_stamp(&connection, id, true).await?;
+                    Ok(())
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
 }
 impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
@@ -2899,13 +2901,12 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     recovery_code_hashes,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     if recovery_code_hashes.len() > super::schema::NATIVE_RECOVERY_LIMIT {
                         return Err(StoreError::ConstraintViolation);
                     }
@@ -2916,13 +2917,14 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
 
                     ensure_user_exists(&connection, id).await?;
 
+                    let id_text = UuidText::from_uuid(id.as_uuid());
                     connection
-            .execute(
-                "DELETE FROM effect_identity_user_recovery_code_hashes WHERE user_id = ?1",
-                (id.to_string(),),
-            )
-            .await
-            .map_err(provider_category)?;
+                        .execute(
+                            "DELETE FROM effect_identity_user_recovery_code_hashes WHERE user_id = ?1",
+                            (id_text,),
+                        )
+                        .await
+                        .map_err(provider_category)?;
 
                     for hash in serialized_hashes {
                         connection
@@ -2933,7 +2935,7 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
                         code_hash
                     ) VALUES (?1, ?2)
                     ",
-                                (id.to_string(), hash),
+                                (id_text, hash),
                             )
                             .await
                             .map_err(provider_category)?;
@@ -2943,18 +2945,19 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! {
+        let outcome = sql! {
             transaction_operation; kernel: self.kernel, operation: Operation {
                 security: self.security_scope()?,
                 id,
                 recovery_code_hashes,
             },
         }
-        .await
-        .map_err(|error| self.narrow(error))
+        .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Commits the native command in one operation-owned SQL transaction; acknowledgment failure remains typed.
     async fn redeem_recovery_code(
@@ -2981,14 +2984,16 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
-                    id, recovery_code, ..
+                    security,
+                    id,
+                    recovery_code,
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<bool, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<bool, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
 
-                    let mut rows = match connection
+                    let id_text = UuidText::from_uuid(id.as_uuid());
+                    let mut rows = connection
                         .query(
                             recovery_lookahead_sql!(
                                 "
@@ -2999,22 +3004,16 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
                                 "
                 "
                             ),
-                            (id.to_string(),),
+                            (id_text,),
                         )
                         .await
-                        .map_err(provider_category)
-                    {
-                        Ok(rows) => rows,
-                        Err(error) => {
-                            return Err(error);
-                        }
-                    };
+                        .map_err(provider_category)?;
 
                     if rows.remaining() > super::schema::NATIVE_RECOVERY_LIMIT {
                         return Err(StoreError::CorruptStoredData);
                     }
                     let mut matched_row_id = None;
-                    while let Some(row) = rows.next().await.map_err(provider_category)? {
+                    while let Some(row) = rows.next() {
                         let row_id = row_integer_at(&row, 0)?;
                         let hash: RecoveryCodeHash = rows.decode_security(&row, 1)?;
                         if hash.matches(recovery_code) {
@@ -3026,28 +3025,22 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
                         return Ok(false);
                     };
 
-                    let changed = match connection
+                    let changed = connection
                         .execute(
                             "
                 DELETE FROM effect_identity_user_recovery_code_hashes
                  WHERE id = ?1
                    AND user_id = ?2
                 ",
-                            (row_id, id.to_string()),
+                            (row_id, id_text),
                         )
                         .await
-                        .map_err(provider_category)
-                    {
-                        Ok(changed) => changed,
-                        Err(error) => {
-                            return Err(error);
-                        }
-                    };
+                        .map_err(provider_category)?;
 
                     Ok(changed == 1)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, recovery_code }, }
@@ -3072,10 +3065,9 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<usize, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<usize, StoreError> = async {
                     ensure_user_exists(&connection, id).await?;
                     let mut rows = connection
                         .query(
@@ -3084,24 +3076,19 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
                   FROM effect_identity_user_recovery_code_hashes
                  WHERE user_id = ?1
                 ",
-                            (id.to_string(),),
+                            (UuidText::from_uuid(id.as_uuid()),),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    let row = rows
-                        .next()
-                        .await
-                        .map_err(provider_category)?
-                        .ok_or(StoreError::CorruptStoredData)?;
+                    let row = rows.next().ok_or(StoreError::CorruptStoredData)?;
                     let count = usize::try_from(row_integer_at(&row, 0)?)
                         .map_err(|_| StoreError::CorruptStoredData)?;
-                    consume_rows(&mut rows).await?;
 
                     Ok(count)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -3128,14 +3115,12 @@ impl RoleStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { new_role, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<IdentityRole, StoreError> = async move {
+                let Self { security, new_role } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<IdentityRole, StoreError> = async {
                     let role = IdentityRole::from_new(new_role);
                     let normalized_name = role
                         .normalized_name()
-                        .cloned()
                         .ok_or(StoreError::CorruptStoredData)?;
                     let payload = connection.encode_security(&role)?;
 
@@ -3150,9 +3135,9 @@ impl RoleStore for SqlxIdentityStore {
                 ) VALUES (?1, ?2, ?3, ?4)
                 ",
                             (
-                                role.id().to_string(),
-                                normalized_name.to_string(),
-                                role.concurrency_stamp().to_string(),
+                                UuidText::from_uuid(role.id().as_uuid()),
+                                normalized_name.as_str(),
+                                role.concurrency_stamp().as_str(),
                                 payload,
                             ),
                         )
@@ -3162,7 +3147,7 @@ impl RoleStore for SqlxIdentityStore {
                     Ok(role)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, new_role }, }
@@ -3187,25 +3172,47 @@ impl RoleStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { update, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<IdentityRole, StoreError> = async move {
-        let role=update.role();
-        let expected=update.expected_concurrency_stamp();
-        let id=role.id();
-        let existing=find_role_by_id(&connection,&id).await?.ok_or(StoreError::NotFound)?;
-        if existing.concurrency_stamp()!=expected{return Err(StoreError::TransactionConflict);}
-        let normalized_name=role.normalized_name().ok_or(StoreError::CorruptStoredData)?;
-        let revision=ConcurrencyStamp::new();
-        let payload=serialize_refreshed_role(&connection, role,&revision)?;
-        let changed=connection.execute("UPDATE effect_identity_roles SET normalized_name=?1,concurrency_stamp=?2,payload=?3 WHERE id=?4 AND concurrency_stamp=?5",
-            (normalized_name.as_str(),revision.to_string(),payload,id.to_string(),expected.to_string())).await.map_err(provider_category)?;
-        ensure_rows_changed(changed,StoreError::TransactionConflict)?;
-        find_role_by_id(&connection,&id).await?.ok_or(StoreError::CorruptStoredData)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                let Self { security, update } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<IdentityRole, StoreError> = async {
+                    let role = update.role();
+                    let expected = update.expected_concurrency_stamp();
+                    let id = role.id();
+                    let id_text = UuidText::from_uuid(id.as_uuid());
+                    let mut rows = connection
+                        .query(
+                            "SELECT concurrency_stamp FROM effect_identity_roles WHERE id = ?1 LIMIT 1",
+                            (id_text,),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    let existing_row = rows.next().ok_or(StoreError::NotFound)?;
+                    if row_str_at(&existing_row, 0)? != expected.as_str() {
+                        return Err(StoreError::TransactionConflict);
+                    }
+                    let normalized_name = role
+                        .normalized_name()
+                        .ok_or(StoreError::CorruptStoredData)?;
+                    let refreshed = role.clone().with_refreshed_concurrency_stamp();
+                    let payload = connection.encode_security(&refreshed)?;
+                    let changed = connection
+                        .execute(
+                            "UPDATE effect_identity_roles SET normalized_name=?1,concurrency_stamp=?2,payload=?3 WHERE id=?4 AND concurrency_stamp=?5",
+                            (
+                                normalized_name.as_str(),
+                                refreshed.concurrency_stamp().as_str(),
+                                payload,
+                                id_text,
+                                expected.as_str(),
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    ensure_rows_changed(changed, StoreError::TransactionConflict)?;
+                    Ok(refreshed)
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, update }, }
@@ -3230,14 +3237,13 @@ impl RoleStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     connection
                         .execute(
                             "DELETE FROM effect_identity_roles WHERE id = ?1",
-                            (id.to_string(),),
+                            (UuidText::from_uuid(id.as_uuid()),),
                         )
                         .await
                         .map_err(provider_category)?;
@@ -3245,7 +3251,7 @@ impl RoleStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -3270,12 +3276,11 @@ impl RoleStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
                 let result: Result<Option<IdentityRole>, StoreError> =
-                    async move { find_role_by_id(&connection, id).await }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    find_role_by_id(&connection, id).await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -3304,23 +3309,23 @@ impl RoleStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
-                    normalized_name, ..
+                    security,
+                    normalized_name,
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<IdentityRole>, StoreError> = async move {
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<IdentityRole>, StoreError> = async {
                     let mut rows = connection
                         .query(
                             "SELECT payload FROM effect_identity_roles WHERE normalized_name = ?1",
-                            (normalized_name.to_string(),),
+                            (normalized_name.as_str(),),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    read_optional_role(&mut rows).await
+                    read_optional_role(&mut rows)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, normalized_name }, }
@@ -3353,25 +3358,29 @@ impl QueryableRoleStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { after, limit, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<RolePage, StoreError> = async move {
+                let Self {
+                    security,
+                    after,
+                    limit,
+                } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<RolePage, StoreError> = async {
                     if usize::from(limit.get()) > super::schema::NATIVE_COLLECTION_LIMIT {
                         return Err(StoreError::ConstraintViolation);
                     }
 
+                    let after_text = after.map(|id| UuidText::from_uuid(id.as_uuid()));
                     let mut rows = connection
-            .query(
-                "SELECT payload FROM effect_identity_roles WHERE id > ?1 ORDER BY id LIMIT ?2",
-                (
-                    after.map_or_else(String::new, |id| id.to_string()),
-                    i64::from(limit.get()) + 1,
-                ),
-            )
-            .await
-            .map_err(provider_category)?;
-                    let mut roles = read_roles(&mut rows).await?;
+                        .query(
+                            "SELECT payload FROM effect_identity_roles WHERE id > ?1 ORDER BY id LIMIT ?2",
+                            (
+                                after_text.as_ref().map_or("", UuidText::as_str),
+                                i64::from(limit.get()) + 1,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    let mut roles = read_roles(&mut rows)?;
                     let next = if roles.len() > usize::from(limit.get()) {
                         roles.pop();
                         roles.last().map(IdentityRole::id)
@@ -3381,7 +3390,7 @@ impl QueryableRoleStore for SqlxIdentityStore {
                     RolePage::new(roles, next)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, after, limit }, }
@@ -3408,10 +3417,9 @@ impl RoleClaimStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Vec<IdentityClaim>, StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Vec<IdentityClaim>, StoreError> = async {
                     ensure_role_exists(&connection, id).await?;
                     let mut rows = connection
                         .query(
@@ -3424,15 +3432,15 @@ impl RoleClaimStore for SqlxIdentityStore {
                                 "
                 "
                             ),
-                            (id.to_string(),),
+                            (UuidText::from_uuid(id.as_uuid()),),
                         )
                         .await
                         .map_err(provider_category)?;
 
-                    read_claims(&mut rows).await
+                    read_claims(&mut rows)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -3459,37 +3467,39 @@ impl RoleClaimStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, claim, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
-
-        ensure_role_exists(&connection, id).await?;
-        let inserted = connection
-            .execute(
-                collection_limit_sql!("
+                let Self {
+                    security,
+                    id,
+                    claim,
+                } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
+                    ensure_role_exists(&connection, id).await?;
+                    let inserted = connection
+                        .execute(
+                            collection_limit_sql!("
                 INSERT INTO effect_identity_role_claims (
                     role_id,
                     claim_type,
                     claim_value
                 ) SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM effect_identity_role_claims WHERE role_id=?1)<","
                 "),
-                (
-                    id.to_string(),
-                    claim.claim_type().to_string(),
-                    claim.claim_value().to_string(),
-                ),
-            )
-            .await
-            .map_err(provider_category)?;
-        if inserted != 1 {
-            return Err(StoreError::ConstraintViolation);
-        }
+                            (
+                                UuidText::from_uuid(id.as_uuid()),
+                                claim.claim_type().as_str(),
+                                claim.claim_value().as_str(),
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    if inserted != 1 {
+                        return Err(StoreError::ConstraintViolation);
+                    }
 
-        Ok(())
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    Ok(())
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, claim }, }
@@ -3520,10 +3530,13 @@ impl RoleClaimStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, claim, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let Self {
+                    security,
+                    id,
+                    claim,
+                } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     ensure_role_exists(&connection, id).await?;
                     connection
                         .execute(
@@ -3534,9 +3547,9 @@ impl RoleClaimStore for SqlxIdentityStore {
                    AND claim_value = ?3
                 ",
                             (
-                                id.to_string(),
-                                claim.claim_type().to_string(),
-                                claim.claim_value().to_string(),
+                                UuidText::from_uuid(id.as_uuid()),
+                                claim.claim_type().as_str(),
+                                claim.claim_value().as_str(),
                             ),
                         )
                         .await
@@ -3545,7 +3558,7 @@ impl RoleClaimStore for SqlxIdentityStore {
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, claim }, }
@@ -3577,35 +3590,61 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
             where
                 Self: 'lease,
             {
-                let Self { record, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<identity_rs::identity::protection::storage::ProtectedUserRecord, StoreError> = async move {
-        record.validate()?;
+                let Self { security, record } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<
+                    identity_rs::identity::protection::storage::ProtectedUserRecord,
+                    StoreError,
+                > = async {
+                    record.validate()?;
 
+                    let mut rows = connection
+                        .query(
+                            "SELECT 1 FROM effect_identity_users u LEFT JOIN effect_identity_protected_users p ON p.user_id = u.id WHERE p.user_id IS NULL LIMIT 1",
+                            (),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    if rows.next().is_some() {
+                        return Err(StoreError::CorruptStoredData);
+                    }
+                    validate_protected_claims(&connection, &record).await?;
+                    let id_text = UuidText::from_uuid(record.id().as_uuid());
+                    connection
+                        .execute(
+                            "INSERT INTO effect_identity_users(id, normalized_user_name, normalized_email, concurrency_stamp, payload) VALUES (?1, ?2, NULL, ?3, ?4)",
+                            (
+                                id_text,
+                                format!("protected:{}", record.id()),
+                                record.metadata().concurrency_stamp().as_str(),
+                                connection.encode_security(record.metadata())?,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    connection
+                        .execute(
+                            "INSERT INTO effect_identity_protected_users(user_id, require_unique, payload) VALUES (?1, ?2, ?3)",
+                            (
+                                id_text,
+                                i64::from(record.require_unique_email()),
+                                connection.encode_security(&record)?,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    insert_protected_indexes(&connection, &record).await?;
 
-        let mut rows = connection.query("SELECT 1 FROM effect_identity_users u LEFT JOIN effect_identity_protected_users p ON p.user_id = u.id WHERE p.user_id IS NULL LIMIT 1", ()).await.map_err(provider_category)?;
-        if rows.next().await.map_err(provider_category)?.is_some() {
-            return Err(StoreError::CorruptStoredData);
-        }
-        consume_rows(&mut rows).await?;
-        drop(rows);
-        validate_protected_claims(&connection, &record).await?;
-        connection.execute("INSERT INTO effect_identity_users(id, normalized_user_name, normalized_email, concurrency_stamp, payload) VALUES (?1, ?2, NULL, ?3, ?4)",
-            (record.id().to_string(), format!("protected:{}", record.id()), record.metadata().concurrency_stamp().to_string(), connection.encode_security(record.metadata())?)).await.map_err(provider_category)?;
-        connection.execute("INSERT INTO effect_identity_protected_users(user_id, require_unique, payload) VALUES (?1, ?2, ?3)",
-            (record.id().to_string(), i64::from(record.require_unique_email()), connection.encode_security(&record)?)).await.map_err(provider_category)?;
-        insert_protected_indexes(&connection, &record).await?;
-
-        Ok(record)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    Ok(record)
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, record }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, record }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Commits the native command in one operation-owned SQL transaction; acknowledgment failure remains typed.
     async fn update_protected_user(
@@ -3635,55 +3674,19 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
                 Self: 'lease,
             {
                 let Self {
-                    record, expected, ..
+                    security,
+                    record,
+                    expected,
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<identity_rs::identity::protection::storage::ProtectedUserRecord, StoreError> = async move {
-        record.validate()?;
-
-
-        let existing = read_protected_user(&connection, &record.id())
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        if existing.metadata().concurrency_stamp() != expected {
-            return Err(StoreError::TransactionConflict);
-        }
-        if existing.require_unique_email() != record.require_unique_email() {
-            return Err(StoreError::ConstraintViolation);
-        }
-        validate_protected_claims(&connection, &record).await?;
-        let changed = connection.execute("UPDATE effect_identity_users SET concurrency_stamp = ?1, payload = ?2 WHERE id = ?3 AND concurrency_stamp = ?4",
-            (record.metadata().concurrency_stamp().to_string(), connection.encode_security(record.metadata())?, record.id().to_string(), expected.to_string())).await.map_err(provider_category)?;
-        ensure_rows_changed(changed, StoreError::TransactionConflict)?;
-        connection
-            .execute(
-                "UPDATE effect_identity_protected_users SET payload = ?1 WHERE user_id = ?2",
-                (
-                    connection.encode_security(&record)?,
-                    record.id().to_string(),
-                ),
-            )
-            .await
-            .map_err(provider_category)?;
-        connection
-            .execute(
-                "DELETE FROM effect_identity_protected_indexes WHERE user_id = ?1",
-                (record.id().to_string(),),
-            )
-            .await
-            .map_err(provider_category)?;
-        insert_protected_indexes(&connection, &record).await?;
-
-        Ok(record)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                let connection = StoreConnection::new(native, security);
+                let result = apply_protected_user_update(&connection, record, expected).await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, record, expected }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, record, expected }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
     /// Reads bounded native state through one operation-owned SQL lease; absence and backend failures remain distinct.
     async fn find_protected_user(
@@ -3713,14 +3716,13 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
                 let result: Result<
                     Option<identity_rs::identity::protection::storage::ProtectedUserRecord>,
                     StoreError,
-                > = async move { read_protected_user(&connection, id).await }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                > = read_protected_user(&connection, id).await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -3755,38 +3757,51 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
             where
                 Self: 'lease,
             {
-                let Self { indexes, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Vec<identity_rs::identity::protection::storage::ProtectedUserRecord>, StoreError> = async move {
-        if indexes.len() > super::schema::NATIVE_PROTECTED_INDEX_LIMIT {
-            return Err(StoreError::ConstraintViolation);
-        }
+                let Self { security, indexes } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<
+                    Vec<identity_rs::identity::protection::storage::ProtectedUserRecord>,
+                    StoreError,
+                > = async {
+                    if indexes.len() > super::schema::NATIVE_PROTECTED_INDEX_LIMIT {
+                        return Err(StoreError::ConstraintViolation);
+                    }
 
-        let mut ids = std::collections::HashSet::new();
-        for index in indexes {
-            let mut rows = connection.query("SELECT user_id FROM effect_identity_protected_indexes WHERE field = ?1 AND key_id = ?2 AND digest = ?3 LIMIT 2", (index.field(), index.key_id().to_string(), index.digest())).await.map_err(provider_category)?;
-            while let Some(row) = rows.next().await.map_err(provider_category)? {
-                ids.insert(
-                    UserId::parse(row_text(&row)?).map_err(|_| StoreError::CorruptStoredData)?,
-                );
-                if ids.len() > 1 {
-                    return Err(StoreError::ConstraintViolation);
+                    let mut ids = std::collections::HashSet::new();
+                    for index in indexes {
+                        let mut rows = connection
+                            .query(
+                                "SELECT user_id FROM effect_identity_protected_indexes WHERE field = ?1 AND key_id = ?2 AND digest = ?3 LIMIT 2",
+                                (
+                                    index.field(),
+                                    UuidText::from_uuid(index.key_id()),
+                                    index.digest(),
+                                ),
+                            )
+                            .await
+                            .map_err(provider_category)?;
+                        while let Some(row) = rows.next() {
+                            ids.insert(
+                                UserId::parse(row_str_at(&row, 0)?)
+                                    .map_err(|_| StoreError::CorruptStoredData)?,
+                            );
+                            if ids.len() > 1 {
+                                return Err(StoreError::ConstraintViolation);
+                            }
+                        }
+                    }
+                    let mut records = Vec::new();
+                    for id in ids {
+                        records.push(
+                            read_protected_user(&connection, &id)
+                                .await?
+                                .ok_or(StoreError::CorruptStoredData)?,
+                        );
+                    }
+                    Ok(records)
                 }
-            }
-        }
-        let mut records = Vec::new();
-        for id in ids {
-            records.push(
-                read_protected_user(&connection, &id)
-                    .await?
-                    .ok_or(StoreError::CorruptStoredData)?,
-            );
-        }
-        Ok(records)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, indexes }, }
@@ -3823,61 +3838,57 @@ impl BrowserContextStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     context,
                     now,
                     capacity,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
-        context.validate()?;
-        if capacity == 0 || capacity > super::schema::NATIVE_BROWSER_LIMIT || context.expires_at() <= now {
-            return Err(StoreError::ConstraintViolation);
-        }
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
+                    context.validate()?;
+                    if capacity == 0
+                        || capacity > super::schema::NATIVE_BROWSER_LIMIT
+                        || context.expires_at() <= now
+                    {
+                        return Err(StoreError::ConstraintViolation);
+                    }
 
-
-        let now =
-            i64::try_from(now.unix_timestamp_nanos()).map_err(|_| StoreError::CorruptStoredData)?;
-        connection
-            .execute(
-                "DELETE FROM effect_identity_browser_contexts WHERE expires_at <= ?1",
-                (now,),
-            )
-            .await
-            .map_err(provider_category)?;
-        let mut rows = connection
-            .query("SELECT COUNT(*) FROM effect_identity_browser_contexts", ())
-            .await
-            .map_err(provider_category)?;
-        let row = rows
-            .next()
-            .await
-            .map_err(provider_category)?
-            .ok_or(StoreError::CorruptStoredData)?;
-        if usize::try_from(row_integer_at(&row, 0)?).map_err(|_| StoreError::CorruptStoredData)?
-            >= capacity
-        {
-            return Err(StoreError::ConstraintViolation);
-        }
-        consume_rows(&mut rows).await?;
-        drop(rows);
-        connection
-            .execute(
-                "INSERT INTO effect_identity_browser_contexts(id,expires_at,payload) VALUES(?1,?2,?3)",
-                (
-                    context.id().to_string(),
-                    i64::try_from(context.expires_at().unix_timestamp_nanos())
-                        .map_err(|_| StoreError::CorruptStoredData)?,
-                    connection.encode_security(&context)?,
-                ),
-            )
-            .await
-            .map_err(provider_category)?;
-        Ok(())
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                    let now = i64::try_from(now.unix_timestamp_nanos())
+                        .map_err(|_| StoreError::CorruptStoredData)?;
+                    connection
+                        .execute(
+                            "DELETE FROM effect_identity_browser_contexts WHERE expires_at <= ?1",
+                            (now,),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    let mut rows = connection
+                        .query("SELECT COUNT(*) FROM effect_identity_browser_contexts", ())
+                        .await
+                        .map_err(provider_category)?;
+                    let row = rows.next().ok_or(StoreError::CorruptStoredData)?;
+                    if usize::try_from(row_integer_at(&row, 0)?)
+                        .map_err(|_| StoreError::CorruptStoredData)?
+                        >= capacity
+                    {
+                        return Err(StoreError::ConstraintViolation);
+                    }
+                    connection
+                        .execute(
+                            "INSERT INTO effect_identity_browser_contexts(id,expires_at,payload) VALUES(?1,?2,?3)",
+                            (
+                                UuidText::from_uuid(context.id()),
+                                i64::try_from(context.expires_at().unix_timestamp_nanos())
+                                    .map_err(|_| StoreError::CorruptStoredData)?,
+                                connection.encode_security(&context)?,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    Ok(())
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -3915,30 +3926,11 @@ impl BrowserContextStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, now, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<Option<BrowserContext>, StoreError> = async move {
-                    let mut rows = connection
-                        .query(
-                            "SELECT payload FROM effect_identity_browser_contexts WHERE id = ?1",
-                            (id.to_string(),),
-                        )
-                        .await
-                        .map_err(provider_category)?;
-                    let Some(row) = rows.next().await.map_err(provider_category)? else {
-                        return Ok(None);
-                    };
-                    let context: BrowserContext = rows.decode_security(&row, 0)?;
-                    context.validate()?;
-                    if context.id() != id {
-                        return Err(StoreError::CorruptStoredData);
-                    }
-                    consume_rows(&mut rows).await?;
-                    Ok((context.expires_at() > now).then_some(context))
-                }
-                .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                let Self { security, id, now } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<Option<BrowserContext>, StoreError> =
+                    find_browser_context(&connection, id, now).await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, now }, }
@@ -3979,35 +3971,43 @@ impl BrowserContextStore for SqlxIdentityStore {
                 Self: 'lease,
             {
                 let Self {
+                    security,
                     id,
                     expected_token,
                     expected_pending,
                     value,
                     now,
-                    ..
                 } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<bool, StoreError> = async move {
-        let Some(context) = find_browser_context(&connection, id, now).await? else {
-            return Ok(false);
-        };
-        if context.token() != expected_token || context.pending_authentication() != expected_pending
-        {
-            return Ok(false);
-        }
-        let expected_payload =
-            connection.encode_security(&context)?;
-        let updated = context.with_pending_authentication(value)?;
-        let payload = connection.encode_security(&updated)?;
-        let changed = connection.execute(
-            "UPDATE effect_identity_browser_contexts SET payload=?1 WHERE id=?2 AND payload=?3 AND expires_at>?4",
-            (payload, id.to_string(), expected_payload, i64::try_from(now.unix_timestamp_nanos()).map_err(|_| StoreError::CorruptStoredData)?),
-        ).await.map_err(provider_category)?;
-        Ok(changed == 1)
-
-                        }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                let connection = StoreConnection::new(native, security);
+                let result: Result<bool, StoreError> = async {
+                    let Some(context) = find_browser_context(&connection, id, now).await? else {
+                        return Ok(false);
+                    };
+                    if context.token() != expected_token
+                        || context.pending_authentication() != expected_pending
+                    {
+                        return Ok(false);
+                    }
+                    let expected_payload = connection.encode_security(&context)?;
+                    let updated = context.with_pending_authentication(value)?;
+                    let payload = connection.encode_security(&updated)?;
+                    let changed = connection
+                        .execute(
+                            "UPDATE effect_identity_browser_contexts SET payload=?1 WHERE id=?2 AND payload=?3 AND expires_at>?4",
+                            (
+                                payload,
+                                UuidText::from_uuid(id),
+                                expected_payload,
+                                i64::try_from(now.unix_timestamp_nanos())
+                                    .map_err(|_| StoreError::CorruptStoredData)?,
+                            ),
+                        )
+                        .await
+                        .map_err(provider_category)?;
+                    Ok(changed == 1)
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! {
@@ -4041,21 +4041,20 @@ impl BrowserContextStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { id, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<(), StoreError> = async move {
+                let Self { security, id } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<(), StoreError> = async {
                     connection
                         .execute(
                             "DELETE FROM effect_identity_browser_contexts WHERE id = ?1",
-                            (id.to_string(),),
+                            (UuidText::from_uuid(id),),
                         )
                         .await
                         .map_err(provider_category)?;
                     Ok(())
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -4083,10 +4082,9 @@ impl BrowserContextStore for SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let Self { now, .. } = self;
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
-                let result: Result<usize, StoreError> = async move {
+                let Self { security, now } = self;
+                let connection = StoreConnection::new(native, security);
+                let result: Result<usize, StoreError> = async {
                     let now = i64::try_from(now.unix_timestamp_nanos())
                         .map_err(|_| StoreError::CorruptStoredData)?;
                     let changed = connection
@@ -4099,7 +4097,7 @@ impl BrowserContextStore for SqlxIdentityStore {
                     usize::try_from(changed).map_err(|_| StoreError::CorruptStoredData)
                 }
                 .await;
-                result.map_err(|error| diagnostics.command_error(error))
+                result.map_err(|error| connection.command_error(error))
             }
         }
         sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, now }, }
@@ -4115,12 +4113,12 @@ pub(super) async fn find_user_by_id(
     let mut rows = connection
         .query(
             "SELECT payload FROM effect_identity_users WHERE id = ?1",
-            (id.to_string(),),
+            (UuidText::from_uuid(id.as_uuid()),),
         )
         .await
         .map_err(provider_category)?;
 
-    read_optional_user(&mut rows).await
+    read_optional_user(&mut rows)
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
@@ -4131,12 +4129,12 @@ async fn find_role_by_id(
     let mut rows = connection
         .query(
             "SELECT payload FROM effect_identity_roles WHERE id = ?1",
-            (id.to_string(),),
+            (UuidText::from_uuid(id.as_uuid()),),
         )
         .await
         .map_err(provider_category)?;
 
-    read_optional_role(&mut rows).await
+    read_optional_role(&mut rows)
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
@@ -4147,39 +4145,52 @@ async fn find_role_id_by_normalized_name(
     let mut rows = connection
         .query(
             "SELECT id FROM effect_identity_roles WHERE normalized_name = ?1",
-            (normalized_name.to_string(),),
+            (normalized_name.as_str(),),
         )
         .await
         .map_err(provider_category)?;
 
-    let Some(row) = rows.next().await.map_err(provider_category)? else {
+    let Some(row) = rows.next() else {
         return Ok(None);
     };
 
-    let id = RoleId::parse(row_text_at(&row, 0)?).map_err(|_| StoreError::CorruptStoredData)?;
-    consume_rows(&mut rows).await?;
+    let id = RoleId::parse(row_str_at(&row, 0)?).map_err(|_| StoreError::CorruptStoredData)?;
 
     Ok(Some(id))
 }
 
-/// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
+/// Verify user existence with a lightweight index probe without decoding JSON payload.
 async fn ensure_user_exists(
     connection: &StoreConnection<'_>,
     id: &UserId,
 ) -> Result<(), StoreError> {
-    if find_user_by_id(connection, id).await?.is_none() {
+    let mut rows = connection
+        .query(
+            "SELECT 1 FROM effect_identity_users WHERE id = ?1 LIMIT 1",
+            (UuidText::from_uuid(id.as_uuid()),),
+        )
+        .await
+        .map_err(provider_category)?;
+    if rows.next().is_none() {
         return Err(StoreError::NotFound);
     }
 
     Ok(())
 }
 
-/// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
+/// Verify role existence with a lightweight index probe without decoding JSON payload.
 pub(super) async fn ensure_role_exists(
     connection: &StoreConnection<'_>,
     id: &RoleId,
 ) -> Result<(), StoreError> {
-    if find_role_by_id(connection, id).await?.is_none() {
+    let mut rows = connection
+        .query(
+            "SELECT 1 FROM effect_identity_roles WHERE id = ?1 LIMIT 1",
+            (UuidText::from_uuid(id.as_uuid()),),
+        )
+        .await
+        .map_err(provider_category)?;
+    if rows.next().is_none() {
         return Err(StoreError::NotFound);
     }
 
@@ -4192,25 +4203,35 @@ async fn save_user(
     user: &IdentityUser,
     expected: &ConcurrencyStamp,
 ) -> Result<(), StoreError> {
+    let id_text = UuidText::from_uuid(user.id().as_uuid());
     if user.user_name().is_none() {
         let mut rows = connection
             .query(
-                "SELECT user_id FROM effect_identity_protected_users WHERE user_id=?1",
-                (user.id().to_string(),),
+                "SELECT 1 FROM effect_identity_protected_users WHERE user_id=?1 LIMIT 1",
+                (id_text,),
             )
             .await
             .map_err(provider_category)?;
-        if rows.next().await.map_err(provider_category)?.is_none() {
+        if rows.next().is_none() {
             return Err(StoreError::CorruptStoredData);
         }
-        let changed=connection.execute("UPDATE effect_identity_users SET concurrency_stamp=?1,payload=?2 WHERE id=?3 AND concurrency_stamp=?4",(user.concurrency_stamp().to_string(),connection.encode_security(user)?,user.id().to_string(),expected.to_string())).await.map_err(provider_category)?;
+        let changed = connection
+            .execute(
+                "UPDATE effect_identity_users SET concurrency_stamp=?1,payload=?2 WHERE id=?3 AND concurrency_stamp=?4",
+                (
+                    user.concurrency_stamp().as_str(),
+                    connection.encode_security(user)?,
+                    id_text,
+                    expected.as_str(),
+                ),
+            )
+            .await
+            .map_err(provider_category)?;
         return ensure_rows_changed(changed, StoreError::TransactionConflict);
     }
     let normalized_user_name = user
         .normalized_user_name()
-        .cloned()
         .ok_or(StoreError::CorruptStoredData)?;
-    let normalized_email = user.normalized_email().map(ToString::to_string);
     let payload = connection.encode_security(user)?;
     let changed = connection
         .execute(
@@ -4223,12 +4244,12 @@ async fn save_user(
              WHERE id = ?5 AND concurrency_stamp = ?6
             ",
             (
-                normalized_user_name.to_string(),
-                normalized_email,
-                user.concurrency_stamp().to_string(),
+                normalized_user_name.as_str(),
+                user.normalized_email().map(NormalizedEmailAddress::as_str),
+                user.concurrency_stamp().as_str(),
                 payload,
-                user.id().to_string(),
-                expected.to_string(),
+                id_text,
+                expected.as_str(),
             ),
         )
         .await
@@ -4242,7 +4263,7 @@ async fn save_user(
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
 async fn insert_user_claim(
     connection: &StoreConnection<'_>,
-    id: &UserId,
+    id: UuidText,
     claim: &IdentityClaim,
 ) -> Result<(), StoreError> {
     connection
@@ -4255,9 +4276,9 @@ async fn insert_user_claim(
             ) VALUES (?1, ?2, ?3)
             ",
             (
-                id.to_string(),
-                claim.claim_type().to_string(),
-                claim.claim_value().to_string(),
+                id,
+                claim.claim_type().as_str(),
+                claim.claim_value().as_str(),
             ),
         )
         .await
@@ -4267,23 +4288,21 @@ async fn insert_user_claim(
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-async fn read_optional_user(rows: &mut StoreRows) -> Result<Option<IdentityUser>, StoreError> {
-    let Some(row) = rows.next().await.map_err(provider_category)? else {
+fn read_optional_user(rows: &mut StoreRows<'_>) -> Result<Option<IdentityUser>, StoreError> {
+    let Some(row) = rows.next() else {
         return Ok(None);
     };
 
-    consume_rows(rows).await?;
     rows.decode_security(&row, 0).map(Some)
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-async fn read_unique_user(rows: &mut StoreRows) -> Result<Option<IdentityUser>, StoreError> {
-    let Some(row) = rows.next().await.map_err(provider_category)? else {
+fn read_unique_user(rows: &mut StoreRows<'_>) -> Result<Option<IdentityUser>, StoreError> {
+    let Some(row) = rows.next() else {
         return Ok(None);
     };
     let user = rows.decode_security(&row, 0)?;
-    if rows.next().await.map_err(provider_category)?.is_some() {
-        consume_rows(rows).await?;
+    if rows.next().is_some() {
         return Err(StoreError::ConstraintViolation);
     }
     Ok(Some(user))
@@ -4298,16 +4317,22 @@ pub(super) async fn validate_email_claim(
     let Some(email) = user.normalized_email() else {
         return Ok(());
     };
-    let mut rows = connection.query(
-        "SELECT 1 FROM effect_identity_users u LEFT JOIN effect_identity_user_email_policy p ON p.user_id = u.id
+    let mut rows = connection
+        .query(
+            "SELECT 1 FROM effect_identity_users u LEFT JOIN effect_identity_user_email_policy p ON p.user_id = u.id
          WHERE u.normalized_email = ?1 AND u.id <> ?2
            AND (?3 = 1 OR COALESCE(p.require_unique, 0) = 1 OR EXISTS
              (SELECT 1 FROM effect_identity_user_email_policy own WHERE own.user_id = ?2 AND own.require_unique = 1))
-         LIMIT 1", (email.to_string(), user.id().to_string(), i64::from(requested_unique)))
-        .await.map_err(provider_category)?;
-    let conflict = rows.next().await.map_err(provider_category)?.is_some();
-    consume_rows(&mut rows).await?;
-    if conflict {
+         LIMIT 1",
+            (
+                email.as_str(),
+                UuidText::from_uuid(user.id().as_uuid()),
+                i64::from(requested_unique),
+            ),
+        )
+        .await
+        .map_err(provider_category)?;
+    if rows.next().is_some() {
         Err(StoreError::ConstraintViolation)
     } else {
         Ok(())
@@ -4315,9 +4340,9 @@ pub(super) async fn validate_email_claim(
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-async fn read_users(rows: &mut StoreRows) -> Result<Vec<IdentityUser>, StoreError> {
+fn read_users(rows: &mut StoreRows<'_>) -> Result<Vec<IdentityUser>, StoreError> {
     let mut users = Vec::new();
-    while let Some(row) = rows.next().await.map_err(provider_category)? {
+    while let Some(row) = rows.next() {
         if users.len() >= super::schema::NATIVE_COLLECTION_LOOKAHEAD {
             return Err(StoreError::CorruptStoredData);
         }
@@ -4328,19 +4353,18 @@ async fn read_users(rows: &mut StoreRows) -> Result<Vec<IdentityUser>, StoreErro
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-async fn read_optional_role(rows: &mut StoreRows) -> Result<Option<IdentityRole>, StoreError> {
-    let Some(row) = rows.next().await.map_err(provider_category)? else {
+fn read_optional_role(rows: &mut StoreRows<'_>) -> Result<Option<IdentityRole>, StoreError> {
+    let Some(row) = rows.next() else {
         return Ok(None);
     };
 
-    consume_rows(rows).await?;
     rows.decode_security(&row, 0).map(Some)
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-async fn read_roles(rows: &mut StoreRows) -> Result<Vec<IdentityRole>, StoreError> {
+fn read_roles(rows: &mut StoreRows<'_>) -> Result<Vec<IdentityRole>, StoreError> {
     let mut roles = Vec::new();
-    while let Some(row) = rows.next().await.map_err(provider_category)? {
+    while let Some(row) = rows.next() {
         if roles.len() >= super::schema::NATIVE_COLLECTION_LOOKAHEAD {
             return Err(StoreError::CorruptStoredData);
         }
@@ -4351,44 +4375,37 @@ async fn read_roles(rows: &mut StoreRows) -> Result<Vec<IdentityRole>, StoreErro
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-pub(super) async fn read_claims(rows: &mut StoreRows) -> Result<Vec<IdentityClaim>, StoreError> {
+pub(super) fn read_claims(rows: &mut StoreRows<'_>) -> Result<Vec<IdentityClaim>, StoreError> {
     let mut claims = Vec::new();
-    while let Some(row) = rows.next().await.map_err(provider_category)? {
+    while let Some(row) = rows.next() {
         if claims.len() >= super::schema::NATIVE_COLLECTION_LIMIT {
             return Err(StoreError::CorruptStoredData);
         }
-        let claim_type = row_text_at(&row, 0)?;
-        let claim_value = row_text_at(&row, 1)?;
-        claims.push(IdentityClaim::new(
-            claim_type
-                .parse()
-                .map_err(|_| StoreError::CorruptStoredData)?,
-            claim_value
-                .parse()
-                .map_err(|_| StoreError::CorruptStoredData)?,
-        ));
+        let claim_type =
+            ClaimType::parse(row_text_at(&row, 0)?).map_err(|_| StoreError::CorruptStoredData)?;
+        let claim_value =
+            ClaimValue::parse(row_text_at(&row, 1)?).map_err(|_| StoreError::CorruptStoredData)?;
+        claims.push(IdentityClaim::new(claim_type, claim_value));
     }
 
     Ok(claims)
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-pub(super) async fn read_logins(rows: &mut StoreRows) -> Result<Vec<UserLoginInfo>, StoreError> {
+pub(super) fn read_logins(rows: &mut StoreRows<'_>) -> Result<Vec<UserLoginInfo>, StoreError> {
     let mut logins = Vec::new();
-    while let Some(row) = rows.next().await.map_err(provider_category)? {
+    while let Some(row) = rows.next() {
         if logins.len() >= super::schema::NATIVE_COLLECTION_LIMIT {
             return Err(StoreError::CorruptStoredData);
         }
-        let login_provider = row_text_at(&row, 0)?;
-        let provider_key = row_text_at(&row, 1)?;
+        let login_provider = LoginProvider::parse(row_text_at(&row, 0)?)
+            .map_err(|_| StoreError::CorruptStoredData)?;
+        let provider_key =
+            ProviderKey::parse(row_text_at(&row, 1)?).map_err(|_| StoreError::CorruptStoredData)?;
         let provider_display_name = optional_row_text_at(&row, 2)?;
         logins.push(UserLoginInfo::new(
-            login_provider
-                .parse()
-                .map_err(|_| StoreError::CorruptStoredData)?,
-            provider_key
-                .parse()
-                .map_err(|_| StoreError::CorruptStoredData)?,
+            login_provider,
+            provider_key,
             provider_display_name,
         ));
     }
@@ -4397,37 +4414,35 @@ pub(super) async fn read_logins(rows: &mut StoreRows) -> Result<Vec<UserLoginInf
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-async fn read_optional_user_passkey(
-    rows: &mut StoreRows,
+fn read_optional_user_passkey(
+    rows: &mut StoreRows<'_>,
 ) -> Result<Option<StoredPasskey>, StoreError> {
-    let Some(row) = rows.next().await.map_err(provider_category)? else {
+    let Some(row) = rows.next() else {
         return Ok(None);
     };
 
-    consume_rows(rows).await?;
     read_passkey(rows, &row).map(Some)
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-async fn read_optional_passkey_challenge_state(
-    rows: &mut StoreRows,
+fn read_optional_passkey_challenge_state(
+    rows: &mut StoreRows<'_>,
 ) -> Result<Option<PasskeyChallengeState>, StoreError> {
-    let Some(row) = rows.next().await.map_err(provider_category)? else {
+    let Some(row) = rows.next() else {
         return Ok(None);
     };
 
-    consume_rows(rows).await?;
     rows.decode_security(&row, 0).map(Some)
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-pub(super) async fn read_user_passkeys(
-    rows: &mut StoreRows,
+pub(super) fn read_user_passkeys(
+    rows: &mut StoreRows<'_>,
     owner: &UserId,
 ) -> Result<Vec<UserPasskeyInfo>, StoreError> {
     let mut passkeys = Vec::new();
 
-    while let Some(row) = rows.next().await.map_err(provider_category)? {
+    while let Some(row) = rows.next() {
         if passkeys.len() >= super::schema::NATIVE_COLLECTION_LIMIT {
             return Err(StoreError::CorruptStoredData);
         }
@@ -4441,21 +4456,16 @@ pub(super) async fn read_user_passkeys(
     Ok(passkeys)
 }
 
-/// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-async fn consume_rows(rows: &mut StoreRows) -> Result<(), StoreError> {
-    while rows.next().await.map_err(provider_category)?.is_some() {}
-
-    Ok(())
+/// Borrow one non-null text column directly from a settled native row.
+pub(super) fn row_str_at(row: &sqlx::TursoRow, column: usize) -> Result<&str, StoreError> {
+    row.try_get(column)
+        .map_err(|_| StoreError::CorruptStoredData)
 }
 
-/// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-pub(super) fn row_text(row: &sqlx::TursoRow) -> Result<String, StoreError> {
-    row_text_at(row, 0)
-}
-
-/// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
+/// Decode one non-null owned text column directly from a settled native row.
 pub(super) fn row_text_at(row: &sqlx::TursoRow, column: usize) -> Result<String, StoreError> {
-    optional_row_text_at(row, column)?.ok_or(StoreError::CorruptStoredData)
+    row.try_get(column)
+        .map_err(|_| StoreError::CorruptStoredData)
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
@@ -4477,7 +4487,7 @@ pub(super) fn ensure_rows_changed(changed: u64, error: StoreError) -> Result<(),
     Ok(())
 }
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-fn read_passkey(rows: &StoreRows, row: &sqlx::TursoRow) -> Result<StoredPasskey, StoreError> {
+fn read_passkey(rows: &StoreRows<'_>, row: &sqlx::TursoRow) -> Result<StoredPasskey, StoreError> {
     let record: StoredPasskey = rows.decode_security(row, 0)?;
     record.info.validate()?;
     Ok(record)
@@ -4492,27 +4502,152 @@ fn passkey_challenge_purpose_text(purpose: PasskeyChallengePurpose) -> &'static 
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-pub(super) async fn read_protected_user(
+async fn read_protected_user(
     connection: &StoreConnection<'_>,
     id: &UserId,
 ) -> Result<Option<identity_rs::identity::protection::storage::ProtectedUserRecord>, StoreError> {
     let Some(metadata) = find_user_by_id(connection, id).await? else {
         return Ok(None);
     };
+    read_protected_user_with_metadata(connection, id, metadata)
+        .await
+        .map(Some)
+}
+
+/// Insert or update a user passkey inside one transaction, enforcing ownership, limits, and stamp rotation.
+async fn upsert_passkey(
+    connection: &StoreConnection<'_>,
+    id: &UserId,
+    passkey: UserPasskeyInfo,
+) -> Result<(), StoreError> {
+    passkey.validate()?;
+    ensure_user_exists(connection, id).await?;
+
     let mut rows = connection
         .query(
-            "SELECT payload FROM effect_identity_protected_users WHERE user_id = ?1",
-            (id.to_string(),),
+            "SELECT payload FROM effect_identity_user_passkeys WHERE credential_id = ?1",
+            (passkey.credential_id().as_bytes(),),
         )
         .await
         .map_err(provider_category)?;
-    let row = rows
-        .next()
+    let existing = read_optional_user_passkey(&mut rows)?;
+
+    if let Some(existing) = existing {
+        if existing.user_id() != *id {
+            return Err(StoreError::ConstraintViolation);
+        }
+        let expected_payload = connection.encode_security(&existing)?;
+        let existing = existing.with_display_from_info(&passkey);
+        let payload = connection.encode_security(&existing)?;
+        let changed = connection
+            .execute(
+                "UPDATE effect_identity_user_passkeys SET payload = ?2 WHERE credential_id = ?1 AND payload = ?3",
+                (passkey.credential_id().as_bytes(), payload, expected_payload),
+            )
+            .await
+            .map_err(provider_category)?;
+        if changed != 1 {
+            return Err(StoreError::TransactionConflict);
+        }
+        rotate_security_stamp(connection, id, false).await?;
+        return Ok(());
+    }
+
+    let user_passkey = StoredPasskey::new(*id, passkey);
+    let payload = connection.encode_security(&user_passkey)?;
+    let inserted = connection
+        .execute(
+            collection_limit_sql!(
+                "INSERT INTO effect_identity_user_passkeys (user_id, credential_id, payload) SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM effect_identity_user_passkeys WHERE user_id=?1)<",
+                ""
+            ),
+            (
+                UuidText::from_uuid(id.as_uuid()),
+                user_passkey.info.credential_id().as_bytes(),
+                payload,
+            ),
+        )
         .await
-        .map_err(provider_category)?
-        .ok_or(StoreError::CorruptStoredData)?;
+        .map_err(provider_category)?;
+    if inserted != 1 {
+        return Err(StoreError::ConstraintViolation);
+    }
+
+    rotate_security_stamp(connection, id, false).await?;
+    Ok(())
+}
+
+/// Conditionally persist a protected user record and refresh its lookup indexes in one transaction.
+async fn apply_protected_user_update(
+    connection: &StoreConnection<'_>,
+    record: identity_rs::identity::protection::storage::ProtectedUserRecord,
+    expected: &ConcurrencyStamp,
+) -> Result<identity_rs::identity::protection::storage::ProtectedUserRecord, StoreError> {
+    record.validate()?;
+    let id_text = UuidText::from_uuid(record.id().as_uuid());
+    let mut rows = connection
+        .query(
+            "SELECT u.concurrency_stamp, p.require_unique FROM effect_identity_users u LEFT JOIN effect_identity_protected_users p ON p.user_id = u.id WHERE u.id = ?1 LIMIT 1",
+            (id_text,),
+        )
+        .await
+        .map_err(provider_category)?;
+    let existing_row = rows.next().ok_or(StoreError::NotFound)?;
+    let existing_stamp = row_str_at(&existing_row, 0)?;
+    let existing_unique = row_integer_at(&existing_row, 1)?;
+    if existing_stamp != expected.as_str() {
+        return Err(StoreError::TransactionConflict);
+    }
+    if existing_unique != i64::from(record.require_unique_email()) {
+        return Err(StoreError::ConstraintViolation);
+    }
+    validate_protected_claims(connection, &record).await?;
+    let changed = connection
+        .execute(
+            "UPDATE effect_identity_users SET concurrency_stamp = ?1, payload = ?2 WHERE id = ?3 AND concurrency_stamp = ?4",
+            (
+                record.metadata().concurrency_stamp().as_str(),
+                connection.encode_security(record.metadata())?,
+                id_text,
+                expected.as_str(),
+            ),
+        )
+        .await
+        .map_err(provider_category)?;
+    ensure_rows_changed(changed, StoreError::TransactionConflict)?;
+    connection
+        .execute(
+            "UPDATE effect_identity_protected_users SET payload = ?1 WHERE user_id = ?2",
+            (connection.encode_security(&record)?, id_text),
+        )
+        .await
+        .map_err(provider_category)?;
+    connection
+        .execute(
+            "DELETE FROM effect_identity_protected_indexes WHERE user_id = ?1",
+            (id_text,),
+        )
+        .await
+        .map_err(provider_category)?;
+    insert_protected_indexes(connection, &record).await?;
+    Ok(record)
+}
+
+/// Load a protected user's encrypted payload using already-decoded user metadata.
+pub(super) async fn read_protected_user_with_metadata(
+    connection: &StoreConnection<'_>,
+    id: &UserId,
+    metadata: IdentityUser,
+) -> Result<identity_rs::identity::protection::storage::ProtectedUserRecord, StoreError> {
+    let mut rows = connection
+        .query(
+            "SELECT payload FROM effect_identity_protected_users WHERE user_id = ?1",
+            (UuidText::from_uuid(id.as_uuid()),),
+        )
+        .await
+        .map_err(provider_category)?;
+    let row = rows.next().ok_or(StoreError::CorruptStoredData)?;
     let record: ProtectedPersistence = rows.decode_security(&row, 0)?;
-    consume_rows(&mut rows).await?;
     record
         .metadata
         .validate()
@@ -4528,16 +4663,27 @@ pub(super) async fn read_protected_user(
         record.require_unique_email,
     )?;
     record.validate()?;
-    Ok(Some(record))
+    Ok(record)
 }
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
 pub(super) async fn insert_protected_indexes(
     connection: &StoreConnection<'_>,
     record: &identity_rs::identity::protection::storage::ProtectedUserRecord,
 ) -> Result<(), StoreError> {
+    let id_text = UuidText::from_uuid(record.id().as_uuid());
     for index in record.indexes() {
-        connection.execute("INSERT INTO effect_identity_protected_indexes(user_id, field, key_id, digest) VALUES (?1, ?2, ?3, ?4)",
-            (record.id().to_string(), index.field(), index.key_id().to_string(), index.digest())).await.map_err(provider_category)?;
+        connection
+            .execute(
+                "INSERT INTO effect_identity_protected_indexes(user_id, field, key_id, digest) VALUES (?1, ?2, ?3, ?4)",
+                (
+                    id_text,
+                    index.field(),
+                    UuidText::from_uuid(index.key_id()),
+                    index.digest(),
+                ),
+            )
+            .await
+            .map_err(provider_category)?;
     }
     Ok(())
 }
@@ -4546,12 +4692,23 @@ pub(super) async fn validate_protected_claims(
     connection: &StoreConnection<'_>,
     record: &identity_rs::identity::protection::storage::ProtectedUserRecord,
 ) -> Result<(), StoreError> {
+    let id_text = UuidText::from_uuid(record.id().as_uuid());
+    let require_unique = i64::from(record.require_unique_email());
     for index in record.indexes() {
-        let mut rows = connection.query("SELECT 1 FROM effect_identity_protected_indexes i JOIN effect_identity_protected_users p ON p.user_id = i.user_id WHERE i.field = ?1 AND i.key_id = ?2 AND i.digest = ?3 AND i.user_id <> ?4 AND (?1 = 'name' OR ?5 = 1 OR p.require_unique = 1) LIMIT 1",
-            (index.field(), index.key_id().to_string(), index.digest(), record.id().to_string(), i64::from(record.require_unique_email()))).await.map_err(provider_category)?;
-        let conflict = rows.next().await.map_err(provider_category)?.is_some();
-        consume_rows(&mut rows).await?;
-        if conflict {
+        let mut rows = connection
+            .query(
+                "SELECT 1 FROM effect_identity_protected_indexes i JOIN effect_identity_protected_users p ON p.user_id = i.user_id WHERE i.field = ?1 AND i.key_id = ?2 AND i.digest = ?3 AND i.user_id <> ?4 AND (?1 = 'name' OR ?5 = 1 OR p.require_unique = 1) LIMIT 1",
+                (
+                    index.field(),
+                    UuidText::from_uuid(index.key_id()),
+                    index.digest(),
+                    id_text,
+                    require_unique,
+                ),
+            )
+            .await
+            .map_err(provider_category)?;
+        if rows.next().is_some() {
             return Err(StoreError::ConstraintViolation);
         }
     }
@@ -4631,11 +4788,11 @@ async fn find_browser_context(
     let mut rows = connection
         .query(
             "SELECT payload FROM effect_identity_browser_contexts WHERE id=?1",
-            (id.to_string(),),
+            (UuidText::from_uuid(id),),
         )
         .await
         .map_err(provider_category)?;
-    let Some(row) = rows.next().await.map_err(provider_category)? else {
+    let Some(row) = rows.next() else {
         return Ok(None);
     };
     let context: BrowserContext = rows.decode_security(&row, 0)?;
@@ -4677,30 +4834,60 @@ impl SqlxIdentityStore {
             where
                 Self: 'lease,
             {
-                let connection = StoreConnection::new(native, self.security);
-                let diagnostics = connection.diagnostics();
+                let Self {
+                    security,
+                    id,
+                    update,
+                } = self;
+                let connection = StoreConnection::new(native, security);
                 let result = async {
-                        let user = find_user_by_id(&connection, self.id).await?.ok_or(StoreError::NotFound)?;
-                        let expected = user.concurrency_stamp().clone();
-                        let updated = (self.update)(user)?.with_refreshed_concurrency_stamp();
-                        updated.validate().map_err(|_| StoreError::CorruptStoredData)?;
-                        if updated.user_name().is_none() {
-                            let mut rows = connection.query("SELECT user_id FROM effect_identity_protected_users WHERE user_id=?1", (self.id.to_string(),)).await.map_err(provider_category)?;
-                            if rows.next().await.map_err(provider_category)?.is_none() { return Err(StoreError::CorruptStoredData); }
-                            let changed = connection.execute("UPDATE effect_identity_users SET concurrency_stamp=?2,payload=?3 WHERE id=?1 AND concurrency_stamp=?4", (self.id.to_string(), updated.concurrency_stamp().to_string(), connection.encode_security(&updated)?, expected.to_string())).await.map_err(provider_category)?;
-                            ensure_rows_changed(changed, StoreError::TransactionConflict)?;
-                        } else {
-                            validate_email_claim(&connection,&updated,false).await?;
-                            save_user(&connection,&updated,&expected).await?;
+                    let user = find_user_by_id(&connection, id)
+                        .await?
+                        .ok_or(StoreError::NotFound)?;
+                    let expected = user.concurrency_stamp().clone();
+                    let updated = update(user)?.with_refreshed_concurrency_stamp();
+                    updated
+                        .validate()
+                        .map_err(|_| StoreError::CorruptStoredData)?;
+                    if updated.user_name().is_none() {
+                        let id_text = UuidText::from_uuid(id.as_uuid());
+                        let mut rows = connection
+                            .query(
+                                "SELECT 1 FROM effect_identity_protected_users WHERE user_id=?1 LIMIT 1",
+                                (id_text,),
+                            )
+                            .await
+                            .map_err(provider_category)?;
+                        if rows.next().is_none() {
+                            return Err(StoreError::CorruptStoredData);
                         }
-                        Ok(updated)
-                    }.await;
-                result.map_err(|error| diagnostics.command_error(error))
+                        let changed = connection
+                            .execute(
+                                "UPDATE effect_identity_users SET concurrency_stamp=?2,payload=?3 WHERE id=?1 AND concurrency_stamp=?4",
+                                (
+                                    id_text,
+                                    updated.concurrency_stamp().as_str(),
+                                    connection.encode_security(&updated)?,
+                                    expected.as_str(),
+                                ),
+                            )
+                            .await
+                            .map_err(provider_category)?;
+                        ensure_rows_changed(changed, StoreError::TransactionConflict)?;
+                    } else {
+                        validate_email_claim(&connection, &updated, false).await?;
+                        save_user(&connection, &updated, &expected).await?;
+                    }
+                    Ok(updated)
+                }
+                .await;
+                result.map_err(|error| connection.command_error(error))
             }
         }
-        sql! { transaction_operation; kernel: self.kernel, operation: Contact { security: self.security_scope()?, id, update }, }
-        .await
-        .map_err(|error| self.narrow(error))
+        let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Contact { security: self.security_scope()?, id, update }, }
+            .await;
+        self.identity.bump_user_epoch();
+        outcome.map_err(|error| self.narrow(error))
     }
 }
 /// Rotate credential/security metadata inside the caller's existing writer transaction.
@@ -4723,8 +4910,8 @@ async fn rotate_security_stamp(
         .execute(
             "UPDATE effect_identity_users SET concurrency_stamp=?2,payload=?3 WHERE id=?1",
             (
-                id.to_string(),
-                user.concurrency_stamp().to_string(),
+                UuidText::from_uuid(id.as_uuid()),
+                user.concurrency_stamp().as_str(),
                 connection.encode_security(&user)?,
             ),
         )
@@ -4790,32 +4977,6 @@ pub(super) fn serialize_refreshed_user(
         access_failed_count: user.access_failed_count(),
         two_factor_enabled: user.two_factor_enabled(),
         security_stamp: user.security_stamp(),
-        concurrency_stamp: stamp,
-    })
-}
-/// Serialize the borrowed role update using its stable ID and fresh persisted stamp.
-/// Native public Deserialize validates the owned acknowledged result on reload.
-fn serialize_refreshed_role(
-    connection: &StoreConnection<'_>,
-    role: &IdentityRole,
-    stamp: &ConcurrencyStamp,
-) -> Result<super::schema::SecurityText, StoreError> {
-    #[derive(serde::Serialize)]
-    /// Version-one role persistence fields, independent of HTTP account views.
-    struct Persistence<'a> {
-        /// Stable role identity preserved across rename.
-        id: RoleId,
-        /// Validated selected display name.
-        name: Option<&'a identity_rs::identity::models::UserName>,
-        /// Selected-normalizer equality key.
-        normalized_name: Option<&'a NormalizedUserName>,
-        /// Fresh committed revision following a successful expected-version check.
-        concurrency_stamp: &'a ConcurrencyStamp,
-    }
-    connection.encode_security(&Persistence {
-        id: role.id(),
-        name: role.name(),
-        normalized_name: role.normalized_name(),
         concurrency_stamp: stamp,
     })
 }

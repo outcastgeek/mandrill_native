@@ -54,27 +54,23 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &RadioProps) -> RadioProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[
-        "neomorph-concave-sm checked:neomorph-flat-sm",
-        if props.validation.error {
-            "border-destructive"
-        } else {
-            ""
-        },
-        props.class.as_str(),
-    ]);
-    props
+/// Returns the optional error border class for neomorphism radio inputs.
+const fn neomorph_error_class(props: &RadioProps) -> &'static str {
+    if props.validation.error {
+        "border-destructive"
+    } else {
+        ""
+    }
 }
 
 #[must_use]
 /// Renders `Radio` using the base markup with this family's styling applied.
 pub fn Radio(props: &RadioProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Radio(&neo_props)
+    base::render_radio_with_prefix_classes(
+        props,
+        "neomorph-concave-sm checked:neomorph-flat-sm",
+        neomorph_error_class(props),
+    )
 }
 
 #[must_use]
@@ -84,8 +80,13 @@ pub fn RadioWithLabel(
     label: impl Into<String>,
     helper_text: impl Into<String>,
 ) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::RadioWithLabel(&neo_props, label, helper_text)
+    base::render_radio_with_label_with_prefix_classes(
+        props,
+        "neomorph-concave-sm checked:neomorph-flat-sm",
+        neomorph_error_class(props),
+        &label.into(),
+        &helper_text.into(),
+    )
 }
 
 #[must_use]
@@ -106,8 +107,13 @@ pub fn RadioCard(
     title: impl Into<String>,
     description: impl Into<String>,
 ) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::RadioCard(&neo_props, title, description)
+    base::render_radio_card_with_prefix_classes(
+        props,
+        "neomorph-concave-sm checked:neomorph-flat-sm",
+        neomorph_error_class(props),
+        &title.into(),
+        &description.into(),
+    )
 }
 
 #[must_use]

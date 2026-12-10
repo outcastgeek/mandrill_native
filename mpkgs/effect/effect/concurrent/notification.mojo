@@ -1,4 +1,5 @@
 """Reusable, versioned broadcast registrations."""
+from std.atomic import Atomic, Ordering
 from std.sys import size_of
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from ..core.capture import UnsafeAuditedCapture
@@ -40,7 +41,7 @@ struct _NotificationListener(Movable, UnsafeAuditedCapture):
 
 struct _NotificationState(Movable, UnsafeAuditedCapture):
     var gate: BlockingSpinLock
-    var epoch: UInt64
+    var epoch: Atomic[UInt64]
     var listeners: Optional[SlotPool[_NotificationListener]]
     var capacity: Int
     var ordinary: Optional[PreparedMemory]
@@ -59,7 +60,7 @@ struct _NotificationState(Movable, UnsafeAuditedCapture):
         var ordinary: Optional[PreparedMemory] = None,
     ):
         self.gate = BlockingSpinLock()
-        self.epoch = 0
+        self.epoch = Atomic[UInt64](0)
         self.listeners = listeners^
         self.capacity = capacity
         self.ordinary = ordinary^
@@ -126,12 +127,7 @@ struct Notification(Movable, UnsafeAuditedCapture):
         return Self(self._owner.try_clone())
 
     def epoch(self) -> UInt64:
-        var state = self._owner._unsafe_mut_pointer()
-        var value: UInt64
-        with BlockingScopedLock(state[].gate):
-            value = state[].epoch
-        _ = self._owner
-        return value
+        return self._owner.value().epoch.load[ordering=Ordering.acquire]()
 
     def subscribe(self) raises MemoryError -> NotificationRegistration:
         var owner = self._owner.try_clone()
@@ -140,7 +136,9 @@ struct Notification(Movable, UnsafeAuditedCapture):
             var listener = state[].listeners.value().try_checkout()
             with BlockingScopedLock(state[].gate):
                 listener.value().active = True
-                listener.value().epoch = state[].epoch
+                listener.value().epoch = state[].epoch.load[
+                    ordering=Ordering.relaxed
+                ]()
                 listener.value().notified = False
             return NotificationRegistration(owner^, Optional(listener^), None)
         var listener = (
@@ -154,7 +152,7 @@ struct Notification(Movable, UnsafeAuditedCapture):
         )
         with BlockingScopedLock(state[].gate):
             pointer[].active = True
-            pointer[].epoch = state[].epoch
+            pointer[].epoch = state[].epoch.load[ordering=Ordering.relaxed]()
             pointer[].next = state[].first
             if state[].first:
                 state[].first.value()[].previous = pointer
@@ -162,62 +160,107 @@ struct Notification(Movable, UnsafeAuditedCapture):
         return NotificationRegistration(owner^, None, Optional(listener^))
 
     def notify_all(self):
+        comptime _NOTIFY_BATCH = 16
         var state = self._owner._unsafe_mut_pointer()
-        var epoch: UInt64
-        with BlockingScopedLock(state[].gate):
-            if state[].epoch != UInt64.max:
-                state[].epoch += 1
-            epoch = state[].epoch
+        var batch = Array[Optional[ReturnWaker], _NOTIFY_BATCH]()
         if state[].ordinary:
-            # Mark the current membership while every intrusive link is stable.
-            # Registrations own their cells and unlink under this same gate.
+            var count = 0
+            var more = False
+            # Mark membership and extract the first batch under one gate.
             with BlockingScopedLock(state[].gate):
+                var epoch = state[].epoch.load[ordering=Ordering.relaxed]()
+                if epoch != UInt64.max:
+                    epoch += 1
+                    state[].epoch.store[ordering=Ordering.release](epoch)
                 var cursor = state[].first
                 while cursor:
                     ref listener = cursor.value()[]
                     if listener.active and (
                         listener.epoch < epoch or epoch == UInt64.max
                     ):
-                        listener.notified = True
                         listener.epoch = epoch
+                        if listener.target:
+                            if count < _NOTIFY_BATCH:
+                                batch[count] = listener.target.take()
+                                count += 1
+                                listener.notified = False
+                            else:
+                                listener.notified = True
+                                more = True
+                        else:
+                            listener.notified = True
+                    elif listener.notified and listener.target:
+                        if count < _NOTIFY_BATCH:
+                            batch[count] = listener.target.take()
+                            count += 1
+                            listener.notified = False
+                        else:
+                            more = True
                     cursor = listener.next
-            while True:
-                var target: Optional[ReturnWaker] = None
+            for index in range(count):
+                var target = batch[index].take()
+                target.notify()
+                _ = target^
+            while more:
+                count = 0
+                more = False
                 with BlockingScopedLock(state[].gate):
                     var cursor = state[].first
                     while cursor:
                         ref listener = cursor.value()[]
                         if listener.notified and listener.target:
-                            target = listener.target.take()
-                            listener.notified = False
-                            break
+                            if count < _NOTIFY_BATCH:
+                                batch[count] = listener.target.take()
+                                count += 1
+                                listener.notified = False
+                            else:
+                                more = True
+                                break
                         cursor = listener.next
-                if not target:
-                    break
-                target.value().notify()
-                _ = target^
+                for index in range(count):
+                    var target = batch[index].take()
+                    target.notify()
+                    _ = target^
             _ = self._owner
             return
-        # The state retains the entire initialized pool. Taking each target
-        # under the gate allows callback dispatch and destruction after unlock.
-        # An arm following this event belongs to the next observation round.
-        for index in range(state[].capacity):
-            var target: Optional[ReturnWaker] = None
+        # The state retains the entire initialized pool. Taking targets in
+        # batches under the gate allows callback dispatch and destruction after
+        # unlock. An arm following this event belongs to the next round.
+        var capacity = state[].capacity
+        var cursor = 0
+        var epoch = UInt64(0)
+        var initialized = False
+        while True:
+            var count = 0
             with BlockingScopedLock(state[].gate):
-                ref listener = _data(
-                    state[].listeners.value()._unsafe_memory._unsafe_header,
-                    index,
-                ).unsafe_bitcast[_NotificationListener]()[]
-                if listener.active and (
-                    listener.epoch < epoch or epoch == UInt64.max
-                ):
-                    listener.epoch = epoch
-                    listener.notified = True
-                    if listener.target:
-                        target = listener.target.take()
-            if target:
-                target.value().notify()
-            _ = target^
+                if not initialized:
+                    epoch = state[].epoch.load[ordering=Ordering.relaxed]()
+                    if epoch != UInt64.max:
+                        epoch += 1
+                        state[].epoch.store[ordering=Ordering.release](epoch)
+                    initialized = True
+                while cursor < capacity:
+                    ref listener = _data(
+                        state[].listeners.value()._unsafe_memory._unsafe_header,
+                        cursor,
+                    ).unsafe_bitcast[_NotificationListener]()[]
+                    cursor += 1
+                    if listener.active and (
+                        listener.epoch < epoch or epoch == UInt64.max
+                    ):
+                        listener.epoch = epoch
+                        listener.notified = True
+                        if listener.target:
+                            batch[count] = listener.target.take()
+                            count += 1
+                            if count == _NOTIFY_BATCH:
+                                break
+            for index in range(count):
+                var target = batch[index].take()
+                target.notify()
+                _ = target^
+            if cursor >= capacity:
+                break
         _ = self._owner
 
 
@@ -268,8 +311,8 @@ struct NotificationRegistration(Movable, UnsafeAuditedCapture):
             if pointer[].target:
                 pending = pointer[].target.take()
             pointer[].notified = False
-            pointer[].epoch = state[].epoch
-            epoch = state[].epoch
+            epoch = state[].epoch.load[ordering=Ordering.relaxed]()
+            pointer[].epoch = epoch
         _ = self._owner
         _ = self._listener
         _ = self._ordinary_listener
@@ -303,13 +346,14 @@ struct NotificationRegistration(Movable, UnsafeAuditedCapture):
             var pointer = self._pointer()
             if pointer[].target:
                 previous = pointer[].target.take()
+            var current_epoch = state[].epoch.load[ordering=Ordering.relaxed]()
             ready = (
                 pointer[].notified
-                or since_epoch != state[].epoch
-                or state[].epoch == UInt64.max
+                or since_epoch != current_epoch
+                or current_epoch == UInt64.max
             )
             pointer[].active = True
-            pointer[].epoch = state[].epoch
+            pointer[].epoch = current_epoch
             pointer[].notified = False
             if not ready:
                 pointer[].target = target.take()

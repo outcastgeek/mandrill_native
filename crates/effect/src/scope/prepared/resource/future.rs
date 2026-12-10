@@ -171,7 +171,7 @@ where
         });
         let recipes = memory.slots(metadata, 1, |_| recipe.take().ok_or(MemoryError::NoSlot))?;
         Ok(PreparedFutureResourceBinding {
-            recipe: recipes.try_checkout()?.share(),
+            recipe: recipes.checkout()?.share(),
             values,
         })
     }
@@ -331,7 +331,7 @@ where
         let recipe = self.recipe.try_clone()?;
         let acquisition = self.recipe.try_clone()?;
         let output = PreparedResourceValue {
-            cell: self.values.try_checkout()?.share(),
+            cell: self.values.checkout()?.share(),
         };
         let operation_value = output.try_clone()?;
         let guard_value = output.try_clone()?;

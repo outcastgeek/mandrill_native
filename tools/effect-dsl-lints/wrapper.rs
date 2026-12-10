@@ -57,7 +57,8 @@ unsafe impl GlobalAlloc for WrapperAllocator {
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         // SAFETY: the caller supplied the live allocation and its original layout.
         unsafe { System.dealloc(pointer, layout) };
-        self.live.fetch_sub(layout.pad_to_align().size(), Ordering::Relaxed);
+        self.live
+            .fetch_sub(layout.pad_to_align().size(), Ordering::Relaxed);
     }
 }
 
@@ -66,7 +67,9 @@ fn compiler_query(arguments: &[OsString]) -> bool {
     let mut query = false;
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
-        let Some(argument) = argument.to_str() else { continue };
+        let Some(argument) = argument.to_str() else {
+            continue;
+        };
         if matches!(argument, "-vV" | "-V" | "--version") {
             query = true;
         }
@@ -77,17 +80,38 @@ fn compiler_query(arguments: &[OsString]) -> bool {
         };
         if let Some(request) = request {
             let kind = request.split('=').next().unwrap_or(request);
-            if matches!(kind, "native-static-libs" | "link-args" | "crate-root-lint-levels") {
+            if matches!(
+                kind,
+                "native-static-libs" | "link-args" | "crate-root-lint-levels"
+            ) {
                 return false;
             }
-            query |= matches!(kind,
-                "all-target-specs-json" | "backend-has-mnemonic" | "backend-has-zstd"
-                | "calling-conventions" | "cfg" | "check-cfg" | "code-models"
-                | "crate-name" | "deployment-target" | "file-names" | "host-tuple"
-                | "relocation-models" | "split-debuginfo" | "stack-protector-strategies"
-                | "supported-crate-types" | "sysroot" | "target-cpus" | "target-features"
-                | "target-libdir" | "target-list" | "target-spec-json"
-                | "target-spec-json-schema" | "tls-models");
+            query |= matches!(
+                kind,
+                "all-target-specs-json"
+                    | "backend-has-mnemonic"
+                    | "backend-has-zstd"
+                    | "calling-conventions"
+                    | "cfg"
+                    | "check-cfg"
+                    | "code-models"
+                    | "crate-name"
+                    | "deployment-target"
+                    | "file-names"
+                    | "host-tuple"
+                    | "relocation-models"
+                    | "split-debuginfo"
+                    | "stack-protector-strategies"
+                    | "supported-crate-types"
+                    | "sysroot"
+                    | "target-cpus"
+                    | "target-features"
+                    | "target-libdir"
+                    | "target-list"
+                    | "target-spec-json"
+                    | "target-spec-json-schema"
+                    | "tls-models"
+            );
         }
     }
     query

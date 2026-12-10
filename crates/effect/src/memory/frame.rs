@@ -1404,7 +1404,9 @@ mod scoped_future_retirement_tests {
     }
     #[derive(Clone)]
     /// Test worker context deliberately panicking during entry or retirement.
-    struct PanicWorker(#[doc = "Shared test observations retained through payload retirement."] Arc<AtomicUsize>);
+    struct PanicWorker(
+        #[doc = "Shared test observations retained through payload retirement."] Arc<AtomicUsize>,
+    );
     impl crate::prepared_provider::ProviderWorkerContext for PanicWorker {
         /// Context-entry guard retained for the duration of one prepared operation.
         type Guard<'a> = ();
@@ -1422,7 +1424,9 @@ mod scoped_future_retirement_tests {
         }
     }
     /// Test future whose retirement panics to exercise cleanup ordering.
-    struct PanicFuture(#[doc = "Shared test observations retained through payload retirement."] Arc<AtomicUsize>);
+    struct PanicFuture(
+        #[doc = "Shared test observations retained through payload retirement."] Arc<AtomicUsize>,
+    );
     impl Future for PanicFuture {
         /// Terminal result produced by this future.
         type Output = ();
@@ -1466,9 +1470,15 @@ mod scoped_future_retirement_tests {
 
         #[derive(Clone)]
         /// Test worker context entering a recorded scope for prepared-future polling.
-        struct Worker(#[doc = "Shared test observations retained through payload retirement."] Arc<AtomicUsize>);
+        struct Worker(
+            #[doc = "Shared test observations retained through payload retirement."]
+            Arc<AtomicUsize>,
+        );
         /// Scoped metadata lock or test context guard released on scope exit.
-        struct Guard(#[doc = "Shared test observations retained through payload retirement."] Arc<AtomicUsize>);
+        struct Guard(
+            #[doc = "Shared test observations retained through payload retirement."]
+            Arc<AtomicUsize>,
+        );
         impl Drop for Guard {
             /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
             fn drop(&mut self) {

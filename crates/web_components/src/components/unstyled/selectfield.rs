@@ -335,34 +335,60 @@ fn chevron() -> Markup {
     }
 }
 
-/// Computes aria described by for the component's markup or client-side bindings.
-fn aria_described_by(props: &SelectProps, attrs: &BTreeMap<String, String>) -> Option<String> {
-    if props.validation.error && !props.get_error_id().is_empty() {
-        Some(props.get_error_id())
+/// Computes `aria-describedby` without cloning `props.attributes`.
+fn aria_described_by(props: &SelectProps) -> Option<std::borrow::Cow<'_, str>> {
+    if props.validation.error && !props.id.is_empty() {
+        Some(std::borrow::Cow::Owned(format!("{}-error", props.id)))
     } else {
-        shared::attr_value(attrs, "aria-describedby").map(str::to_string)
+        shared::attr_or(
+            &props.attributes,
+            "aria-describedby",
+            &props.aria_described_by,
+        )
+        .map(std::borrow::Cow::Borrowed)
     }
 }
 
-#[must_use]
-/// Renders select markup. Emits client-side event bindings for its controls.
-pub fn Select(props: &SelectProps, options: &[SelectOption]) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders select markup with extra prefix classes inserted before `props.class` without cloning `props`.
+pub(crate) fn render_select_with_prefix_classes(
+    props: &SelectProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    options: &[SelectOption],
+) -> Markup {
+    let wrapper_classes = [
+        "relative inline-flex items-center",
+        if props.full_width { "w-full" } else { "" },
+    ];
+    let class_parts = [
+        "w-full border-0 bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 appearance-none",
+        shared::input_size_classes(props.size),
+        if props.validation.error {
+            "border-destructive focus-visible:ring-destructive"
+        } else {
+            ""
+        },
+        if props.full_width { "w-full" } else { "" },
+        prefix_a,
+        prefix_b,
+        props.class.as_str(),
+    ];
+    let described_by = aria_described_by(props);
     html! {
-        div class=(props.build_wrapper_classes()) {
+        div class=(shared::render_classes(&wrapper_classes)) {
             select
                 name=[shared::optional_attr(&props.name)]
                 id=[shared::optional_attr(&props.id)]
-                class=(props.build_classes())
+                class=(shared::render_classes(&class_parts))
                 disabled[props.input.disabled]
                 required[props.input.required]
                 multiple[props.input.multiple]
-                aria-describedby=[aria_described_by(props, &attrs)]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-invalid=[shared::attr_value(&attrs, "aria-invalid")]
-                autocomplete=[shared::attr_value(&attrs, "autocomplete")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
-                data-on:change=[shared::attr_value(&attrs, "data-on:change")]
+                aria-describedby=[described_by.as_deref()]
+                aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+                aria-invalid=[if props.validation.aria_invalid { Some("true") } else { shared::attr_value(&props.attributes, "aria-invalid") }]
+                autocomplete=[shared::attr_or(&props.attributes, "autocomplete", &props.autocomplete)]
+                data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+                data-on:change=[shared::attr_value(&props.attributes, "data-on:change")]
             {
                 @if !props.placeholder.is_empty() {
                     option value="" disabled selected { (&props.placeholder) }
@@ -380,22 +406,49 @@ pub fn Select(props: &SelectProps, options: &[SelectOption]) -> Markup {
 }
 
 #[must_use]
-/// Renders select with groups markup.
-pub fn SelectWithGroups(props: &SelectProps, groups: &[SelectOptionGroup]) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders select markup. Emits client-side event bindings for its controls.
+pub fn Select(props: &SelectProps, options: &[SelectOption]) -> Markup {
+    render_select_with_prefix_classes(props, "", "", options)
+}
+
+/// Renders select-with-groups markup using extra prefix classes without cloning `props`.
+pub(crate) fn render_select_with_groups_with_prefix_classes(
+    props: &SelectProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    groups: &[SelectOptionGroup],
+) -> Markup {
+    let wrapper_classes = [
+        "relative inline-flex items-center",
+        if props.full_width { "w-full" } else { "" },
+    ];
+    let class_parts = [
+        "w-full border-0 bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 appearance-none",
+        shared::input_size_classes(props.size),
+        if props.validation.error {
+            "border-destructive focus-visible:ring-destructive"
+        } else {
+            ""
+        },
+        if props.full_width { "w-full" } else { "" },
+        prefix_a,
+        prefix_b,
+        props.class.as_str(),
+    ];
+    let described_by = aria_described_by(props);
     html! {
-        div class=(props.build_wrapper_classes()) {
+        div class=(shared::render_classes(&wrapper_classes)) {
             select
                 name=[shared::optional_attr(&props.name)]
                 id=[shared::optional_attr(&props.id)]
-                class=(props.build_classes())
+                class=(shared::render_classes(&class_parts))
                 disabled[props.input.disabled]
                 required[props.input.required]
                 multiple[props.input.multiple]
-                aria-describedby=[aria_described_by(props, &attrs)]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-invalid=[shared::attr_value(&attrs, "aria-invalid")]
-                autocomplete=[shared::attr_value(&attrs, "autocomplete")]
+                aria-describedby=[described_by.as_deref()]
+                aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+                aria-invalid=[if props.validation.aria_invalid { Some("true") } else { shared::attr_value(&props.attributes, "aria-invalid") }]
+                autocomplete=[shared::attr_or(&props.attributes, "autocomplete", &props.autocomplete)]
             {
                 @if !props.placeholder.is_empty() {
                     option value="" disabled selected { (&props.placeholder) }
@@ -416,12 +469,38 @@ pub fn SelectWithGroups(props: &SelectProps, groups: &[SelectOptionGroup]) -> Ma
     }
 }
 
+#[must_use]
+/// Renders select with groups markup.
+pub fn SelectWithGroups(props: &SelectProps, groups: &[SelectOptionGroup]) -> Markup {
+    render_select_with_groups_with_prefix_classes(props, "", "", groups)
+}
+
 /// Computes error message for the component's markup or client-side bindings.
 fn error_message(props: &SelectProps) -> Markup {
     html! {
         @if props.validation.error && props.validation.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1 text-sm text-destructive" role="alert" {
                 (&props.error_message)
+            }
+        }
+    }
+}
+
+/// Renders select-with-label markup using extra prefix classes without cloning `props`.
+pub(crate) fn render_select_with_label_with_prefix_classes(
+    props: &SelectProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    options: &[SelectOption],
+    label: &str,
+    helper_text: &str,
+) -> Markup {
+    html! {
+        div class="space-y-2" {
+            (select_label(props, label))
+            (render_select_with_prefix_classes(props, prefix_a, prefix_b, options))
+            @if !helper_text.is_empty() && !props.validation.error {
+                p class="text-sm text-muted-foreground" { (helper_text) }
             }
         }
     }
@@ -437,12 +516,24 @@ pub fn SelectWithLabel(
 ) -> Markup {
     let label = label.into();
     let helper_text = helper_text.into();
+    render_select_with_label_with_prefix_classes(props, "", "", options, &label, &helper_text)
+}
+
+/// Renders select-with-groups-and-label markup using extra prefix classes without cloning `props`.
+pub(crate) fn render_select_with_groups_and_label_with_prefix_classes(
+    props: &SelectProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    groups: &[SelectOptionGroup],
+    label: &str,
+    helper_text: &str,
+) -> Markup {
     html! {
         div class="space-y-2" {
-            (select_label(props, &label))
-            (Select(props, options))
+            (select_label(props, label))
+            (render_select_with_groups_with_prefix_classes(props, prefix_a, prefix_b, groups))
             @if !helper_text.is_empty() && !props.validation.error {
-                p class="text-sm text-muted-foreground" { (&helper_text) }
+                p class="text-sm text-muted-foreground" { (helper_text) }
             }
         }
     }
@@ -458,15 +549,14 @@ pub fn SelectWithGroupsAndLabel(
 ) -> Markup {
     let label = label.into();
     let helper_text = helper_text.into();
-    html! {
-        div class="space-y-2" {
-            (select_label(props, &label))
-            (SelectWithGroups(props, groups))
-            @if !helper_text.is_empty() && !props.validation.error {
-                p class="text-sm text-muted-foreground" { (&helper_text) }
-            }
-        }
-    }
+    render_select_with_groups_and_label_with_prefix_classes(
+        props,
+        "",
+        "",
+        groups,
+        &label,
+        &helper_text,
+    )
 }
 
 /// Computes select label for the component's markup or client-side bindings.

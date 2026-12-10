@@ -125,7 +125,7 @@ async fn send_patch<E: Send + 'static, R: Send + Sync + 'static>(
 
 fn prepared_patch_body<E: Send + 'static, R: Send + Sync + 'static>(
     patches: PreparedPatches,
-    first: Effect<BufferLease<'static>, E, R>,
+    first: Arc<MetadataLock<Option<BufferLease<'static>>>>,
     writer: BodyWriter<E, R>,
     errors: Arc<MapCapacity<E>>,
 ) -> Effect<(), E, R> {
@@ -137,23 +137,12 @@ fn prepared_patch_body<E: Send + 'static, R: Send + Sync + 'static>(
             let writer = writer.clone();
             let errors = errors.clone();
             async move {
-                let mut initial = match effect::effect! {
-                    run_in_context;
-                    context: context,
-                    program: first,
-                    environment: environment.clone(),
-                }.await {
-                    Exit::Success(frame) => Some(frame),
-                    Exit::Fail(error) => return Exit::Fail(error),
-                    Exit::Die(defect) => return Exit::Die(defect),
-                    Exit::Interrupted => return Exit::Interrupted,
-                    Exit::FinalizationFailed(failure) => return Exit::FinalizationFailed(failure),
-                };
+                let mut initial = first.with(Option::take);
                 for component in patches.components.iter() {
                     if match context.cancellation() { Ok(token) => token.is_requested(), Err(error) => return Exit::Die(effect::Defect::from(error)) } {
                         return Exit::Interrupted;
                     }
-                    let frame = initial.take().map_or_else(|| patches.frames.try_checkout(), Ok)
+                    let frame = initial.take().map_or_else(|| patches.frames.checkout(), Ok)
                         .and_then(|output| component_patch_lease(output, &patches.selector, &patches.mode, component));
                     let frame = match frame {
                         Ok(frame) => frame,
@@ -167,7 +156,7 @@ fn prepared_patch_body<E: Send + 'static, R: Send + Sync + 'static>(
                 if match context.cancellation() { Ok(token) => token.is_requested(), Err(error) => return Exit::Die(effect::Defect::from(error)) } {
                     return Exit::Interrupted;
                 }
-                match initial.take().map_or_else(|| patches.frames.try_checkout(), Ok)
+                match initial.take().map_or_else(|| patches.frames.checkout(), Ok)
                     .and_then(|output| signal_patch_lease(output, &patches.signals))
                 {
                     Ok(frame) => send_patch(frame, &writer, &context, environment).await,
@@ -205,14 +194,14 @@ pub fn prepared_event_stream<E: Send + 'static, R: Send + Sync + 'static>(
                     control: false,
                 });
             }
-            frames.try_checkout()
+            frames.checkout()
         },
         on_error |error| { refusal(error) },
     };
     effect::effect_map! {
         program: reserve,
         map: move |frame| {
-            let first = effect::effect_sync! { once; body: move || frame, };
+            let first = Arc::new(MetadataLock::new(Some(frame)));
             let patches = patches.clone();
             let errors = errors.clone();
             let body = effect_server::stream! {
@@ -229,7 +218,9 @@ pub fn prepared_event_stream<E: Send + 'static, R: Send + Sync + 'static>(
 }
 /// Encodes a Datastar element patch with missing-target handling set to ignore.
 pub fn component_patch_event(selector: &str, mode: &str, component: &Markup) -> String {
-    let mut event = String::from("event: datastar-patch-elements\n");
+    let capacity = 96 + selector.len() + mode.len() + component.0.len();
+    let mut event = String::with_capacity(capacity);
+    event.push_str("event: datastar-patch-elements\n");
     if !selector.is_empty() {
         field(&mut event, "selector", selector);
     }
@@ -245,7 +236,8 @@ pub fn component_patch_event(selector: &str, mode: &str, component: &Markup) -> 
 }
 /// Encodes a Datastar signal patch event from the supplied signal text.
 pub fn signal_patch_event(signals: &str) -> String {
-    let mut event = String::from("event: datastar-patch-signals\n");
+    let mut event = String::with_capacity(48 + signals.len());
+    event.push_str("event: datastar-patch-signals\n");
     if !signals.is_empty() {
         field(&mut event, "signals", signals);
     }

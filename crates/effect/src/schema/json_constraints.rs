@@ -354,7 +354,9 @@ pub enum LiteralEnumValue {
     /// Zero-based index into the original declared literal list.
     Known(/** Zero-based index identifying the matching declared enum literal. */ usize),
     /// An unknown scalar; valid only under Preserve and when its kind agrees with the declared set.
-    Unknown(/** Original unmatched value retained for typed validation or diagnostics. */ JsonValue),
+    Unknown(
+        /** Original unmatched value retained for typed validation or diagnostics. */ JsonValue,
+    ),
 }
 /// Classifies a declared native JSON literal without decoding an application value.
 fn literal_kind(value: &JsonValue) -> ValueKind {
@@ -498,7 +500,10 @@ pub enum PreparedLiteralEnumValue {
     /// Index into the startup literal list.
     Known(/** Zero-based index identifying the matching declared enum literal. */ usize),
     /// A non-member scalar retained when Preserve is selected.
-    Unknown(/** Original unmatched value retained for typed validation or diagnostics. */ super::SharedPreparedJsonValue),
+    Unknown(
+        /** Original unmatched value retained for typed validation or diagnostics. */
+        super::SharedPreparedJsonValue,
+    ),
 }
 impl PreparedLiteralEnumValue {
     /// Fallibly retain a complete unknown document, or copy the known index.

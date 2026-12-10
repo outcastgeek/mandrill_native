@@ -41,6 +41,8 @@ pub struct PreparedSqlBatchBuilder {
 pub struct PreparedSqlBatch {
     /// Exclusive fixed vector retaining batch entries or their builder state.
     rows: PreparedSqlRows<BatchEntry>,
+    /// Whether retained entries have been reversed so `pop` removes them in FIFO order.
+    reversed: bool,
 }
 /// Track each input's prepared source, materialization charge, and eventual native statement.
 enum BatchEntry {
@@ -127,6 +129,7 @@ impl PreparedSqlBatchBuilder {
     pub fn finish(self) -> PreparedSqlBatch {
         PreparedSqlBatch {
             rows: self.rows.finish(),
+            reversed: false,
         }
     }
 }
@@ -141,12 +144,20 @@ impl PreparedSqlBatch {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
+    /// Restore insertion order if entries were previously reversed for FIFO consumption.
+    fn restore_order(&mut self) {
+        if self.reversed {
+            self.rows.reverse();
+            self.reversed = false;
+        }
+    }
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
     )]
     /// Reserve every unclaimed charge; on refusal release all charges so retry is coherent.
     pub(crate) fn reserve_materializations(&mut self) -> Result<(), SqlError> {
+        self.restore_order();
         let result = self.reserve_unclaimed_materializations();
         if result.is_err() {
             for index in 0..self.rows.len() {
@@ -194,6 +205,7 @@ impl PreparedSqlBatch {
     )]
     /// Convert admitted entries in order, moving source ownership into native statement retention.
     pub(crate) fn materialize_reserved_all(&mut self) -> Result<(), SqlError> {
+        self.restore_order();
         for index in 0..self.rows.len() {
             let entry = self
                 .rows
@@ -212,11 +224,23 @@ impl PreparedSqlBatch {
         }
         Ok(())
     }
-    /// Move out the first materialized statement; an unmaterialized entry produces no statement.
+    /// Move out the first materialized statement in O(1) amortized time; an unmaterialized entry produces no statement.
     pub(crate) fn take_first(&mut self) -> Option<SqlStatement> {
-        match self.rows.take_first()? {
+        if !self.reversed {
+            self.rows.reverse();
+            self.reversed = true;
+        }
+        match self.rows.pop()? {
             BatchEntry::Materialized(native) => Some(native),
             BatchEntry::Prepared { .. } => None,
+        }
+    }
+}
+impl Drop for PreparedSqlBatch {
+    /// Restore insertion order before the underlying vector drains from the back.
+    fn drop(&mut self) {
+        if self.reversed {
+            self.rows.reverse();
         }
     }
 }

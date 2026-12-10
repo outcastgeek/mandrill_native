@@ -115,21 +115,56 @@ impl PreparedHtmlWriter<'_> {
     /// # Errors
     /// Returns the first recorded formatting or prepared output-buffer refusal.
     pub fn write_text(&mut self, text: &str) -> Result<(), ServerError> {
-        let mut start = 0;
-        for (index, character) in text.char_indices() {
-            let escaped = match character {
-                '&' => "&amp;",
-                '<' => "&lt;",
-                '>' => "&gt;",
-                '"' => "&quot;",
-                '\'' => "&#39;",
-                _ => continue,
-            };
-            self.write_trusted(&text[start..index])?;
-            self.write_trusted(escaped)?;
-            start = index + character.len_utf8();
+        if let Some(failure) = self.failure {
+            return Err(failure.into_error());
         }
-        self.write_trusted(&text[start..])
+        let bytes = text.as_bytes();
+        let Some(first) = bytes
+            .iter()
+            .position(|&byte| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\''))
+        else {
+            return self.write_bytes(bytes);
+        };
+        if let Some(prefix) = bytes.get(..first)
+            && !prefix.is_empty()
+        {
+            self.write_bytes(prefix)?;
+        }
+        let mut start = first;
+        if let Some(tail) = bytes.get(first..) {
+            for (offset, &byte) in tail.iter().enumerate() {
+                let escaped: &[u8] = match byte {
+                    b'&' => b"&amp;",
+                    b'<' => b"&lt;",
+                    b'>' => b"&gt;",
+                    b'"' => b"&quot;",
+                    b'\'' => b"&#39;",
+                    _ => continue,
+                };
+                let index = first + offset;
+                if let Some(chunk) = bytes.get(start..index)
+                    && !chunk.is_empty()
+                {
+                    self.write_bytes(chunk)?;
+                }
+                self.write_bytes(escaped)?;
+                start = index + 1;
+            }
+        }
+        if let Some(suffix) = bytes.get(start..)
+            && !suffix.is_empty()
+        {
+            self.write_bytes(suffix)?;
+        }
+        Ok(())
+    }
+
+    /// Append raw UTF-8 bytes directly to the admitted buffer, recording any memory refusal.
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), ServerError> {
+        self.output.extend_from_slice(bytes).map_err(|error| {
+            self.failure = Some(WriteFailure::Memory(error));
+            ServerError::Memory(error)
+        })
     }
 
     /// Format escaped text without an intermediate String.
@@ -157,12 +192,7 @@ impl PreparedHtmlWriter<'_> {
         if let Some(failure) = self.failure {
             return Err(failure.into_error());
         }
-        self.output
-            .extend_from_slice(markup.as_bytes())
-            .map_err(|error| {
-                self.failure = Some(WriteFailure::Memory(error));
-                ServerError::Memory(error)
-            })
+        self.write_bytes(markup.as_bytes())
     }
 }
 

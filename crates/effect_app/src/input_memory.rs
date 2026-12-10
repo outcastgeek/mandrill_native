@@ -28,9 +28,15 @@ pub enum InputLoadError {
     /// Opening or reading the input failed.
     Io(#[doc = "Original typed cause retained for this failure."] io::Error),
     /// The bounded JSON parser rejected the input.
-    Json(#[doc = "Structured bounded JSON diagnostic retaining its source path and failure details."] SchemaIssue),
+    Json(
+        #[doc = "Structured bounded JSON diagnostic retaining its source path and failure details."]
+         SchemaIssue,
+    ),
     /// The document does not match the sample schema.
-    Document(#[doc = "Static validation detail identifying the rejected configuration or input shape."] &'static str),
+    Document(
+        #[doc = "Static validation detail identifying the rejected configuration or input shape."]
+        &'static str,
+    ),
     /// The document supplied no samples.
     EmptySamples,
 }
@@ -60,9 +66,15 @@ struct Reusable {
 /// Input-byte backing selected between a reusable lease and a bounded allocation.
 enum ByteStorage {
     /// Retain a reusable backing lease until its current operation finishes.
-    Reused(#[doc = "Reusable input-byte allocation returned when the current input run releases its lease."] SlotLease<'static, Allocation<'static>>),
+    Reused(
+        #[doc = "Reusable input-byte allocation returned when the current input run releases its lease."]
+         SlotLease<'static, Allocation<'static>>,
+    ),
     /// Own a bounded allocation created under the selected memory authority.
-    Allocated(#[doc = "Bounded input-byte allocation retained during file staging and decoding."] Allocation<'static>),
+    Allocated(
+        #[doc = "Bounded input-byte allocation retained during file staging and decoding."]
+        Allocation<'static>,
+    ),
 }
 
 impl ByteStorage {
@@ -78,9 +90,15 @@ impl ByteStorage {
 /// Integer sample backing selected between a reusable chunk and bounded vector allocation.
 enum SampleStorage {
     /// Retain a reusable backing lease until its current operation finishes.
-    Reused(#[doc = "Reusable decoded integer samples retained through the CPU stage."] PreparedChunkValues<i64>),
+    Reused(
+        #[doc = "Reusable decoded integer samples retained through the CPU stage."]
+        PreparedChunkValues<i64>,
+    ),
     /// Own a bounded allocation created under the selected memory authority.
-    Allocated(#[doc = "Bounded allocated integer samples retained through the CPU stage."] FixedVector<'static, i64>),
+    Allocated(
+        #[doc = "Bounded allocated integer samples retained through the CPU stage."]
+        FixedVector<'static, i64>,
+    ),
 }
 
 impl SampleStorage {
@@ -91,6 +109,14 @@ impl SampleStorage {
             Self::Allocated(values) => values.push(sample),
         }
         .map_err(|_| MemoryError::CollectionReservationFailed)
+    }
+
+    /// Discard any partially decoded samples before falling back to the general parser.
+    fn clear(&mut self) {
+        match self {
+            Self::Reused(values) => drop(values.take_items()),
+            Self::Allocated(values) => values.clear(),
+        }
     }
 
     /// Borrow decoded integer samples while retaining the storage and input-run lease.
@@ -342,10 +368,10 @@ impl InputMemory {
         cancelled: impl Fn() -> bool,
     ) -> Result<Samples, InputLoadError> {
         check_cancelled(&cancelled)?;
-        let run = self.runs.try_checkout()?;
+        let run = self.runs.checkout()?;
         let (mut input, mut samples) = match &self.reusable {
             Some(reusable) => (
-                ByteStorage::Reused(reusable.bytes.try_checkout()?),
+                ByteStorage::Reused(reusable.bytes.checkout()?),
                 SampleStorage::Reused(reusable.samples.try_checkout()?),
             ),
             None => (
@@ -358,6 +384,13 @@ impl InputMemory {
         };
         let bytes = read_input(path, input.as_mut_slice(), &cancelled)?;
         check_cancelled(&cancelled)?;
+        if try_parse_samples_direct(bytes, &mut samples) {
+            return Ok(Samples {
+                values: samples,
+                _run: run,
+            });
+        }
+        samples.clear();
         let document = self
             .parser
             .parse_bytes(bytes, self.policy)
@@ -405,6 +438,157 @@ impl InputMemory {
             _run: run,
         })
     }
+}
+
+/// Target receiving samples decoded by the direct JSON fast path.
+pub trait SampleSink {
+    /// Optionally pre-reserve capacity from unread bytes starting inside `[`.
+    fn reserve_from_remaining(&mut self, _remaining: &[u8]) {}
+
+    /// Append one decoded integer sample, returning `false` on capacity refusal.
+    fn push_sample(&mut self, sample: i64) -> bool;
+}
+
+impl SampleSink for SampleStorage {
+    /// Append a decoded sample into fixed managed backing.
+    fn push_sample(&mut self, sample: i64) -> bool {
+        self.push(sample).is_ok()
+    }
+}
+
+/// Expected unescaped JSON field name for the single-field object fast path.
+const SAMPLES_KEY: &[u8] = b"\"samples\"";
+
+/// Advance past RFC 8259 JSON whitespace bytes (` `, `\t`, `\n`, `\r`).
+#[inline]
+fn skip_json_ws(bytes: &[u8], cursor: &mut usize) {
+    while bytes
+        .get(*cursor)
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        *cursor += 1;
+    }
+}
+
+/// Parse one RFC 8259 JSON signed 64-bit integer token without accepting `-0`,
+/// leading zeros, `+` signs, fractional parts, or exponents.
+///
+/// Rejecting `-0` keeps the fast path identical to both `serde_json` (which
+/// decodes `-0` as `f64`) and the prepared parser fallback.
+#[inline]
+fn parse_json_i64(bytes: &[u8], cursor: &mut usize) -> Option<i64> {
+    let first = bytes.get(*cursor).copied()?;
+    let negative = first == b'-';
+    if negative {
+        *cursor += 1;
+    }
+    let digit = bytes.get(*cursor).copied()?;
+    if digit == b'0' {
+        if negative {
+            return None;
+        }
+        *cursor += 1;
+        if bytes.get(*cursor).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        return Some(0);
+    }
+    if !matches!(digit, b'1'..=b'9') {
+        return None;
+    }
+    let mut magnitude = u64::from(digit - b'0');
+    *cursor += 1;
+    while let Some(next) = bytes.get(*cursor).copied().filter(u8::is_ascii_digit) {
+        magnitude = magnitude
+            .checked_mul(10)?
+            .checked_add(u64::from(next - b'0'))?;
+        *cursor += 1;
+    }
+    if negative {
+        if magnitude > i64::MIN.unsigned_abs() {
+            return None;
+        }
+        Some(magnitude.wrapping_neg().cast_signed())
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+/// Parse a single-field `{"samples":[...]}` or positional `[[...]]` JSON
+/// document of signed 64-bit integers directly from bytes without constructing
+/// an intermediate JSON DOM.
+///
+/// Returns `true` only when the entire input is consumed cleanly as a non-empty
+/// valid JSON document matching the sample schema and `sink` accepts every
+/// sample. Any syntax error, duplicate or escaped key, empty array, non-`i64`
+/// element, trailing byte, or capacity refusal returns `false` so the caller
+/// falls back to the general parser with exact diagnostics and error mapping.
+pub fn try_parse_samples_direct(bytes: &[u8], sink: &mut impl SampleSink) -> bool {
+    let mut cursor = 0;
+    skip_json_ws(bytes, &mut cursor);
+    let closing = match bytes.get(cursor).copied() {
+        Some(b'{') => {
+            cursor += 1;
+            skip_json_ws(bytes, &mut cursor);
+            let Some(rest) = bytes.get(cursor..) else {
+                return false;
+            };
+            if !rest.starts_with(SAMPLES_KEY) {
+                return false;
+            }
+            cursor += SAMPLES_KEY.len();
+            skip_json_ws(bytes, &mut cursor);
+            if bytes.get(cursor).copied() != Some(b':') {
+                return false;
+            }
+            cursor += 1;
+            b'}'
+        }
+        Some(b'[') => {
+            cursor += 1;
+            b']'
+        }
+        Some(_) | None => return false,
+    };
+    skip_json_ws(bytes, &mut cursor);
+    if bytes.get(cursor).copied() != Some(b'[') {
+        return false;
+    }
+    cursor += 1;
+    skip_json_ws(bytes, &mut cursor);
+    if bytes.get(cursor).copied().is_none_or(|byte| byte == b']') {
+        return false;
+    }
+    if let Some(remaining) = bytes.get(cursor..) {
+        sink.reserve_from_remaining(remaining);
+    }
+    loop {
+        let Some(sample) = parse_json_i64(bytes, &mut cursor) else {
+            return false;
+        };
+        if !sink.push_sample(sample) {
+            return false;
+        }
+        skip_json_ws(bytes, &mut cursor);
+        match bytes.get(cursor).copied() {
+            Some(b',') => {
+                cursor += 1;
+                skip_json_ws(bytes, &mut cursor);
+            }
+            Some(b']') => {
+                cursor += 1;
+                break;
+            }
+            Some(_) | None => return false,
+        }
+    }
+    skip_json_ws(bytes, &mut cursor);
+    if bytes.get(cursor).copied() != Some(closing) {
+        return false;
+    }
+    cursor += 1;
+    skip_json_ws(bytes, &mut cursor);
+    cursor == bytes.len()
 }
 
 /// Compute the byte demand for an integer sample array with checked layout arithmetic.

@@ -139,9 +139,15 @@ pub struct PreparedJsonWriterPool {
 /// Native or counted-prepared ownership of the selected diagnostic storage.
 pub(super) enum IssueMemoryOwner {
     /// Native ownership or allocation backend preserving ordinary behavior.
-    Ordinary(/** Native ownership or allocation backend preserving ordinary behavior. */ std::sync::Arc<super::PreparedIssueMemory>),
+    Ordinary(
+        /** Native ownership or allocation backend preserving ordinary behavior. */
+        std::sync::Arc<super::PreparedIssueMemory>,
+    ),
     /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
-    Prepared(/** Physical backing owner retaining this payload generation until final release. */ crate::memory::SharedFrameValue<super::PreparedIssueMemory>),
+    Prepared(
+        /** Physical backing owner retaining this payload generation until final release. */
+        crate::memory::SharedFrameValue<super::PreparedIssueMemory>,
+    ),
 }
 
 impl IssueMemoryOwner {

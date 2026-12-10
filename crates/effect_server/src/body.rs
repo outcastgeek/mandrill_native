@@ -872,7 +872,9 @@ impl HttpBody for LimitedBody {
         }
         match Pin::new(&mut self.body).poll_frame(cx) {
             Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(ObservedBodyError::Native(error)))),
+            Poll::Ready(Some(Err(error))) => {
+                Poll::Ready(Some(Err(ObservedBodyError::Native(error))))
+            }
             Poll::Ready(Some(Ok(frame))) => {
                 let error = if frame
                     .data_ref()

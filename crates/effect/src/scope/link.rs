@@ -62,9 +62,14 @@ impl<A: Send + 'static, E: Send + 'static> PreparedJoin<A, E> {
 /// System or counted-prepared ownership of the same canonical scope phase/close engine.
 pub(super) enum ScopeLink<E: Send + 'static> {
     /// Ordinary shared backing retaining its existing allocation and ownership behavior.
-    System(/** Owned payload whose lifetime is retained by this variant or adapter. */ Arc<Inner<E>>),
+    System(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */ Arc<Inner<E>>,
+    ),
     /// Counted prepared backing retaining the selected physical generation.
-    Prepared(/** Owned payload whose lifetime is retained by this variant or adapter. */ SharedSlot<'static, Inner<E>>),
+    Prepared(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */
+        SharedSlot<'static, Inner<E>>,
+    ),
 }
 impl<E: Send + 'static> ScopeLink<E> {
     /// Borrows the canonical scope state retained by this ownership adapter.

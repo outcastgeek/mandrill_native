@@ -198,13 +198,13 @@ pub fn buildIframeSrcExpr(props: &VideoPlayerProps) -> String {
 #[must_use]
 /// Renders video player markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn VideoPlayer(props: &VideoPlayerProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div
-            data-signals=(buildDatastarSignals(props))
+            data-signals=(maud::display(format_args!("{{{}Playing: false}}", props.state_var)))
             class=(&props.class)
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (VideoContainer(&VideoContainerProps::default()
                 .with_aspect_ratio(&props.aspect_ratio)
@@ -214,8 +214,8 @@ pub fn VideoPlayer(props: &VideoPlayerProps) -> Markup {
                     @if props.show_play_button {
                         div
                             class="absolute inset-0 flex items-center justify-center cursor-pointer z-10"
-                            data-show=(buildNotPlayingExpr(props))
-                            data-on:click=(buildPlayExpr(props))
+                            data-show=(maud::display(format_args!("!${}Playing", props.state_var)))
+                            data-on:click=(maud::display(format_args!("${}Playing = true", props.state_var)))
                         {
                             (PlayButton(&PlayButtonProps::default()
                                 .with_size(props.play_button_size)
@@ -225,7 +225,7 @@ pub fn VideoPlayer(props: &VideoPlayerProps) -> Markup {
                     }
                     div
                         class="absolute inset-0 transition-opacity duration-300"
-                        data-show=(buildPlayingExpr(props))
+                        data-show=(maud::display(format_args!("${}Playing", props.state_var)))
                         style="display: none"
                     {
                         iframe
@@ -233,7 +233,10 @@ pub fn VideoPlayer(props: &VideoPlayerProps) -> Markup {
                             frameborder="0"
                             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                             allowfullscreen
-                            data-attr:src=(buildIframeSrcExpr(props))
+                            data-attr:src=(maud::display(format_args!(
+                                "${}Playing ? '{}?autoplay=1' : ''",
+                                props.state_var, props.video_url
+                            )))
                         {}
                     }
                 }))

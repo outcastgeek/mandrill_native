@@ -80,13 +80,18 @@ impl<A: Send + 'static> PreparedSqlQueryMemory<A> {
         let mapper = PreparedExitMapper::admit(&self.cleanup)?;
         // Distinct actual reservations cover factory invocation, asynchronous
         // work, ordered retirement, and native close; none has a heap fallback.
-        let factory_panic = self.panics.try_reserve()?;
-        let work_panic = self.panics.try_reserve()?;
-        let retirement_panic = self.panics.try_reserve()?;
-        let close_panic = self.panics.try_reserve()?;
-        let close_rollback = self.panics.try_reserve()?;
-        let close_settle = self.panics.try_reserve()?;
-        let close_dispose = self.panics.try_reserve()?;
+        let [
+            Some(factory_panic),
+            Some(work_panic),
+            Some(retirement_panic),
+            Some(close_panic),
+            Some(close_rollback),
+            Some(close_settle),
+            Some(close_dispose),
+        ] = self.panics.try_reserve_group::<7>()?
+        else {
+            return Err(MemoryError::NoSlot);
+        };
         let failures = self.cleanup.reserve_failures()?;
         Ok(QueryAdmission {
             native,
@@ -440,6 +445,37 @@ where
     let (output, output_limit) = output;
     if cancellation.is_requested() {
         return Exit::Interrupted;
+    }
+    if decoder.has_borrowed_decoder_with_env() {
+        while let Some(row) = native.pop() {
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            if output.rows.len() == output_limit {
+                return Exit::Fail(SqlError::RowLimit {
+                    limit: output_limit,
+                });
+            }
+            match context.run_sync_exit(|| match decoder.decode_ref_with_env(&row, environment) {
+                Ok(value) => Exit::Success(value),
+                Err(error) => Exit::Fail(error),
+            }) {
+                Exit::Success(value) => {
+                    if let Err(rejected) = output.rows.try_push(value) {
+                        drop(rejected);
+                        return Exit::Fail(SqlError::Memory(MemoryError::NoSlot));
+                    }
+                }
+                Exit::Fail(error) => return Exit::Fail(SqlError::Decode(error)),
+                Exit::Die(defect) => return Exit::Die(defect),
+                Exit::Interrupted => return Exit::Interrupted,
+                Exit::FinalizationFailed(details) => {
+                    return mapper
+                        .map(Exit::<(), _>::FinalizationFailed(details), SqlError::Decode);
+                }
+            }
+        }
+        return Exit::Success(());
     }
     while let Some(row) = native.pop() {
         if cancellation.is_requested() {

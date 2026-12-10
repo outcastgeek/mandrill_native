@@ -87,23 +87,39 @@ impl DividerProps {
     }
 }
 
+/// Renders divider markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_divider_with_extra_class(props: &DividerProps, extra_class: &str) -> Markup {
+    let orientation_classes = if props.orientation == DIVIDER_VERTICAL {
+        "h-full w-[1px]"
+    } else {
+        "h-[1px] w-full"
+    };
+    let class_parts = [
+        "shrink-0 bg-border",
+        orientation_classes,
+        props.class.as_str(),
+        extra_class,
+    ];
+    let attrs = &props.attributes;
+    html! {
+        div
+            class=(shared::render_classes(&class_parts))
+            role="separator"
+            aria-orientation=(props.orientation)
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-on:click=[shared::attr_value(attrs, "data-on:click")]
+            data-on:load=[shared::attr_value(attrs, "data-on:load")]
+            data-show=[shared::attr_value(attrs, "data-show")]
+            data-bind=[shared::attr_value(attrs, "data-bind")]
+        {}
+    }
+}
+
 #[must_use]
 /// Renders divider markup. Emits client-side event bindings for its controls.
 pub fn Divider(props: &DividerProps) -> Markup {
-    let attrs = props.build_attributes();
-    html! {
-        div
-            class=(props.build_classes())
-            role="separator"
-            aria-orientation=(props.orientation)
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            data-on:load=[shared::attr_value(&attrs, "data-on:load")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
-        {}
-    }
+    render_divider_with_extra_class(props, "")
 }
 
 #[cfg(test)]

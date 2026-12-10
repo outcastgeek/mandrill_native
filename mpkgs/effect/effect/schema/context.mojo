@@ -7,6 +7,7 @@ from ..memory.storage import (
     PreparedMemory,
     _Gate,
     _retain,
+    _checked_add,
 )
 from ..memory.buffer import PreparedValues
 from ._context_state import (
@@ -276,6 +277,9 @@ struct ParseContext(Movable):
         return None
 
     def try_clone(self) raises MemoryError -> Self:
+        return self._try_clone(0)
+
+    def _try_clone(self, extra_path: Int) raises MemoryError -> Self:
         var result = Self(unsafe_blank=self.policy)
         if self._issues:
             result._issues = self._issues.value().try_clone()
@@ -288,8 +292,9 @@ struct ParseContext(Movable):
         elif self._ordinary_memory:
             result._ordinary_memory = self._ordinary_memory.value().try_clone()
             if self._ordinary_path:
+                var target = _checked_add(self.path_count(), extra_path)
                 var path = PreparedValues[IssueSegment](
-                    self._ordinary_memory.value(), self.path_count()
+                    self._ordinary_memory.value(), target
                 )
                 for index in range(self.path_count()):
                     path.append(self.path_segment(index).try_clone())
@@ -320,7 +325,7 @@ struct ParseContext(Movable):
         ):
             raise SchemaIssue.limit(SchemaResource.Depth)
         try:
-            var result = self.try_clone()
+            var result = self._try_clone(0 if self._storage else 1)
             if self._storage:
                 result._path = self._storage.value().path(self._path, segment^)
             else:
@@ -329,9 +334,23 @@ struct ParseContext(Movable):
                         result._ordinary_memory.value(), 1
                     )
                 else:
-                    result._ordinary_path.value().reserve_capacity(
-                        result._ordinary_memory.value(), self.path_count() + 1
-                    )
+                    var required = _checked_add(self.path_count(), 1)
+                    var cap = result._ordinary_path.value().capacity()
+                    if required > cap:
+                        var grown = required
+                        if cap <= Int.max // 2:
+                            grown = max(required, cap * 2)
+                        try:
+                            result._ordinary_path.value().reserve_capacity(
+                                result._ordinary_memory.value(), grown
+                            )
+                        except error:
+                            if grown > required:
+                                result._ordinary_path.value().reserve_capacity(
+                                    result._ordinary_memory.value(), required
+                                )
+                            else:
+                                raise error^
                 result._ordinary_path.value().append(segment^)
             result._depth = self._depth + 1
             return result^

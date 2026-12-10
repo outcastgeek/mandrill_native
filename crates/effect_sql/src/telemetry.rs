@@ -72,26 +72,27 @@ where
     E: Send + 'static,
     R: HasClock + Send + Sync + 'static,
 {
-    let select = Arc::new(select);
-    let count = Arc::new(count);
+    let hooks = Arc::new((select, count));
     effect_future! {
         exit_with_context; body: move |env, context| {
         let program = program.clone();
-        let select = select.clone();
-        let count = count.clone();
+        let hooks = hooks.clone();
         async move {
-            let observer = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| select(&env))) {
+            let observer = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (hooks.0)(&env))) {
                 Ok(observer) => Some(observer),
                 Err(payload) => {
                     effect::__private::retire_panic_payload(payload);
                     None
                 }
             };
-            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.clock().now()))
-                .map_err(|payload| std::mem::DropGuard::new(payload, effect::__private::retire_panic_payload));
-            let trace = context.trace().and_then(effect::TraceContext::try_clone);
+            let pre = observer.is_some().then(|| {
+                let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.clock().now()))
+                    .map_err(|payload| std::mem::DropGuard::new(payload, effect::__private::retire_panic_payload));
+                let trace = context.trace().and_then(effect::TraceContext::try_clone);
+                (started, trace)
+            });
             let outcome = effect::effect! { run_in_context; context: context, program: program, environment: env.clone(), }.await;
-            let Some(observer) = observer else {
+            let (Some(observer), Some((started, trace))) = (observer, pre) else {
                 return outcome;
             };
             let started = match started {
@@ -116,7 +117,7 @@ where
             };
             let result_count = match &outcome {
                 Exit::Success(value) => {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| count(value))) {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (hooks.1)(value))) {
                         Ok(count) => count,
                         Err(panic) => {
                             report_diagnostic(&observer, Defect::from_panic(panic));

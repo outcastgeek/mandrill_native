@@ -1,7 +1,5 @@
 //! Text form snapshot with sorted offset records and decoded UTF-8 in one admitted slot.
-use super::{
-    FormPolicy, ServerError, TextUnit, visit_decoded_component, visit_url_encoded_component_pairs,
-};
+use super::{FormPolicy, ServerError, TextUnit, visit_url_encoded_component_pairs};
 use effect::memory::{BufferLease, BufferView, Bytes, MemoryError};
 
 const WORD: usize = std::mem::size_of::<usize>();
@@ -65,8 +63,8 @@ impl PreparedForm {
         let (table, values) = output.as_mut_slice().split_at_mut(records);
         let (table, _) = table.as_chunks_mut::<RECORD>();
         table.sort_unstable_by(|left, right| {
-            field(left, values, false)
-                .cmp(&field(right, values, false))
+            field_bytes(left, values, false)
+                .cmp(&field_bytes(right, values, false))
                 .then_with(|| word(left, 3).cmp(&word(right, 3)))
         });
         let form = Self {
@@ -94,40 +92,67 @@ impl PreparedForm {
     }
 
     fn check(&self, policy: FormPolicy) -> Result<(), ServerError> {
-        let mut distinct = 0;
-        let mut previous = None;
-        for (name, _) in self.pairs() {
-            if previous != Some(name) {
-                distinct += 1;
-                previous = Some(name);
-            }
+        enum Violation<'a> {
+            Count(&'a [u8]),
+            Length(&'a [u8]),
         }
-        if distinct > policy.fields.get() {
-            return Err(ServerError::Limit("form fields".into()));
-        }
-        let mut pairs = self.pairs().peekable();
-        while let Some((name, value)) = pairs.next() {
-            let overlong = |value: &str| {
-                let length = match policy.values.unit {
-                    TextUnit::Bytes => value.len(),
-                    TextUnit::Scalars => value.chars().count(),
-                };
-                length > policy.values.length.get()
+        let (table, values) = self.bytes.as_ref().split_at(self.records);
+        let (table, _) = table.as_chunks::<RECORD>();
+        let mut records = table
+            .iter()
+            .filter_map(|record| {
+                Some((
+                    field_bytes(record, values, false)?,
+                    field_bytes(record, values, true)?,
+                ))
+            })
+            .peekable();
+        let mut distinct = 0_usize;
+        let mut first_violation: Option<Violation<'_>> = None;
+        let overlong = |value: &[u8]| {
+            let length = match policy.values.unit {
+                TextUnit::Bytes => value.len(),
+                TextUnit::Scalars => value
+                    .iter()
+                    .filter(|byte| (**byte & 0b1100_0000) != 0b1000_0000)
+                    .count(),
             };
-            let mut count = 1;
+            length > policy.values.length.get()
+        };
+        while let Some((name, value)) = records.next() {
+            distinct += 1;
+            if distinct > policy.fields.get() {
+                return Err(ServerError::Limit("form fields".into()));
+            }
+            if first_violation.is_some() {
+                while records.next_if(|(next, _)| *next == name).is_some() {}
+                continue;
+            }
+            let mut count = 1_usize;
             let mut invalid_length = overlong(value);
-            while let Some((_, value)) = pairs.next_if(|(next, _)| *next == name) {
+            while let Some((_, value)) = records.next_if(|(next, _)| *next == name) {
                 count += 1;
-                invalid_length |= overlong(value);
+                if !invalid_length && overlong(value) {
+                    invalid_length = true;
+                }
             }
             if count > policy.values.count.get() {
-                return Err(ServerError::Limit(format!("{name} count")));
-            }
-            if invalid_length {
-                return Err(ServerError::Limit(format!("{name} length")));
+                first_violation = Some(Violation::Count(name));
+            } else if invalid_length {
+                first_violation = Some(Violation::Length(name));
             }
         }
-        Ok(())
+        match first_violation {
+            None => Ok(()),
+            Some(Violation::Count(name)) => {
+                let name = std::str::from_utf8(name).map_err(|_| invalid_utf8())?;
+                Err(ServerError::Limit(format!("{name} count")))
+            }
+            Some(Violation::Length(name)) => {
+                let name = std::str::from_utf8(name).map_err(|_| invalid_utf8())?;
+                Err(ServerError::Limit(format!("{name} length")))
+            }
+        }
     }
 }
 
@@ -135,15 +160,60 @@ fn invalid_utf8() -> ServerError {
     ServerError::Invalid("form UTF-8".into())
 }
 
+const fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn append_component(output: &mut BufferLease<'static>, raw: &[u8]) -> Result<(), ServerError> {
     let start = output.len();
-    visit_decoded_component(raw, |byte| {
-        output
-            .extend_from_slice(&[byte])
-            .map_err(ServerError::Memory)
-    })?;
-    let (_, decoded) = output.as_slice().split_at(start);
-    std::str::from_utf8(decoded).map_err(|_| invalid_utf8())?;
+    let mut rest = raw;
+    let mut had_percent = false;
+    while !rest.is_empty() {
+        let Some(offset) = rest.iter().position(|byte| matches!(byte, b'+' | b'%')) else {
+            output
+                .extend_from_slice(rest)
+                .map_err(ServerError::Memory)?;
+            break;
+        };
+        let (literal, tail) = rest.split_at(offset);
+        if !literal.is_empty() {
+            output
+                .extend_from_slice(literal)
+                .map_err(ServerError::Memory)?;
+        }
+        match tail {
+            [b'+', after @ ..] => {
+                output
+                    .extend_from_slice(b" ")
+                    .map_err(ServerError::Memory)?;
+                rest = after;
+            }
+            [b'%', high, low, after @ ..] => {
+                let high = hex_digit(*high)
+                    .ok_or_else(|| ServerError::Invalid("percent encoding".into()))?;
+                let low = hex_digit(*low)
+                    .ok_or_else(|| ServerError::Invalid("percent encoding".into()))?;
+                output
+                    .extend_from_slice(&[high * 16 + low])
+                    .map_err(ServerError::Memory)?;
+                had_percent = true;
+                rest = after;
+            }
+            [b'%', ..] => {
+                return Err(ServerError::Invalid("percent encoding".into()));
+            }
+            _ => break,
+        }
+    }
+    if had_percent {
+        let (_, decoded) = output.as_slice().split_at(start);
+        std::str::from_utf8(decoded).map_err(|_| invalid_utf8())?;
+    }
     Ok(())
 }
 
@@ -152,8 +222,11 @@ fn word(record: &[u8; RECORD], index: usize) -> Option<usize> {
     words.get(index).copied().map(usize::from_ne_bytes)
 }
 
-fn field<'a>(record: &[u8; RECORD], values: &'a [u8], value: bool) -> Option<&'a str> {
+fn field_bytes<'a>(record: &[u8; RECORD], values: &'a [u8], value: bool) -> Option<&'a [u8]> {
     let start = usize::from(value);
-    let bytes = values.get(word(record, start)?..word(record, start + 1)?)?;
-    std::str::from_utf8(bytes).ok()
+    values.get(word(record, start)?..word(record, start + 1)?)
+}
+
+fn field<'a>(record: &[u8; RECORD], values: &'a [u8], value: bool) -> Option<&'a str> {
+    std::str::from_utf8(field_bytes(record, values, value)?).ok()
 }

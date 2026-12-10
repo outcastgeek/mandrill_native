@@ -169,21 +169,30 @@ impl BottomNavProps {
     }
 }
 
-#[must_use]
-/// Renders bottom nav item markup.
-pub fn BottomNavItem(
+/// Renders bottom nav item markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_bottom_nav_item_with_extra_class(
     props: &BottomNavItemProps,
+    extra_class: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "flex flex-col items-center justify-center gap-1 py-2 px-3 text-xs transition-colors duration-150",
+        if props.is_active {
+            "text-primary"
+        } else {
+            "text-muted-foreground hover:text-foreground"
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         a
             href=(&props.href)
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             aria-current=[if props.is_active { Some("page") } else { None }]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             div class="relative" {
                 @if !props.icon.is_empty() {
@@ -205,17 +214,33 @@ pub fn BottomNavItem(
 }
 
 #[must_use]
-/// Renders bottom nav markup.
-pub fn BottomNav(props: &BottomNavProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders bottom nav item markup.
+pub fn BottomNavItem(
+    props: &BottomNavItemProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    render_bottom_nav_item_with_extra_class(props, "", children)
+}
+
+/// Renders bottom nav markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_bottom_nav_with_extra_class(
+    props: &BottomNavProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "fixed bottom-0 left-0 right-0 bg-background border-t border-border safe-area-inset-bottom",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         nav
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             role="navigation"
             aria-label=(shared::default_strings().bottom_nav_aria_label)
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             div class="flex items-center justify-around max-w-lg mx-auto" {
                 @for item in &props.items {
@@ -225,6 +250,12 @@ pub fn BottomNav(props: &BottomNavProps, children: impl std::borrow::Borrow<Mark
             }
         }
     }
+}
+
+#[must_use]
+/// Renders bottom nav markup.
+pub fn BottomNav(props: &BottomNavProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_bottom_nav_with_extra_class(props, "", children)
 }
 
 #[must_use]

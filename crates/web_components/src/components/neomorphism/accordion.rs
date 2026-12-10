@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::accordion as base;
 use maud::Markup;
 
@@ -38,61 +37,27 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addAccordionClasses(props: &AccordionProps) -> AccordionProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `Accordion` using the base markup with this family's styling applied.
 pub fn Accordion(props: &AccordionProps, children: Markup) -> Markup {
-    let neo_props = addAccordionClasses(props);
-    base::Accordion(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addItemClasses(props: &AccordionItemProps) -> AccordionItemProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_accordion_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[must_use]
 /// Renders `AccordionItem` using the base markup with this family's styling applied.
 pub fn AccordionItem(props: &AccordionItemProps, children: Markup) -> Markup {
-    let neo_props = addItemClasses(props);
-    base::AccordionItem(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addTriggerClasses(props: &AccordionTriggerProps) -> AccordionTriggerProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-hover-lift"]);
-    props
+    base::render_accordion_item_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[must_use]
 /// Renders `AccordionTrigger` using the base markup with this family's styling applied.
 pub fn AccordionTrigger(props: &AccordionTriggerProps, children: Markup) -> Markup {
-    let neo_props = addTriggerClasses(props);
-    base::AccordionTrigger(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addContentClasses(props: &AccordionContentProps) -> AccordionContentProps {
-    props.clone()
+    base::render_accordion_trigger_with_extra_class(props, "neomorph-hover-lift", children)
 }
 
 #[must_use]
 /// Renders `AccordionContent` using the base markup with this family's styling applied.
 pub fn AccordionContent(props: &AccordionContentProps, children: Markup) -> Markup {
-    let neo_props = addContentClasses(props);
-    base::AccordionContent(&neo_props, children)
+    base::AccordionContent(props, children)
 }
 
 #[cfg(test)]

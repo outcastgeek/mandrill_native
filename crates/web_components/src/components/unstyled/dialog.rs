@@ -898,29 +898,45 @@ pub fn DialogTrigger(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_trigger_attributes();
-    let label = resolveDialogTriggerAriaLabel(props);
+    let class_parts = ["cursor-pointer", props.class.as_str()];
+    let label = if props.aria_label.is_empty() {
+        "Open dialog"
+    } else {
+        props.aria_label.as_str()
+    };
+    let on_click = if props.signal.is_empty() {
+        shared::attr_value(&props.attributes, "data-on:click").map(std::borrow::Cow::Borrowed)
+    } else {
+        Some(std::borrow::Cow::Owned(format!("${} = true", props.signal)))
+    };
     html! {
         button
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             aria-label=(label)
-            type=[shared::attr_value(&attrs, "type")]
-            aria-haspopup=[shared::attr_value(&attrs, "aria-haspopup")]
-            data-dialog-trigger=[shared::attr_value(&attrs, "data-dialog-trigger")]
-            aria-controls=[shared::attr_value(&attrs, "aria-controls")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            type=[shared::attr_or(&props.attributes, "type", &props.type_attr)]
+            aria-haspopup="dialog"
+            data-dialog-trigger=[shared::attr_or(&props.attributes, "data-dialog-trigger", &props.dialog_id)]
+            aria-controls=[shared::attr_or(&props.attributes, "aria-controls", &props.dialog_id)]
+            data-on:click=[on_click.as_deref()]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         { (children) }
     }
 }
 
-#[must_use]
-/// Renders dialog overlay markup. Emits client-side event bindings for its controls.
-pub fn DialogOverlay(props: &DialogOverlayProps) -> Markup {
+/// Renders dialog overlay markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_dialog_overlay_with_extra_class(
+    props: &DialogOverlayProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "fixed inset-0 bg-overlay-bg backdrop-blur-sm animate-overlay-in",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             data-dialog-overlay=(&props.dialog_id)
             id=[shared::attr_value(&props.attributes, "id")]
             data-testid=[shared::attr_value(&props.attributes, "data-testid")]
@@ -931,27 +947,57 @@ pub fn DialogOverlay(props: &DialogOverlayProps) -> Markup {
 }
 
 #[must_use]
+/// Renders dialog overlay markup. Emits client-side event bindings for its controls.
+pub fn DialogOverlay(props: &DialogOverlayProps) -> Markup {
+    render_dialog_overlay_with_extra_class(props, "")
+}
+
+/// Renders dialog content markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_dialog_content_with_extra_class(
+    props: &DialogContentProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
+    let size = match props.size {
+        shared::SIZE_SM => "max-w-sm dialog-sm",
+        shared::SIZE_LG => "max-w-2xl dialog-lg",
+        _ => "max-w-lg dialog-md",
+    };
+    let class_parts = [
+        "fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 rounded-lg border bg-card text-card-foreground p-6 shadow-lg animate-dialog-in dialog-mobile-sheet",
+        if props.disable_full_width {
+            ""
+        } else {
+            "w-full"
+        },
+        size,
+        props.class.as_str(),
+        extra_class,
+    ];
+    html! {
+        div
+            class=(shared::render_classes(&class_parts))
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            aria-describedby=[shared::attr_or(&props.attributes, "aria-describedby", &props.aria_described_by)]
+            aria-labelledby=[shared::attr_or(&props.attributes, "aria-labelledby", &props.aria_labelled_by)]
+            role=[shared::attr_or(&props.attributes, "role", &props.role)]
+            data-dialog-content=[shared::attr_or(&props.attributes, "data-dialog-content", &props.dialog_id)]
+            tabindex="-1"
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+            style=[shared::attr_value(&props.attributes, "style")]
+        { (children) }
+    }
+}
+
+#[must_use]
 /// Renders dialog content markup.
 pub fn DialogContent(
     props: &DialogContentProps,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
-    let children = children.borrow();
-    let attrs = props.build_content_attributes();
-    html! {
-        div
-            class=(props.build_classes())
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-            aria-labelledby=[shared::attr_value(&attrs, "aria-labelledby")]
-            role=[shared::attr_value(&attrs, "role")]
-            data-dialog-content=[shared::attr_value(&attrs, "data-dialog-content")]
-            tabindex=[shared::attr_value(&attrs, "tabindex")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            style=[shared::attr_value(&attrs, "style")]
-        { (children) }
-    }
+    render_dialog_content_with_extra_class(props, "", children)
 }
 
 #[must_use]
@@ -961,7 +1007,11 @@ pub fn DialogHeader(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    html! { div class=(props.build_classes()) id=[shared::attr_value(&props.attributes, "id")] data-testid=[shared::attr_value(&props.attributes, "data-testid")] { (children) } }
+    let class_parts = [
+        "flex flex-col space-y-1.5 text-center sm:text-left mb-4",
+        props.class.as_str(),
+    ];
+    html! { div class=(shared::render_classes(&class_parts)) id=[shared::attr_value(&props.attributes, "id")] data-testid=[shared::attr_value(&props.attributes, "data-testid")] { (children) } }
 }
 
 #[must_use]
@@ -1053,18 +1103,33 @@ pub fn DialogFooter(
 /// Renders dialog close markup. Emits client-side event bindings for its controls.
 pub fn DialogClose(props: &DialogCloseProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_close_attributes();
-    let label = resolveDialogCloseAriaLabel(props);
+    let class_parts = [
+        "dialog-close absolute right-3 top-3 inline-flex items-center justify-center p-1.5 rounded-md border-none bg-transparent text-muted-foreground cursor-pointer transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2",
+        props.class.as_str(),
+    ];
+    let label = if props.aria_label.is_empty() {
+        shared::default_strings().dialog_close_aria_label
+    } else {
+        props.aria_label.as_str()
+    };
+    let on_click = if props.signal.is_empty() {
+        shared::attr_value(&props.attributes, "data-on:click").map(std::borrow::Cow::Borrowed)
+    } else {
+        Some(std::borrow::Cow::Owned(buildDialogCloseAction(
+            &props.signal,
+            &props.after_close_action,
+        )))
+    };
     html! {
         button
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             aria-label=(label)
-            type=[shared::attr_value(&attrs, "type")]
-            data-dialog-close=[shared::attr_value(&attrs, "data-dialog-close")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            style=[shared::attr_value(&attrs, "style")]
+            type="button"
+            data-dialog-close=[shared::attr_or(&props.attributes, "data-dialog-close", &props.dialog_id)]
+            data-on:click=[on_click.as_deref()]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+            style=[shared::attr_value(&props.attributes, "style")]
         {
             @if props.show_icon {
                 svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" {

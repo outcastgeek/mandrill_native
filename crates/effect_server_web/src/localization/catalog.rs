@@ -1,6 +1,5 @@
 //! Validated culture identities and bounded JSON catalogue resources.
 
-use super::message::{visit_template, write_bounded};
 use super::{ArgumentList, LocalizationError, MessageContract, Template};
 use crate::{effect_future, effect_try_blocking};
 use bytes::Bytes;
@@ -33,7 +32,7 @@ impl CultureId {
         if !valid_language_tag(&normalized) {
             return Err(LocalizationError::Definition("culture".into()));
         }
-        Ok(Self(value.to_ascii_lowercase().into()))
+        Ok(Self(normalized.into()))
     }
     /// Borrow normalized culture metadata for native formatting/response headers.
     #[must_use]
@@ -179,9 +178,7 @@ fn valid_language_tag(value: &str) -> bool {
 #[derive(Clone)]
 #[must_use]
 pub struct CultureSet {
-    /// Selection allowlist, including configured parents and default.
-    supported: Arc<[CultureId]>,
-    /// Exact declared parent relation; cycles/missing parents are rejected.
+    /// Exact declared parent relation and allowlist; cycles/missing parents are rejected.
     metadata: Arc<BTreeMap<CultureId, CultureMetadata>>,
     /// Last lookup fallback selected by the application.
     fallback: CultureId,
@@ -207,27 +204,37 @@ impl CultureSet {
         parents: Vec<(CultureId, CultureId)>,
         fallback: CultureId,
     ) -> Result<Self, LocalizationError> {
-        if supported.is_empty()
-            || !supported.contains(&fallback)
-            || supported.iter().collect::<BTreeSet<_>>().len() != supported.len()
-        {
+        if supported.is_empty() {
+            return Err(LocalizationError::Definition(
+                "supported cultures/default".into(),
+            ));
+        }
+        let mut supported_set = BTreeSet::new();
+        for culture in supported {
+            if !supported_set.insert(culture) {
+                return Err(LocalizationError::Definition(
+                    "supported cultures/default".into(),
+                ));
+            }
+        }
+        if !supported_set.contains(&fallback) {
             return Err(LocalizationError::Definition(
                 "supported cultures/default".into(),
             ));
         }
         let mut relation = BTreeMap::new();
         for (child, parent) in parents {
-            if !supported.contains(&child)
-                || !supported.contains(&parent)
+            if !supported_set.contains(&child)
+                || !supported_set.contains(&parent)
                 || relation.insert(child, parent).is_some()
             {
                 return Err(LocalizationError::Definition("culture parents".into()));
             }
         }
         let mut metadata = BTreeMap::new();
-        for culture in &supported {
+        for culture in supported_set {
             let mut seen = BTreeSet::new();
-            let mut current = culture;
+            let mut current = &culture;
             let mut chain = vec![culture.clone()];
             while let Some(parent) = relation.get(current) {
                 if !seen.insert(current) {
@@ -242,7 +249,7 @@ impl CultureSet {
             let content_language = http::HeaderValue::from_str(culture.as_str())
                 .map_err(|_| LocalizationError::Definition("content language".into()))?;
             metadata.insert(
-                culture.clone(),
+                culture,
                 CultureMetadata {
                     precedence: chain.into(),
                     content_language,
@@ -250,7 +257,6 @@ impl CultureSet {
             );
         }
         Ok(Self {
-            supported: supported.into(),
             metadata: Arc::new(metadata),
             fallback,
         })
@@ -258,7 +264,7 @@ impl CultureSet {
     /// Whether this UI/formatting culture is explicitly selectable.
     #[must_use]
     pub fn contains(&self, culture: &CultureId) -> bool {
-        self.supported.contains(culture)
+        self.metadata.contains_key(culture)
     }
     /// Borrow the application's default culture.
     #[must_use]
@@ -398,7 +404,7 @@ fn read_prepared_file(
     buffers: &SlotPool<'static, Buffer<'static>>,
 ) -> Result<Bytes, LocalizationError> {
     use std::io::Read;
-    let mut output = buffers.try_checkout().map_err(LocalizationError::Memory)?;
+    let mut output = buffers.checkout().map_err(LocalizationError::Memory)?;
     let maximum = maximum.get();
     let ceiling = maximum
         .checked_add(1)
@@ -558,7 +564,7 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogDefinition<C, R>
             let prepared = prepared.clone();
             async move {
                 let mut entries = match prepared {
-                    Some(pool) => match pool.try_checkout() {
+                    Some(pool) => match pool.checkout() {
                         Ok(slot) => CatalogEntries::Prepared(PreparedCatalogLease(slot)),
                         Err(error) => return Exit::Fail(LocalizationError::Memory(error)),
                     },
@@ -609,15 +615,15 @@ pub struct Catalog<C: Send + Sync + 'static> {
     marker: PhantomData<fn() -> C>,
 }
 
-/// Validated culture/key contract pointing into immutable bounded template source bytes.
+/// Validated culture/key contract paired with its pre-parsed template and raw source range.
 struct PreparedCatalogEntry {
     /// Exact supported culture owning this template entry.
     culture: CultureId,
     /// Static flattened message key validated against the catalog contract.
     key: &'static str,
-    /// Exact ordered named argument contract for this template.
-    fields: &'static [&'static str],
-    /// Immutable template source bytes or its checked range within generation backing.
+    /// Pre-parsed template validated during catalog load.
+    template: Template,
+    /// Immutable template source bytes range within generation backing.
     source: Range<usize>,
 }
 
@@ -652,21 +658,12 @@ impl PreparedCatalogData {
         })
     }
 
-    /// Borrow the indexed source range only after range and UTF-8 validation.
-    fn try_source(&self, entry: &PreparedCatalogEntry) -> Result<&str, LocalizationError> {
-        let source = self
-            .source
+    /// Borrow the indexed raw source bytes without re-validating UTF-8.
+    fn raw_source(&self, entry: &PreparedCatalogEntry) -> Result<&[u8], LocalizationError> {
+        self.source
             .as_slice()
             .get(entry.source.clone())
-            .ok_or(LocalizationError::Memory(MemoryError::InvalidRange))?;
-        std::str::from_utf8(source)
-            .map_err(|_| LocalizationError::Memory(MemoryError::InvalidRange))
-    }
-
-    #[allow(clippy::expect_used)] // Infallible enumeration relies on validated immutable insertion.
-    /// Borrow source whose range and UTF-8 were validated at immutable insertion.
-    fn validated_source(&self, entry: &PreparedCatalogEntry) -> &str {
-        self.try_source(entry).expect("validated catalogue source")
+            .ok_or(LocalizationError::Memory(MemoryError::InvalidRange))
     }
 
     /// Binary-search the immutable index for the exact culture and static contract key.
@@ -691,7 +688,7 @@ impl Drop for PreparedCatalogLease {
 
 /// Ordinary parsed templates or one retained prepared generation data lease.
 enum CatalogEntries {
-    Ordinary(BTreeMap<(CultureId, &'static str), Template>),
+    Ordinary(BTreeMap<CultureId, BTreeMap<&'static str, Template>>),
     Prepared(PreparedCatalogLease),
 }
 impl CatalogEntries {
@@ -713,24 +710,18 @@ impl CatalogEntries {
                     }
                     Ok(())
                 })?;
-                for (key, template) in parsed {
-                    if entries.insert((culture.clone(), key), template).is_some() {
-                        return Err(LocalizationError::Key(key.into()));
+                if !parsed.is_empty() {
+                    let target = entries.entry(culture.clone()).or_default();
+                    for (key, template) in parsed {
+                        if target.insert(key, template).is_some() {
+                            return Err(LocalizationError::Key(key.into()));
+                        }
                     }
                 }
             }
             Self::Prepared(PreparedCatalogLease(data)) => {
-                let first = data.entries.as_slice().len();
                 parse_resource(bytes, limits, contracts, |key, fields, source| {
-                    visit_template(source, fields, |_, _| Ok(()))?;
-                    let current = data
-                        .entries
-                        .as_slice()
-                        .get(first..)
-                        .ok_or(LocalizationError::Admission)?;
-                    if current.iter().any(|entry| entry.key == key) {
-                        return Err(LocalizationError::Key(key.into()));
-                    }
+                    let template = Template::parse(source, fields)?;
                     let start = data.source.len();
                     data.source
                         .extend_from_slice(source.as_bytes())
@@ -740,7 +731,7 @@ impl CatalogEntries {
                         .push(PreparedCatalogEntry {
                             culture: culture.clone(),
                             key,
-                            fields,
+                            template,
                             source: start..end,
                         })
                         .map_err(|_| LocalizationError::Memory(MemoryError::NoSlot))?;
@@ -786,8 +777,8 @@ impl<C: Send + Sync + 'static> Catalog<C> {
                     if entry.culture != candidate.culture || entry.key != candidate.key {
                         return Ok(false);
                     }
-                    let original = left.try_source(entry)?;
-                    let replacement = right.try_source(candidate)?;
+                    let original = left.raw_source(entry)?;
+                    let replacement = right.raw_source(candidate)?;
                     if original != replacement {
                         return Ok(false);
                     }
@@ -811,7 +802,10 @@ impl<C: Send + Sync + 'static> Catalog<C> {
         let maximum = self.limits.message_bytes.get();
         match &self.entries {
             CatalogEntries::Ordinary(entries) => {
-                let Some(template) = entries.get(&(culture.clone(), key)) else {
+                let Some(template) = entries
+                    .get(culture)
+                    .and_then(|culture_entries| culture_entries.get(key))
+                else {
                     return Ok(false);
                 };
                 template.write(arguments, formatting, maximum, emit)?;
@@ -820,42 +814,29 @@ impl<C: Send + Sync + 'static> Catalog<C> {
                 let Some(entry) = data.find(culture, key) else {
                     return Ok(false);
                 };
-                let source = data.try_source(entry)?;
-                write_bounded(maximum, emit, |append| {
-                    visit_template(source, entry.fields, |field, value| {
-                        if field {
-                            arguments.write_value(value, formatting, append)
-                        } else {
-                            append(value)
-                        }
-                    })
-                })?;
+                entry.template.write(arguments, formatting, maximum, emit)?;
             }
         }
         Ok(true)
     }
 
-    #[allow(clippy::expect_used)] // Prepared source entered the generation only after contract validation.
     /// Populate the selected culture's templates from the same immutable checked generation.
     pub(super) fn enumerate(&self, culture: &CultureId, output: &mut BTreeMap<String, Template>) {
         match &self.entries {
             CatalogEntries::Ordinary(entries) => {
-                for ((entry_culture, key), template) in entries {
-                    if entry_culture == culture {
-                        output.insert((*key).into(), template.clone());
+                if let Some(culture_entries) = entries.get(culture) {
+                    for (&key, template) in culture_entries {
+                        output.insert(key.into(), template.clone());
                     }
                 }
             }
             CatalogEntries::Prepared(PreparedCatalogLease(data)) => {
-                for entry in data
-                    .entries
-                    .as_slice()
-                    .iter()
-                    .filter(|entry| entry.culture == *culture)
-                {
-                    let template = Template::parse(data.validated_source(entry), entry.fields)
-                        .expect("validated template");
-                    output.insert(entry.key.into(), template);
+                let entries = data.entries.as_slice();
+                let start = entries.partition_point(|entry| entry.culture < *culture);
+                if let Some(tail) = entries.get(start..) {
+                    for entry in tail.iter().take_while(|entry| entry.culture == *culture) {
+                        output.insert(entry.key.into(), entry.template.clone());
+                    }
                 }
             }
         }

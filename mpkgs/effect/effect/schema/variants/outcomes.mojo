@@ -72,9 +72,11 @@ def _exact(
     fifth: StaticString = "",
 ) raises SchemaIssue:
     _object(value)
-    for index in range(value.count()):
-        var field = value.child(index)
-        var name = StringSpan(unsafe_from_utf8=field.member_name())
+    var cursor = value.view().first_child()
+    while cursor:
+        var field = cursor.value()
+        var bytes = field.member_name()
+        var name = StringSpan(unsafe_from_utf8=bytes)
         if (
             name == first
             or (second != "" and name == second)
@@ -82,9 +84,9 @@ def _exact(
             or (fourth != "" and name == fourth)
             or (fifth != "" and name == fifth)
         ):
+            cursor = field.next_sibling()
             continue
         var issue = SchemaIssue(SchemaIssueKind.unknown_field)
-        var bytes = field.member_name()
         try:
             issue.detail = IssueSegment.owned_field(bytes, memory)
         except error:
@@ -529,10 +531,17 @@ struct StoredOutcomeCodec[S: ReusablePureCodec, F: ReusablePureCodec](
             values = PreparedValues[StoredCleanup[Self.F.A]](self.memory, count)
         except error:
             raise SchemaIssue.backing(error)
+        var cursor = rest.view().first_child()
         for index in range(count):
             var next: StoredCleanup[Self.F.A]
             try:
-                next = self._cleanup_read(rest.child(index))
+                if not cursor:
+                    raise SchemaIssue(
+                        SchemaIssueKind.collection_limit, 0, count, index
+                    )
+                var item = cursor.value()
+                cursor = item.next_sibling()
+                next = self._cleanup_read(rest._materialize(item))
             except issue:
                 try:
                     issue.prepend_owned(IssueSegment.index(index), self.memory)

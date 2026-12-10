@@ -78,7 +78,9 @@ pub enum Exit<A, E> {
     /// Execution was interrupted.
     Interrupted,
     /// Cleanup failed; retains both the original outcome and cleanup failures.
-    FinalizationFailed(/** Primary outcome together with nonempty cleanup diagnostics. */ Finalization<E>),
+    FinalizationFailed(
+        /** Primary outcome together with nonempty cleanup diagnostics. */ Finalization<E>,
+    ),
 }
 
 impl<A, E> Exit<A, E> {

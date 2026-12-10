@@ -78,19 +78,31 @@ pub enum IdentityError {
     /// Retained owned auxiliary persistence/codec failure with its original diagnostics.
     #[cfg(feature = "sqlx-turso")]
     #[effect_error_label("identity persistence failed")]
-    Record(#[doc = "Original auxiliary record codec or persistence failure."] Box<crate::store::records::RecordError>),
+    Record(
+        #[doc = "Original auxiliary record codec or persistence failure."]
+        Box<crate::store::records::RecordError>,
+    ),
     /// Native Server input/body ownership failure, preserving its actual diagnostics.
     #[effect_error_label("identity request input failed")]
     Input(#[doc = "Original request input or body ownership failure."] effect_server::ServerError),
     /// Native token verification/provider failure; outages remain distinct from rejection.
     #[effect_error_label("identity token verification failed")]
-    Bearer(#[doc = "Original native bearer verifier or provider failure."] identity_rs::identity::tokens::BearerTokenError),
+    Bearer(
+        #[doc = "Original native bearer verifier or provider failure."]
+        identity_rs::identity::tokens::BearerTokenError,
+    ),
     /// Native ticket protection, transport or current-user validation failure.
     #[effect_error_label("identity session verification failed")]
-    Ticket(#[doc = "Original native ticket protection or validation failure."] identity_rs::identity::ticket::TicketError),
+    Ticket(
+        #[doc = "Original native ticket protection or validation failure."]
+        identity_rs::identity::ticket::TicketError,
+    ),
     /// Selected native factor/provider execution failed; distinct from false proof.
     #[effect_error_label("identity provider execution failed")]
-    Token(#[doc = "Original native factor provider execution failure."] identity_rs::identity::tokens::TokenProviderError),
+    Token(
+        #[doc = "Original native factor provider execution failure."]
+        identity_rs::identity::tokens::TokenProviderError,
+    ),
 }
 impl std::error::Error for IdentityError {
     /// Preserve actual backend/codec sources for explicit trusted diagnostic consumers.
@@ -123,14 +135,20 @@ pub(crate) fn restore_sql_result<A>(
 }
 impl IdentityError {
     /// Restore native defects/interruption/finalization at the outer Effect boundary.
+    #[cfg(not(feature = "sqlx-turso"))]
     #[must_use]
     pub const fn into_exit<A>(self) -> effect::Exit<A, Self> {
+        effect::Exit::Fail(self)
+    }
+
+    /// Restore native defects/interruption/finalization at the outer Effect boundary.
+    #[cfg(feature = "sqlx-turso")]
+    #[must_use]
+    pub fn into_exit<A>(self) -> effect::Exit<A, Self> {
         match self {
-            #[cfg(feature = "sqlx-turso")]
             Self::Sql(error) => (*error)
                 .into_exit()
                 .map_error(|error| Self::Sql(Box::new(error))),
-            #[cfg(feature = "sqlx-turso")]
             Self::Record(error) => (*error)
                 .into_exit()
                 .map_error(|error| Self::Record(Box::new(error))),

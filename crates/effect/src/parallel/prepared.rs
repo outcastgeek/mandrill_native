@@ -102,7 +102,10 @@ enum Admission {
     /// Worker has admitted launch backing and has not begun submission.
     Staged,
     /// Submission is in progress and may already have a completion notice.
-    Submitting(/** Provisional completion received before the scheduler returned. */ Option<PreparedTaskCompletion>),
+    Submitting(
+        /** Provisional completion received before the scheduler returned. */
+        Option<PreparedTaskCompletion>,
+    ),
     /// Provider accepted the worker and has not reported completion.
     Accepted,
     /// Completion or rejection has already reduced the active worker count.
@@ -171,7 +174,9 @@ fn retire_cohort<E: Send + 'static>(slot: CohortSlot<E>) {
     }
 }
 /// Cohort owner that clears prepared state at final retirement.
-struct CohortLoan<E: Send + 'static>(/** Shared slot and its last-owner retirement guard. */ RetiringCohortSlot<E>);
+struct CohortLoan<E: Send + 'static>(
+    /** Shared slot and its last-owner retirement guard. */ RetiringCohortSlot<E>,
+);
 impl<E: Send + 'static> CohortLoan<E> {
     /// Install last-owner retirement for a shared cohort backing.
     fn new(slot: CohortSlot<E>) -> Self {
@@ -637,9 +642,9 @@ impl<E: Send + 'static> PreparedUnitCohorts<E> {
             return Exit::Fail(on_capacity(MemoryError::NoSlot));
         }
         let admitted = (|| {
-            let cohort = CohortLoan::new(self.states.try_checkout()?.share());
+            let cohort = CohortLoan::new(self.states.checkout()?.share());
             let listener = cohort.slot().changed.listen()?;
-            let launches = self.launches.try_checkout()?;
+            let launches = self.launches.checkout()?;
             let mut launches = std::mem::DropGuard::new(launches, |mut launches| launches.clear());
             let cleanup = self.cleanup.reserve_failures()?;
             let cancelled = context.cancellation.try_cancelled()?;
@@ -692,8 +697,14 @@ impl<E: Send + 'static> PreparedUnitCohorts<E> {
         }
         loop {
             listener.reset();
-            if coordinator.state().active == 0 {
-                break;
+            {
+                let mut state = coordinator.state();
+                if state.active == 0 {
+                    state.failures.as_mut_slice().reverse();
+                    drop(state);
+                    break;
+                }
+                drop(state);
             }
             let change = poll_fn(|cx| listener.poll(cx));
             if interrupted {
@@ -706,7 +717,7 @@ impl<E: Send + 'static> PreparedUnitCohorts<E> {
                 coordinator.cancel();
             }
         }
-        let pop_failure = || coordinator.state().failures.remove_first();
+        let pop_failure = || coordinator.state().failures.pop();
         let primary = pop_failure().map_or_else(
             || {
                 if interrupted || context.cancelled() {
@@ -804,7 +815,7 @@ fn append_cohort_failures<E: Send + 'static>(
     cleanup: &mut PreparedCleanupAccumulator<(), E>,
 ) {
     loop {
-        let failure = coordinator.state().failures.remove_first();
+        let failure = coordinator.state().failures.pop();
         let Some(failure) = failure else {
             break;
         };

@@ -12,12 +12,8 @@ use sqlx::{Arguments, AssertSqlSafe, Row, TursoArguments, TursoConnection, Turso
 use std::sync::{Arc, Mutex as DiagnosticMutex};
 use tokio::sync::Mutex;
 
-/// Private connection-operation diagnostic owner, independent of environment state.
-#[derive(Clone, Default)]
-pub(crate) struct OperationDiagnostics(#[doc = "Operation-private first-failure cells shared across native helpers."] Arc<DiagnosticMutex<Failures>>);
-
-#[derive(Default)]
 /// First retained provider and prepared-memory failures for one connection operation.
+#[derive(Default)]
 struct Failures {
     /// First original native provider failure retained for outer error restoration.
     provider: Option<ProviderFailure>,
@@ -25,48 +21,37 @@ struct Failures {
     memory: Option<MemoryError>,
 }
 
-impl OperationDiagnostics {
-    /// Retain the first provider failure before projecting its native category.
-    fn retain(&self, error: sqlx::Error) -> ProviderFailure {
-        let error = ProviderFailure(Arc::new(error));
-        let mut retained = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if retained.provider.is_none() {
-            retained.provider = Some(error.clone());
-        }
-        error
+/// Retain the first provider failure in an operation-local failure cell.
+fn retain_provider_failure(
+    failures: &DiagnosticMutex<Failures>,
+    error: sqlx::Error,
+) -> ProviderFailure {
+    let error = ProviderFailure(Arc::new(error));
+    let mut retained = failures
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if retained.provider.is_none() {
+        retained.provider = Some(error.clone());
     }
-    /// Rejoin a narrowed command rejection with its operation's original source.
-    pub(crate) fn command_error(
-        &self,
-        category: identity_rs::identity::StoreError,
-    ) -> effect_sql::SqlError {
-        let mut retained = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(error) = retained.memory.take() {
-            return effect_sql::SqlError::Memory(error);
-        }
-        let provider = retained.provider.take();
-        effect_sql::SqlError::Binding(Box::new(NativeCommandFailure { category, provider }))
-    }
+    drop(retained);
+    error
+}
 
-    /// Project security codec failures into the native store contract while retaining
-    /// the first complete memory refusal for the outer SQL error channel.
-    fn security_error(&self, error: SecurityFailure) -> StoreError {
-        match error {
-            SecurityFailure::Native(error) => error,
-            SecurityFailure::Memory(error) => {
-                let mut retained = self
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                retained.memory.get_or_insert(error);
-                StoreError::BackendUnavailable
-            }
+/// Project security codec failures into the native store contract while retaining
+/// the first complete memory refusal for the outer SQL error channel.
+fn record_security_error(
+    failures: &DiagnosticMutex<Failures>,
+    error: SecurityFailure,
+) -> StoreError {
+    match error {
+        SecurityFailure::Native(error) => error,
+        SecurityFailure::Memory(error) => {
+            let mut retained = failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            retained.memory.get_or_insert(error);
+            drop(retained);
+            StoreError::BackendUnavailable
         }
     }
 }
@@ -75,8 +60,8 @@ impl OperationDiagnostics {
 pub(crate) struct StoreConnection<'a> {
     /// Borrow serialization makes helper calls share exactly the same native owner.
     connection: Mutex<&'a mut TursoConnection>,
-    /// Private per-operation failure retention; never shared by unrelated calls.
-    diagnostics: OperationDiagnostics,
+    /// Inline per-operation failure retention; never shared by unrelated calls.
+    failures: DiagnosticMutex<Failures>,
     /// Selected security-record lane retained across native encoding or decoding.
     security: SecurityScope,
 }
@@ -85,13 +70,24 @@ impl<'a> StoreConnection<'a> {
     pub(super) fn new(connection: &'a mut TursoConnection, security: SecurityScope) -> Self {
         Self {
             connection: Mutex::new(connection),
-            diagnostics: OperationDiagnostics::default(),
+            failures: DiagnosticMutex::new(Failures::default()),
             security,
         }
     }
-    /// Retain a diagnostic handle across an owned async body without copying payloads.
-    pub(crate) fn diagnostics(&self) -> OperationDiagnostics {
-        self.diagnostics.clone()
+
+    /// Rejoin a narrowed command rejection with this operation's original source.
+    pub(crate) fn command_error(&self, category: StoreError) -> effect_sql::SqlError {
+        let (memory, provider) = {
+            let mut retained = self
+                .failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (retained.memory.take(), retained.provider.take())
+        };
+        if let Some(error) = memory {
+            return effect_sql::SqlError::Memory(error);
+        }
+        effect_sql::SqlError::Binding(Box::new(NativeCommandFailure { category, provider }))
     }
 
     /// Encode through this operation's selected security lane and retain narrow-error context.
@@ -101,7 +97,7 @@ impl<'a> StoreConnection<'a> {
     ) -> Result<SecurityText, StoreError> {
         self.security
             .encode(value)
-            .map_err(|error| self.diagnostics.security_error(error))
+            .map_err(|error| record_security_error(&self.failures, error))
     }
     /// Execute bound trusted schema SQL and preserve acknowledged affected rows.
     pub(crate) async fn execute(
@@ -111,56 +107,57 @@ impl<'a> StoreConnection<'a> {
     ) -> Result<u64, ProviderFailure> {
         let arguments = values
             .arguments()
-            .map_err(|error| self.diagnostics.retain(error))?;
+            .map_err(|error| retain_provider_failure(&self.failures, error))?;
         let mut owner = self.connection.lock().await;
         sqlx::query_with(AssertSqlSafe(text), arguments)
             .execute(&mut **owner)
             .await
             .map(|result| result.rows_affected())
-            .map_err(|error| self.diagnostics.retain(error))
+            .map_err(|error| retain_provider_failure(&self.failures, error))
     }
     /// Read native rows bounded by each statement's SQL limit/unique key. No cell
     /// conversion or security-payload copying is used to satisfy reusable bounds.
-    pub(crate) async fn query(
-        &self,
+    pub(crate) async fn query<'c>(
+        &'c self,
         text: &'static str,
         values: impl StoreParams + Send,
-    ) -> Result<StoreRows, ProviderFailure> {
+    ) -> Result<StoreRows<'c>, ProviderFailure> {
         let arguments = values
             .arguments()
-            .map_err(|error| self.diagnostics.retain(error))?;
+            .map_err(|error| retain_provider_failure(&self.failures, error))?;
         let mut owner = self.connection.lock().await;
         let rows = sqlx::query_with(AssertSqlSafe(text), arguments)
             .fetch_all(&mut **owner)
             .await
-            .map_err(|error| self.diagnostics.retain(error))?;
+            .map_err(|error| retain_provider_failure(&self.failures, error))?;
+        drop(owner);
         Ok(StoreRows {
             rows: rows.into_iter(),
-            security: self.security.clone(),
-            diagnostics: self.diagnostics.clone(),
+            security: &self.security,
+            failures: &self.failures,
         })
     }
 }
 
 /// Finite native result owner; rows are moved out one at a time without Clone.
-pub(crate) struct StoreRows {
+pub(crate) struct StoreRows<'c> {
     /// SQLx has already settled statement execution before releasing its borrow.
     rows: std::vec::IntoIter<TursoRow>,
-    /// Selected security-record lane retained across native encoding or decoding.
-    security: SecurityScope,
-    /// Operation-private diagnostic carrier shared with the connection owner.
-    diagnostics: OperationDiagnostics,
+    /// Selected security-record lane borrowed from the active connection operation.
+    security: &'c SecurityScope,
+    /// Inline operation-private failure cell borrowed from the active connection operation.
+    failures: &'c DiagnosticMutex<Failures>,
 }
-impl StoreRows {
+impl StoreRows<'_> {
     /// Return the number of native rows not yet moved from this finite result owner.
     pub(super) fn remaining(&self) -> usize {
         self.rows.len()
     }
 
-    /// Move the next native row. Provider failures occurred at the awaited query;
+    /// Move the next native row synchronously. Provider failures occurred at query execution;
     /// decoding failures are preserved by each native persistence decoder.
-    pub(crate) async fn next(&mut self) -> Result<Option<TursoRow>, sqlx::Error> {
-        Ok(self.rows.next())
+    pub(crate) fn next(&mut self) -> Option<TursoRow> {
+        self.rows.next()
     }
 
     /// Borrow one text column and decode its versioned security envelope.
@@ -175,7 +172,28 @@ impl StoreRows {
             .map_err(|_| StoreError::CorruptStoredData)?;
         self.security
             .decode(payload)
-            .map_err(|error| self.diagnostics.security_error(error))
+            .map_err(|error| record_security_error(self.failures, error))
+    }
+}
+
+/// Stack-formatted lowercase hyphenated UUID text for zero-allocation SQL text binds.
+#[derive(Clone, Copy)]
+pub(crate) struct UuidText {
+    /// Hyphenated lowercase ASCII bytes of one UUID.
+    bytes: [u8; uuid::fmt::Hyphenated::LENGTH],
+}
+
+impl UuidText {
+    /// Format one UUID as lowercase hyphenated text without heap allocation.
+    pub(crate) fn from_uuid(uuid: uuid::Uuid) -> Self {
+        let mut bytes = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        uuid.hyphenated().encode_lower(&mut bytes);
+        Self { bytes }
+    }
+
+    /// Borrow the formatted UUID text.
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes).unwrap_or_default()
     }
 }
 
@@ -215,8 +233,16 @@ store_value!(
     bool,
     Vec<u8>,
     &str,
+    Option<&str>,
     &[u8]
 );
+
+impl StoreValue for UuidText {
+    /// Bind the stack-formatted UUID text directly into SQLx's argument buffer.
+    fn append(self, arguments: &mut TursoArguments) -> Result<(), sqlx::Error> {
+        self.as_str().append(arguments)
+    }
+}
 
 impl StoreValue for SecurityText {
     /// Move or borrow encoded security text into the native SQL argument representation.

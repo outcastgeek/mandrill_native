@@ -265,9 +265,12 @@ impl<E: PartialEq> PartialEq for CleanupFailures<E> {
 impl<E: Eq> Eq for CleanupFailures<E> {}
 enum IteratorStorage<E> {
     Ordinary(std::vec::IntoIter<CleanupFailure<E>>),
-    Prepared(Prepared<E>),
+    Prepared {
+        prepared: Prepared<E>,
+        cursor: usize,
+    },
 }
-/// Owned ordered iterator. Prepared removal shifts a bounded number of entries.
+/// Owned ordered iterator advancing a cursor over retained prepared entries.
 pub struct CleanupFailuresIntoIter<E> {
     values: IteratorStorage<E>,
 }
@@ -277,7 +280,14 @@ impl<E> CleanupFailuresIntoIter<E> {
         match &self.values {
             IteratorStorage::Ordinary(values) => values.as_slice(),
             // SAFETY: the iterator retains the paired frame and buffer.
-            IteratorStorage::Prepared(prepared) => unsafe { prepared.buffer.as_ref().as_slice() },
+            IteratorStorage::Prepared { prepared, cursor } => unsafe {
+                prepared
+                    .buffer
+                    .as_ref()
+                    .as_slice()
+                    .get(*cursor..)
+                    .unwrap_or_default()
+            },
         }
     }
 }
@@ -289,8 +299,12 @@ impl<E> Iterator for CleanupFailuresIntoIter<E> {
         match &mut self.values {
             IteratorStorage::Ordinary(values) => values.next(),
             // SAFETY: iterator exclusively owns the retained prepared collection.
-            IteratorStorage::Prepared(prepared) => unsafe {
-                prepared.buffer.as_mut().remove_first()
+            // Replacing each yielded entry with payloadless `ReleaseInterrupted`
+            // keeps every slot initialized for `Clear::drop` without shifting.
+            IteratorStorage::Prepared { prepared, cursor } => unsafe {
+                let slot = prepared.buffer.as_mut().as_mut_slice().get_mut(*cursor)?;
+                *cursor += 1;
+                Some(std::mem::replace(slot, CleanupFailure::ReleaseInterrupted))
             },
         }
     }
@@ -298,7 +312,9 @@ impl<E> Iterator for CleanupFailuresIntoIter<E> {
         let len = match &self.values {
             IteratorStorage::Ordinary(values) => values.len(),
             // SAFETY: the iterator retains the paired frame and buffer.
-            IteratorStorage::Prepared(prepared) => unsafe { prepared.buffer.as_ref().len() },
+            IteratorStorage::Prepared { prepared, cursor } => unsafe {
+                prepared.buffer.as_ref().len().saturating_sub(*cursor)
+            },
         };
         (len, Some(len))
     }
@@ -310,7 +326,10 @@ impl<E> IntoIterator for CleanupFailures<E> {
     fn into_iter(self) -> Self::IntoIter {
         let values = match self.storage {
             Storage::Ordinary(values) => IteratorStorage::Ordinary(values.into_iter()),
-            Storage::Prepared(prepared) => IteratorStorage::Prepared(prepared),
+            Storage::Prepared(prepared) => IteratorStorage::Prepared {
+                prepared,
+                cursor: 0,
+            },
         };
         CleanupFailuresIntoIter { values }
     }

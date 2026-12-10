@@ -173,9 +173,8 @@ pub fn decorativeIconAttrs() -> BTreeMap<String, String> {
 }
 
 /// Computes icon for the component's markup or client-side bindings.
-fn icon(props: &BackLinkProps) -> Markup {
-    let decorative_attrs = decorativeIconAttrs();
-    if props.icon == ICON_CHEVRON_LEFT {
+fn icon_for_name(icon_name: &str) -> Markup {
+    if icon_name == ICON_CHEVRON_LEFT {
         html! {
             svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -188,8 +187,8 @@ fn icon(props: &BackLinkProps) -> Markup {
                 stroke-linecap="round"
                 stroke-linejoin="round"
                 class="shrink-0"
-                aria-hidden=[shared::attr_value(&decorative_attrs, "aria-hidden")]
-                focusable=[shared::attr_value(&decorative_attrs, "focusable")]
+                aria-hidden="true"
+                focusable="false"
             {
                 path d="m15 18-6-6 6-6" {}
             }
@@ -207,8 +206,8 @@ fn icon(props: &BackLinkProps) -> Markup {
                 stroke-linecap="round"
                 stroke-linejoin="round"
                 class="shrink-0"
-                aria-hidden=[shared::attr_value(&decorative_attrs, "aria-hidden")]
-                focusable=[shared::attr_value(&decorative_attrs, "focusable")]
+                aria-hidden="true"
+                focusable="false"
             {
                 path d="m12 19-7-7 7-7" {}
                 path d="M19 12H5" {}
@@ -217,34 +216,65 @@ fn icon(props: &BackLinkProps) -> Markup {
     }
 }
 
+/// Renders back link markup without cloning `BackLinkProps` or its attribute map.
+fn render_back_link(props: &BackLinkProps, normalize: bool) -> Markup {
+    if props.href.is_empty() || props.label.is_empty() {
+        return html! {};
+    }
+    let variant = if normalize && props.variant.is_empty() {
+        shared::VARIANT_LINK
+    } else {
+        props.variant
+    };
+    let size = if normalize && props.size.is_empty() {
+        shared::SIZE_SM
+    } else {
+        props.size
+    };
+    let icon_name = if normalize && props.icon.is_empty() {
+        ICON_ARROW_LEFT
+    } else {
+        props.icon
+    };
+    let aria_label = if props.aria_label.trim().is_empty() {
+        props.label.as_str()
+    } else {
+        props.aria_label.as_str()
+    };
+    let attrs = &props.attributes;
+    html! {
+        a
+            href=(&props.href)
+            class=(shared::render_classes(&[
+                "inline-flex items-center justify-center gap-2 whitespace-nowrap font-medium transition-all duration-150 ease-out cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98]",
+                shared::button_variant_classes(variant),
+                shared::button_size_classes(size),
+                "w-fit",
+                props.class.as_str(),
+            ]))
+            aria-label=(aria_label)
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-test=[shared::attr_value(attrs, "data-test")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+            data-on:click=[shared::attr_value(attrs, "data-on:click")]
+        {
+            (icon_for_name(icon_name))
+            span { (&props.label) }
+        }
+    }
+}
+
 #[must_use]
 /// Renders back link markup.
 pub fn BackLink(props: &BackLinkProps) -> Markup {
-    backLinkRoot(&props.normalize())
+    render_back_link(props, true)
 }
 
 #[must_use]
 /// Computes back link root for the component's markup or client-side bindings.
 pub fn backLinkRoot(props: &BackLinkProps) -> Markup {
-    let attrs = props.attributes.clone();
-    if props.href.is_empty() || props.label.is_empty() {
-        return html! {};
-    }
-    html! {
-        a
-            href=(&props.href)
-            class=(props.button_classes())
-            aria-label=(props.aria_label())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-test=[shared::attr_value(&attrs, "data-test")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-        {
-            (icon(props))
-            span { (&props.label) }
-        }
-    }
+    render_back_link(props, false)
 }
 
 #[cfg(test)]

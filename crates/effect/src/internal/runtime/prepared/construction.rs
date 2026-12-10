@@ -120,7 +120,7 @@ impl PreparedConstructionPool {
     /// Acquire one entry from the provisioned backing.
     pub(super) fn checkout(&self) -> Result<Lane, MemoryError> {
         Ok(Lane {
-            slots: self.lanes.try_checkout()?,
+            slots: self.lanes.checkout()?,
         })
     }
 }

@@ -15,7 +15,9 @@ pub enum TaggedStep {
     /// Nested asynchronous evaluation using the common runtime driver.
     Composed(#[doc = "Future that drives the nested evaluation."] Pending),
     /// Concrete runtime-frame storage paired with its matching typed invocation functions.
-    Reserved(#[doc = "Exclusive frame holding the unpinned `Step` until restoration."] RuntimeFrame),
+    Reserved(
+        #[doc = "Exclusive frame holding the unpinned `Step` until restoration."] RuntimeFrame,
+    ),
 }
 impl TaggedStep {
     /// Construct the owner using explicitly admitted backing.

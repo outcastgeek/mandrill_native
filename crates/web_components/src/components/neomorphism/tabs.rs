@@ -4,6 +4,7 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
+#[cfg(test)]
 use crate::components::shared;
 use crate::components::unstyled::tabs as base;
 use maud::Markup;
@@ -63,14 +64,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addListNeomorphClasses(props: &TabListProps) -> TabListProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addTriggerNeomorphClasses(props: &TabTriggerProps) -> TabTriggerProps {
@@ -87,15 +81,18 @@ fn addTriggerNeomorphClasses(props: &TabTriggerProps) -> TabTriggerProps {
 #[must_use]
 /// Renders `TabList` using the base markup with this family's styling applied.
 pub fn TabList(props: &TabListProps, children: Markup) -> Markup {
-    let neo_props = addListNeomorphClasses(props);
-    base::TabList(&neo_props, children)
+    base::render_tab_list_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[must_use]
 /// Renders `TabTrigger` using the base markup with this family's styling applied.
 pub fn TabTrigger(props: &TabTriggerProps, children: Markup) -> Markup {
-    let neo_props = addTriggerNeomorphClasses(props);
-    base::TabTrigger(&neo_props, children)
+    let prefix = if props.disabled {
+        ""
+    } else {
+        "neomorph-hover-lift data-[state=active]:neomorph-concave"
+    };
+    base::render_tab_trigger_with_prefix(props, prefix, children)
 }
 
 #[cfg(test)]

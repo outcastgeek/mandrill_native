@@ -14,7 +14,9 @@ pub(super) struct Construction<E: Send + 'static> {
 /// Ownership adapter retaining the scope or checked resource through its lifecycle boundary.
 pub(super) enum Owner<E: Send + 'static> {
     /// Ordinary shared backing retaining its existing allocation and ownership behavior.
-    System(/** Owned payload whose lifetime is retained by this variant or adapter. */ Arc<Inner<E>>),
+    System(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */ Arc<Inner<E>>,
+    ),
     /// Counted prepared backing retaining the selected physical generation.
     Prepared {
         /// Retained identity of the scope whose lifecycle governs this operation.
@@ -76,9 +78,14 @@ impl<E: Send + 'static> Deref for Owner<E> {
 /// Non-owning scope identity that upgrades only while its original backing remains live.
 pub(super) enum WeakOwner<E: Send + 'static> {
     /// Ordinary shared backing retaining its existing allocation and ownership behavior.
-    System(/** Owned payload whose lifetime is retained by this variant or adapter. */ Weak<Inner<E>>),
+    System(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */ Weak<Inner<E>>,
+    ),
     /// Counted prepared backing retaining the selected physical generation.
-    Prepared(/** Owned payload whose lifetime is retained by this variant or adapter. */ WeakSlot<'static, Inner<E>>),
+    Prepared(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */
+        WeakSlot<'static, Inner<E>>,
+    ),
 }
 impl<E: Send + 'static> WeakOwner<E> {
     /// Retains the original live scope backing or returns `None` after its final strong owner is gone.

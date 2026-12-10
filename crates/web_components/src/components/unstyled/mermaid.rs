@@ -65,13 +65,13 @@ pub fn Widget(props: &WidgetProps) -> Markup {
     if props.source.is_empty() {
         return html! {};
     }
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&["not-prose mermaid-widget", props.class.as_str()]))
             data-mermaid-widget=""
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             pre class="m-0" {
                 code class="language-mermaid" data-mermaid-source="true" {

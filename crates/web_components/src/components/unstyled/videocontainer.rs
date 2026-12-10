@@ -119,12 +119,28 @@ pub fn VideoContainer(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let style = match props.container_style.as_str() {
+        "flat" => "",
+        "elevated" => "shadow-lg",
+        _ => "rounded-2xl",
+    };
+    let aspect = match props.aspect_ratio.as_str() {
+        "4/3" => "aspect-4/3",
+        "1/1" => "aspect-square",
+        _ => "aspect-video",
+    };
     html! {
         div
-            class=(props.build_container_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "video-container relative overflow-hidden",
+                style,
+                aspect,
+                props.container_class.as_str(),
+                props.class.as_str(),
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }

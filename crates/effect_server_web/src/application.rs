@@ -513,30 +513,23 @@ impl<C: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Web<
                                 program: runtime.for_request(request), map: select_error,
                             },
                             body: move |catalog| {
-                                let request = match response_request.try_clone() {
-                                    Ok(request) => request,
-                                    Err(error) => return effect_from_result! { once; result: Err(headers_error(crate::localization::LocalizationError::Memory(error))), },
-                                };
-                                effect_try_sync! {
-                                    once;
-                                    body {
-                                        request.with_extensions(|extensions| {
-                                            if let Some(headers) =
-                                                extensions.get::<effect_server::ResponseHeaders>()
-                                            {
-                                                catalog.response_headers(
-                                                    &mut headers.0.lock().unwrap_or_else(
-                                                        std::sync::PoisonError::into_inner,
-                                                    ),
-                                                )?;
-                                            }
-                                            Ok::<(), crate::localization::LocalizationError>(())
-                                        })?;
-                                        request.insert_extension::<PinnedCatalog<L>>(catalog);
-                                        Ok(())
-                                    },
-                                    on_error: headers_error.clone(),
+                                let result = response_request.with_extensions(|extensions| {
+                                    if let Some(headers) =
+                                        extensions.get::<effect_server::ResponseHeaders>()
+                                    {
+                                        catalog.response_headers(
+                                            &mut headers.0.lock().unwrap_or_else(
+                                                std::sync::PoisonError::into_inner,
+                                            ),
+                                        )?;
+                                    }
+                                    Ok::<(), crate::localization::LocalizationError>(())
+                                });
+                                if let Err(error) = result {
+                                    return effect_from_result! { once; result: Err(headers_error(error)), };
                                 }
+                                response_request.insert_extension::<PinnedCatalog<L>>(catalog);
+                                effect_sync! { body { () }, }
                             },
                         }
                     });
@@ -839,128 +832,247 @@ fn install_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
         .map(crate::security::HstsPolicy::header)
         .transpose()?;
     let static_headers = Arc::new((static_csp, static_hsts));
-    let native_security = security.clone();
-    server = server! {
-        source: server,
-        configure_builder(move |mut router| {
-        if let Some(assets) = &native_security.static_files {
-            router = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                router.nest_service(&assets.prefix, assets.native())
-            }))
-            .map_err(|_| ServerError::Configuration("native static asset registration conflict".into()))?;
-        }
-        if let Some(compression) = &native_security.compression {
-            router = router.layer(compression.clone());
-        }
-        if let Some(cors) = &native_security.cors {
-            router = router.layer(cors.native());
-        }
-        if let Some(limit) = native_security.body_limit {
-            router = router.layer(tower_http::limit::RequestBodyLimitLayer::new(limit.bytes()));
-        }
-        Ok(router)
-        }),
-    };
+    if security.static_files.is_some()
+        || security.compression.is_some()
+        || security.cors.is_some()
+        || security.body_limit.is_some()
+    {
+        let native_security = security.clone();
+        server = server! {
+            source: server,
+            configure_builder(move |mut router| {
+            if let Some(assets) = &native_security.static_files {
+                router = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    router.nest_service(&assets.prefix, assets.native())
+                }))
+                .map_err(|_| ServerError::Configuration("native static asset registration conflict".into()))?;
+            }
+            if let Some(compression) = &native_security.compression {
+                router = router.layer(compression.clone());
+            }
+            if let Some(cors) = &native_security.cors {
+                router = router.layer(cors.native());
+            }
+            if let Some(limit) = native_security.body_limit {
+                router = router.layer(tower_http::limit::RequestBodyLimitLayer::new(limit.bytes()));
+            }
+            Ok(router)
+            }),
+        };
+    }
     server = install_routing_security(server, security, errors);
     server = install_response_security(server, security, errors, static_headers);
     Ok(install_security_guards(server, security, errors))
 }
 
+/// Resolve trusted forwarding against the native transport peer and update the
+/// routing head and request extension.
+fn apply_forwarding(
+    forwarding: &crate::security::TrustedForwarding,
+    routing: &mut effect_server::RoutingRequest,
+    request: &Request,
+) -> Result<(), WebError> {
+    let peer = request.with_extensions(|extensions| extensions.get::<SocketAddr>().copied());
+    let Some(peer) = peer else {
+        return Err(WebError::Metadata("native transport peer".into()));
+    };
+    let transport = forwarding.resolve(peer, request.headers())?;
+    forwarded_head(routing, &transport)?;
+    request.insert_extension(transport);
+    Ok(())
+}
+
+/// Pre-rendered static CSP and HSTS header values computed once at install time.
+type StaticSecurityHeaders = (Option<http::HeaderValue>, Option<http::HeaderValue>);
+/// Terminal outcome returned early when pre-routing method override exits.
+type RoutingExit<E> = Exit<Result<effect_server::RoutingRequest, effect::memory::MemoryError>, E>;
+
+/// Resolve method override against the updated routing head and report native
+/// capacity refusals separately from metadata errors.
+async fn apply_method_override<E: Send + 'static>(
+    override_policy: &crate::security::MethodOverride,
+    routing: &mut effect_server::RoutingRequest,
+    request: Request,
+    updated: Option<effect_server::RoutingSnapshotReservation>,
+    errors: &Arc<dyn Fn(WebError) -> E + Send + Sync>,
+) -> Option<RoutingExit<E>> {
+    let request = match updated {
+        Some(updated) => match updated.publish(routing) {
+            Ok(request) => request,
+            Err(error) => return Some(Exit::Success(Err(error))),
+        },
+        None => request,
+    };
+    match override_policy.resolve(&request).await {
+        Ok(Some(method)) => {
+            routing.parts_mut().method = method;
+            None
+        }
+        Ok(None) => None,
+        Err(error) => {
+            let reported = if let ServerError::SharedInput(shared) = &error {
+                shared.as_ref()
+            } else {
+                &error
+            };
+            if let ServerError::Memory(reason) = reported {
+                return Some(Exit::Success(Err(*reason)));
+            }
+            Some(Exit::Fail(errors(WebError::Metadata(
+                "method override input".into(),
+            ))))
+        }
+    }
+}
+
 /// Install checked forwarding and method override before routing. Native head
 /// and encoded body ownership move once through the original request context.
 fn install_routing_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
-    mut server: Server<E, R>,
+    server: Server<E, R>,
     security: &Arc<Security<E, R>>,
     errors: &Arc<dyn Fn(WebError) -> E + Send + Sync>,
 ) -> Server<E, R> {
+    if security.forwarded_from.is_none()
+        && security.nonce.is_none()
+        && security.method_override.is_none()
+    {
+        return server;
+    }
+    if security.nonce.is_none() && security.method_override.is_none() {
+        let Some(forwarding) = security.forwarded_from.clone() else {
+            return server;
+        };
+        let routing_errors = errors.clone();
+        return server.before_routing_checked(false, move |mut routing, request, _, _| {
+            let forwarding = forwarding.clone();
+            let errors = routing_errors.clone();
+            effect_try_sync! {
+                once;
+                body: move || {
+                    apply_forwarding(&forwarding, &mut routing, &request)?;
+                    Ok(Ok(routing))
+                },
+                on_error: move |error| errors(error),
+            }
+        });
+    }
     let routing_security = security.clone();
     let routing_errors = errors.clone();
     let needs_updated_head =
         security.method_override.is_some() && security.forwarded_from.is_some();
-    server =
-        server.before_routing_checked(needs_updated_head, move |routing, request, updated, _| {
-            // Mutable head and encoded body move once into the native stage. The Server
-            // supplies the original interpreter, socket peer, cancellation and reactor.
-            let inputs = std::sync::Mutex::new(Some((routing, request, updated)));
-            let security = routing_security.clone();
-            let errors = routing_errors.clone();
-            effect_future! {
-                exit_with_context; body: move |env, context| {
-                let inputs = inputs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                let security = security.clone();
-                let errors = errors.clone();
-                async move {
-                    let Some((mut routing, request, updated)) = inputs else {
-                        return Exit::Die(effect::Defect::new("web routing stage already consumed"));
-                    };
-                    if let Some(forwarding) = &security.forwarded_from {
-                        let peer = request
-                            .with_extensions(|extensions| extensions.get::<SocketAddr>().copied());
-                        let Some(peer) = peer else {
-                            return Exit::Fail(errors(WebError::Metadata(
-                                "native transport peer".into(),
-                            )));
-                        };
-                        let transport = match forwarding.resolve(peer, request.headers()) {
-                            Ok(transport) => transport,
-                            Err(error) => return Exit::Fail(errors(error)),
-                        };
-                        if let Err(error) = forwarded_head(&mut routing, &transport) {
-                            return Exit::Fail(errors(error));
-                        }
-                        request.insert_extension(transport);
-                    }
-                    if let Some(nonce) = &security.nonce {
-                        let nonce = match effect::effect! {
-                            run_in_context;
-                            context: context,
-                            program: nonce(),
-                            environment: env,
-                        }.await {
-                            Exit::Success(nonce) => nonce,
-                            Exit::Fail(error) => return Exit::Fail(error),
-                            Exit::Die(defect) => return Exit::Die(defect),
-                            Exit::Interrupted => return Exit::Interrupted,
-                            Exit::FinalizationFailed(failure) => {
-                                return Exit::FinalizationFailed(failure);
-                            }
-                        };
-                        request.insert_extension(nonce);
-                    }
-                    if let Some(override_policy) = &security.method_override {
-                        let request = match updated {
-                            Some(updated) => match updated.publish(&routing) {
-                                Ok(request) => request,
-                                Err(error) => return Exit::Success(Err(error)),
-                            },
-                            None => request,
-                        };
-                        match override_policy.resolve(&request).await {
-                            Ok(Some(method)) => routing.parts_mut().method = method,
-                            Ok(None) => {}
-                            Err(error) => {
-                                let reported = if let ServerError::SharedInput(shared) = &error {
-                                    shared.as_ref()
-                                } else {
-                                    &error
-                                };
-                                if let ServerError::Memory(reason) = reported {
-                                    return Exit::Success(Err(*reason));
-                                }
-                                return Exit::Fail(errors(WebError::Metadata(
-                                    "method override input".into(),
-                                )));
-                            }
-                        }
-                    }
-                    Exit::Success(Ok(routing))
+    server.before_routing_checked(needs_updated_head, move |routing, request, updated, _| {
+        // Mutable head and encoded body move once into the native stage. The Server
+        // supplies the original interpreter, socket peer, cancellation and reactor.
+        let inputs = std::sync::Mutex::new(Some((routing, request, updated)));
+        let security = routing_security.clone();
+        let errors = routing_errors.clone();
+        effect_future! {
+            exit_with_context; body: move |env, context| {
+            let inputs = inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let security = security.clone();
+            let errors = errors.clone();
+            async move {
+                let Some((mut routing, request, updated)) = inputs else {
+                    return Exit::Die(effect::Defect::new("web routing stage already consumed"));
+                };
+                if let Some(forwarding) = &security.forwarded_from
+                    && let Err(error) = apply_forwarding(forwarding, &mut routing, &request)
+                {
+                    return Exit::Fail(errors(error));
                 }
-            }, }
-        });
-    server
+                if let Some(nonce) = &security.nonce {
+                    let nonce = match effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: nonce(),
+                        environment: env,
+                    }.await {
+                        Exit::Success(nonce) => nonce,
+                        Exit::Fail(error) => return Exit::Fail(error),
+                        Exit::Die(defect) => return Exit::Die(defect),
+                        Exit::Interrupted => return Exit::Interrupted,
+                        Exit::FinalizationFailed(failure) => {
+                            return Exit::FinalizationFailed(failure);
+                        }
+                    };
+                    request.insert_extension(nonce);
+                }
+                if let Some(override_policy) = &security.method_override
+                    && let Some(exit) =
+                        apply_method_override(override_policy, &mut routing, request, updated, &errors).await
+                {
+                    return exit;
+                }
+                Exit::Success(Ok(routing))
+            }
+        }, }
+    })
+}
+
+/// Apply configured outer security headers to one response, reading forwarded
+/// transport metadata only when HSTS requires a secure-transport check.
+fn apply_response_security<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
+    security: &Security<E, R>,
+    request: &Request,
+    response: &mut http::Response<axum::body::Body>,
+    nonce: Option<&crate::csp::ResponseNonce>,
+    static_headers: &StaticSecurityHeaders,
+) -> Result<(), WebError> {
+    let secure = static_headers.1.is_some()
+        && (request.uri().scheme_str() == Some("https")
+            || request.with_extensions(|extensions| {
+                extensions
+                    .get::<crate::security::ForwardedTransport>()
+                    .is_some_and(|transport| {
+                        transport.scheme.as_ref() == Some(&http::uri::Scheme::HTTPS)
+                    })
+            }));
+    security.wrap_headers_with(
+        response.headers_mut(),
+        secure,
+        |csp| {
+            if let Some(header) = &static_headers.0 {
+                return Ok(header.clone());
+            }
+            request
+                .take_prepared_response_header_buffer()
+                .map_err(web_server_error)?
+                .map_or_else(
+                    || csp.header(nonce),
+                    |buffer| csp.header_prepared(nonce, buffer),
+                )
+        },
+        || Ok(static_headers.1.clone()),
+    )
+}
+
+/// Wrap a response synchronously without `Mutex` or async bind overhead when no
+/// fresh nonce needs to be generated.
+fn wrap_response_sync<E: Send + 'static, R: HasRequest + Send + Sync + 'static>(
+    security: Arc<Security<E, R>>,
+    request: Request,
+    mut response: http::Response<axum::body::Body>,
+    nonce: Option<crate::csp::ResponseNonce>,
+    static_headers: Arc<StaticSecurityHeaders>,
+    errors: Arc<dyn Fn(WebError) -> E + Send + Sync>,
+) -> Effect<http::Response<axum::body::Body>, E, R> {
+    effect_try_sync! {
+        once;
+        body: move || {
+            apply_response_security(
+                &security,
+                &request,
+                &mut response,
+                nonce.as_ref(),
+                &static_headers,
+            )?;
+            Ok(response)
+        },
+        on_error: move |error| errors(error),
+    }
 }
 
 /// Apply outer security fields to every response, selecting a request nonce
@@ -969,62 +1081,73 @@ fn install_response_security<E: Send + 'static, R: HasRequest + Send + Sync + 's
     server: Server<E, R>,
     security: &Arc<Security<E, R>>,
     errors: &Arc<dyn Fn(WebError) -> E + Send + Sync>,
-    static_headers: Arc<(Option<http::HeaderValue>, Option<http::HeaderValue>)>,
+    static_headers: Arc<StaticSecurityHeaders>,
 ) -> Server<E, R> {
+    if security.headers.is_empty()
+        && security.browser_defaults.is_none()
+        && security.csp.is_none()
+        && security.hsts.is_none()
+    {
+        return server;
+    }
+    let needs_nonce = security
+        .csp
+        .as_ref()
+        .is_some_and(crate::csp::Csp::needs_nonce);
     let response_security = security.clone();
     let response_errors = errors.clone();
     server! {
-           source: server,
-           after_response(move |request, response| {
-           let security = response_security.clone();
-           let errors = response_errors.clone();
-           let static_headers = static_headers.clone();
-           let present = request
-               .with_extensions(|extensions| extensions.get::<crate::csp::ResponseNonce>().cloned());
-           let nonce = present.map_or_else(
-               || security.nonce.as_ref().map_or_else(
-                   || effect_sync! { body { None }, },
-                   |generate| effect_map! { program: generate(), map: Some, },
-               ),
-               |nonce| effect_from_result! { once; result: Ok(Some(nonce)), },
-           );
-           let response = std::sync::Mutex::new(Some(response));
-           effect! {
-    bind;
-    program: nonce,
-    body: move |nonce| {
-               if let Some(nonce) = &nonce {
-                   request.insert_extension(nonce.clone());
-               }
-               let secure = request.with_extensions(|extensions| {
-                   extensions
-                       .get::<crate::security::ForwardedTransport>()
-                       .is_some_and(|transport| transport.scheme.as_ref() == Some(&http::uri::Scheme::HTTPS))
-               }) || request.uri().scheme_str() == Some("https");
-               let response = response
-                   .lock()
-                   .unwrap_or_else(std::sync::PoisonError::into_inner)
-                   .take();
-               let Some(mut response) = response else {
-                   return effect_die! { defect: effect::Defect::new("web response wrapper already consumed"), };
-               };
-               let headers = security.wrap_headers_with(response.headers_mut(), secure, |csp| {
-                   if let Some(header) = &static_headers.0 {
-                       return Ok(header.clone());
-                   }
-                   request.take_prepared_response_header_buffer().map_err(web_server_error)?.map_or_else(
-                       || csp.header(nonce.as_ref()),
-                       |buffer| csp.header_prepared(nonce.as_ref(), buffer),
-                   )
-               }, || Ok(static_headers.1.clone()));
-               effect_from_result! {
-                   once;
-                   result: headers.map(|()| response).map_err(|error| errors(error)),
-               }
-           },
+        source: server,
+        after_response(move |request, response| {
+            let security = response_security.clone();
+            let errors = response_errors.clone();
+            let static_headers = static_headers.clone();
+            if !needs_nonce {
+                return wrap_response_sync(security, request, response, None, static_headers, errors);
+            }
+            if let Some(nonce) = request.with_extensions(|extensions| {
+                extensions.get::<crate::csp::ResponseNonce>().cloned()
+            }) {
+                return wrap_response_sync(
+                    security,
+                    request,
+                    response,
+                    Some(nonce),
+                    static_headers,
+                    errors,
+                );
+            }
+            let Some(generate) = security.nonce.as_ref() else {
+                return wrap_response_sync(security, request, response, None, static_headers, errors);
+            };
+            let response = std::sync::Mutex::new(Some(response));
+            effect! {
+                bind;
+                program: generate(),
+                body: move |nonce| {
+                    request.insert_extension(nonce.clone());
+                    let response = response
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let Some(mut response) = response else {
+                        return effect_die! { defect: effect::Defect::new("web response wrapper already consumed"), };
+                    };
+                    let headers = apply_response_security(
+                        &security,
+                        &request,
+                        &mut response,
+                        Some(&nonce),
+                        &static_headers,
+                    );
+                    effect_from_result! {
+                        once;
+                        result: headers.map(|()| response).map_err(|error| errors(error)),
+                    }
+                },
+            }
+        }),
     }
-           }),
-       }
 }
 
 /// Install selected authentication, authorization and antiforgery stages
@@ -1065,6 +1188,9 @@ fn install_security_guards<E: Send + 'static, R: HasRequest + Send + Sync + 'sta
                    }
                    }),
                };
+    }
+    if security.authorization.is_none() && security.antiforgery.is_none() {
+        return server;
     }
     let mut guards = pipeline! {};
     for (name, guard) in [

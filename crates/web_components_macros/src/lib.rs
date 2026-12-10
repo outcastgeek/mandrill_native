@@ -1,5 +1,8 @@
 //! Adapt attribute spreads before delegating the template to Maud.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Delimiter, Group, Ident, Span, TokenStream as Tokens, TokenTree};
@@ -7,6 +10,34 @@ use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
 use syn::parse::{ParseStream, Parser};
 use syn::{Expr, Pat, Token};
+
+/// Cache key identifying the calling Cargo package across proc-macro invocations.
+type CrateCacheKey = (String, String);
+
+/// Cached `web_components` facade resolutions keyed by `(CARGO_MANIFEST_DIR, CARGO_PKG_NAME)`.
+static CRATE_NAME_CACHE: OnceLock<Mutex<HashMap<CrateCacheKey, String>>> = OnceLock::new();
+
+/// Resolve and cache the `web_components` facade crate name for the active Cargo package.
+fn resolve_facade_name() -> syn::Result<String> {
+    let key = (
+        std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default(),
+        std::env::var("CARGO_PKG_NAME").unwrap_or_default(),
+    );
+    let cache = CRATE_NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached = cache.lock().ok().and_then(|guard| guard.get(&key).cloned());
+    if let Some(name) = cached {
+        return Ok(name);
+    }
+    let resolved = match crate_name("web_components") {
+        Ok(FoundCrate::Itself) => "web_components".to_owned(),
+        Ok(FoundCrate::Name(name)) => name,
+        Err(error) => return Err(syn::Error::new(Span::call_site(), error)),
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, resolved.clone());
+    }
+    Ok(resolved)
+}
 
 /// Render a Maud template with `..(attributes)` in an opening tag.
 ///
@@ -21,31 +52,15 @@ pub fn html(input: TokenStream) -> TokenStream {
 
 /// Resolve the facade dependency name and rewrite spread placeholders before invoking Maud.
 fn expand(input: Tokens) -> syn::Result<Tokens> {
-    let name = match crate_name("web_components") {
-        Ok(FoundCrate::Itself) => "web_components".to_owned(),
-        Ok(FoundCrate::Name(name)) => name,
-        Err(error) => return Err(syn::Error::new(Span::call_site(), error)),
-    };
+    let name = resolve_facade_name()?;
     let facade = Ident::new(&name, Span::call_site());
-    let slots = Ident::new("__web_component_attribute_slots", Span::mixed_site());
-    let mut template = SpreadSyntax {
-        slots: &slots,
-        changed: false,
-    };
     let markup = if candidate(input.clone()) {
+        let template = SpreadSyntax { facade: &facade };
         (|stream: ParseStream<'_>| template.markup(stream)).parse2(input)?
     } else {
         input
     };
-    if template.changed {
-        Ok(quote!({
-            let #slots = ::#facade::__private::AttributeSlots::default();
-            let markup = ::#facade::__private::maud_html! { #markup };
-            #slots.finish(markup)
-        }))
-    } else {
-        Ok(quote!(::#facade::__private::maud_html! { #markup }))
-    }
+    Ok(quote!(::#facade::__private::maud_html! { #markup }))
 }
 
 /// Plain Maud templates can pass through without examining their grammar.
@@ -71,15 +86,13 @@ fn candidate(input: Tokens) -> bool {
 
 /// State for recursively rewriting attribute spreads while leaving Rust expressions opaque.
 struct SpreadSyntax<'a> {
-    /// Hygienic identifier for the attribute storage shared by the rewritten template.
-    slots: &'a Ident,
-    /// Whether a spread was rewritten and the rendered markup needs slot substitution.
-    changed: bool,
+    /// Resolved identifier for the `web_components` facade crate.
+    facade: &'a Ident,
 }
 
 impl SpreadSyntax<'_> {
     /// Rewrite each markup element until the current template body is exhausted.
-    fn markup(&mut self, input: ParseStream<'_>) -> syn::Result<Tokens> {
+    fn markup(&self, input: ParseStream<'_>) -> syn::Result<Tokens> {
         let mut output = Tokens::new();
         while !input.is_empty() {
             self.element(input, &mut output)?;
@@ -88,7 +101,7 @@ impl SpreadSyntax<'_> {
     }
 
     /// Dispatch a markup token to tag, control-form, nested-body or opaque-token handling.
-    fn element(&mut self, input: ParseStream<'_>, output: &mut Tokens) -> syn::Result<()> {
+    fn element(&self, input: ParseStream<'_>, output: &mut Tokens) -> syn::Result<()> {
         if input.peek(Token![@]) {
             return self.control(input, output);
         }
@@ -107,7 +120,7 @@ impl SpreadSyntax<'_> {
     }
 
     /// Preserve stock tag syntax. Only a spread in the opening tag is rewritten.
-    fn tag(&mut self, input: ParseStream<'_>, output: &mut Tokens) -> syn::Result<()> {
+    fn tag(&self, input: ParseStream<'_>, output: &mut Tokens) -> syn::Result<()> {
         if spread_ahead(input) {
             // Like the class and ID shorthand, an initial spread uses an implicit div.
             output.extend(quote!(div));
@@ -130,9 +143,8 @@ impl SpreadSyntax<'_> {
             if spread_ahead(input) {
                 input.parse::<Token![..]>()?;
                 let expression: Group = input.parse()?;
-                let slots = self.slots;
-                output.extend(quote!(data-web-components-spread=(#slots.spread #expression)));
-                self.changed = true;
+                let facade = self.facade;
+                output.extend(quote!(s=[::#facade::__private::spread_opt #expression]));
                 attribute_value = false;
                 continue;
             }
@@ -145,7 +157,7 @@ impl SpreadSyntax<'_> {
 
     /// Parse only the Rust boundaries of control forms. Rust ranges and splices
     /// inside those expressions stay opaque to the attribute pass.
-    fn control(&mut self, input: ParseStream<'_>, output: &mut Tokens) -> syn::Result<()> {
+    fn control(&self, input: ParseStream<'_>, output: &mut Tokens) -> syn::Result<()> {
         input.parse::<Token![@]>()?.to_tokens(output);
         let keyword = input.call(Ident::parse_any)?;
         keyword.to_tokens(output);
@@ -189,7 +201,7 @@ impl SpreadSyntax<'_> {
 
     /// Rewrite a braced markup body or match-arm list while preserving its source span.
     fn body(
-        &mut self,
+        &self,
         input: ParseStream<'_>,
         output: &mut Tokens,
         match_arms: bool,
@@ -213,7 +225,7 @@ impl SpreadSyntax<'_> {
     }
 
     /// Copy Rust patterns and guards, rewriting only each arm's markup expression.
-    fn arms(&mut self, input: ParseStream<'_>) -> syn::Result<Tokens> {
+    fn arms(&self, input: ParseStream<'_>) -> syn::Result<Tokens> {
         let mut output = Tokens::new();
         while !input.is_empty() {
             input

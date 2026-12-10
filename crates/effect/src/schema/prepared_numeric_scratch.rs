@@ -29,7 +29,10 @@ pub struct PreparedNumericScratchPool {
     pool: SlotPool<'static, Scratch>,
 }
 /// Affine numeric scratch returned cleared when the current exact-number operation ends.
-pub(super) struct ScratchLease(/** Physical backing owner retaining this payload generation until final release. */ SlotLease<'static, Scratch>);
+pub(super) struct ScratchLease(
+    /** Physical backing owner retaining this payload generation until final release. */
+    SlotLease<'static, Scratch>,
+);
 impl std::ops::Deref for ScratchLease {
     /// Borrowed payload or mutable scratch exposed by this retained ownership adapter.
     type Target = Scratch;

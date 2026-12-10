@@ -40,9 +40,13 @@ pub enum RepresentationError {
     /// The configured definition limit was reached.
     DefinitionLimit,
     /// A schema reference names no available definition. Retains the `Arc<str>` detail.
-    UnresolvedReference(/** Reference name for which no target schema could be resolved. */ Arc<str>),
+    UnresolvedReference(
+        /** Reference name for which no target schema could be resolved. */ Arc<str>,
+    ),
     /// The schema reference name was bound to a different definition. Retains the `Arc<str>` detail.
-    ConflictingReference(/** Reference name associated with incompatible target definitions. */ Arc<str>),
+    ConflictingReference(
+        /** Reference name associated with incompatible target definitions. */ Arc<str>,
+    ),
     /// The range failed validation.
     InvalidRange,
     /// The definition violates required construction rules.

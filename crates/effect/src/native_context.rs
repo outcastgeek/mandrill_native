@@ -488,14 +488,10 @@ impl NativeContext {
                 tag,
             )
         };
-        if neutral_close {
-            // The original lexical body exit is published by the owner after
-            // awaited close. Publishing this neutral close result here would
-            // manufacture a second cleanup interruption on parent cancellation.
-            runtime::evaluate_raw_reserved(&context, terminal, operation_entry).await
-        } else {
-            runtime::evaluate_composed_reserved(&context, terminal, operation_entry).await
-        }
+        // The original lexical body exit is published by the owner after
+        // awaited close. Publishing a neutral close result here would
+        // manufacture a second cleanup interruption on parent cancellation.
+        runtime::evaluate_reserved_mode(&context, terminal, operation_entry, neutral_close).await
     }
 
     /// Evaluate a nested typed program through the existing interpreter and context.

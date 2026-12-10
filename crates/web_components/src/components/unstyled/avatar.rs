@@ -189,26 +189,63 @@ impl AvatarProps {
 
 /// Computes status indicator for the component's markup or client-side bindings.
 fn status_indicator(props: &AvatarProps) -> Markup {
+    if props.status.is_empty() {
+        return html! {};
+    }
+    let size_class = match props.size {
+        shared::SIZE_XS => "h-1.5 w-1.5",
+        shared::SIZE_SM => "h-2 w-2",
+        shared::SIZE_LG => "h-3 w-3",
+        shared::SIZE_XL => "h-4 w-4",
+        _ => "h-2.5 w-2.5",
+    };
+    let color_class = match props.status.as_str() {
+        shared::AVATAR_STATUS_ONLINE => "bg-success",
+        shared::AVATAR_STATUS_OFFLINE => "bg-muted-foreground",
+        shared::AVATAR_STATUS_BUSY => "bg-destructive",
+        _ => "",
+    };
+    let class_parts = [
+        "absolute bottom-0 right-0 block rounded-full ring-2 ring-background",
+        size_class,
+        color_class,
+    ];
     html! {
-        @if !props.status.is_empty() {
-            span class=(props.status_indicator_class()) {}
-        }
+        span class=(shared::render_classes(&class_parts)) {}
     }
 }
 
-#[must_use]
-/// Renders avatar markup.
-pub fn Avatar(props: &AvatarProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Resolves the shape class token for an avatar.
+fn avatar_shape_class(shape: &str) -> &'static str {
+    match shape {
+        shared::AVATAR_SHAPE_SQUARE => "rounded-none",
+        shared::AVATAR_SHAPE_ROUNDED => "rounded-md",
+        _ => "rounded-full",
+    }
+}
+
+/// Renders avatar markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_avatar_with_extra_class(
+    props: &AvatarProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "relative inline-flex items-center justify-center overflow-hidden bg-muted text-muted-foreground font-medium",
+        shared::avatar_size_classes(props.size),
+        avatar_shape_class(props.shape),
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         span
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            role=[shared::attr_value(&attrs, "role")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(&props.attributes, "id")]
+            title=[shared::attr_value(&props.attributes, "title")]
+            role=[shared::attr_value(&props.attributes, "role")]
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             @if !props.src.is_empty() {
                 img
@@ -237,18 +274,33 @@ pub fn Avatar(props: &AvatarProps, children: impl std::borrow::Borrow<Markup>) -
 }
 
 #[must_use]
-/// Renders avatar with icon markup.
-pub fn AvatarWithIcon(props: &AvatarProps, icon: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders avatar markup.
+pub fn Avatar(props: &AvatarProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_avatar_with_extra_class(props, "", children)
+}
+
+/// Renders avatar-with-icon markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_avatar_with_icon_with_extra_class(
+    props: &AvatarProps,
+    extra_class: &str,
+    icon: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let icon = icon.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "relative inline-flex items-center justify-center overflow-hidden bg-muted text-muted-foreground font-medium",
+        shared::avatar_size_classes(props.size),
+        avatar_shape_class(props.shape),
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         span
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            role=[shared::attr_value(&attrs, "role")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(&props.attributes, "id")]
+            title=[shared::attr_value(&props.attributes, "title")]
+            role=[shared::attr_value(&props.attributes, "role")]
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             @if !props.src.is_empty() {
                 img
@@ -267,6 +319,12 @@ pub fn AvatarWithIcon(props: &AvatarProps, icon: impl std::borrow::Borrow<Markup
 }
 
 #[must_use]
+/// Renders avatar with icon markup.
+pub fn AvatarWithIcon(props: &AvatarProps, icon: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_avatar_with_icon_with_extra_class(props, "", icon)
+}
+
+#[must_use]
 /// Renders avatar group markup.
 pub fn AvatarGroup(
     class: impl Into<String>,
@@ -275,8 +333,9 @@ pub fn AvatarGroup(
 ) -> Markup {
     let children = children.borrow();
     let class = class.into();
+    let class_parts = ["flex -space-x-2", class.as_str()];
     html! {
-        div class=(shared::build_classes(&["flex -space-x-2", class.as_str()])) role="group" {
+        div class=(shared::render_classes(&class_parts)) role="group" {
             (children)
         }
     }

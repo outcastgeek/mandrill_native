@@ -788,7 +788,7 @@ fn statements_lower(statements: &[Stmt], path: &TokenStream) -> syn::Result<Toke
         Stmt::Expr(Expr::Try(value), semi) => {
             let source = program(&value.expr, path)?;
             if semi.is_none() && remaining.is_empty() {
-                Ok(quote!(#graph::bind(#source,move|value|#graph::success(value))))
+                Ok(quote!(#graph::tail(#source)))
             } else {
                 Ok(quote!(#graph::bind(#source,move|_|{#rest})))
             }
@@ -867,7 +867,7 @@ fn expression_lower(expression: &Expr, path: &TokenStream) -> syn::Result<TokenS
     }
     if let Expr::Try(value) = expression {
         let source = program(&value.expr, path)?;
-        return Ok(quote!(#graph::bind(#source,move|value|#graph::success(value))));
+        return Ok(quote!(#graph::tail(#source)));
     }
     Ok(quote!(#graph::success(#expression)))
 }
@@ -1052,6 +1052,55 @@ pub fn is_owned_macro_path(invocation: &syn::Path, effect: &TokenStream) -> bool
             })
 }
 
+/// Emit the synchronous snapshot/commit body for a prepared synchronized reference update.
+fn prepared_synchronized_body(
+    pure: bool,
+    modify: &TokenStream,
+    graph: &TokenStream,
+    path: &TokenStream,
+) -> TokenStream {
+    if pure {
+        quote! {
+            #graph::ready_checked(move |_environment: &R, cancellation: #graph::SyncCancellation<'_>| {
+                let snapshot = match owner.with(|write| write.snapshot()) {
+                    Ok(Ok(snapshot)) => snapshot,
+                    Ok(Err(error)) => return #path::Exit::Fail(error),
+                    Err(defect) => return #path::Exit::Die(defect),
+                };
+                let (result, next) = (#modify)(snapshot);
+                if cancellation.is_requested() { drop((result, next)); return #path::Exit::Interrupted; }
+                match owner.with(|write| write.commit(next)) {
+                    Ok(Ok(())) => #path::Exit::Success(result),
+                    Ok(Err(error)) => #path::Exit::Fail(error),
+                    Err(defect) => #path::Exit::Die(defect),
+                }
+            })
+        }
+    } else {
+        quote! {
+            let snapshot = #graph::ready(move |_environment: &R| {
+                match owner.with(|write| write.snapshot()) {
+                    Ok(Ok(snapshot)) => #path::Exit::Success((owner, snapshot)),
+                    Ok(Err(error)) => #path::Exit::Fail(error),
+                    Err(defect) => #path::Exit::Die(defect),
+                }
+            });
+            #graph::bind(snapshot, move |(owner, snapshot)| {
+                let body = (#modify)(snapshot);
+                #graph::bind(body, move |(result, next)| {
+                    #graph::ready(move |_environment: &R| {
+                        match owner.with(|write| write.commit(next)) {
+                            Ok(Ok(())) => #path::Exit::Success(result),
+                            Ok(Err(error)) => #path::Exit::Fail(error),
+                            Err(defect) => #path::Exit::Die(defect),
+                        }
+                    })
+                })
+            })
+        }
+    }
+}
+
 /// Existing synchronized reference grammar composed from canonical prepared Resource and Bind nodes.
 pub fn prepared_synchronized_ref(input: Input, path: &TokenStream) -> syn::Result<TokenStream> {
     let mode = input.mode(
@@ -1075,11 +1124,6 @@ pub fn prepared_synchronized_ref(input: Input, path: &TokenStream) -> syn::Resul
     };
     let graph = quote!(#path::__private::prepared_graph);
     let write = quote!(#path::__private::PreparedSynchronizedWrite<T,M,E>);
-    let body = if pure {
-        quote!(#graph::sync(move || (#modify)(snapshot)))
-    } else {
-        quote!((#modify)(snapshot))
-    };
     let (generics, modify_bound) = if pure {
         (
             quote!(S, M, F, T, B, E, R),
@@ -1091,6 +1135,7 @@ pub fn prepared_synchronized_ref(input: Input, path: &TokenStream) -> syn::Resul
             quote!(N: #graph::Description<Value=(B,T),Error=E,Env=R>, F: FnOnce(#path::PreparedPayloadView<T>)->N + Send + 'static,),
         )
     };
+    let body = prepared_synchronized_body(pure, &modify, &graph, path);
     fields.finish_inferred(generics, &[("reference",quote!(S)),("on_error",quote!(M)),("modify",quote!(F))],
         quote!(impl #graph::Description<Value=B,Error=E,Env=R>),
         quote!(T: Send + Sync + 'static, B: Send + 'static, E: Send + 'static, R: Send + Sync + 'static,
@@ -1108,26 +1153,7 @@ pub fn prepared_synchronized_ref(input: Input, path: &TokenStream) -> syn::Resul
                 #graph::try_sync(move || write.release(), ::core::convert::identity)
             });
             #graph::bind(resource, move |owner: #graph::ResourceValue<#write>| {
-                let snapshot = #graph::native_future(move |_environment: #graph::Environment<R>, _context: #graph::FutureContext<E>| async move {
-                    match owner.with(|write| write.snapshot()) {
-                        Ok(Ok(snapshot)) => #path::Exit::Success((owner, snapshot)),
-                        Ok(Err(error)) => #path::Exit::Fail(error),
-                        Err(defect) => #path::Exit::Die(defect),
-                    }
-                });
-                #graph::bind(snapshot, move |(owner, snapshot)| {
-                    let body = #body;
-                    #graph::bind(body, move |(result, next)| {
-                        #graph::native_future(move |_environment: #graph::Environment<R>, context: #graph::FutureContext<E>| async move {
-                            if context.is_requested() { drop((result, next)); return #path::Exit::Interrupted; }
-                            match owner.with(|write| write.commit(next)) {
-                                Ok(Ok(())) => #path::Exit::Success(result),
-                                Ok(Err(error)) => #path::Exit::Fail(error),
-                                Err(defect) => #path::Exit::Die(defect),
-                            }
-                        })
-                    })
-                })
+                #body
             })
         }))
 }

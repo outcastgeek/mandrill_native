@@ -52,11 +52,20 @@ impl<A: Send + 'static, E: Send + 'static> Future for PreparedTaskFuture<A, E> {
     }
 }
 /// Uninhabited type-level selector for the prepared task scheduling domain.
-pub struct TaskProvider(/** Uninhabited witness preventing construction of a runtime provider value. */ pub std::convert::Infallible);
+pub struct TaskProvider(
+    /** Uninhabited witness preventing construction of a runtime provider value. */
+    pub  std::convert::Infallible,
+);
 /// Uninhabited type-level selector for the prepared CPU scheduling domain.
-pub struct CpuProvider(/** Uninhabited witness preventing construction of a runtime provider value. */ pub std::convert::Infallible);
+pub struct CpuProvider(
+    /** Uninhabited witness preventing construction of a runtime provider value. */
+    pub  std::convert::Infallible,
+);
 /// Uninhabited type-level selector for the prepared blocking scheduling domain.
-pub struct BlockingProvider(/** Uninhabited witness preventing construction of a runtime provider value. */ pub std::convert::Infallible);
+pub struct BlockingProvider(
+    /** Uninhabited witness preventing construction of a runtime provider value. */
+    pub  std::convert::Infallible,
+);
 /// Explicit R-selected prepared provider and actual transitive/diagnostic
 /// preflight.
 ///
@@ -119,7 +128,9 @@ impl<A: Send + 'static, E: Send + 'static, D: ProviderWorkingSet>
 }
 /// Explicit type-level construction site selector. This contains no provider
 /// pointer/global: the invocation registry must supply the actual typed owner.
-pub struct ConstructionProvider<K, const KEY: u64>(/** Type-only scheduling-domain witness; stores no provider pointer. */ PhantomData<fn() -> K>);
+pub struct ConstructionProvider<K, const KEY: u64>(
+    /** Type-only scheduling-domain witness; stores no provider pointer. */ PhantomData<fn() -> K>,
+);
 impl<A, E, R, K, const KEY: u64> HasPreparedProvider<A, E, ConstructionProvider<K, KEY>> for R
 where
     A: Send + 'static,

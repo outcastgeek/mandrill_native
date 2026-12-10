@@ -2,9 +2,9 @@
 
 #[cfg(feature = "any")]
 use sqlx_core::{HashMap, ext::ustr::UStr};
-use std::fmt;
 #[cfg(feature = "any")]
 use std::sync::Arc;
+use std::{fmt, sync::OnceLock};
 
 use either::Either;
 use sqlx_core::{
@@ -14,17 +14,19 @@ use sqlx_core::{
     statement::Statement,
 };
 
-use crate::{Turso, TursoArguments, TursoColumn, TursoTypeInfo};
+use crate::{
+    Turso, TursoArguments, TursoColumn, TursoTypeInfo, prepared_rows::metadata::ColumnStorage,
+};
 
 /// Prepared Turso statement metadata
 #[derive(Clone)]
 pub struct TursoStatement {
     /// Owned SQL retained for execution and statement-cache identity.
     sql: SqlStr,
-    /// Native parameter slot count when preparation supplied it.
-    parameters: Option<usize>,
+    /// Lazily computed native parameter slot count when created from native preparation.
+    parameters: Option<OnceLock<Option<usize>>>,
     /// Immutable shared result metadata captured during preparation.
-    columns: crate::prepared_rows::metadata::ColumnStorage,
+    columns: ColumnStorage,
     /// Optional native prepared handle retained for statement reuse.
     raw: Option<turso::Statement>,
 }
@@ -32,7 +34,7 @@ pub struct TursoStatement {
 impl TursoStatement {
     /// Creates statement metadata for a SQL string
     pub fn new(sql: impl Into<String>) -> Self {
-        let columns = crate::prepared_rows::metadata::ColumnStorage::default();
+        let columns = ColumnStorage::default();
 
         Self {
             sql: AssertSqlSafe(sql.into()).into_sql_str(),
@@ -43,17 +45,14 @@ impl TursoStatement {
     }
 
     /// Retain a prepared native handle together with its SQL and shared result metadata.
-    pub(crate) fn with_raw(
+    pub(crate) const fn with_raw(
         sql: SqlStr,
-        columns: Vec<TursoColumn>,
-        parameters: Option<usize>,
+        columns: ColumnStorage,
         raw: turso::Statement,
     ) -> Self {
-        let columns = crate::prepared_rows::metadata::ColumnStorage::ordinary(columns);
-
         Self {
             sql,
-            parameters,
+            parameters: Some(OnceLock::new()),
             columns,
             raw: Some(raw),
         }
@@ -62,6 +61,17 @@ impl TursoStatement {
     /// Clone the retained native statement handle when this metadata represents native preparation.
     pub(crate) fn raw(&self) -> Option<turso::Statement> {
         self.raw.clone()
+    }
+
+    /// Clone both the retained native statement handle and shared column metadata on cache hit.
+    pub(crate) fn raw_and_columns(&self) -> Option<(turso::Statement, ColumnStorage)> {
+        self.raw.clone().map(|raw| (raw, self.columns.clone()))
+    }
+
+    /// Resolve and memoize the native parameter count only when metadata consumers request it.
+    fn parameter_count(&self) -> Option<usize> {
+        let lock = self.parameters.as_ref()?;
+        *lock.get_or_init(|| crate::executor::parameter_count(self.sql.as_str()).ok())
     }
 
     #[cfg(feature = "any")]
@@ -75,7 +85,7 @@ impl fmt::Debug for TursoStatement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TursoStatement")
             .field("sql", &self.sql)
-            .field("parameters", &self.parameters)
+            .field("parameters", &self.parameter_count())
             .field("columns", &self.columns)
             .finish_non_exhaustive()
     }
@@ -93,7 +103,7 @@ impl Statement for TursoStatement {
     }
 
     fn parameters(&self) -> Option<Either<&[TursoTypeInfo], usize>> {
-        self.parameters.map(Either::Right)
+        self.parameter_count().map(Either::Right)
     }
 
     fn columns(&self) -> &[TursoColumn] {

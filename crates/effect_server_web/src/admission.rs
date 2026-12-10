@@ -20,10 +20,14 @@ use effect::{KeyDomain, StableKey};
 #[cfg(any(feature = "identity", feature = "otel"))]
 use effect::{PreparedAdmissionError, PreparedProviderAdmission};
 use effect::{effect, effect_timeout};
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Response header emitted when local maintenance holds write operations.
+static X_WRITE_HOLD: HeaderName = HeaderName::from_static("x-write-hold");
 
 /// Operation classification supplied at route/group declaration, not inferred from
 /// an arbitrary method when the application knows it creates a session or write.
@@ -49,6 +53,24 @@ pub enum MaintenanceMode {
     ReadOnly,
     /// New non-operational traffic is rejected while retained work drains.
     Draining,
+}
+impl MaintenanceMode {
+    /// Encode the local maintenance state into its atomic representation.
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::ReadOnly => 1,
+            Self::Draining => 2,
+        }
+    }
+    /// Decode an atomic maintenance state written by `to_u8`.
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Open,
+            1 => Self::ReadOnly,
+            _ => Self::Draining,
+        }
+    }
 }
 /// Explicit whole-second retry guidance; HTTP Retry-After uses seconds rather than
 /// an invented default copied from the reference implementation.
@@ -100,7 +122,7 @@ impl MaintenanceRejection {
             })?;
         if self.mode == MaintenanceMode::ReadOnly {
             headers
-                .try_insert("x-write-hold", HeaderValue::from_static("active"))
+                .try_insert(X_WRITE_HOLD.clone(), HeaderValue::from_static("active"))
                 .map_err(|_| {
                     WebError::Memory(effect::memory::MemoryError::CollectionReservationFailed)
                 })?;
@@ -108,13 +130,13 @@ impl MaintenanceRejection {
         Ok(())
     }
 }
-/// Shared local selection. State reads are short synchronous metadata operations;
+/// Shared local selection. State reads are lock-free atomic loads;
 /// no lock is held while awaiting an Effect or body delivery.
 #[derive(Clone)]
 #[must_use]
 pub struct Maintenance {
-    /// Process-local selected mode.
-    state: Arc<Mutex<MaintenanceMode>>,
+    /// Process-local selected mode encoded via `MaintenanceMode::to_u8`.
+    state: Arc<AtomicU8>,
     /// Deliberate policy value used for denial guidance.
     retry_after: RetryAfter,
 }
@@ -122,16 +144,13 @@ impl Maintenance {
     /// Construct a local control with explicit initial state and retry policy.
     pub fn new(initial: MaintenanceMode, retry_after: RetryAfter) -> Self {
         Self {
-            state: Arc::new(Mutex::new(initial)),
+            state: Arc::new(AtomicU8::new(initial.to_u8())),
             retry_after,
         }
     }
     /// Read current local selection without acquiring application/global authority.
     pub fn mode(&self) -> MaintenanceMode {
-        *self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        MaintenanceMode::from_u8(self.state.load(Ordering::Acquire))
     }
     /// Lazily publish local mode; the application retains authority to call this handle.
     pub fn set<E: Send + 'static, R: Send + Sync + 'static>(
@@ -141,11 +160,9 @@ impl Maintenance {
         let control = self.clone();
         effect_sync! {
             body: move || {
-            *control
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
-        }, }
+                control.state.store(mode.to_u8(), Ordering::Release);
+            },
+        }
     }
     /// Classify local policy without synthesizing a user-facing response.
     ///
@@ -378,25 +395,11 @@ pub(crate) fn prepared_independent<
     R: Send + Sync + 'static,
 >(
     owner: Arc<PreparedProviderAdmission>,
-    work: impl Fn() -> Effect<A, E, R> + Clone + Send + Sync + 'static,
-    capacity: impl Fn(PreparedAdmissionError) -> E + Clone + Send + Sync + 'static,
+    work: impl Fn() -> Effect<A, E, R> + Send + Sync + 'static,
+    capacity: impl Fn(PreparedAdmissionError) -> E + Send + Sync + 'static,
 ) -> Effect<A, E, R> {
-    effect_future! {
-        exit_with_context;
-        body: move |env, context| {
-            let owner = owner.clone();
-            let work = work.clone();
-            let capacity = capacity.clone();
-            async move {
-                if context.cancellation().is_requested() {
-                    return Exit::Interrupted;
-                }
-                let _permit = match owner.admit() {
-                    Ok(permit) => permit,
-                    Err(error) => return Exit::Fail(capacity(error)),
-                };
-                effect::effect! { run_in_context; context: context, program: work(), environment: env, }.await
-            }
-        },
+    effect_using! {
+        acquire: effect_try_sync! { body { owner.admit() }, on_error: capacity, },
+        body: move |_permit| work(),
     }
 }

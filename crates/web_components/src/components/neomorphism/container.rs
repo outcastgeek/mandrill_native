@@ -45,39 +45,27 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &ContainerProps) -> ContainerProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat-sm"]);
-    props
-}
-
-#[must_use]
 /// Renders `Container` using the base markup with this family's styling applied.
 pub fn Container(props: &ContainerProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Container(&neo_props, children)
+    base::render_container_with_extra_class(props, "neomorph-flat-sm", children)
 }
 
 #[must_use]
 /// Renders `Section` using the base markup with this family's styling applied.
 pub fn Section(props: &ContainerProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Section(&neo_props, children)
+    base::render_section_with_extra_class(props, "neomorph-flat-sm", children)
 }
 
 #[must_use]
 /// Renders `Article` using the base markup with this family's styling applied.
 pub fn Article(props: &ContainerProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Article(&neo_props, children)
+    base::render_article_with_extra_class(props, "neomorph-flat-sm", children)
 }
 
 #[must_use]
 /// Renders `Main` using the base markup with this family's styling applied.
 pub fn Main(props: &ContainerProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Main(&neo_props, children)
+    base::render_main_with_extra_class(props, "neomorph-flat-sm", children)
 }
 
 #[must_use]

@@ -3,8 +3,60 @@
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use syn::fold::Fold;
+use syn::visit::Visit;
 use syn::{Expr, Stmt};
 use syn::{parse_quote, parse_quote_spanned};
+
+/// Visitor detecting stream operations that may acquire resources in the current lexical scope.
+#[derive(Default)]
+struct StreamScopeSteps {
+    /// Whether a macro-local `?` bind or `yield_from!` appears in this lexical scope.
+    found: bool,
+}
+impl<'ast> Visit<'ast> for StreamScopeSteps {
+    /// Record a macro-local `?` bind in the current stream lexical scope.
+    fn visit_expr_try(&mut self, _: &'ast syn::ExprTry) {
+        self.found = true;
+    }
+    /// Record an expression-position `yield_from!` in the current stream lexical scope.
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if self.found {
+            return;
+        }
+        if let Expr::Macro(invocation) = expr
+            && invocation.mac.path.is_ident("yield_from")
+        {
+            self.found = true;
+            return;
+        }
+        syn::visit::visit_expr(self, expr);
+    }
+    /// Record a statement-position `yield_from!` in the current stream lexical scope.
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if self.found {
+            return;
+        }
+        if let Stmt::Macro(marker) = stmt
+            && marker.mac.path.is_ident("yield_from")
+        {
+            self.found = true;
+            return;
+        }
+        syn::visit::visit_stmt(self, stmt);
+    }
+    /// Keep nested closure bodies outside the current stream lexical scope.
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+    /// Keep nested async bodies outside the current stream lexical scope.
+    fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+    /// Keep nested item declarations outside the current stream lexical scope.
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+}
+/// Check whether a stream block contains any `?` bind or `yield_from!` requiring a scope checkpoint.
+fn block_needs_scope(block: &syn::Block) -> bool {
+    let mut visitor = StreamScopeSteps::default();
+    visitor.visit_block(block);
+    visitor.found
+}
 
 /// Rewrites only the stream body, preserving native control flow and nested callback boundaries.
 struct Lower {
@@ -12,8 +64,8 @@ struct Lower {
     context: Ident,
     /// Diagnostic for an unsupported completion/yield form.
     error: Option<syn::Error>,
-    /// Loop/label targets carry the resource checkpoint used by break and continue.
-    targets: Vec<(Option<syn::Lifetime>, Ident, bool)>,
+    /// Loop/label targets carry the optional resource checkpoint used by break and continue.
+    targets: Vec<(Option<syn::Lifetime>, Option<Ident>, bool)>,
     /// Hygienic checkpoint ordinal has no durable or protocol identity meaning.
     checkpoints: usize,
 }
@@ -33,27 +85,32 @@ impl Lower {
                 (!continuing || *is_loop)
                     && label.map_or(*is_loop, |label| candidate.as_ref() == Some(label))
             })
-            .map(|(_, checkpoint, _)| checkpoint)
+            .and_then(|(_, checkpoint, _)| checkpoint.as_ref())
     }
-    /// Lower a lexical fragment which holds resources across suspension and releases on completion.
-    fn scoped_block(&mut self, block: syn::Block, checkpoint: &Ident) -> syn::Block {
+    /// Lower a lexical fragment, gating checkpoint/release on whether it may bind resources.
+    fn scoped_block(&mut self, block: syn::Block, checkpoint: Option<&Ident>) -> syn::Block {
         let statements = block
             .stmts
             .into_iter()
             .map(|stmt| self.fold_stmt(stmt))
             .collect::<Vec<_>>();
         let context = &self.context;
-        parse_quote!({let #checkpoint=#context.checkpoint()?;let __stream_fragment={#(#statements)*};#context.release(#checkpoint).await?;__stream_fragment})
+        checkpoint.map_or_else(
+            || parse_quote!({#(#statements)*}),
+            |checkpoint| {
+                parse_quote!({let #checkpoint=#context.checkpoint()?;let __stream_fragment={#(#statements)*};#context.release(#checkpoint).await?;__stream_fragment})
+            },
+        )
     }
-    /// Lower a loop iteration under its checkpoint before cooperative execution.
+    /// Lower a loop iteration under its optional checkpoint before cooperative execution.
     fn loop_body(&mut self, body: syn::Block, label: Option<&syn::Label>) -> syn::Block {
-        let checkpoint = self.checkpoint();
+        let checkpoint = block_needs_scope(&body).then(|| self.checkpoint());
         self.targets.push((
             label.map(|label| label.name.clone()),
             checkpoint.clone(),
             true,
         ));
-        let mut body = self.scoped_block(body, &checkpoint);
+        let mut body = self.scoped_block(body, checkpoint.as_ref());
         self.targets.pop();
         let context = &self.context;
         body.stmts
@@ -132,12 +189,12 @@ impl Fold for Lower {
             step.body = self.loop_body(step.body, step.label.as_ref());
             Expr::Loop(step)
         } else if let Expr::Block(mut step) = expr {
-            let checkpoint = self.checkpoint();
+            let checkpoint = block_needs_scope(&step.block).then(|| self.checkpoint());
             if let Some(label) = &step.label {
                 self.targets
                     .push((Some(label.name.clone()), checkpoint.clone(), false));
             }
-            step.block = self.scoped_block(step.block, &checkpoint);
+            step.block = self.scoped_block(step.block, checkpoint.as_ref());
             if step.label.is_some() {
                 self.targets.pop();
             }

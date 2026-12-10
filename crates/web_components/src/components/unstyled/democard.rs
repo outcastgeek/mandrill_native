@@ -141,13 +141,21 @@ fn duration_badge(duration: &str) -> Markup {
 #[must_use]
 /// Renders demo card markup. Emits client-side event bindings for its controls.
 pub fn DemoCard(props: &DemoCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
+            class=(shared::render_classes(&[
+                "p-4 cursor-pointer transition-all duration-150 rounded-lg",
+                if props.active {
+                    "ring-2 ring-primary"
+                } else {
+                    ""
+                },
+                props.class.as_str(),
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+            data-on:click=[shared::attr_or(attrs, "data-on:click", &props.on_click)]
         {
             div class="flex items-start gap-3" {
                 @if !props.thumbnail_url.is_empty() {
@@ -161,7 +169,7 @@ pub fn DemoCard(props: &DemoCardProps) -> Markup {
                     }
                 } @else if let Some(icon) = &props.icon {
                     div class="w-12 h-12 flex items-center justify-center flex-shrink-0 rounded-lg" {
-                        (icon.clone())
+                        (icon)
                     }
                 }
                 div class="flex-1 min-w-0" {

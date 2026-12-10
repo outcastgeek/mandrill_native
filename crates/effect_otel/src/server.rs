@@ -81,20 +81,19 @@ impl Injector for HeaderInjector<'_> {
         if self.error.is_some() {
             return;
         }
-        let name = http::HeaderName::from_bytes(key.as_bytes());
-        let value = http::HeaderValue::from_str(&value);
-        match (name, value) {
-            (Ok(name), Ok(value)) => {
+        let name = match http::HeaderName::from_bytes(key.as_bytes()) {
+            Ok(name) => name,
+            Err(error) => {
+                self.error = Some(NativeError::Native(effect::Defect::new(error.to_string())));
+                return;
+            }
+        };
+        match http::HeaderValue::try_from(value) {
+            Ok(value) => {
                 self.headers.insert(name, value);
             }
-            (Err(error), Ok(_)) => {
-                self.error = Some(NativeError::Native(effect::Defect::new(error.to_string())))
-            }
-            (Ok(_), Err(error)) => {
-                self.error = Some(NativeError::Native(effect::Defect::new(error.to_string())))
-            }
-            (Err(error), Err(_)) => {
-                self.error = Some(NativeError::Native(effect::Defect::new(error.to_string())))
+            Err(error) => {
+                self.error = Some(NativeError::Native(effect::Defect::new(error.to_string())));
             }
         }
     }
@@ -151,6 +150,64 @@ pub fn incoming_context(request: &Request) -> Option<OtelContext> {
             .get::<IncomingContext>()
             .map(|value| value.context.clone())
     })
+}
+
+/// Result of lazy request parent extraction and optional span-metadata selection.
+enum SelectionSpan {
+    /// Request span metadata succeeded; wrap execution in a server span with this parent.
+    Traced {
+        /// Retained request handle for capturing active span context and clock origin.
+        request: Request,
+        /// Detached parent extracted from inbound request headers.
+        parent: OtelContext,
+        /// Caller-selected server span name and attributes.
+        span: RequestSpan,
+    },
+    /// Metadata callback panicked; preserve the extracted detached context via an envelope.
+    Detached(
+        #[doc = "Detached parent context retained after a metadata callback panic."] OtelContext,
+    ),
+}
+
+/// Extract inbound propagation headers and run caller-selected span metadata isolation.
+fn select_request_span<E, R>(
+    env: &R,
+    request: &Request,
+    propagation: &Propagation,
+    metadata: &(dyn Fn(&Request) -> RequestSpan + Send + Sync),
+    on_error: &(dyn Fn(NativeError) -> E + Send + Sync),
+) -> Result<SelectionSpan, E>
+where
+    R: HasOtel,
+{
+    let context = propagation
+        .extract_headers(&OtelContext::default(), request.headers())
+        .map_err(on_error)?;
+    request.insert_extension(IncomingContext {
+        context: context.clone(),
+    });
+    let span = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| metadata(request))) {
+        Ok(span) => Some(span),
+        Err(panic) => {
+            env.otel()
+                .diagnostics()
+                .record(effect::Defect::from_panic(panic));
+            None
+        }
+    };
+    match span {
+        Some(span) => {
+            let request = request
+                .try_clone()
+                .map_err(|error| on_error(NativeError::Memory(error)))?;
+            Ok(SelectionSpan::Traced {
+                request,
+                parent: context,
+                span,
+            })
+        }
+        None => Ok(SelectionSpan::Detached(context)),
+    }
 }
 
 /// Application-selected safe server span metadata, with no raw request serializer.
@@ -264,48 +321,48 @@ impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> RequestHooks<E, R> {
                 let metadata = Arc::clone(&metadata);
                 let propagation = match propagation.try_clone() {
                     Ok(propagation) => propagation,
-                    Err(error) => return effect::effect_fail! {storage: &storage, error: on_error(NativeError::Memory(error)),},
+                    Err(error) => {
+                        return effect::effect_fail! {
+                            storage: &storage,
+                            error: on_error(NativeError::Memory(error)),
+                        };
+                    }
                 };
-                let extraction_request = match request.try_clone() {
-                    Ok(request) => request,
-                    Err(error) => return effect::effect_fail! {storage: &storage, error: on_error(NativeError::Memory(error)),},
-                };
-                let extraction_error = Arc::clone(&on_error);
-                let extract = extract_parent(&storage, extraction_request, propagation, move |error| extraction_error(error));
-                let retained_request = effect_try_sync! {
+                let selected = service! {
                     storage: &storage,
-                    body: move || request.try_clone(),
-                    on_error: move |error| on_error(NativeError::Memory(error)),
+                    env: move |env: &R| {
+                        select_request_span(
+                            env,
+                            &request,
+                            &propagation,
+                            metadata.as_ref(),
+                            on_error.as_ref(),
+                        )
+                    },
                 };
                 effect! {
-                    let retained_request = retained_request.clone();
-                    let extract = extract.clone();
-                    let complete = complete.clone();
-                    let metadata = Arc::clone(&metadata);
-                    let request = retained_request.clone()?;
-                    extract.clone()?;
-                    let metadata_request = retained_request.clone()?;
-                    let span = service! {
-                        env: move |env: &R| {
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                metadata(&metadata_request)
-                            })) {
-                                Ok(span) => Some(span),
-                                Err(panic) => {
-                                    env.otel().diagnostics().record(effect::Defect::from_panic(panic));
-                                    None
-                                }
-                            }
+                    bind;
+                    program: selected,
+                    body: move |selected| match selected {
+                        Ok(SelectionSpan::Traced {
+                            request,
+                            parent,
+                            span,
+                        }) => trace_request_with_parent(
+                            request,
+                            Some(parent),
+                            span.name,
+                            span.attributes,
+                            complete.clone(),
+                        ),
+                        Ok(SelectionSpan::Detached(context)) => {
+                            otel! { envelope; context: context, program: complete.clone(), }
+                        }
+                        Err(error) => effect::effect_from_result! {
+                            once;
+                            result: Err::<(), _>(error),
                         },
-                    }?;
-                    let program = match span {
-                        Some(span) => trace_request(request, span.name, span.attributes, complete),
-                        None => match incoming_context(&request) {
-                            Some(context) => otel! { envelope; context: context, program: complete, },
-                            None => complete,
-                        },
-                    };
-                    program?
+                    },
                 }
             }),
             on_exit(move |_, request, completion| {
@@ -335,41 +392,64 @@ where
     R: HasOtel + Send + Sync + 'static,
 {
     let parent = incoming_context(&request);
-    let captured = effect! {
-    bind;
-    program: otel! { current_context; },
-    body: move |context| {
-           let request = match request.try_clone() {
-               Ok(request) => request,
-               Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
-           };
-           service! {
-               env: move |env: &R| {
-               let (started, clock_origin) =
-                   match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                       let clock = env.clock();
-                       (clock.now(), clock_origin(clock))
-                   })) {
-                       Ok((now, origin)) => (Some(now), Some(origin)),
-                       Err(panic) => {
-                           env.otel()
-                               .diagnostics()
-                               .record(effect::Defect::from_panic(panic));
-                           (None, None)
-                       }
-                   };
-               request.insert_extension(ActiveRequest {
-                   context: context.clone(),
-                   started,
-                   clock_origin,
-               });
-           }, }
-       },
-    };
+    trace_request_with_parent(request, parent, name, attributes, complete_request)
+}
+
+/// Wrap the complete request Effect with an already resolved optional parent context.
+fn trace_request_with_parent<E, R>(
+    request: Request,
+    parent: Option<OtelContext>,
+    name: impl Into<Arc<str>>,
+    attributes: Vec<opentelemetry::KeyValue>,
+    complete_request: Effect<(), E, R>,
+) -> Effect<(), E, R>
+where
+    E: Send + 'static,
+    R: HasOtel + Send + Sync + 'static,
+{
     let program = effect! {
-    bind;
-    program: captured,
-    body: move |()| complete_request.clone(),
+        bind;
+        program: effect! {
+            bind;
+            program: effect! { trace_context; },
+            body: move |trace: effect::TraceContext| {
+                let request = match request.try_clone() {
+                    Ok(request) => request,
+                    Err(error) => {
+                        return effect::effect_die! { defect: effect::Defect::from(error), };
+                    }
+                };
+                service! {
+                    env: move |env: &R| {
+                        let context = env.otel().current_otel_context(&trace)?;
+                        let (started, clock_origin) = match std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                let clock = env.clock();
+                                (clock.now(), clock_origin(clock))
+                            }),
+                        ) {
+                            Ok((now, origin)) => (Some(now), Some(origin)),
+                            Err(panic) => {
+                                env.otel()
+                                    .diagnostics()
+                                    .record(effect::Defect::from_panic(panic));
+                                (None, None)
+                            }
+                        };
+                        request.insert_extension(ActiveRequest {
+                            context,
+                            started,
+                            clock_origin,
+                        });
+                        Ok(())
+                    },
+                }
+            },
+        },
+        body: move |result: Result<(), effect::Defect>| match result {
+            Ok(()) => complete_request.clone(),
+            Err(defect) => effect::effect_die! { defect: defect, },
+        },
     };
     otel! {
         name: name,
@@ -413,7 +493,11 @@ where
     E: Send + 'static,
     R: HasOtel + Send + Sync + 'static,
 {
-    let active = request.with_extensions(|extensions| extensions.get::<ActiveRequest>().cloned());
+    let Some(active) =
+        request.with_extensions(|extensions| extensions.get::<ActiveRequest>().cloned())
+    else {
+        return effect_sync! { body: || (), };
+    };
     let primary = match completion.exit.primary() {
         PrimaryOutcomeRef::Succeeded => SpanOutcome::Succeeded,
         PrimaryOutcomeRef::Failed(_) => SpanOutcome::Failed,
@@ -425,33 +509,54 @@ where
     let committed = completion.committed;
     let observe = Arc::new(observe);
     effect! {
-    bind;
-    program: service! {
-        env: move |env: &R| {
-           active.as_ref().map(|active| {
-               let elapsed = active.started.and_then(|started| {
-                   match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                       let clock = env.clock(); (clock.now(), clock_origin(clock))
-                   })) {
-                       Ok((now, origin)) => {
-                           if active.clock_origin != Some(origin) {
-                               env.otel().diagnostics().record(effect::Defect::new("request telemetry clock service changed during environment selection"));
-                               return None;
-                           }
-                           let elapsed = now.checked_sub(started);
-                           if elapsed.is_none() { env.otel().diagnostics().record(effect::Defect::new("request telemetry clock origin moved backwards")); }
-                           elapsed
-                       },
-                       Err(panic) => { env.otel().diagnostics().record(effect::Defect::from_panic(panic)); None },
-                   }
-               });
-               RequestObservation { context: active.context.clone(), elapsed, primary, cleanup_failed, body, committed }
-           })
-       }, },
-    body: move |summary| match summary {
-           Some(summary) => otel! { envelope; context: summary.context.clone(), program: observe(summary), },
-           None => effect_sync! { body: || (), },
-       },
+        bind;
+        program: service! {
+            env: move |env: &R| {
+                let elapsed = active.started.and_then(|started| {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let clock = env.clock();
+                        (clock.now(), clock_origin(clock))
+                    })) {
+                        Ok((now, origin)) => {
+                            if active.clock_origin != Some(origin) {
+                                env.otel().diagnostics().record(effect::Defect::new(
+                                    "request telemetry clock service changed during environment selection",
+                                ));
+                                return None;
+                            }
+                            let elapsed = now.checked_sub(started);
+                            if elapsed.is_none() {
+                                env.otel().diagnostics().record(effect::Defect::new(
+                                    "request telemetry clock origin moved backwards",
+                                ));
+                            }
+                            elapsed
+                        }
+                        Err(panic) => {
+                            env.otel()
+                                .diagnostics()
+                                .record(effect::Defect::from_panic(panic));
+                            None
+                        }
+                    }
+                });
+                RequestObservation {
+                    context: active.context.clone(),
+                    elapsed,
+                    primary,
+                    cleanup_failed,
+                    body,
+                    committed,
+                }
+            },
+        },
+        body: move |summary| {
+            otel! {
+                envelope;
+                context: summary.context.clone(),
+                program: observe(summary),
+            }
+        },
     }
 }
 

@@ -158,10 +158,16 @@ struct BytesCodec(
                 raise MemoryError(MemoryError.NoSlot, count, output.capacity())
         except error:
             raise SchemaIssue.backing(error)
+        var cursor = value.view().first_child()
         for index in range(count):
             var byte: UInt64
             try:
-                var child = value.child(index)
+                if not cursor:
+                    raise SchemaIssue(
+                        SchemaIssueKind.collection_limit, 0, count, index
+                    )
+                var child = cursor.value()
+                cursor = child.next_sibling()
                 if child.kind() != ValueKind.number:
                     raise SchemaIssue(
                         SchemaIssueKind.type_mismatch,
@@ -354,10 +360,16 @@ struct OrdinaryBytesCodec(
             result.reserve_exact(count)
         except error:
             raise SchemaIssue.backing(error)
+        var cursor = value.view().first_child()
         for index in range(count):
             var number: UInt64
             try:
-                var child = value.child(index)
+                if not cursor:
+                    raise SchemaIssue(
+                        SchemaIssueKind.collection_limit, 0, count, index
+                    )
+                var child = cursor.value()
+                cursor = child.next_sibling()
                 if child.kind() != ValueKind.number:
                     raise SchemaIssue(
                         SchemaIssueKind.type_mismatch,

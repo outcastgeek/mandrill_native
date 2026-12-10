@@ -33,7 +33,7 @@ impl<V: Send + 'static> RecordPool<V> {
 
     pub(super) fn reserve(&self) -> Result<Records<V>, MemoryError> {
         self.slots
-            .try_checkout()
+            .checkout()
             .map(|lease| Records::Prepared(Reserved { lease }))
     }
 }

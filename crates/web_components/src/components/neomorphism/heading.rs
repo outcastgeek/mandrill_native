@@ -74,6 +74,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &HeadingProps) -> HeadingProps {
@@ -90,8 +91,12 @@ fn addNeomorphClasses(props: &HeadingProps) -> HeadingProps {
 #[must_use]
 /// Renders `Heading` using the base markup with this family's styling applied.
 pub fn Heading(props: &HeadingProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Heading(&neo_props, children)
+    let prefix = if props.gradient {
+        "neomorph-text-shadow"
+    } else {
+        ""
+    };
+    base::render_heading_with_prefix(props, prefix, children)
 }
 
 #[must_use]

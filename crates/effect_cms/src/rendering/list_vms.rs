@@ -102,8 +102,11 @@ impl PartialEq for ListPaginationVM {
             && self.has_next == other.has_next
             && self.prev_href == other.prev_href
             && self.next_href == other.next_href
-            && self.links.as_ref().map(SharedList::to_vec)
-                == other.links.as_ref().map(SharedList::to_vec)
+            && match (&self.links, &other.links) {
+                (Some(left), Some(right)) => left.eq_contents(right),
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            }
     }
 }
 

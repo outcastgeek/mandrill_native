@@ -444,14 +444,41 @@ pub struct HtmlContent(
 impl HtmlContent {
     /// Escape untrusted text for HTML text/attribute contexts.
     pub fn text(text: impl AsRef<str>) -> Self {
-        Self(
-            text.as_ref()
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&#39;"),
-        )
+        let text = text.as_ref();
+        let bytes = text.as_bytes();
+        let Some(first) = bytes
+            .iter()
+            .position(|&byte| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\''))
+        else {
+            return Self(text.to_owned());
+        };
+        let mut escaped = String::with_capacity(text.len().saturating_add(8));
+        if let Some(prefix) = text.get(..first) {
+            escaped.push_str(prefix);
+        }
+        let mut start = first;
+        if let Some(tail) = bytes.get(first..) {
+            for (offset, &byte) in tail.iter().enumerate() {
+                let entity = match byte {
+                    b'&' => "&amp;",
+                    b'<' => "&lt;",
+                    b'>' => "&gt;",
+                    b'"' => "&quot;",
+                    b'\'' => "&#39;",
+                    _ => continue,
+                };
+                let index = first + offset;
+                if let Some(chunk) = text.get(start..index) {
+                    escaped.push_str(chunk);
+                }
+                escaped.push_str(entity);
+                start = index + 1;
+            }
+        }
+        if let Some(suffix) = text.get(start..) {
+            escaped.push_str(suffix);
+        }
+        Self(escaped)
     }
     /// Mark caller-owned already trusted HTML. This is an explicit trust boundary.
     #[must_use]
@@ -590,6 +617,21 @@ impl Extend<HeaderValue> for ResponseHeaderEncoder<'_> {
             };
             self.first = false;
         }
+    }
+}
+/// Sink encoding `Cache-Control` values directly into staged header operations.
+struct CacheControlEncoder<'a> {
+    /// Staged header operation list receiving encoded `Cache-Control` values.
+    fields: &'a mut Vec<HeaderOperation>,
+}
+impl Extend<HeaderValue> for CacheControlEncoder<'_> {
+    /// Pushes each encoded `Cache-Control` value directly without an intermediate `Vec`.
+    fn extend<T: IntoIterator<Item = HeaderValue>>(&mut self, values: T) {
+        self.fields.extend(
+            values
+                .into_iter()
+                .map(|value| HeaderOperation::Set(http::header::CACHE_CONTROL, value)),
+        );
     }
 }
 /// Encodes a typed header into the destination without collecting intermediate values.
@@ -770,12 +812,10 @@ impl ReplyDraft {
     #[must_use]
     pub fn cache_control(mut self, value: impl std::borrow::Borrow<headers::CacheControl>) -> Self {
         let value: &headers::CacheControl = std::borrow::Borrow::borrow(&value);
-        let mut values = Vec::new();
-        <headers::CacheControl as headers::Header>::encode(value, &mut values);
-        for value in values {
-            self.fields
-                .push(HeaderOperation::Set(http::header::CACHE_CONTROL, value));
-        }
+        let mut encoder = CacheControlEncoder {
+            fields: &mut self.fields,
+        };
+        <headers::CacheControl as headers::Header>::encode(value, &mut encoder);
         self
     }
     /// Stage a native validated Vary field; repeated fields remain protocol-compatible.
@@ -1204,9 +1244,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
     /// Prepare one reply under its existing owner. The returned producer still waits for delivery.
     /// Extract a plain in-memory `http::Response<Body>` with zero background producer,
     /// zero conditional validators, zero staged header operations, and zero trailers.
+    /// Returns `Some(len)` alongside the response only when the body is a guaranteed-trailerless
+    /// single-chunk finite/empty payload whose exact byte length is known, and `None` for
+    /// arbitrary native bodies.
     /// Returns `Err(self)` unchanged for any reply that needs the full `Reply::prepare` path.
     #[allow(clippy::result_large_err)] // Returns original owned Reply without allocating when deferred.
-    pub(crate) fn try_into_immediate_native(mut self) -> Result<http::Response<Body>, Self> {
+    pub(crate) fn try_into_immediate_native(
+        mut self,
+    ) -> Result<(http::Response<Body>, Option<usize>), Self> {
         if !self.fields.is_empty()
             || self.validators.is_some()
             || !self.trailers.is_empty()
@@ -1219,9 +1264,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
                 let mut response = http::Response::new(body);
                 *response.status_mut() = self.status;
                 *response.headers_mut() = self.headers;
-                Ok(response)
+                Ok((response, None))
             }
             ReplyBody::Finite(bytes) => {
+                let len = bytes.len();
                 let body = if bytes.is_empty() {
                     Body::empty()
                 } else {
@@ -1230,7 +1276,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
                 let mut response = http::Response::new(body);
                 *response.status_mut() = self.status;
                 *response.headers_mut() = self.headers;
-                Ok(response)
+                Ok((response, Some(len)))
             }
             other @ (ReplyBody::NativeOwned(..)
             | ReplyBody::Program(_)

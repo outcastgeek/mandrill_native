@@ -79,10 +79,7 @@ impl SemaphoreMemory {
             return Err(SemaphoreError::InvalidInitialPermits);
         }
         let recipes = self.recipes.try_clone().map_err(SemaphoreError::Memory)?;
-        let owner = self
-            .instances
-            .try_checkout()
-            .map_err(SemaphoreError::Memory)?;
+        let owner = self.instances.checkout().map_err(SemaphoreError::Memory)?;
         owner
             .reset_instance(initially_available)
             .map_err(SemaphoreError::Memory)?;

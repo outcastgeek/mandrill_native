@@ -7,7 +7,7 @@ use crate::abi::{
     AsgiMojoOwnedBytes, AsgiReceiveEvent, AsgiSlice, AsgiStatus,
 };
 use crate::bytes_bridge::{
-    lease_foreign_bytes, mojo_owned_to_bytes, mojo_static_to_bytes, take_foreign_bytes,
+    BridgeAllocatorCache, mojo_owned_to_bytes, mojo_static_to_bytes, take_foreign_bytes,
 };
 use crate::http_bridge::parse_and_validate_headers;
 use crate::wake_bridge::WakeBridge;
@@ -48,7 +48,7 @@ impl AsgiUpgradeSlot {
 /// Checks `sec-websocket-key` first so normal HTTP requests short-circuit in a single header probe.
 #[must_use]
 pub fn looks_like_ws_upgrade_headers(headers: &http::HeaderMap) -> bool {
-    if !headers.contains_key("sec-websocket-key") {
+    if !headers.contains_key(http::header::SEC_WEBSOCKET_KEY) {
         return false;
     }
     headers
@@ -207,6 +207,7 @@ struct WsState {
     closed: bool,
     disconnect_delivered: bool,
     mojo_wants_receive: bool,
+    mojo_wants_send: bool,
     pending_inbound: Option<WsInbound>,
     pending_outbound: Option<Message>,
     outbound_flushing: bool,
@@ -216,8 +217,10 @@ struct WsState {
 /// Live ASGI 3.0 WebSocket invocation state.
 pub struct WsInvocation {
     memory: Arc<PreparedMemory<'static>>,
+    bridge_allocator: BridgeAllocatorCache,
     capacities: AsgiHostCapacities,
     wake_bridge: Arc<WakeBridge>,
+    committed: AtomicBool,
     peer_disconnected: AtomicBool,
     _permit: WsConnectionPermit,
     state: Mutex<WsState>,
@@ -235,8 +238,10 @@ impl WsInvocation {
     ) -> Self {
         Self {
             memory,
+            bridge_allocator: BridgeAllocatorCache::new(),
             capacities,
             wake_bridge,
+            committed: AtomicBool::new(false),
             peer_disconnected: AtomicBool::new(false),
             _permit: permit,
             state: Mutex::new(WsState {
@@ -249,6 +254,7 @@ impl WsInvocation {
                 closed: false,
                 disconnect_delivered: false,
                 mojo_wants_receive: false,
+                mojo_wants_send: false,
                 pending_inbound: None,
                 pending_outbound: None,
                 outbound_flushing: false,
@@ -259,11 +265,7 @@ impl WsInvocation {
 
     #[must_use]
     pub fn is_committed(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.accepted || guard.closed
+        self.committed.load(Ordering::Acquire)
     }
 
     pub fn try_receive(&self, out_event: &mut AsgiReceiveEvent) -> AsgiStatus {
@@ -290,7 +292,7 @@ impl WsInvocation {
             match msg {
                 WsInbound::Bytes(bytes) => {
                     drop(guard);
-                    let foreign = match lease_foreign_bytes(&self.memory, bytes) {
+                    let foreign = match self.bridge_allocator.lease(&self.memory, bytes) {
                         Ok(f) => f,
                         Err(status) => return status,
                     };
@@ -305,7 +307,7 @@ impl WsInvocation {
                 }
                 WsInbound::Text(bytes) => {
                     drop(guard);
-                    let foreign = match lease_foreign_bytes(&self.memory, bytes) {
+                    let foreign = match self.bridge_allocator.lease(&self.memory, bytes) {
                         Ok(f) => f,
                         Err(status) => return status,
                     };
@@ -324,7 +326,7 @@ impl WsInvocation {
                     let payload = if reason.is_empty() {
                         AsgiForeignBytes::empty()
                     } else {
-                        match lease_foreign_bytes(&self.memory, reason) {
+                        match self.bridge_allocator.lease(&self.memory, reason) {
                             Ok(f) => f,
                             Err(status) => return status,
                         }
@@ -360,7 +362,6 @@ impl WsInvocation {
 
         guard.mojo_wants_receive = true;
         drop(guard);
-        *out_event = AsgiReceiveEvent::default();
         AsgiStatus::Pending
     }
 
@@ -457,6 +458,7 @@ impl WsInvocation {
 
         guard.socket_rx = Some(socket_rx);
         guard.accepted = true;
+        self.committed.store(true, Ordering::Release);
         drop(guard);
 
         let _ = head_tx.send(response);
@@ -479,6 +481,7 @@ impl WsInvocation {
         }
         // Apply backpressure BEFORE consuming Mojo's bytes while waiting for upgrade or previous flush!
         if guard.socket.is_none() || guard.pending_outbound.is_some() || guard.outbound_flushing {
+            guard.mojo_wants_send = true;
             return AsgiStatus::Pending;
         }
 
@@ -496,7 +499,7 @@ impl WsInvocation {
         };
         guard.pending_outbound = Some(message);
         drop(guard);
-        self.wake_bridge.wake();
+        self.wake_bridge.wake_external();
         AsgiStatus::Ok
     }
 
@@ -506,7 +509,11 @@ impl WsInvocation {
 
     /// # Safety
     /// Caller guarantees `static_bytes` points to `'static` immutable memory.
-    pub unsafe fn send_ws_frame_static(&self, is_text: bool, static_bytes: AsgiSlice) -> AsgiStatus {
+    pub unsafe fn send_ws_frame_static(
+        &self,
+        is_text: bool,
+        static_bytes: AsgiSlice,
+    ) -> AsgiStatus {
         self.send_frame_impl(is_text, || unsafe { mojo_static_to_bytes(static_bytes) })
     }
 
@@ -540,6 +547,7 @@ impl WsInvocation {
         // Denial before `websocket.accept`: send HTTP 403 Forbidden per ASGI 3.0.
         if !guard.accepted {
             guard.closed = true;
+            self.committed.store(true, Ordering::Release);
             guard.upgrade = None;
             if let Some(head_tx) = guard.head_tx.take() {
                 let mut resp = http::Response::new(Body::empty());
@@ -554,6 +562,7 @@ impl WsInvocation {
         }
 
         if guard.pending_outbound.is_some() || guard.outbound_flushing {
+            guard.mojo_wants_send = true;
             return AsgiStatus::Pending;
         }
 
@@ -564,8 +573,9 @@ impl WsInvocation {
         })));
         guard.close_after_flush = true;
         guard.closed = true;
+        self.committed.store(true, Ordering::Release);
         drop(guard);
-        self.wake_bridge.wake();
+        self.wake_bridge.wake_external();
         AsgiStatus::Ok
     }
 
@@ -585,6 +595,7 @@ impl WsInvocation {
                 Poll::Ready(Ok(sock)) => {
                     guard.socket = Some(Box::pin(sock));
                     guard.socket_rx = None;
+                    guard.mojo_wants_send = false;
                     changed = true;
                 }
                 Poll::Ready(Err(_)) => {
@@ -634,7 +645,10 @@ impl WsInvocation {
                     match sock.as_mut().poll_flush(cx) {
                         Poll::Ready(Ok(())) => {
                             state.outbound_flushing = false;
-                            changed = true;
+                            if state.mojo_wants_send {
+                                state.mojo_wants_send = false;
+                                changed = true;
+                            }
                             if close_after {
                                 drop_socket = true;
                             }
@@ -675,8 +689,7 @@ impl WsInvocation {
                         break;
                     }
                     Poll::Ready(Some(Ok(Message::Text(utf8)))) => {
-                        guard.pending_inbound =
-                            Some(WsInbound::Text(Bytes::from(utf8.as_bytes().to_vec())));
+                        guard.pending_inbound = Some(WsInbound::Text(Bytes::from(utf8)));
                         guard.mojo_wants_receive = false;
                         changed = true;
                         break;
@@ -686,7 +699,7 @@ impl WsInvocation {
                             let reason_bytes = if f.reason.is_empty() {
                                 Bytes::new()
                             } else {
-                                Bytes::copy_from_slice(f.reason.as_bytes())
+                                Bytes::from(f.reason)
                             };
                             (f.code, reason_bytes)
                         });

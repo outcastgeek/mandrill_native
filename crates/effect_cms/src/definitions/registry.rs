@@ -166,17 +166,30 @@ impl DefinitionRegistry {
             demand.account(&definition)?;
             let position = definitions
                 .as_slice()
-                .iter()
-                .position(|current| current.kind == definition.kind);
-            let index = position.unwrap_or(definitions.len());
-            order.push(index).map_err(|_| MemoryError::NoSlot)?;
-            let definition = normalize_owned_resource_definition(definition);
-            if let Some(current) = definitions.as_mut_slice().get_mut(index) {
-                *current = definition;
-            } else {
-                definitions
-                    .push(definition)
-                    .map_err(|_| MemoryError::NoSlot)?;
+                .binary_search_by(|current| current.kind.cmp(&definition.kind));
+            match position {
+                Ok(index) => {
+                    order.push(index).map_err(|_| MemoryError::NoSlot)?;
+                    let definition = normalize_owned_resource_definition(definition);
+                    if let Some(current) = definitions.as_mut_slice().get_mut(index) {
+                        *current = definition;
+                    }
+                }
+                Err(insert_at) => {
+                    for existing in order.as_mut_slice() {
+                        if *existing >= insert_at {
+                            *existing += 1;
+                        }
+                    }
+                    order.push(insert_at).map_err(|_| MemoryError::NoSlot)?;
+                    let definition = normalize_owned_resource_definition(definition);
+                    definitions
+                        .push(definition)
+                        .map_err(|_| MemoryError::NoSlot)?;
+                    if let Some(tail) = definitions.as_mut_slice().get_mut(insert_at..) {
+                        tail.rotate_right(1);
+                    }
+                }
             }
         }
         let owner = RegionalOwner::try_new_in(
@@ -191,11 +204,13 @@ impl DefinitionRegistry {
     fn find(&self, kind: &ResourceKind) -> Option<&ResourceDefinition> {
         match &self.registrations {
             Registrations::Ordinary { definitions, .. } => definitions.get(kind),
-            Registrations::Prepared(registry) => registry
-                .definitions
-                .as_slice()
-                .iter()
-                .find(|definition| definition.kind == *kind),
+            Registrations::Prepared(registry) => {
+                let definitions = registry.definitions.as_slice();
+                definitions
+                    .binary_search_by(|definition| definition.kind.cmp(kind))
+                    .ok()
+                    .and_then(|index| definitions.get(index))
+            }
         }
     }
 }

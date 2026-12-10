@@ -267,7 +267,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ConnectionRetentionPool<E, R> 
             admission: None,
             available: memory
                 .slots(region, 1, |_| Ok(futures_util::task::AtomicWaker::new()))?
-                .try_checkout()?
+                .checkout()?
                 .share(),
         })
     }

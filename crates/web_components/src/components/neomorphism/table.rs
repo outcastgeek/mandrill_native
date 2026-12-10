@@ -72,6 +72,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addTableNeomorphClasses(props: &TableProps) -> TableProps {
@@ -88,25 +89,7 @@ pub fn withStriped(props: &TableProps) -> TableProps {
     props
 }
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addTableHeaderNeomorphClasses(props: &TableHeaderProps) -> TableHeaderProps {
-    let mut props = props.clone();
-    props.class = format!(
-        "bg-gradient-to-b from-card/50 to-transparent {}",
-        props.class
-    );
-    props
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addTableFooterNeomorphClasses(props: &TableFooterProps) -> TableFooterProps {
-    let mut props = props.clone();
-    props.class = format!("neomorph-flat-sm {}", props.class);
-    props
-}
-
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addTableRowNeomorphClasses(props: &TableRowProps) -> TableRowProps {
@@ -117,6 +100,7 @@ fn addTableRowNeomorphClasses(props: &TableRowProps) -> TableRowProps {
     props
 }
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addTableHeadNeomorphClasses(props: &TableHeadProps) -> TableHeadProps {
@@ -128,15 +112,17 @@ fn addTableHeadNeomorphClasses(props: &TableHeadProps) -> TableHeadProps {
 #[must_use]
 /// Renders `Table` using the base markup with this family's styling applied.
 pub fn Table(props: &TableProps, children: Markup) -> Markup {
-    let neo_props = addTableNeomorphClasses(props);
-    base::Table(&neo_props, children)
+    base::render_table_with_prefix(props, "neomorph-card", children)
 }
 
 #[must_use]
 /// Renders `TableHeader` using the base markup with this family's styling applied.
 pub fn TableHeader(props: &TableHeaderProps, children: Markup) -> Markup {
-    let neo_props = addTableHeaderNeomorphClasses(props);
-    base::TableHeader(&neo_props, children)
+    base::render_table_header_with_prefix(
+        props,
+        "bg-gradient-to-b from-card/50 to-transparent",
+        children,
+    )
 }
 
 #[must_use]
@@ -148,22 +134,24 @@ pub fn TableBody(props: &TableBodyProps, children: Markup) -> Markup {
 #[must_use]
 /// Renders `TableFooter` using the base markup with this family's styling applied.
 pub fn TableFooter(props: &TableFooterProps, children: Markup) -> Markup {
-    let neo_props = addTableFooterNeomorphClasses(props);
-    base::TableFooter(&neo_props, children)
+    base::render_table_footer_with_prefix(props, "neomorph-flat-sm", children)
 }
 
 #[must_use]
 /// Renders `TableRow` using the base markup with this family's styling applied.
 pub fn TableRow(props: &TableRowProps, children: Markup) -> Markup {
-    let neo_props = addTableRowNeomorphClasses(props);
-    base::TableRow(&neo_props, children)
+    let prefix = if props.clickable {
+        "neomorph-hover-lift"
+    } else {
+        ""
+    };
+    base::render_table_row_with_prefix(props, prefix, children)
 }
 
 #[must_use]
 /// Renders `TableHead` using the base markup with this family's styling applied.
 pub fn TableHead(props: &TableHeadProps, children: Markup) -> Markup {
-    let neo_props = addTableHeadNeomorphClasses(props);
-    base::TableHead(&neo_props, children)
+    base::render_table_head_with_prefix(props, "neomorph-flat-sm font-semibold", children)
 }
 
 #[cfg(test)]

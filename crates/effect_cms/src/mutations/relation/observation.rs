@@ -98,7 +98,7 @@ pub(super) enum RelationBeforeObservationValue<E> {
     /// The hook accepted the draft.
     Accepted {
         /// Draft retained with the hook's acceptance.
-        draft: RelationRowsDraft
+        draft: RelationRowsDraft,
     },
     /// The hook rejected the draft with ordered issues.
     Rejected {

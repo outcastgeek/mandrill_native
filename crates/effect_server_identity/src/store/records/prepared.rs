@@ -58,7 +58,10 @@ impl PreparedRecordMemory {
 
     /// Reserve one reusable record buffer, returning the pool's typed capacity refusal.
     fn reserve(&self) -> Result<RecordBuffer, MemoryError> {
-        Ok(RecordBuffer(self.buffers.try_checkout()?))
+        Ok(RecordBuffer {
+            lease: self.buffers.checkout()?,
+            dirty: false,
+        })
     }
 }
 
@@ -115,24 +118,20 @@ impl RecordWriter<'_> {
     }
 }
 
-/// Exclusive private record bytes, zeroed when their lease is returned to the pool.
-pub(in crate::store) struct RecordBuffer(#[doc = "Exclusive private byte lease erased before pool return."] SlotLease<'static, Buffer<'static>>);
-
-impl RecordBuffer {
-    /// Replace the logical contents with one bounded row payload before decoding.
-    /// Stale bytes remain private and are zeroed when the lease retires.
-    fn stage(&mut self, bytes: &[u8]) -> Result<&[u8], MemoryError> {
-        // Stale bytes from the previous row stay private until this lease is erased.
-        self.0.clear();
-        self.0.extend_from_slice(bytes)?;
-        Ok(self.0.as_slice())
-    }
+/// Exclusive private record bytes, zeroed when written bytes retire to the pool.
+pub(in crate::store) struct RecordBuffer {
+    /// Exclusive private byte lease erased before pool return when written.
+    lease: SlotLease<'static, Buffer<'static>>,
+    /// Tracks whether bytes were written into this lease and require volatile zeroing on drop.
+    dirty: bool,
 }
 
 impl Drop for RecordBuffer {
     /// Erase retained private record bytes before returning this slot.
     fn drop(&mut self) {
-        self.0.clear_zeroed();
+        if self.dirty {
+            self.lease.clear_zeroed();
+        }
     }
 }
 
@@ -150,7 +149,7 @@ impl EncodedPayload {
     pub(super) fn binding(&mut self) -> PayloadBinding<'_> {
         match self {
             Self::Ordinary(bytes) => PayloadBinding::Ordinary(std::mem::take(bytes)),
-            Self::Prepared(buffer) => PayloadBinding::Prepared(buffer.0.as_slice()),
+            Self::Prepared(buffer) => PayloadBinding::Prepared(buffer.lease.as_slice()),
         }
     }
 }
@@ -237,8 +236,9 @@ pub(super) fn encode<A, C: RecordCodec<A>>(
 ) -> Result<EncodedPayload, RecordError> {
     match (prepared, buffer) {
         (Some(selected), Some(mut buffer)) => {
+            buffer.dirty = true;
             let mut writer = RecordWriter {
-                buffer: &mut buffer.0,
+                buffer: &mut buffer.lease,
                 limit: policy.max_bytes,
                 overflow: false,
             };
@@ -264,22 +264,24 @@ pub(super) fn encode<A, C: RecordCodec<A>>(
     clippy::result_large_err,
     reason = "preserves the established typed codec ABI"
 )]
-/// Reject oversized persisted bytes, then decode using the selected codec path.
-/// Prepared decoding requires a matching mutable staging buffer.
+/// Reject oversized persisted bytes, then decode directly from borrowed bytes
+/// after verifying the selected prepared capacity bound.
 pub(super) fn decode<A, C: RecordCodec<A>>(
     codec: &C,
     prepared: Option<&PreparedCodec<A, C>>,
     policy: RecordPolicy,
     version: NonZeroU16,
     bytes: &[u8],
-    buffer: Option<&mut RecordBuffer>,
+    buffer: Option<&RecordBuffer>,
 ) -> Result<A, RecordError> {
     if bytes.len() > policy.max_bytes.get() {
         return Err(RecordError::Corrupt);
     }
     match (prepared, buffer) {
-        (Some(selected), Some(buffer)) => {
-            let bytes = buffer.stage(bytes).map_err(|_| RecordError::Bound)?;
+        (Some(selected), Some(_)) => {
+            if bytes.len() > selected.memory.bytes_per_record.get() {
+                return Err(RecordError::Bound);
+            }
             (selected.decode)(codec, version, bytes)
         }
         (None, None) => codec.decode(version, bytes),

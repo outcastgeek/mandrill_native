@@ -85,6 +85,42 @@ unsafe extern "C" fn allocate(size: usize, _file: *const c_char, _line: c_int) -
         output.cast()
     }
 }
+/// Clear `remaining` payload bytes with volatile writes so dead-store elimination cannot remove them.
+///
+/// # Safety
+/// `pointer` must be valid for exclusive writes of `remaining` contiguous bytes.
+unsafe fn volatile_zero(pointer: *mut c_void, mut remaining: usize) {
+    const WORD: usize = std::mem::size_of::<u64>();
+    let mut byte_ptr = pointer.cast::<u8>();
+    let prefix = byte_ptr
+        .align_offset(std::mem::align_of::<u64>())
+        .min(remaining);
+    for offset in 0..prefix {
+        // SAFETY: `offset < prefix <= remaining`, within the live exclusive payload range.
+        unsafe { byte_ptr.add(offset).write_volatile(0) };
+    }
+    // SAFETY: `prefix <= remaining`, staying within or one-past the live payload allocation.
+    byte_ptr = unsafe { byte_ptr.add(prefix) };
+    remaining -= prefix;
+
+    let words = remaining / WORD;
+    #[allow(clippy::cast_ptr_alignment)]
+    let word_ptr = byte_ptr.cast::<u64>();
+    for index in 0..words {
+        // SAFETY: when `words > 0`, `prefix` aligned `byte_ptr` to `align_of::<u64>()` and
+        // `(index + 1) * WORD <= remaining`, within the live exclusive payload range.
+        unsafe { word_ptr.add(index).write_volatile(0) };
+    }
+    let cleared = words * WORD;
+    // SAFETY: `cleared <= remaining`, staying within or one-past the live payload allocation.
+    byte_ptr = unsafe { byte_ptr.add(cleared) };
+    remaining -= cleared;
+
+    for offset in 0..remaining {
+        // SAFETY: `offset < remaining`, within the live exclusive payload range.
+        unsafe { byte_ptr.add(offset).write_volatile(0) };
+    }
+}
 /// Clear native payload bytes and return the complete allocation through its recorded origin.
 ///
 /// # Safety
@@ -105,10 +141,8 @@ unsafe extern "C" fn deallocate(pointer: *mut c_void, _file: *const c_char, _lin
     };
     // Preserve the native free contract's clearing obligation without calling
     // crypto or using an allocation/formatting/synchronization-dependent helper.
-    for offset in 0..header.payload {
-        // SAFETY: live exclusive payload range; volatile prevents dead-store removal.
-        unsafe { pointer.cast::<u8>().add(offset).write_volatile(0) };
-    }
+    // SAFETY: live exclusive payload range owned by this allocation.
+    unsafe { volatile_zero(pointer, header.payload) };
     // SAFETY: static origin allocator and exact original allocation layout.
     unsafe { (&*allocator).dealloc(header.base, header.layout) };
 }

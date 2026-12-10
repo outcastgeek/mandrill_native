@@ -527,12 +527,12 @@ pub fn resolvePopoverCloseAriaLabel(props: &PopoverCloseProps) -> String {
 /// Renders popover markup.
 pub fn Popover(props: &PopoverProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&["relative inline-flex", props.class.as_str()]))
+            id=[shared::attr_or(attrs, "id", &props.id)]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -546,18 +546,48 @@ pub fn PopoverTrigger(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_trigger_attributes();
+    let attrs = &props.attributes;
     html! {
         button
-            class=(props.build_classes())
-            type=[shared::attr_value(&attrs, "type")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-expanded=[shared::attr_value(&attrs, "aria-expanded")]
-            aria-haspopup=[shared::attr_value(&attrs, "aria-haspopup")]
-            data-popover-trigger=[shared::attr_value(&attrs, "data-popover-trigger")]
-            aria-controls=[shared::attr_value(&attrs, "aria-controls")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&["cursor-pointer", props.class.as_str()]))
+            type=[shared::attr_or(attrs, "type", &props.type_attr)]
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            aria-expanded=(if props.aria_expanded { "true" } else { "false" })
+            aria-haspopup="dialog"
+            data-popover-trigger=[shared::attr_or(attrs, "data-popover-trigger", &props.popover_id)]
+            aria-controls=[shared::attr_or(attrs, "aria-controls", &props.popover_id)]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+        {
+            (children)
+        }
+    }
+}
+
+#[must_use]
+/// Renders popover content markup with optional extra classes appended.
+pub(crate) fn render_popover_content_with_extra_class(
+    props: &PopoverContentProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
+    let children: &Markup = children.borrow();
+    let attrs = &props.attributes;
+    html! {
+        div
+            class=(shared::render_classes(&[
+                "absolute z-50 hidden w-72 rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none animate-popover-in",
+                shared::tooltip_position_classes(props.position),
+                props.class.as_str(),
+                extra_class,
+            ]))
+            id=[shared::attr_or(attrs, "id", &props.popover_id)]
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            aria-labelledby=[shared::attr_or(attrs, "aria-labelledby", &props.aria_labelled_by)]
+            role=[shared::attr_or(attrs, "role", &props.role)]
+            data-popover-content=[shared::attr_or(attrs, "data-popover-content", &props.popover_id)]
+            data-popover-position=[shared::attr_or(attrs, "data-popover-position", props.position)]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -570,22 +600,7 @@ pub fn PopoverContent(
     props: &PopoverContentProps,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
-    let children: &Markup = children.borrow();
-    let attrs = props.build_content_attributes();
-    html! {
-        div
-            class=(props.build_content_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-labelledby=[shared::attr_value(&attrs, "aria-labelledby")]
-            role=[shared::attr_value(&attrs, "role")]
-            data-popover-content=[shared::attr_value(&attrs, "data-popover-content")]
-            data-popover-position=[shared::attr_value(&attrs, "data-popover-position")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-        {
-            (children)
-        }
-    }
+    render_popover_content_with_extra_class(props, children, "")
 }
 
 #[must_use]
@@ -597,7 +612,7 @@ pub fn PopoverHeader(
     let children: &Markup = children.borrow();
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&["mb-4", props.class.as_str()]))
             id=[shared::attr_value(&props.attributes, "id")]
             data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
@@ -613,12 +628,15 @@ pub fn PopoverTitle(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         h4
-            id=[shared::attr_value(&attrs, "id")]
-            class=(props.build_classes())
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_or(attrs, "id", &props.id)]
+            class=(shared::render_classes(&[
+                "font-semibold leading-none tracking-tight",
+                props.class.as_str(),
+            ]))
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -634,7 +652,10 @@ pub fn PopoverDescription(
     let children: &Markup = children.borrow();
     html! {
         p
-            class=(props.build_classes())
+            class=(shared::render_classes(&[
+                "text-sm text-muted-foreground mt-2",
+                props.class.as_str(),
+            ]))
             id=[shared::attr_value(&props.attributes, "id")]
             data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
@@ -650,15 +671,23 @@ pub fn PopoverClose(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let aria_label = if props.aria_label.is_empty() {
+        "Close popover"
+    } else {
+        props.aria_label.as_str()
+    };
     html! {
         button
             type="button"
-            class=(props.build_close_classes())
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            data-popover-close=[shared::attr_value(&attrs, "data-popover-close")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "absolute right-2 top-2 rounded-sm opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                props.class.as_str(),
+            ]))
+            aria-label=(aria_label)
+            data-popover-close=[shared::attr_or(attrs, "data-popover-close", &props.popover_id)]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if props.show_icon {
                 svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" {

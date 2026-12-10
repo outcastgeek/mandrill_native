@@ -72,14 +72,20 @@ pub fn form_flow<E: Send + 'static, R: Send + Sync + 'static>(
     };
     effect! {
         let request_capture = request.try_clone(); let io=io.clone(); let bad=bad.clone(); let run=run.clone();
-        let initialize=if let Some(form) = io.form.clone() { effect_sync!{body:move || (ByteFormData{values:form.values.clone()},None)} } else {
-            let on_error=io.on_form_error.clone();
-            initialize_media_form(&request,io.form_policy,InitializeForm::ParseForm,move |error|on_error(error))
-        };
         let request = crate::media::assets::checked_media_capture(request_capture)?;
-        let initialized=initialize?;
-        if initialized.1.is_some() { render_media_flow_error(&request,400,&bad,io.write_error.as_ref())? }
-        else { run(&request,Arc::new(initialized.0))? }
+        match io.form.clone() {
+            Some(form) => run(&request, form)?,
+            None => {
+                let on_error = io.on_form_error.clone();
+                let write_error = io.write_error.clone();
+                let initialized = initialize_media_form(&request, io.form_policy, InitializeForm::ParseForm, move |error| on_error(error))?;
+                if initialized.1.is_some() {
+                    render_media_flow_error(&request, 400, &bad, write_error.as_ref())?
+                } else {
+                    run(&request, Arc::new(initialized.0))?
+                }
+            }
+        }
     }
 }
 fn role(raw: &InputBytes, normalize: Option<&RoleNormalizer>) -> InputBytes {

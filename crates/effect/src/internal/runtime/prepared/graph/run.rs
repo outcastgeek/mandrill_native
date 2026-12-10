@@ -353,9 +353,15 @@ type RootAdmission<D, P> = Result<
 /// Publication authority selected for the pending outcome.
 enum PendingPublisher<R: Send + Sync + 'static> {
     /// Publish a concrete environment value into checked backing.
-    Owned(#[doc = "Publisher matched to the admitted owned environment."] super::environment::PreparedEnvironmentPublisher<R>),
+    Owned(
+        #[doc = "Publisher matched to the admitted owned environment."]
+        super::environment::PreparedEnvironmentPublisher<R>,
+    ),
     /// Publish a counted environment owner into checked backing.
-    Shared(#[doc = "Publisher matched to the admitted shared environment."] super::environment::PreparedEnvironmentPublisher<Arc<R>>),
+    Shared(
+        #[doc = "Publisher matched to the admitted shared environment."]
+        super::environment::PreparedEnvironmentPublisher<Arc<R>>,
+    ),
 }
 /// Ownership representation of the root environment.
 enum RootEnvironment<R: Send + Sync + 'static> {
@@ -636,7 +642,7 @@ where
         let mut factory = Some(self.factory);
         let recipes = memory.slots(region, 1, |_| factory.take().ok_or(MemoryError::NoSlot))?;
         Ok(PreparedGraph {
-            recipe: recipes.try_checkout()?.share(),
+            recipe: recipes.checkout()?.share(),
             rows,
             frames,
             storage,
@@ -794,7 +800,7 @@ where
         ) -> Result<(), MemoryError>,
     ) -> RootAdmission<D, F::Publisher> {
         let recipe = self.recipe.try_clone()?;
-        let mut row = self.rows.try_checkout()?;
+        let mut row = self.rows.checkout()?;
         row.closed.store(true, Ordering::Release);
         let old = row
             .output
@@ -1088,7 +1094,7 @@ where
         Ok(ConstructedGraph {
             graph,
             pool,
-            preflight: callbacks.try_checkout()?.share(),
+            preflight: callbacks.checkout()?.share(),
             marker: PhantomData,
         })
     }

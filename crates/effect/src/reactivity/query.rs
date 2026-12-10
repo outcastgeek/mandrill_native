@@ -389,10 +389,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> ReactiveQue
             .evaluators
             .reserve::<F>()
             .map_err(ReactiveQueryError::Memory)?;
-        let buffer = memory
-            .keys
-            .try_checkout()
-            .map_err(ReactiveQueryError::Memory)?;
+        let buffer = memory.keys.checkout().map_err(ReactiveQueryError::Memory)?;
         let dependencies = InvalidationKeys::from_iter_in(dependencies, buffer)
             .map_err(ReactiveQueryError::Memory)?;
         Ok(Self {

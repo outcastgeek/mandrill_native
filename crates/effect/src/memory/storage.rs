@@ -567,13 +567,14 @@ impl Shared<'_> {
     }
     /// Wait for the short exclusive metadata gate; this does not wait for free payload capacity.
     fn lock(&self) -> Locked<'_, '_> {
-        while self
-            .header()
-            .locked
+        let locked = &self.header().locked;
+        while locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            std::hint::spin_loop();
+            while locked.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
         }
         Locked { shared: self }
     }

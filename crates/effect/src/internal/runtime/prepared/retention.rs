@@ -72,7 +72,7 @@ impl OriginGroup {
         environment: &super::graph::Environment<R>,
         frames: &FramePool<'static>,
     ) -> Result<(PreparedRunContext<A, E>, GroupLease), MemoryError> {
-        let group = pool.try_checkout()?.share();
+        let group = pool.checkout()?.share();
         let selected = group.try_clone()?;
         let mut context = parent.try_clone()?;
         let (persistent, frames) = match parent.persistent_selection()? {

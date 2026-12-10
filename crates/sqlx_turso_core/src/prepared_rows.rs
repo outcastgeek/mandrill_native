@@ -106,8 +106,15 @@ struct Cell {
     /// Counted immutable metadata backing retained by rows and escaped columns.
     metadata: Owner<Metadata>,
 }
+/// Synchronized reusable cell registry with rotating scan cursor; checked-out cells are absent until returned.
+struct RegistryState {
+    /// Fixed-capacity reusable cell slots.
+    cells: Buffer<Option<Cell>>,
+    /// Next starting slot index for rotating scan in `reserve`.
+    next: usize,
+}
 /// Synchronized reusable cell registry; checked-out cells are absent until returned.
-type Registry = Mutex<Buffer<Option<Cell>>>;
+type Registry = Mutex<RegistryState>;
 
 /// Explicit physical capacities of the retained-row pool.
 #[derive(Clone, Copy, Debug)]
@@ -295,7 +302,7 @@ impl PreparedTursoRowsPool {
             }));
         }
         Ok(Self {
-            registry: Owner::try_new(Mutex::new(cells), allocator)?,
+            registry: Owner::try_new(Mutex::new(RegistryState { cells, next: 0 }), allocator)?,
             capacity,
         })
     }
@@ -332,18 +339,18 @@ impl PreparedTursoRowsPool {
                 Err(error) => return Err(error),
             }
         }
-        let mut cells = self
+        let mut state = self
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for cell in cells.iter_mut().flatten() {
+        for cell in state.cells.iter_mut().flatten() {
             match Metadata::capture(&mut cell.metadata, native) {
                 Ok(columns) => return Ok(columns),
                 Err(PreparedTursoRowMemoryError::NoSlot) => (),
                 Err(error) => return Err(error),
             }
         }
-        drop(cells);
+        drop(state);
         Err(PreparedTursoRowMemoryError::NoSlot)
     }
     /// Claims backing only if the known column count fits.
@@ -369,51 +376,58 @@ impl PreparedTursoRowsPool {
     /// # Errors
     /// Returns a row memory error if no reusable row backing is available.
     pub fn reserve(&self) -> Result<PreparedTursoRowReservation, PreparedTursoRowMemoryError> {
-        for index in 0..self.capacity.rows {
-            let cell = {
-                let mut cells = self
-                    .registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let slot = cells
-                    .get_mut(index)
-                    .ok_or(PreparedTursoRowMemoryError::NoSlot)?;
-                let cell = if slot
-                    .as_mut()
-                    .is_some_and(|cell| cell.row.get_mut().is_some())
-                {
-                    slot.take()
+        let len = self.capacity.rows;
+        if len == 0 {
+            return Err(PreparedTursoRowMemoryError::NoSlot);
+        }
+        let claimed = {
+            let mut state = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let start = if state.next < len { state.next } else { 0 };
+            let mut found = None;
+            for offset in 0..len {
+                let index = if start + offset < len {
+                    start + offset
                 } else {
-                    None
+                    start + offset - len
                 };
-                drop(cells);
-                cell
-            };
-            if let Some(cell) = cell {
-                // Protect the same cell without retaining another registry
-                // owner while checking whether its byte backing is reusable.
-                let mut cell = std::mem::DropGuard::new(cell, |cell| {
-                    return_cell(&self.registry, index, cell);
-                });
-                let row = cell
-                    .row
-                    .get_mut()
-                    .ok_or(PreparedTursoRowMemoryError::NoSlot)?;
+                let Some(slot) = state.cells.get_mut(index) else {
+                    continue;
+                };
+                let Some(cell) = slot.as_mut() else {
+                    continue;
+                };
+                let Some(row) = cell.row.get_mut() else {
+                    continue;
+                };
                 row.values.clear();
                 row.pending.clear();
-                if let Some(bytes) = cell.bytes.get_mut() {
-                    bytes.0.clear();
-                    let registry = self.registry.try_clone()?;
-                    return Ok(PreparedTursoRowReservation {
-                        registry,
-                        index,
-                        cell: Some(std::mem::DropGuard::dismiss(cell)),
-                        capacity: self.capacity,
-                    });
-                }
+                let Some(bytes) = cell.bytes.get_mut() else {
+                    continue;
+                };
+                bytes.0.clear();
+                found = slot.take().map(|cell| (index, cell));
+                state.next = if index + 1 < len { index + 1 } else { 0 };
+                break;
             }
-        }
-        Err(PreparedTursoRowMemoryError::NoSlot)
+            drop(state);
+            found
+        };
+        let Some((index, cell)) = claimed else {
+            return Err(PreparedTursoRowMemoryError::NoSlot);
+        };
+        let cell = std::mem::DropGuard::new(cell, |cell| {
+            return_cell(&self.registry, index, cell);
+        });
+        let registry = self.registry.try_clone()?;
+        Ok(PreparedTursoRowReservation {
+            registry,
+            index,
+            cell: Some(std::mem::DropGuard::dismiss(cell)),
+            capacity: self.capacity,
+        })
     }
 }
 /// Exclusive permit for one row; dropping it returns the backing.
@@ -511,13 +525,16 @@ impl PreparedTursoRowReservation {
                 .try_clone()
                 .map_err(PreparedTursoRowError::Memory)
         };
-        while let Some(pending) = row.pending.pop() {
-            let kind = match pending.kind {
+        for pending in &mut row.pending {
+            let pending_kind = std::mem::replace(&mut pending.kind, PendingKind::Null);
+            let pending_info = std::mem::replace(&mut pending.info, TursoTypeInfo::NULL);
+            let kind = match pending_kind {
                 PendingKind::Null => TursoValueKind::Null,
                 PendingKind::Integer(v) => TursoValueKind::Integer(v),
                 PendingKind::Real(v) => TursoValueKind::Real(v),
                 PendingKind::Text(range) => TursoValueKind::Text(
-                    TextValue::prepared(retain_bytes()?, range)
+                    // SAFETY: `range` spans bytes copied directly from `turso::Value::Text(String)`.
+                    unsafe { TextValue::prepared_validated(retain_bytes()?, range) }
                         .ok_or(PreparedTursoRowError::Memory(M::Capacity))?,
                 ),
                 PendingKind::Blob(range) => TursoValueKind::Blob(
@@ -525,7 +542,7 @@ impl PreparedTursoRowReservation {
                         .ok_or(PreparedTursoRowError::Memory(M::Capacity))?,
                 ),
             };
-            let info = if pending.info == TursoTypeInfo::NULL {
+            let info = if pending_info == TursoTypeInfo::NULL {
                 match &kind {
                     TursoValueKind::Null => TursoTypeInfo::NULL,
                     TursoValueKind::Integer(_) => TursoTypeInfo::new("INTEGER"),
@@ -534,18 +551,16 @@ impl PreparedTursoRowReservation {
                     TursoValueKind::Blob(_) => TursoTypeInfo::new("BLOB"),
                 }
             } else {
-                pending.info
+                pending_info
             };
             row.values.push(TursoValue::prepared(kind, info));
         }
-        row.values.reverse();
-        let result = TursoRow::prepared(
-            columns,
-            cell.row
-                .try_clone()
-                .map_err(PreparedTursoRowError::Memory)?,
-        );
-        Ok(result)
+        row.pending.clear();
+        let row = cell
+            .row
+            .try_clone()
+            .map_err(PreparedTursoRowError::Memory)?;
+        Ok(TursoRow::prepared(columns, row))
     }
 }
 #[expect(
@@ -554,10 +569,11 @@ impl PreparedTursoRowReservation {
 )]
 /// Return reusable row backing to its registry after all escaped owners permit exclusive reuse.
 fn return_cell(registry: &Registry, index: usize, cell: Cell) {
-    let mut cells = registry
+    let mut state = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *cells
+    *state
+        .cells
         .get_mut(index)
         .unwrap_or_else(|| unreachable!("fixed registry index")) = Some(cell);
 }

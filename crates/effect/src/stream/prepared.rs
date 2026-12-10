@@ -70,8 +70,13 @@ impl<A: Send + 'static> PreparedChunkPool<A> {
     ///
     /// Returns the physical batch checkout refusal before upstream work starts.
     pub fn try_checkout(&self) -> Result<PreparedChunkValues<A>, MemoryError> {
+        self.checkout()
+    }
+
+    /// Reserve an empty batch using the blocking metadata gate.
+    pub(crate) fn checkout(&self) -> Result<PreparedChunkValues<A>, MemoryError> {
         self.slots
-            .try_checkout()
+            .checkout()
             .map(|values| PreparedChunkValues { values })
     }
 }
@@ -164,12 +169,26 @@ impl<A: Send + 'static> Iterator for PreparedChunkIntoIter<A> {
     type Item = A;
     /// Move the next value out while retaining backing for the remaining values.
     fn next(&mut self) -> Option<A> {
-        self.values.pop_front()
+        self.values.values.pop()
     }
     /// Report the exact number of unread items.
     fn size_hint(&self) -> (usize, Option<usize>) {
         let length = self.values.len();
         (length, Some(length))
+    }
+}
+impl<A: Send + 'static> Drop for PreparedChunkIntoIter<A> {
+    /// Retire unread values in original batch order before returning the physical slot.
+    fn drop(&mut self) {
+        if !std::mem::needs_drop::<A>() {
+            self.values.values.clear();
+            return;
+        }
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        while let Some(value) = self.values.values.pop() {
+            failures.capture(|| drop(value));
+        }
+        failures.finish();
     }
 }
 impl<A: Send + 'static> ExactSizeIterator for PreparedChunkIntoIter<A> {}
@@ -180,7 +199,8 @@ impl<A: Send + 'static> IntoIterator for PreparedChunkValues<A> {
     /// Iterator retaining the batch slot until all values are consumed or dropped.
     type IntoIter = PreparedChunkIntoIter<A>;
     /// Transfer the slot and its unread values to the owned iterator.
-    fn into_iter(self) -> Self::IntoIter {
+    fn into_iter(mut self) -> Self::IntoIter {
+        self.values.as_mut_slice().reverse();
         PreparedChunkIntoIter { values: self }
     }
 }
@@ -202,7 +222,10 @@ impl<A: Send + 'static> AsRef<[A]> for PreparedChunkValues<A> {
 /// A prepared batch or a successful end of input.
 pub enum PreparedChunk<A: Send + 'static> {
     /// Owned batch retaining its admitted physical backing.
-    Values(/** Admitted values whose backing follows the batch into downstream consumers. */ PreparedChunkValues<A>),
+    Values(
+        /** Admitted values whose backing follows the batch into downstream consumers. */
+        PreparedChunkValues<A>,
+    ),
     /// Successful terminal observation with no further values.
     End,
 }
@@ -405,7 +428,7 @@ where
             if this.ended {
                 return Exit::Success(PreparedChunk::End);
             }
-            let mut output = match this.memory.try_checkout() {
+            let mut output = match this.memory.checkout() {
                 Ok(output) => output,
                 Err(error) => return Exit::Fail((this.on_capacity)(error)),
             };
@@ -459,7 +482,7 @@ where
         if self.ended {
             return Exit::Success(PreparedChunk::End);
         }
-        let mut output = match self.memory.try_checkout() {
+        let mut output = match self.memory.checkout() {
             Ok(output) => output,
             Err(error) => return Exit::Fail((self.on_capacity)(error)),
         };
@@ -518,7 +541,7 @@ where
         if self.ended {
             return Exit::Success(PreparedChunk::End);
         }
-        let mut output = match self.memory.try_checkout() {
+        let mut output = match self.memory.checkout() {
             Ok(output) => output,
             Err(error) => return Exit::Fail((self.on_capacity)(error)),
         };

@@ -302,7 +302,9 @@ enum Handoff<
         ownership: Ownership<R, A, E, K, V>,
     },
     /// Retire graph ownership instead of exposing it through the result.
-    Retire(#[doc = "Backing reserved before committing graph retirement."] GraphRetirementReservation),
+    Retire(
+        #[doc = "Backing reserved before committing graph retirement."] GraphRetirementReservation,
+    ),
 }
 /// Concrete per-invocation reservations for scheduled execution.
 pub struct Admission<

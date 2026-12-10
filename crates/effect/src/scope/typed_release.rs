@@ -269,7 +269,9 @@ mod tests {
     /// Fixture error separating capacity refusal from cleanup failure.
     enum Error {
         /// Physical capacity refusal preserved in its explicit memory/error channel.
-        Capacity(/** Owned payload whose lifetime is retained by this variant or adapter. */ MemoryError),
+        Capacity(
+            /** Owned payload whose lifetime is retained by this variant or adapter. */ MemoryError,
+        ),
         /// Fixture application error distinguishing cleanup failure from capacity refusal.
         Cleanup,
     }

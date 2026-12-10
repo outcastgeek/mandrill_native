@@ -77,6 +77,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &ToastProps) -> ToastProps {
@@ -92,8 +93,12 @@ fn addNeomorphClasses(props: &ToastProps) -> ToastProps {
 #[must_use]
 /// Renders `Toast` using the base markup with this family's styling applied.
 pub fn Toast(props: &ToastProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Toast(&neo_props, children)
+    base::render_toast_with_prefix_classes(
+        props,
+        "neomorph-flat",
+        shared::alert_variant_classes(props.variant),
+        children,
+    )
 }
 
 #[cfg(test)]

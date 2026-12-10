@@ -432,19 +432,29 @@ struct JsonRecordBacking(RecordBacking):
             raise SchemaIssue(
                 SchemaIssueKind.type_mismatch, 0, ValueKind.object, input.kind()
             )
-        var unknown = -1
-        for index in range(input.count()):
-            var field = input.child(index)
+        var view = input.view()
+        var first = view.first_child()
+        var current = first
+        var index = 0
+        while current:
+            var field = current.value()
             var name = field.member_name()
-            for previous in range(index):
-                var prior = input.child(previous)
-                if _compare(prior.member_name(), name) == 0:
+            var prior = first
+            for _ in range(index):
+                if not prior:
+                    raise SchemaIssue(SchemaIssueKind.invalid_definition)
+                if _compare(prior.value().member_name(), name) == 0:
                     var issue = SchemaIssue(SchemaIssueKind.duplicate_field)
                     issue.detail = resources.field(name)
                     raise issue^
+                prior = prior.value().next_sibling()
+            current = field.next_sibling()
+            index += 1
         if policy.unknown_fields.rejects:
-            for index in range(input.count()):
-                var field = input.child(index)
+            var unknown_index = -1
+            var scan = first
+            while scan:
+                var field = scan.value()
                 var name = field.member_name()
                 var known = False
                 for declared in range(names.count()):
@@ -452,15 +462,18 @@ struct JsonRecordBacking(RecordBacking):
                         known = True
                         break
                 if not known:
-                    if unknown < 0:
-                        unknown = index
-                    else:
-                        var old = input.child(unknown)
-                        if _compare(name, old.member_name()) < 0:
-                            unknown = index
-            if unknown >= 0:
-                var field = input.child(unknown)
-                var name = field.member_name()
+                    if unknown_index < 0:
+                        unknown_index = field._index
+                    elif (
+                        _compare(
+                            name, input._view_at(unknown_index).member_name()
+                        )
+                        < 0
+                    ):
+                        unknown_index = field._index
+                scan = field.next_sibling()
+            if unknown_index >= 0:
+                var name = input._view_at(unknown_index).member_name()
                 var issue: SchemaIssue
                 issue = resources.unknown(name)
                 raise issue^

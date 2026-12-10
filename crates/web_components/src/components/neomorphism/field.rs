@@ -17,16 +17,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
 }];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &FieldProps) -> FieldProps {
-    props.clone()
-}
-
-#[must_use]
 /// Renders `Field` using the base markup with this family's styling applied.
 pub fn Field(props: &FieldProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Field(&neo_props, children)
+    base::Field(props, children)
 }
 
 #[cfg(test)]

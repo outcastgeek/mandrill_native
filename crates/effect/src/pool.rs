@@ -81,9 +81,15 @@ type PopulationAdmission<E> =
 /// Primary-aware cleanup accumulation over ordinary or pre-reserved failure storage.
 enum PoolCleanup<A, E: Send + 'static> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
-    Ordinary(/** Complete retained outcome preserving primary and cleanup failure channels. */ Exit<A, E>),
+    Ordinary(
+        /** Complete retained outcome preserving primary and cleanup failure channels. */
+        Exit<A, E>,
+    ),
     /// Counted caller-provisioned storage retaining the same physical generation through its final owner.
-    Prepared(/** Pre-reserved failure accumulator retaining the original primary outcome. */ PreparedCleanupAccumulator<A, E>),
+    Prepared(
+        /** Pre-reserved failure accumulator retaining the original primary outcome. */
+        PreparedCleanupAccumulator<A, E>,
+    ),
 }
 impl<A, E: Send + 'static> PoolCleanup<A, E> {
     /// Initializes the selected ownership or state adapter from its supplied inputs.
@@ -175,7 +181,10 @@ enum Shutdown<E> {
     /// Canonical shutdown/return is running and concurrent callers must join its settlement.
     Closing,
     /// Canonical shutdown/return settled; optional retained outcome is available to its designated consumer.
-    Closed(/** Complete retained outcome preserving primary and cleanup failure channels. */ Option<Exit<(), E>>),
+    Closed(
+        /** Complete retained outcome preserving primary and cleanup failure channels. */
+        Option<Exit<(), E>>,
+    ),
 }
 /// Typed inner used by pool.
 ///
@@ -226,7 +235,10 @@ enum IdleQueue<T> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
     Ordinary(/** FIFO idle-entry queue using the selected physical storage backend. */ VecDeque<T>),
     /// Counted caller-provisioned storage retaining the same physical generation through its final owner.
-    Prepared(/** FIFO idle-entry queue using the selected physical storage backend. */ crate::internal::waiting::PreparedWaiting<T>),
+    Prepared(
+        /** FIFO idle-entry queue using the selected physical storage backend. */
+        crate::internal::waiting::PreparedWaiting<T>,
+    ),
 }
 
 impl<T> IdleQueue<T> {
@@ -763,9 +775,15 @@ fn retire_ordinary_population<E>(mut detached: Option<Arc<OrdinaryPopulation<E>>
 /// Ordinary or counted-prepared population ownership using the same acceptance protocol.
 enum PopulationJob<E: Send + 'static> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
-    Ordinary(/** Population control ownership retained through acceptance, settlement, and observation. */ Arc<OrdinaryPopulation<E>>),
+    Ordinary(
+        /** Population control ownership retained through acceptance, settlement, and observation. */
+         Arc<OrdinaryPopulation<E>>,
+    ),
     /// Counted caller-provisioned storage retaining the same physical generation through its final owner.
-    Prepared(/** Population control ownership retained through acceptance, settlement, and observation. */ RetiringPopulation<E>),
+    Prepared(
+        /** Population control ownership retained through acceptance, settlement, and observation. */
+         RetiringPopulation<E>,
+    ),
 }
 
 impl<E: Send + 'static> PopulationJob<E> {
@@ -1051,7 +1069,7 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Slot<T, E> {
     /// Checks out physical operation ownership before payload construction or business dispatch.
     fn reserve(storage: &PreparedStorage<T, E>) -> Result<Self, MemoryError> {
         Ok(Self {
-            entry: Some(storage.resources.try_checkout()?),
+            entry: Some(storage.resources.checkout()?),
             evaluation: Some(PreparedNestedReservation::reserve(
                 &storage.evaluation_frames,
             )?),
@@ -1060,7 +1078,7 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Slot<T, E> {
             )?),
             ownership: ResourceOwnership {
                 pool: Weak::new(),
-                diagnostic: Some(storage.diagnostic_permits.try_checkout()?),
+                diagnostic: Some(storage.diagnostic_permits.checkout()?),
             },
         })
     }
@@ -1246,9 +1264,13 @@ fn retire_entry<T: Send + Sync + 'static, E: Send + 'static>(entry: EntrySlot<T,
 /// Ordinary or prepared strong entry identity whose last release performs ordered retirement.
 enum EntryRef<T: Send + Sync + 'static, E: Send + 'static> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
-    Ordinary(/** Strong entry owner preventing reuse of this physical generation. */ Arc<Entry<T, E>>),
+    Ordinary(
+        /** Strong entry owner preventing reuse of this physical generation. */ Arc<Entry<T, E>>,
+    ),
     /// Counted caller-provisioned storage retaining the same physical generation through its final owner.
-    Prepared(/** Strong entry owner preventing reuse of this physical generation. */ RetiringEntry<T, E>),
+    Prepared(
+        /** Strong entry owner preventing reuse of this physical generation. */ RetiringEntry<T, E>,
+    ),
 }
 
 impl<T: Send + Sync + 'static, E: Send + 'static> EntryRef<T, E> {
@@ -1309,7 +1331,10 @@ enum LeasePhase<E> {
     /// Canonical shutdown/return is running and concurrent callers must join its settlement.
     Closing,
     /// Canonical shutdown/return settled; optional retained outcome is available to its designated consumer.
-    Closed(/** Complete retained outcome preserving primary and cleanup failure channels. */ Option<Exit<(), E>>),
+    Closed(
+        /** Complete retained outcome preserving primary and cleanup failure channels. */
+        Option<Exit<(), E>>,
+    ),
 }
 /// Typed lease inner used by pool.
 ///
@@ -1400,9 +1425,15 @@ fn retire_lease<T: Send + Sync + 'static, E: Send + 'static>(lease: LeaseSlot<T,
 /// Ordinary or prepared strong lease identity, retaining an ended generation until its last observer.
 enum LeaseControl<T: Send + Sync + 'static, E: Send + 'static> {
     /// Ordinary ownership/storage preserving its existing allocation and lifecycle semantics.
-    Ordinary(/** Strong lease-control owner retaining this generation after it ends. */ Arc<LeaseInner<T, E>>),
+    Ordinary(
+        /** Strong lease-control owner retaining this generation after it ends. */
+        Arc<LeaseInner<T, E>>,
+    ),
     /// Counted caller-provisioned storage retaining the same physical generation through its final owner.
-    Prepared(/** Strong lease-control owner retaining this generation after it ends. */ RetiringLease<T, E>),
+    Prepared(
+        /** Strong lease-control owner retaining this generation after it ends. */
+        RetiringLease<T, E>,
+    ),
 }
 impl<T: Send + Sync + 'static, E: Send + 'static> LeaseControl<T, E> {
     /// Wraps caller-provisioned queue or counted control storage in its prepared retirement adapter.
@@ -2550,7 +2581,7 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
     /// Acquires one lease generation and its separate primary, scope-finalizer, and abandonment owners before publication.
     fn reserve_lease_control(&self) -> Result<LeaseReservation<T, E>, MemoryError> {
         let primary = match &self.inner.prepared_storage {
-            Some(storage) => LeaseControl::prepared(storage.leases.try_checkout()?.share()),
+            Some(storage) => LeaseControl::prepared(storage.leases.checkout()?.share()),
             None => LeaseControl::Ordinary(Arc::new(LeaseInner::new(
                 LeaseState::ended(),
                 PoolSignal::ordinary(),
@@ -3142,7 +3173,7 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
     ) -> Effect<bool, E, R> {
         let pool = self.clone();
         Effect::ready(move |_, context| {
-            let slot = match snapshots.slots.try_checkout() {
+            let slot = match snapshots.slots.checkout() {
                 Ok(slot) => slot,
                 Err(error) => return Exit::Fail(on_error(error)),
             };
@@ -3307,7 +3338,7 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
         for _ in 0..new_jobs {
             let (job, slot) = match &self.inner.prepared_storage {
                 Some(storage) => (
-                    PopulationJob::prepared(storage.controls.try_checkout()?.share()),
+                    PopulationJob::prepared(storage.controls.checkout()?.share()),
                     Slot::reserve(storage)?,
                 ),
                 None => (
@@ -3821,11 +3852,17 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Drop for ShutdownDriver<T, E> 
 /// - `E`: Domain-error type.
 enum PopulationState<E> {
     /// Provider submission has not committed; an early worker outcome remains provisional.
-    Submitting(/** Complete retained outcome preserving primary and cleanup failure channels. */ Option<Exit<(), E>>),
+    Submitting(
+        /** Complete retained outcome preserving primary and cleanup failure channels. */
+        Option<Exit<(), E>>,
+    ),
     /// Work or key admission remains pending; provisional data cannot yet become a committed outcome.
     Pending,
     /// Accepted task completed; its outcome remains until the designated observer takes it.
-    Settled(/** Complete retained outcome preserving primary and cleanup failure channels. */ Option<Exit<(), E>>),
+    Settled(
+        /** Complete retained outcome preserving primary and cleanup failure channels. */
+        Option<Exit<(), E>>,
+    ),
 }
 /// Typed population used by pool.
 ///

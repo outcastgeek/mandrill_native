@@ -49,9 +49,15 @@ pub struct OrdinaryBoundary {
 /// Checkpoint ownership for ordinary or physically prepared JSON writer boundaries.
 pub enum WriterBoundary {
     /// Checkpoint backed by ordinary writer identity and container counters.
-    Ordinary(/** Ordinary writer boundary snapshot used by codec completion checking. */ OrdinaryBoundary),
+    Ordinary(
+        /** Ordinary writer boundary snapshot used by codec completion checking. */
+        OrdinaryBoundary,
+    ),
     /// Checkpoint retaining a prepared boundary snapshot.
-    Prepared(/** Physically admitted writer boundary snapshot retaining its identity token. */ super::prepared_json_writer::Boundary),
+    Prepared(
+        /** Physically admitted writer boundary snapshot retaining its identity token. */
+        super::prepared_json_writer::Boundary,
+    ),
 }
 /// Snapshot identifying a writer container and its value count at codec entry.
 enum ContainerBoundary {
@@ -969,9 +975,15 @@ impl JsonWriter {
         /// Explicit iterative JSON traversal frame carrying its current node or structural continuation.
         enum Frame<'a> {
             /// Traversal work for one encoded value before its children or closing delimiter are emitted.
-            Value(/** Traversal work for one encoded value before its children or closing delimiter are emitted. */ &'a JsonValue),
+            Value(
+                /** Traversal work for one encoded value before its children or closing delimiter are emitted. */
+                 &'a JsonValue,
+            ),
             /// Traversal work emitting an object property name before its child value.
-            Property(/** Borrowed or shared original text retained for this value or diagnostic. */ &'a str),
+            Property(
+                /** Borrowed or shared original text retained for this value or diagnostic. */
+                &'a str,
+            ),
             /// Structural continuation closing the currently open array after its children.
             EndArray,
             /// Structural continuation closing the currently open object after its fields.

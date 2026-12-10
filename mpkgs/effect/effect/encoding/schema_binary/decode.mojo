@@ -17,11 +17,12 @@ from .encode import (
     retained,
     kind,
     count,
-    child,
     field,
     text,
     member,
     missing,
+    _first_child_index,
+    _next_node,
 )
 from ...schema.ast import (
     SchemaAst,
@@ -351,6 +352,8 @@ def _step[
             equal = value.count == count(literal)
             if equal:
                 frame.mode = 31 if expected == ValueKind.array else 32
+                frame.start = _first_child_index(literal)
+                frame.parent = value.first
                 stack.push(frame^)
                 return
         if not equal:
@@ -359,10 +362,17 @@ def _step[
     if frame.mode == 31 or frame.mode == 32:
         if frame.next == frame.count:
             return
-        var literal = child(frame.literal.value(), frame.next)
+        var lit_cursor = frame.start
+        var literal = _next_node(frame.literal.value(), lit_cursor)
+        frame.start = lit_cursor
         var index: Int
         if frame.mode == 31:
-            index = _child_index(document, frame.node, frame.next)
+            index = frame.parent
+            if index < 0:
+                raise BinaryError.schema(
+                    SchemaIssue(SchemaIssueKind.invalid_definition)
+                )
+            frame.parent = _view(document, index).next
         else:
             var found = _field_index(document, frame.node, member(literal))
             if not found:

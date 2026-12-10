@@ -172,15 +172,26 @@ struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
     def notify_waiters(mut self):
         """Wake all parked receivers outside the state gate."""
+        comptime _NOTIFY_BATCH = 16
+        var wakes = Array[Optional[_RunWake], _NOTIFY_BATCH]()
         while True:
-            var wake: Optional[_RunWake]
+            var count = 0
+            var more = False
             with BlockingScopedLock(self.gate):
-                if not self.waiters:
-                    break
-                wake = self.unlink_locked(self.waiters.value())
-            if wake:
-                wake.value().notify()
-            _ = wake^
+                while self.waiters:
+                    var wake = self.unlink_locked(self.waiters.value())
+                    if wake:
+                        wakes[count] = wake.take()
+                        count += 1
+                        if count == _NOTIFY_BATCH:
+                            more = Bool(self.waiters)
+                            break
+            for index in range(count):
+                var ready = wakes[index].take()
+                ready.notify()
+                _ = ready^
+            if not more:
+                return
 
     def replace_locked(
         mut self, var next: WatchView[Self.T]

@@ -187,10 +187,12 @@ def _merge_child(
         output.truncate(start + 1)
     except error:
         raise SchemaIssue.backing(error)
-    for index in range(child.count()):
-        var value = child.child(index)
-        var name = value.member_name()
+    var cursor = child.view().first_child()
+    while cursor:
+        var item = cursor.value()
+        var name = item.member_name()
         if _overrides(schema, name, has_default):
+            cursor = item.next_sibling()
             continue
         if output.as_span()[len(output) - 1] != UInt8(123):
             _raw(output, ",")
@@ -200,7 +202,9 @@ def _merge_child(
             current = context.fresh()
         except error:
             raise SchemaIssue.backing(error)
+        var value = child._materialize(item)
         writers.write_into(value, output, current)
+        cursor = item.next_sibling()
 
 
 def _reference(

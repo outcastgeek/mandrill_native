@@ -523,11 +523,32 @@ pub fn panelShowExpr(props: &MegaDropdownPanelProps) -> String {
 #[must_use]
 /// Renders mega dropdown nav markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn MegaDropdownNav(props: &MegaDropdownNavProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let active_signal = props.active_dropdown_signal();
     html! {
-        div class=(props.build_nav_classes()) data-signals=(buildSignals(props)) data-testid=[attr(&attrs, "data-testid")] {
-            div data-show=(format!("${} !== ''", props.active_dropdown_signal())) data-on:click=(format!("${} = ''", props.active_dropdown_signal())) class=(props.build_backdrop_classes()) style="display: none;" {}
-            header role="banner" class=(props.build_header_classes()) {}
+        div
+            class=(shared::render_classes(&["relative w-full", props.class.as_str()]))
+            data-signals=(buildSignals(props))
+            data-testid=[attr(attrs, "data-testid")]
+        {
+            div
+                data-show=(maud::display(format_args!("${active_signal} !== ''")))
+                data-on:click=(maud::display(format_args!("${active_signal} = ''")))
+                class=(shared::render_classes(&[
+                    "fixed inset-0 bg-transparent",
+                    props.backdrop_z_index.as_str(),
+                    props.backdrop_class.as_str(),
+                ]))
+                style="display: none;"
+            {}
+            header
+                role="banner"
+                class=(shared::render_classes(&[
+                    "relative",
+                    props.header_z_index.as_str(),
+                    props.header_class.as_str(),
+                ]))
+            {}
         }
     }
 }
@@ -535,13 +556,36 @@ pub fn MegaDropdownNav(props: &MegaDropdownNavProps) -> Markup {
 #[must_use]
 /// Renders mega dropdown trigger markup. Emits client-side event bindings for its controls.
 pub fn MegaDropdownTrigger(props: &MegaDropdownTriggerProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let active_signal = props.active_dropdown_signal();
     html! {
-        div class=(props.build_trigger_classes()) data-on:mouseenter=(triggerMouseEnterExpr(props)) data-testid=[attr(&attrs, "data-testid")] {
-            button class=(props.build_button_classes()) data-on:click=(triggerClickExpr(props)) {
+        div
+            class=(shared::render_classes(&["relative", props.class.as_str()]))
+            data-on:mouseenter=(maud::display(format_args!("${active_signal} = '{}'", props.id)))
+            data-testid=[attr(attrs, "data-testid")]
+        {
+            button
+                class=(shared::render_classes(&[
+                    "inline-flex items-center gap-1.5 rounded-md px-3 py-2 text-sm font-medium text-foreground hover:bg-muted",
+                    props.button_class.as_str(),
+                ]))
+                data-on:click=(maud::display(format_args!(
+                    "${active_signal} = ${active_signal} === '{0}' ? '' : '{0}'",
+                    props.id
+                )))
+            {
                 (&props.label)
                 @if props.show_chevron {
-                    svg class="w-3 h-3 transition-transform" data-class=(triggerChevronClassExpr(props)) fill="none" stroke="currentColor" viewBox="0 0 24 24" {
+                    svg
+                        class="w-3 h-3 transition-transform"
+                        data-class=(maud::display(format_args!(
+                            "{{'rotate-180': ${active_signal} === '{}'}}",
+                            props.id
+                        )))
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                    {
                         path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" {}
                     }
                 }
@@ -553,21 +597,36 @@ pub fn MegaDropdownTrigger(props: &MegaDropdownTriggerProps) -> Markup {
 #[must_use]
 /// Renders mega dropdown panel markup.
 pub fn MegaDropdownPanel(props: &MegaDropdownPanelProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_panel_classes()) style=(format!("display: none; {}", props.build_panel_style())) data-show=(panelShowExpr(props)) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_panel_classes()) style=(maud::display(format_args!("display: none; {}", props.build_panel_style()))) data-show=(panelShowExpr(props)) data-testid=[attr(attrs, "data-testid")] {
             div class=(props.build_content_classes()) {}
         }
     }
 }
 
-#[must_use]
-/// Renders mega dropdown feature link markup.
-pub fn MegaDropdownFeatureLink(props: &MegaDropdownFeatureLinkProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders `MegaDropdownFeatureLink` with a fallback class used when `props.class` is empty.
+pub(crate) fn render_feature_link_with_fallback_class(
+    props: &MegaDropdownFeatureLinkProps,
+    fallback_class: &str,
+) -> Markup {
+    let attrs = &props.attributes;
+    let class_str = if props.class.is_empty() {
+        fallback_class
+    } else {
+        props.class.as_str()
+    };
+    let link_parts = [
+        "group flex items-start gap-3 rounded-xl p-3 transition-colors hover:bg-muted/60",
+        class_str,
+    ];
+    let icon_parts = [
+        "flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-muted text-foreground",
+        props.icon_class.as_str(),
+    ];
     html! {
-        a href=(&props.href) class=(shared::build_classes(&["group flex items-start gap-3 rounded-xl p-3 transition-colors hover:bg-muted/60", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
-            div class=(shared::build_classes(&["flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-muted text-foreground", props.icon_class.as_str()])) {
+        a href=(&props.href) class=(shared::render_classes(&link_parts)) data-testid=[attr(attrs, "data-testid")] {
+            div class=(shared::render_classes(&icon_parts)) {
                 span class="text-lg leading-none" { (&props.icon) }
             }
             div class="min-w-0" {
@@ -579,17 +638,39 @@ pub fn MegaDropdownFeatureLink(props: &MegaDropdownFeatureLinkProps) -> Markup {
 }
 
 #[must_use]
-/// Renders mega dropdown featured card markup.
-pub fn MegaDropdownFeaturedCard(props: &MegaDropdownFeaturedCardProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders mega dropdown feature link markup.
+pub fn MegaDropdownFeatureLink(props: &MegaDropdownFeatureLinkProps) -> Markup {
+    render_feature_link_with_fallback_class(props, "")
+}
+
+/// Renders `MegaDropdownFeaturedCard` with a fallback class used when `props.class` is empty.
+pub(crate) fn render_featured_card_with_fallback_class(
+    props: &MegaDropdownFeaturedCardProps,
+    fallback_class: &str,
+) -> Markup {
+    let attrs = &props.attributes;
+    let class_str = if props.class.is_empty() {
+        fallback_class
+    } else {
+        props.class.as_str()
+    };
+    let wrapper_parts = [props.width.as_str(), class_str];
+    let icon_parts = [
+        "w-8 h-8 rounded-full bg-gradient-to-br flex items-center justify-center text-primary-foreground text-sm font-bold",
+        props.gradient_class.as_str(),
+    ];
+    let banner_parts = [
+        "h-[140px] relative bg-gradient-to-br",
+        props.gradient_class.as_str(),
+    ];
     html! {
-        div class=(shared::build_classes(&[props.width.as_str(), props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&wrapper_parts)) data-testid=[attr(attrs, "data-testid")] {
             a href=(&props.href) class="block" {
                 div class="bg-muted rounded-xl overflow-hidden flex flex-col hover:shadow-lg transition-shadow" {
                     div class="p-4" {
                         div class="flex items-center justify-between mb-2" {
                             div class="flex items-center gap-2" {
-                                span class=(shared::build_classes(&["w-8 h-8 rounded-full bg-gradient-to-br flex items-center justify-center text-primary-foreground text-sm font-bold", props.gradient_class.as_str()])) { (&props.icon) }
+                                span class=(shared::render_classes(&icon_parts)) { (&props.icon) }
                                 span class="font-medium text-foreground" { (&props.title) }
                             }
                             div class="w-7 h-7 rounded-full bg-muted hover:bg-muted/80 flex items-center justify-center transition-colors duration-150" { "→" }
@@ -597,7 +678,7 @@ pub fn MegaDropdownFeaturedCard(props: &MegaDropdownFeaturedCardProps) -> Markup
                         h4 class="text-base font-medium text-foreground" { (&props.subtitle) }
                         p class="text-sm text-muted-foreground mt-1" { (&props.description) }
                     }
-                    div class=(shared::build_classes(&["h-[140px] relative bg-gradient-to-br", props.gradient_class.as_str()])) {
+                    div class=(shared::render_classes(&banner_parts)) {
                         div class="absolute inset-0 flex items-center justify-center" { span class="text-primary-foreground/30 text-5xl" { "⚡" } }
                     }
                 }
@@ -607,11 +688,21 @@ pub fn MegaDropdownFeaturedCard(props: &MegaDropdownFeaturedCardProps) -> Markup
 }
 
 #[must_use]
+/// Renders mega dropdown featured card markup.
+pub fn MegaDropdownFeaturedCard(props: &MegaDropdownFeaturedCardProps) -> Markup {
+    render_featured_card_with_fallback_class(props, "")
+}
+
+#[must_use]
 /// Renders mega dropdown footer markup.
 pub fn MegaDropdownFooter(props: &MegaDropdownFooterProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let footer_parts = [
+        "flex items-center gap-2 border-t border-border bg-primary px-4 py-3",
+        props.class.as_str(),
+    ];
     html! {
-        div class=(shared::build_classes(&["flex items-center gap-2 border-t border-border bg-primary px-4 py-3", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&footer_parts)) data-testid=[attr(attrs, "data-testid")] {
             @for (idx, link) in props.links.iter().enumerate() {
                 @if idx > 0 { span class="text-muted-foreground/30" { "|" } }
                 a href=(&link.href) class="text-xs text-primary-foreground hover:text-muted-foreground transition-colors duration-150" { (&link.text) }
@@ -623,9 +714,10 @@ pub fn MegaDropdownFooter(props: &MegaDropdownFooterProps) -> Markup {
 #[must_use]
 /// Renders mega dropdown section markup.
 pub fn MegaDropdownSection(props: &MegaDropdownSectionProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let section_parts = ["grid gap-2", props.grid_cols.as_str(), props.class.as_str()];
     html! {
-        div class=(shared::build_classes(&["grid gap-2", props.grid_cols.as_str(), props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&section_parts)) data-testid=[attr(attrs, "data-testid")] {
             @if !props.title.is_empty() {
                 div class="col-span-full mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground" { (&props.title) }
             }

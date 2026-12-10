@@ -1,6 +1,7 @@
 //! `SQLx` migration storage, file lifecycle, locking, and transactional application for Turso.
 
 use std::{
+    borrow::Cow,
     fmt,
     path::Path,
     str::FromStr,
@@ -325,7 +326,7 @@ async fn remove_known_database_files(path: &Path) -> Result<(), Error> {
 /// Execute the migration SQL and mark its version as applied after successful execution.
 async fn execute_migration(
     conn: &mut TursoConnection,
-    table_name: &SqliteIdentifierPath,
+    table_name: &SqliteIdentifierPath<'_>,
     migration: &Migration,
 ) -> Result<(), MigrateError> {
     let _ = conn
@@ -341,7 +342,7 @@ async fn execute_migration(
 /// Write the version, checksum, and success flag to the validated migration table.
 async fn insert_migration_row(
     conn: &mut TursoConnection,
-    table_name: &SqliteIdentifierPath,
+    table_name: &SqliteIdentifierPath<'_>,
     migration: &Migration,
     success: bool,
 ) -> Result<(), MigrateError> {
@@ -364,7 +365,7 @@ VALUES ( ?1, ?2, ?3, ?4, -1 )
 /// Revert the migration within the supplied transaction and commit on success.
 async fn revert_transaction(
     mut transaction: sqlx_core::transaction::Transaction<'_, Turso>,
-    table_name: &SqliteIdentifierPath,
+    table_name: &SqliteIdentifierPath<'_>,
     migration: &Migration,
 ) -> Result<(), MigrateError> {
     revert_migration(&mut transaction, table_name, migration).await?;
@@ -375,7 +376,7 @@ async fn revert_transaction(
 /// Execute the revert SQL and remove the version from the migration table.
 async fn revert_migration(
     conn: &mut TursoConnection,
-    table_name: &SqliteIdentifierPath,
+    table_name: &SqliteIdentifierPath<'_>,
     migration: &Migration,
 ) -> Result<(), MigrateError> {
     let _ = conn
@@ -398,14 +399,14 @@ WHERE version = ?1
 
 #[derive(Debug, Eq, PartialEq)]
 /// Validated identifier component formatted with `SQLite` double-quote escaping.
-struct SqliteIdentifier(
-    /// Validated component text held before SQL quoting.
-    String,
+struct SqliteIdentifier<'a>(
+    /// Validated component text borrowed when unescaped or owned when unescaping doubled quotes.
+    Cow<'a, str>,
 );
 
-impl SqliteIdentifier {
+impl<'a> SqliteIdentifier<'a> {
     /// Parse exactly one complete identifier component.
-    fn parse(value: &str) -> Result<Self, MigrateError> {
+    fn parse(value: &'a str) -> Result<Self, MigrateError> {
         let (identifier, rest) = Self::parse_prefix(value, value)?;
         if !rest.is_empty() {
             return Err(invalid_identifier(value));
@@ -415,7 +416,7 @@ impl SqliteIdentifier {
     }
 
     /// Read an identifier component and return the unconsumed suffix.
-    fn parse_prefix<'a>(value: &'a str, original: &str) -> Result<(Self, &'a str), MigrateError> {
+    fn parse_prefix(value: &'a str, original: &str) -> Result<(Self, &'a str), MigrateError> {
         if let Some(quoted) = value.strip_prefix('"') {
             return Self::parse_quoted_prefix(quoted, original);
         }
@@ -424,12 +425,9 @@ impl SqliteIdentifier {
     }
 
     /// Parse an unquoted identifier using the restricted ASCII name grammar.
-    fn parse_bare_prefix<'a>(
-        value: &'a str,
-        original: &str,
-    ) -> Result<(Self, &'a str), MigrateError> {
-        let mut chars = value.char_indices().peekable();
-        let Some((_, first)) = chars.next() else {
+    fn parse_bare_prefix(value: &'a str, original: &str) -> Result<(Self, &'a str), MigrateError> {
+        let bytes = value.as_bytes();
+        let Some(&first) = bytes.first() else {
             return Err(invalid_identifier(original));
         };
 
@@ -437,116 +435,130 @@ impl SqliteIdentifier {
             return Err(invalid_identifier(original));
         }
 
-        let mut end = first.len_utf8();
-        while let Some((index, ch)) = chars.peek().copied() {
-            if !is_identifier_continue(ch) {
-                break;
-            }
-
-            end = index + ch.len_utf8();
-            let _ = chars.next();
-        }
-
-        Ok((Self(value[..end].to_owned()), &value[end..]))
+        let end = bytes
+            .iter()
+            .skip(1)
+            .position(|&byte| !is_identifier_continue(byte))
+            .map_or(bytes.len(), |offset| offset + 1);
+        let (head, rest) = value.split_at(end);
+        Ok((Self(Cow::Borrowed(head)), rest))
     }
 
     /// Parse a double-quoted identifier and interpret doubled quotes as a literal quote.
-    fn parse_quoted_prefix<'a>(
+    fn parse_quoted_prefix(
         value: &'a str,
         original: &str,
     ) -> Result<(Self, &'a str), MigrateError> {
-        let mut identifier = String::new();
-        let mut chars = value.char_indices().peekable();
+        let mut owned: Option<String> = None;
+        let mut chunk_start = 0;
+        let mut bytes = value.as_bytes().iter().copied().enumerate();
 
-        while let Some((index, ch)) = chars.next() {
-            if ch != '"' {
-                identifier.push(ch);
+        while let Some((index, byte)) = bytes.next() {
+            if byte != b'"' {
                 continue;
             }
 
-            if chars.peek().is_some_and(|(_, next)| *next == '"') {
-                identifier.push('"');
-                let _ = chars.next();
+            let after_quote = index + 1;
+            if value.as_bytes().get(after_quote) == Some(&b'"') {
+                let buffer = owned.get_or_insert_with(|| String::with_capacity(value.len()));
+                let (before, _) = value.split_at(index);
+                let (_, segment) = before.split_at(chunk_start);
+                buffer.push_str(segment);
+                buffer.push('"');
+                let _ = bytes.next();
+                chunk_start = after_quote + 1;
                 continue;
             }
 
-            if identifier.is_empty() {
+            let (_, rest) = value.split_at(after_quote);
+            if let Some(mut buffer) = owned {
+                let (before, _) = value.split_at(index);
+                let (_, segment) = before.split_at(chunk_start);
+                buffer.push_str(segment);
+                if buffer.is_empty() {
+                    return Err(invalid_identifier(original));
+                }
+                return Ok((Self(Cow::Owned(buffer)), rest));
+            }
+
+            if index == 0 {
                 return Err(invalid_identifier(original));
             }
-
-            let rest_start = index + ch.len_utf8();
-            return Ok((Self(identifier), &value[rest_start..]));
+            let (identifier, _) = value.split_at(index);
+            return Ok((Self(Cow::Borrowed(identifier)), rest));
         }
 
         Err(invalid_identifier(original))
     }
-
-    /// Double every embedded quote for safe insertion within quoted SQL identifiers.
-    fn escaped(&self) -> String {
-        self.0.replace('"', "\"\"")
-    }
 }
 
-impl fmt::Display for SqliteIdentifier {
+impl fmt::Display for SqliteIdentifier<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "\"{}\"", self.escaped())
+        f.write_str("\"")?;
+        let mut rest = self.0.as_ref();
+        while let Some(quote) = rest.find('"') {
+            let (before, after) = rest.split_at(quote);
+            f.write_str(before)?;
+            f.write_str("\"\"")?;
+            rest = after.strip_prefix('"').unwrap_or_default();
+        }
+        f.write_str(rest)?;
+        f.write_str("\"")
     }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 /// Validated possibly schema-qualified identifier path for migration table SQL.
-struct SqliteIdentifierPath(
-    /// One table name and its optional leading schema component.
-    Vec<SqliteIdentifier>,
-);
+struct SqliteIdentifierPath<'a> {
+    /// Optional leading schema qualifier.
+    schema: Option<SqliteIdentifier<'a>>,
+    /// Target migration table identifier.
+    table: SqliteIdentifier<'a>,
+}
 
-impl SqliteIdentifierPath {
+impl<'a> SqliteIdentifierPath<'a> {
     /// Read a table identifier with at most one schema qualifier and reject trailing content.
-    fn parse(value: &str) -> Result<Self, MigrateError> {
-        let (first, mut rest) = SqliteIdentifier::parse_prefix(value, value)?;
-        let mut parts = vec![first];
-
-        while let Some(next) = rest.strip_prefix('.') {
-            if parts.len() == 2 {
+    fn parse(value: &'a str) -> Result<Self, MigrateError> {
+        let (first, rest) = SqliteIdentifier::parse_prefix(value, value)?;
+        if let Some(next) = rest.strip_prefix('.') {
+            let (second, remaining) = SqliteIdentifier::parse_prefix(next, value)?;
+            if !remaining.is_empty() {
                 return Err(invalid_identifier(value));
             }
-
-            let (part, remaining) = SqliteIdentifier::parse_prefix(next, value)?;
-            parts.push(part);
-            rest = remaining;
+            return Ok(Self {
+                schema: Some(first),
+                table: second,
+            });
         }
 
         if !rest.is_empty() {
             return Err(invalid_identifier(value));
         }
 
-        Ok(Self(parts))
+        Ok(Self {
+            schema: None,
+            table: first,
+        })
     }
 }
 
-impl fmt::Display for SqliteIdentifierPath {
+impl fmt::Display for SqliteIdentifierPath<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut parts = self.0.iter();
-        if let Some(first) = parts.next() {
-            write!(f, "{first}")?;
+        if let Some(schema) = &self.schema {
+            write!(f, "{schema}.")?;
         }
-
-        for part in parts {
-            write!(f, ".{part}")?;
-        }
-
-        Ok(())
+        write!(f, "{}", self.table)
     }
 }
 
-/// Recognize the ASCII alphabetic characters and underscore accepted at the start of a bare name.
-const fn is_identifier_start(ch: char) -> bool {
-    ch == '_' || ch.is_ascii_alphabetic()
+/// Recognize the ASCII alphabetic bytes and underscore accepted at the start of a bare name.
+const fn is_identifier_start(byte: u8) -> bool {
+    byte == b'_' || byte.is_ascii_alphabetic()
 }
 
-/// Recognize the ASCII alphanumerics and underscore accepted after the first name character.
-const fn is_identifier_continue(ch: char) -> bool {
-    ch == '_' || ch.is_ascii_alphanumeric()
+/// Recognize the ASCII alphanumeric bytes and underscore accepted after the first name byte.
+const fn is_identifier_continue(byte: u8) -> bool {
+    byte == b'_' || byte.is_ascii_alphanumeric()
 }
 
 /// Report a rejected migration table identifier through the configuration error channel.

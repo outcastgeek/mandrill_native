@@ -157,26 +157,19 @@ def _register_driver_waker[
             drv.wake_slot.value().fire()
 
 
-def _trampoline_start[
+def _trampoline_start_with_view[
     E: Movable & Deinitable,
     R: HasAsgiRequestBinding & Deinitable,
 ](
+    ref ctx: _MojoAppContext[E, R],
     app_ctx: c_size_t,
     rust_invocation: c_size_t,
     scope_kind: UInt8,
-    scope_view_ptr: Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
+    view: CAsgiScopeHeaderView,
     rust_wake_ctx: c_size_t,
     rust_wake_fn: CAsgiWakeFn,
-    _out_quick_reply: Pointer[CAsgiQuickReply, MutUntrackedOrigin],
     out_driver: Pointer[c_size_t, MutUntrackedOrigin],
-) abi("C") -> Int32:
-    if app_ctx == c_size_t(0) or Int(out_driver) == 0:
-        return ASGI_ERR_DEFECT
-    ref ctx = pinned_ptr[_MojoAppContext[E, R]](app_ctx)[]
-    var view = CAsgiScopeHeaderView.zeroed()
-    view.kind = scope_kind
-    if Int(scope_view_ptr) != 0:
-        view = scope_view_ptr[]
+) -> Int32:
     try:
         var cancel = RunCancellation.prepare(ctx.driver_memory)
         var conn = AsgiConnection.from_view(rust_invocation, view)
@@ -204,7 +197,7 @@ def _trampoline_start[
         var cur_phase = _PHASE_APP
         var cur_driver: Optional[
             RunDriver[RawEffectOperation[NoneType, E, R]]
-        ] = driver^
+        ] = (driver^)
         var cur_observer: Optional[RunObserver[NoneType, FailureReason[E]]] = (
             observer^
         )
@@ -279,6 +272,48 @@ def _trampoline_start[
         return ASGI_ERR_MEMORY_BUDGET
 
 
+def _trampoline_start[
+    E: Movable & Deinitable,
+    R: HasAsgiRequestBinding & Deinitable,
+](
+    app_ctx: c_size_t,
+    rust_invocation: c_size_t,
+    scope_kind: UInt8,
+    scope_view_ptr: Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
+    rust_wake_ctx: c_size_t,
+    rust_wake_fn: CAsgiWakeFn,
+    _out_quick_reply: Pointer[CAsgiQuickReply, MutUntrackedOrigin],
+    out_driver: Pointer[c_size_t, MutUntrackedOrigin],
+) abi("C") -> Int32:
+    if app_ctx == c_size_t(0) or Int(out_driver) == 0:
+        return ASGI_ERR_DEFECT
+    ref ctx = pinned_ptr[_MojoAppContext[E, R]](app_ctx)[]
+    if Int(scope_view_ptr) != 0:
+        return _trampoline_start_with_view[E, R](
+            ctx,
+            app_ctx,
+            rust_invocation,
+            scope_kind,
+            scope_view_ptr[],
+            rust_wake_ctx,
+            rust_wake_fn,
+            out_driver,
+        )
+    else:
+        var fallback_view = CAsgiScopeHeaderView.zeroed()
+        fallback_view.kind = scope_kind
+        return _trampoline_start_with_view[E, R](
+            ctx,
+            app_ctx,
+            rust_invocation,
+            scope_kind,
+            fallback_view,
+            rust_wake_ctx,
+            rust_wake_fn,
+            out_driver,
+        )
+
+
 def _handle_stack_settlement[
     E: Movable & Deinitable,
     R: HasAsgiRequestBinding & Deinitable,
@@ -295,9 +330,8 @@ def _handle_stack_settlement[
 ) -> Bool:
     """Apply `AsgiPolicy[E, R]` on the stack inside `_trampoline_start` without pinning a driver.
     """
-    var scope = AsgiScope.from_view(rust_invocation, view)
     if exit.is_success():
-        _notify_on_exit(ctx.policy, exit^, scope)
+        _notify_on_exit(ctx.policy, exit^, rust_invocation, view)
         return True
 
     var reason: FailureReason[E]
@@ -320,7 +354,8 @@ def _handle_stack_settlement[
                 _notify_on_exit(
                     ctx.policy,
                     Exit[NoneType, E].failure(other_reason^),
-                    scope,
+                    rust_invocation,
+                    view,
                 )
                 return True
             try:
@@ -350,7 +385,8 @@ def _handle_stack_settlement[
                     _notify_on_exit(
                         ctx.policy,
                         Exit[NoneType, E].failure(start_reason^),
-                        scope,
+                        rust_invocation,
+                        view,
                     )
                     return True
                 phase = _PHASE_ON_ERROR
@@ -367,11 +403,21 @@ def _handle_stack_settlement[
                         rust_invocation, UInt16(500), "Internal Server Error"
                     )
                 return True
-        _notify_on_exit(ctx.policy, Exit[NoneType, E].failure(reason^), scope)
+        _notify_on_exit(
+            ctx.policy,
+            Exit[NoneType, E].failure(reason^),
+            rust_invocation,
+            view,
+        )
         return True
 
     if reason.is_interrupted():
-        _notify_on_exit(ctx.policy, Exit[NoneType, E].failure(reason^), scope)
+        _notify_on_exit(
+            ctx.policy,
+            Exit[NoneType, E].failure(reason^),
+            rust_invocation,
+            view,
+        )
         return True
 
     var is_defect = False
@@ -424,16 +470,27 @@ def _handle_stack_settlement[
                 rust_invocation, UInt16(503), "Service Unavailable"
             )
 
-    _notify_on_exit(ctx.policy, Exit[NoneType, E].failure(reason^), scope)
+    _notify_on_exit(
+        ctx.policy,
+        Exit[NoneType, E].failure(reason^),
+        rust_invocation,
+        view,
+    )
     return True
 
 
+@inline(.always)
 def _notify_on_exit[
     E: Movable & Deinitable,
     R: HasAsgiRequestBinding & Deinitable,
-](policy: AsgiPolicy[E, R], var exit: Exit[NoneType, E], scope: AsgiScope,):
+](
+    policy: AsgiPolicy[E, R],
+    var exit: Exit[NoneType, E],
+    rust_invocation: c_size_t,
+    view: CAsgiScopeHeaderView,
+):
     if case .some(cb) = policy.on_exit:
-        cb(exit^, scope)
+        cb(exit^, AsgiScope.from_view(rust_invocation, view))
     else:
         _ = exit^
 
@@ -451,9 +508,8 @@ def _handle_app_settlement[
     Returns `True` if invocation is completely finished, `False` if transitioned to
     `on_error` recovery driver (which is never entered recursively).
     """
-    var scope = AsgiScope.from_view(drv.rust_invocation, drv.scope_view)
     if exit.is_success():
-        _notify_on_exit(ctx.policy, exit^, scope)
+        _notify_on_exit(ctx.policy, exit^, drv.rust_invocation, drv.scope_view)
         return True
 
     var reason: FailureReason[E]
@@ -477,7 +533,8 @@ def _handle_app_settlement[
                 _notify_on_exit(
                     ctx.policy,
                     Exit[NoneType, E].failure(other_reason^),
-                    scope,
+                    drv.rust_invocation,
+                    drv.scope_view,
                 )
                 return True
             try:
@@ -509,7 +566,8 @@ def _handle_app_settlement[
                     _notify_on_exit(
                         ctx.policy,
                         Exit[NoneType, E].failure(start_reason^),
-                        scope,
+                        drv.rust_invocation,
+                        drv.scope_view,
                     )
                     return True
                 drv.phase = _PHASE_ON_ERROR
@@ -530,12 +588,22 @@ def _handle_app_settlement[
                     )
                 return True
         # Already committed, non-HTTP, or already inside on_error: report to on_exit.
-        _notify_on_exit(ctx.policy, Exit[NoneType, E].failure(reason^), scope)
+        _notify_on_exit(
+            ctx.policy,
+            Exit[NoneType, E].failure(reason^),
+            drv.rust_invocation,
+            drv.scope_view,
+        )
         return True
 
     # 2. Interruption (client disconnect / host drain): NEVER call on_error.
     if reason.is_interrupted():
-        _notify_on_exit(ctx.policy, Exit[NoneType, E].failure(reason^), scope)
+        _notify_on_exit(
+            ctx.policy,
+            Exit[NoneType, E].failure(reason^),
+            drv.rust_invocation,
+            drv.scope_view,
+        )
         return True
 
     # 3. Defect: NEVER call on_error; send default 500 or WS 1011 if uncommitted.
@@ -589,7 +657,12 @@ def _handle_app_settlement[
                 drv.rust_invocation, UInt16(503), "Service Unavailable"
             )
 
-    _notify_on_exit(ctx.policy, Exit[NoneType, E].failure(reason^), scope)
+    _notify_on_exit(
+        ctx.policy,
+        Exit[NoneType, E].failure(reason^),
+        drv.rust_invocation,
+        drv.scope_view,
+    )
     return True
 
 

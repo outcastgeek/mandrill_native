@@ -1,11 +1,8 @@
 //! Immutable result-column metadata and `SQLx` name/ordinal indexing.
 
-#[cfg(feature = "any")]
 use std::sync::Arc;
 
-#[cfg(feature = "any")]
-use sqlx_core::{HashMap, ext::ustr::UStr};
-use sqlx_core::{column::Column, impl_column_index_for_statement};
+use sqlx_core::{HashMap, column::Column, ext::ustr::UStr, impl_column_index_for_statement};
 
 use crate::{Turso, TursoTypeInfo};
 
@@ -70,8 +67,7 @@ impl Column for TursoColumn {
     }
 }
 
-#[cfg(feature = "any")]
-/// Build `SQLx` Any's shared name map; the last duplicate name determines its ordinal.
+/// Build a shared name map for wide result sets and `SQLx` Any; the last duplicate name determines its ordinal.
 pub fn collect_column_names(columns: &[TursoColumn]) -> Arc<HashMap<UStr, usize>> {
     let mut column_names = HashMap::with_capacity(columns.len());
 

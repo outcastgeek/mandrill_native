@@ -81,7 +81,9 @@ struct GrantBinding {
 /// Verified ordinary self authority. Clone retains the same binding and expiry;
 /// it does not renew authentication or establish one-use protocol consumption.
 #[derive(Clone)]
-pub struct SelfGrant(#[doc = "Verified immutable actor, version and expiry binding."] Arc<GrantBinding>);
+pub struct SelfGrant(
+    #[doc = "Verified immutable actor, version and expiry binding."] Arc<GrantBinding>,
+);
 impl SelfGrant {
     /// Stable actor ID for application-owned permission/resource selection.
     #[must_use]
@@ -101,6 +103,12 @@ pub struct RecentSelfGrant {
     actor: SelfGrant,
     /// Additional tighter freshness bound selected by the application.
     expires: OffsetDateTime,
+}
+impl RecentSelfGrant {
+    /// Borrow the underlying verified self grant for internal revalidation helpers.
+    pub(crate) const fn actor(&self) -> &SelfGrant {
+        &self.actor
+    }
 }
 /// Server-origin/CSRF proof for one concrete native request. It remains paired
 /// with current self authority and is rechecked with the selected native browser service.
@@ -260,6 +268,30 @@ pub struct RoleGrant {
     /// Native role concurrency revision checked before administrative mutation.
     concurrency: ConcurrencyStamp,
 }
+/// Private request-scoped cache of a verified `IdentityUser`, fenced by authority,
+/// storage configuration identity, and monotonic user-mutation epoch.
+#[derive(Clone)]
+struct CachedRequestUser {
+    /// Exact issuing authority generation.
+    authority: Arc<AuthorityIdentity>,
+    /// Exact storage identity whose epoch invalidates this cached user on mutation.
+    storage: Arc<crate::capabilities::StorageIdentity>,
+    /// User-mutation epoch observed prior to loading `user`.
+    epoch: u64,
+    /// Verified native user aggregate retained across stages of one request.
+    user: Arc<IdentityUser>,
+    /// Whether `user` was loaded via the configured user manager (including personal-data decryption).
+    decrypted: bool,
+}
+
+/// Per-invocation cached user aggregate fenced by the storage mutation epoch.
+struct CachedInvocationUser {
+    /// User-mutation epoch observed prior to loading `user`.
+    epoch: u64,
+    /// Verified user aggregate loaded during this invocation.
+    user: IdentityUser,
+}
+
 /// Trusted grant issuer retaining one real `SQLx` backend, clock and explicit policy.
 #[derive(Clone)]
 pub struct IdentityAuthority<B: NativeBackend> {
@@ -271,6 +303,8 @@ pub struct IdentityAuthority<B: NativeBackend> {
     policy: GrantPolicy,
     /// Private owner generation retained by all grants issued by this definition.
     pub(crate) identity: Arc<AuthorityIdentity>,
+    /// Optional per-invocation user cache (`None` on shared definition authority).
+    invocation_cache: Option<Arc<std::sync::Mutex<Option<CachedInvocationUser>>>>,
 }
 impl<B: NativeBackend> IdentityAuthority<B> {
     /// Construct inert checked authority around the selected actual `SQLx` backend.
@@ -296,6 +330,7 @@ impl<B: NativeBackend> IdentityAuthority<B> {
             clock,
             policy: policy.validate()?,
             identity: Arc::new(AuthorityIdentity),
+            invocation_cache: None,
         })
     }
     /// Borrow the real backend for native interoperation and selected component factories.
@@ -314,17 +349,157 @@ impl<B: NativeBackend> IdentityAuthority<B> {
             clock: self.clock,
             policy: self.policy,
             identity: self.identity.clone(),
+            invocation_cache: Some(Arc::new(std::sync::Mutex::new(None))),
         }
     }
+    /// Read the backend's current user-mutation epoch if this storage configuration tracks mutations.
+    pub(crate) fn current_user_epoch(&self) -> Option<u64> {
+        self.backend.configuration().identity.user_epoch()
+    }
+    /// Verify grant authority ownership and clock bounds without touching storage.
+    pub(crate) fn check_self_grant_header(&self, grant: &SelfGrant) -> Result<(), IdentityError> {
+        if !Arc::ptr_eq(&self.identity, &grant.0.authority) {
+            return Err(IdentityError::WrongConfiguration);
+        }
+        let now = self.clock.now();
+        if now < grant.0.issued || now >= grant.0.expires {
+            return Err(IdentityError::StaleGrant);
+        }
+        Ok(())
+    }
+    /// Verify tighter recent-grant expiry before validating the underlying self grant.
+    pub(crate) fn check_recent_grant_header(
+        &self,
+        grant: &RecentSelfGrant,
+    ) -> Result<(), IdentityError> {
+        if self.clock.now() >= grant.expires {
+            return Err(IdentityError::StaleGrant);
+        }
+        self.check_self_grant_header(&grant.actor)
+    }
+    /// Verify that a loaded user aggregate still matches the grant's security and concurrency stamps.
+    pub(crate) fn check_self_grant_stamps(
+        grant: &SelfGrant,
+        current: &IdentityUser,
+    ) -> Result<(), IdentityError> {
+        if current.security_stamp() != &grant.0.security
+            || current.concurrency_stamp() != &grant.0.concurrency
+        {
+            return Err(IdentityError::StaleGrant);
+        }
+        Ok(())
+    }
+    /// Seed this invocation's cache when no user mutation occurred since `epoch`.
+    pub(crate) fn seed_invocation_cache_if_unchanged(&self, epoch: u64, user: &IdentityUser) {
+        if let Some(cache) = &self.invocation_cache
+            && self.current_user_epoch() == Some(epoch)
+        {
+            let entry = CachedInvocationUser {
+                epoch,
+                user: user.clone(),
+            };
+            *cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry);
+        }
+    }
+    /// Cache a verified user aggregate on the request when storage tracks mutation epochs
+    /// and no mutation occurred since `epoch_before`.
+    pub(crate) fn cache_request_user(
+        &self,
+        request: &effect_server::Request,
+        user: IdentityUser,
+        epoch_before: Option<u64>,
+        decrypted: bool,
+    ) {
+        let Some(epoch) = epoch_before else {
+            return;
+        };
+        let storage = self.backend.configuration().identity;
+        if storage.user_epoch() != Some(epoch) {
+            return;
+        }
+        self.seed_invocation_cache_if_unchanged(epoch, &user);
+        request.insert_extension(CachedRequestUser {
+            authority: self.identity.clone(),
+            storage,
+            epoch,
+            user: Arc::new(user),
+            decrypted,
+        });
+    }
+    /// Return a request-cached verified user when authority, clock, storage identity,
+    /// mutation epoch, decryption requirement, and native stamps all match.
+    pub(crate) fn cached_request_user(
+        &self,
+        request: &effect_server::Request,
+        grant: &SelfGrant,
+        require_decrypted: bool,
+    ) -> Result<Option<Arc<IdentityUser>>, IdentityError> {
+        self.check_self_grant_header(grant)?;
+        let storage = self.backend.configuration().identity;
+        let Some(epoch) = storage.user_epoch() else {
+            return Ok(None);
+        };
+        let cached =
+            request.with_extensions(|extensions| extensions.get::<CachedRequestUser>().cloned());
+        let Some(cached) = cached else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(&cached.authority, &self.identity)
+            || !Arc::ptr_eq(&cached.storage, &storage)
+            || cached.epoch != epoch
+            || (require_decrypted && !cached.decrypted)
+            || cached.user.id() != grant.0.user
+        {
+            return Ok(None);
+        }
+        Self::check_self_grant_stamps(grant, &cached.user)?;
+        self.seed_invocation_cache_if_unchanged(epoch, &cached.user);
+        Ok(Some(cached.user))
+    }
     /// Private issuance after a trusted native transport/provider invocation has
-    /// verified this exact current aggregate; arbitrary public snapshots cannot call it.
-    pub(crate) async fn verify_user_grant(
+    /// verified this exact current aggregate; skips redundant DB reload when no mutation occurred.
+    pub(crate) async fn bind_verified_user(
         &self,
         user: &IdentityUser,
+        epoch_before: Option<u64>,
     ) -> Result<SelfGrant, IdentityError> {
         let grant = self.bind(user)?;
+        if let Some(epoch) = epoch_before
+            && self.current_user_epoch() == Some(epoch)
+        {
+            self.seed_invocation_cache_if_unchanged(epoch, user);
+            return Ok(grant);
+        }
         self.revalidate(&grant).await?;
         Ok(grant)
+    }
+    /// Load a current user, reusing this invocation's epoch-fenced cache when valid.
+    async fn load_user_cached(&self, id: &UserId) -> Result<IdentityUser, IdentityError> {
+        let epoch_before = self.current_user_epoch();
+        if let (Some(cache), Some(epoch)) = (&self.invocation_cache, epoch_before) {
+            let cached = {
+                let guard = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .as_ref()
+                    .filter(|entry| entry.epoch == epoch && entry.user.id() == *id)
+                    .map(|entry| entry.user.clone())
+            };
+            if let Some(user) = cached {
+                return Ok(user);
+            }
+        }
+        let current = self
+            .load_user(id)
+            .await?
+            .ok_or(IdentityError::Unauthorized)?;
+        if let Some(epoch) = epoch_before {
+            self.seed_invocation_cache_if_unchanged(epoch, &current);
+        }
+        Ok(current)
     }
     /// Retain original diagnostics for a current persisted account reload.
     async fn load_user(&self, id: &UserId) -> Result<Option<IdentityUser>, IdentityError> {
@@ -371,16 +546,32 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         &self,
         completed: &CompletedAuthentication,
     ) -> Result<SelfGrant, IdentityError> {
-        let current = self
-            .load_user(&completed.user().id())
-            .await?
-            .ok_or(IdentityError::Unauthorized)?;
+        let current = self.load_user_cached(&completed.user().id()).await?;
         if current.security_stamp() != completed.user().security_stamp()
             || current.concurrency_stamp() != completed.user().concurrency_stamp()
         {
             return Err(IdentityError::StaleGrant);
         }
         self.bind(&current)
+    }
+    /// Validate a bearer access token once and return both its minted grant and loaded user.
+    pub(crate) async fn bearer_with_user<
+        P: identity_rs::identity::tokens::UserTokenProvider<IdentityUser>,
+    >(
+        &self,
+        provider: &P,
+        token: &str,
+    ) -> Result<Option<(SelfGrant, IdentityUser, Option<u64>)>, IdentityError> {
+        let epoch_before = self.current_user_epoch();
+        let backend = self.backend.scoped();
+        let result =
+            identity_rs::identity::tokens::validate_access_token(&backend, provider, token)
+                .await
+                .map_err(IdentityError::Bearer);
+        let user = backend.capture_outcome(result)?;
+        let Some(user) = user else { return Ok(None) };
+        let grant = self.bind_verified_user(&user, epoch_before).await?;
+        Ok(Some((grant, user, epoch_before)))
     }
     /// Native access-token validation reloads the account and invokes the selected
     /// provider/purpose before issuing self authority; arbitrary extensions are ignored.
@@ -393,16 +584,10 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         provider: &P,
         token: &str,
     ) -> Result<Option<SelfGrant>, IdentityError> {
-        let backend = self.backend.scoped();
-        let result =
-            identity_rs::identity::tokens::validate_access_token(&backend, provider, token)
-                .await
-                .map_err(IdentityError::Bearer);
-        let user = backend.capture_outcome(result)?;
-        let Some(user) = user else { return Ok(None) };
-        let grant = self.bind(&user)?;
-        self.revalidate(&grant).await?;
-        Ok(Some(grant))
+        Ok(self
+            .bearer_with_user(provider, token)
+            .await?
+            .map(|(grant, _, _)| grant))
     }
     /// Recheck owner, expiry, clock direction, existence and both native versions
     /// immediately before mutation or each emitted authorized view.
@@ -411,33 +596,20 @@ impl<B: NativeBackend> IdentityAuthority<B> {
     ///
     /// Rejects a foreign, expired or stale grant, a missing account, and backend account-load failures.
     pub async fn revalidate(&self, grant: &SelfGrant) -> Result<IdentityUser, IdentityError> {
-        if !Arc::ptr_eq(&self.identity, &grant.0.authority) {
-            return Err(IdentityError::WrongConfiguration);
-        }
-        let now = self.clock.now();
-        if now < grant.0.issued || now >= grant.0.expires {
-            return Err(IdentityError::StaleGrant);
-        }
-        let current = self
-            .load_user(&grant.0.user)
-            .await?
-            .ok_or(IdentityError::Unauthorized)?;
-        if current.security_stamp() != &grant.0.security
-            || current.concurrency_stamp() != &grant.0.concurrency
-        {
-            return Err(IdentityError::StaleGrant);
-        }
+        self.check_self_grant_header(grant)?;
+        let current = self.load_user_cached(&grant.0.user).await?;
+        Self::check_self_grant_stamps(grant, &current)?;
         Ok(current)
     }
-    /// Mint fresh sensitive authority only from this workflow's actual native completion.
-    pub(crate) async fn recent_completion(
+    /// Mint tighter recent-self authority from an already-revalidated completion actor.
+    pub(crate) fn recent_from_actor(
         &self,
         completed: &CompletedAuthentication,
+        actor: SelfGrant,
     ) -> Result<RecentSelfGrant, IdentityError> {
         if completed.assurance() == identity_rs::identity::AuthenticationAssurance::Refresh {
             return Err(IdentityError::Unauthorized);
         }
-        let actor = self.from_completed(completed).await?;
         let expires = actor
             .0
             .issued
@@ -473,6 +645,31 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         browser: &Browser,
     ) -> Result<ProtectedRequestGrant, IdentityError> {
         self.revalidate(actor).await?;
+        browser
+            .authorize(request.headers())
+            .await
+            .map_err(IdentityError::Policy)?;
+        Ok(ProtectedRequestGrant {
+            actor: actor.clone(),
+            method: request.method().clone(),
+            uri: request.uri().clone(),
+        })
+    }
+    /// Invoke native origin/session-bound CSRF validation reusing the request-cached user
+    /// when authority, clock, storage epoch, and native stamps remain valid.
+    pub(crate) async fn protect_request_cached<
+        Browser: identity_rs::identity::axum::browser::BrowserRequestSecurity,
+    >(
+        &self,
+        actor: &SelfGrant,
+        request: &effect_server::Request,
+        browser: &Browser,
+    ) -> Result<ProtectedRequestGrant, IdentityError> {
+        if self.cached_request_user(request, actor, false)?.is_none() {
+            let epoch_before = self.current_user_epoch();
+            let user = self.revalidate(actor).await?;
+            self.cache_request_user(request, user, epoch_before, false);
+        }
         browser
             .authorize(request.headers())
             .await
@@ -693,23 +890,14 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         if self.clock.now() >= pending.expires {
             return Err(IdentityError::StaleGrant);
         }
-        let user = self
-            .load_user(&pending.native()?.user().id())
-            .await?
-            .ok_or(IdentityError::Unauthorized)?;
-        if user.security_stamp() != pending.native()?.user().security_stamp()
-            || user.concurrency_stamp() != pending.native()?.user().concurrency_stamp()
+        let expected_user = pending.native()?.user();
+        let user = self.load_user_cached(&expected_user.id()).await?;
+        if user.security_stamp() != expected_user.security_stamp()
+            || user.concurrency_stamp() != expected_user.concurrency_stamp()
         {
             return Err(IdentityError::StaleGrant);
         }
         Ok(())
-    }
-    /// Revalidate enrollment owner/freshness before native ceremony consumption and attestation validation.
-    pub(crate) async fn validate_enrollment(
-        &self,
-        enrollment: &EnrollmentGrant,
-    ) -> Result<IdentityUser, IdentityError> {
-        self.revalidate_recent(&enrollment.recent).await
     }
     /// Invoke the selected native external verifier before minting primary external authority.
     ///
@@ -763,5 +951,9 @@ impl EnrollmentGrant {
         options: Arc<identity_rs::identity::passkeys::PublicKeyCredentialCreationOptions>,
     ) -> Self {
         Self { recent, options }
+    }
+    /// Borrow the underlying recent self grant for manager-backed enrollment revalidation.
+    pub(crate) const fn recent(&self) -> &RecentSelfGrant {
+        &self.recent
     }
 }

@@ -35,6 +35,7 @@ pub use managed::{
     ManagedAppError, ManagedLiveApp, ManagedStartupError, managed_application,
 };
 pub use output_memory::{OutputBytes, OutputMemoryError};
+use rayon::prelude::{ParallelIterator, ParallelSlice};
 use serde::Deserialize;
 use std::fmt;
 use std::fs::File;
@@ -164,9 +165,14 @@ pub struct FilesOwner {
 /// Alternative ordinary or region-backed ownership of the application’s file paths.
 enum FileStorage {
     /// Use the ordinary shared ownership or admission route.
-    Ordinary(#[doc = "Configured file paths retained through application resource use."] Arc<Files>),
+    Ordinary(
+        #[doc = "Configured file paths retained through application resource use."] Arc<Files>,
+    ),
     /// Use ownership retained in a caller-provisioned region frame.
-    Regional(#[doc = "Configured file paths retained through application resource use."] effect::memory::SharedFrameValue<Files>),
+    Regional(
+        #[doc = "Configured file paths retained through application resource use."]
+        effect::memory::SharedFrameValue<Files>,
+    ),
 }
 
 impl FilesOwner {
@@ -224,7 +230,10 @@ pub struct LiveApp {
 }
 
 /// Exclusive uninitialized shared allocation reserved before native provider construction begins.
-struct SharedReservation<T>(#[doc = "Shared owner retaining the selected native resource or ordered failure records."] Arc<std::mem::MaybeUninit<T>>);
+struct SharedReservation<T>(
+    #[doc = "Shared owner retaining the selected native resource or ordered failure records."]
+    Arc<std::mem::MaybeUninit<T>>,
+);
 
 impl<T> SharedReservation<T> {
     /// Admit one operation’s backing before constructing or publishing its payload.
@@ -248,9 +257,15 @@ impl<T> SharedReservation<T> {
 /// Preallocated ordinary or regional storage used to publish a constructed native provider.
 enum ProviderReservation<T: Send + Sync + 'static> {
     /// Use the ordinary shared ownership or admission route.
-    Ordinary(#[doc = "Exclusive uninitialized shared allocation initialized exactly once during publication."] SharedReservation<T>),
+    Ordinary(
+        #[doc = "Exclusive uninitialized shared allocation initialized exactly once during publication."]
+         SharedReservation<T>,
+    ),
     /// Use ownership retained in a caller-provisioned region frame.
-    Regional(#[doc = "Exclusive unused frame retained until initialization or reservation rollback."] effect::memory::FrameReservation<'static, T>),
+    Regional(
+        #[doc = "Exclusive unused frame retained until initialization or reservation rollback."]
+        effect::memory::FrameReservation<'static, T>,
+    ),
 }
 
 impl<T: Send + Sync + 'static> ProviderReservation<T> {
@@ -551,12 +566,16 @@ fn decode_system_samples<'de, D: serde::Deserializer<'de>>(
             formatter.write_str("a sequence")
         }
 
-        /// Read sample values sequentially, reserving vector storage before each accepted insertion.
+        /// Read sample values sequentially, pre-reserving from any `size_hint` before checked insertion.
         fn visit_seq<S: serde::de::SeqAccess<'de>>(
             self,
             mut sequence: S,
         ) -> Result<Self::Value, S::Error> {
-            let mut samples = Ok(Vec::<i64>::new());
+            let mut values = Vec::<i64>::new();
+            if let Some(hint) = sequence.size_hint() {
+                let _ = values.try_reserve(hint);
+            }
+            let mut samples = Ok(values);
             while let Some(sample) = sequence.next_element::<i64>()? {
                 if let Ok(values) = &mut samples {
                     match values.try_reserve(1) {
@@ -574,17 +593,50 @@ fn decode_system_samples<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_seq(Samples)
 }
 
+impl input_memory::SampleSink for Vec<i64> {
+    /// Pre-reserve `Vec<i64>` capacity from the comma count inside the samples array.
+    fn reserve_from_remaining(&mut self, remaining: &[u8]) {
+        let estimated = remaining
+            .iter()
+            .copied()
+            .take_while(|&byte| byte != b']')
+            .filter(|&byte| byte == b',')
+            .count()
+            .saturating_add(1);
+        let _ = self.try_reserve(estimated);
+    }
+
+    /// Append one decoded sample with checked reservation.
+    fn push_sample(&mut self, sample: i64) -> bool {
+        if self.try_reserve(1).is_err() {
+            return false;
+        }
+        self.push(sample);
+        true
+    }
+}
+
 /// Decode one owned read, retaining distinct encoding, syntax and document errors.
 fn parse_system_input(bytes: Vec<u8>) -> Result<LoadedSamples, AppError> {
+    let mut direct = Vec::<i64>::new();
+    if input_memory::try_parse_samples_direct(&bytes, &mut direct) {
+        return Ok(LoadedSamples::System(direct));
+    }
+    drop(direct);
     let json = String::from_utf8(bytes)
         .map_err(|error| AppError::Resource(effect::Defect::from_utf8(error)))?;
-    let input = if let Ok(input) = serde_json::from_str::<SystemInput>(&json) {
-        input
-    } else {
-        // Value validation gives syntax failures precedence and applies
-        // last-value-wins semantics to duplicate object fields.
-        let value: serde_json::Value = serde_json::from_str(&json).map_err(AppError::JsonSyntax)?;
-        SystemInput::deserialize(&value).map_err(AppError::Document)?
+    let input = match serde_json::from_str::<SystemInput>(&json) {
+        Ok(input) => input,
+        Err(error) if error.is_syntax() || error.is_eof() => {
+            return Err(AppError::JsonSyntax(error));
+        }
+        Err(_) => {
+            // Value validation gives syntax failures precedence and applies
+            // last-value-wins semantics to duplicate object fields.
+            let value: serde_json::Value =
+                serde_json::from_str(&json).map_err(AppError::JsonSyntax)?;
+            SystemInput::deserialize(&value).map_err(AppError::Document)?
+        }
     };
     let samples = input.samples.map_err(AppError::Memory)?;
     if samples.is_empty() {
@@ -644,12 +696,72 @@ pub fn application(
     })
 }
 
+/// Bounded chunk length for overflow-safe, SIMD-friendly `i64` summation.
+///
+/// With at most 4096 `i64` elements per chunk, the split 32-bit accumulators
+/// stay strictly below `2^44` (`u64`) and `2^43` (`i64`) so neither can wrap.
+const SAMPLE_SUM_CHUNK: usize = 4096;
+
+/// Minimum sample count before fanning out across an active multi-threaded Rayon pool.
+const PARALLEL_SUM_MIN_SAMPLES: usize = 65_536;
+
+/// Internal marker for checked `i128` summation overflow.
+#[derive(Clone, Copy)]
+struct ArithmeticOverflow;
+
+/// Sum a bounded chunk of at most `SAMPLE_SUM_CHUNK` `i64` samples without per-element branches.
+///
+/// Each `i64` equals `(sample >> 32) * 2^32 + (sample & 0xffff_ffff)`. Because
+/// `chunk.len() <= SAMPLE_SUM_CHUNK`, neither `sum_lo` nor `sum_hi` can wrap,
+/// allowing LLVM to vectorize over native 64-bit SIMD lanes.
+#[inline]
+fn sum_chunk(chunk: &[i64]) -> i128 {
+    let low_mask = u64::from(u32::MAX);
+    let mut sum_lo = 0u64;
+    let mut sum_hi = 0i64;
+    for &sample in chunk {
+        sum_lo = sum_lo.wrapping_add(sample.cast_unsigned() & low_mask);
+        sum_hi = sum_hi.wrapping_add(sample >> u32::BITS);
+    }
+    (i128::from(sum_hi) << u32::BITS).wrapping_add(i128::from(sum_lo))
+}
+
+/// Compute the checked `i128` sum of `samples` using overflow-safe bounded chunks.
+///
+/// Uses Rayon parallel chunk reduction only when already executing on a
+/// multi-threaded Rayon pool and `samples.len() >= PARALLEL_SUM_MIN_SAMPLES`,
+/// avoiding global pool initialization for non-Rayon or single-thread callers.
+fn sum_samples(samples: &[i64]) -> Result<i128, ArithmeticOverflow> {
+    if samples.len() >= PARALLEL_SUM_MIN_SAMPLES
+        && rayon::current_thread_index().is_some()
+        && rayon::current_num_threads() > 1
+    {
+        return samples
+            .par_chunks(SAMPLE_SUM_CHUNK)
+            .map(|chunk| Ok::<i128, ArithmeticOverflow>(sum_chunk(chunk)))
+            .try_reduce(i128::default, |left, right| {
+                left.checked_add(right).ok_or(ArithmeticOverflow)
+            });
+    }
+
+    samples
+        .chunks(SAMPLE_SUM_CHUNK)
+        .try_fold(i128::default(), |total, chunk| {
+            total
+                .checked_add(sum_chunk(chunk))
+                .ok_or(ArithmeticOverflow)
+        })
+}
+
 /// Ordinary or managed decoded samples retained through the CPU calculation.
 enum LoadedSamples {
     /// Use the ordinary system-backed representation retained here.
     System(#[doc = "Ordinary decoded integer samples retained through the CPU stage."] Vec<i64>),
     /// Use the managed data or scope backing retained by this variant.
-    Managed(#[doc = "Managed decoded samples together with their input-run admission lease."] input_memory::Samples),
+    Managed(
+        #[doc = "Managed decoded samples together with their input-run admission lease."]
+        input_memory::Samples,
+    ),
 }
 
 impl LoadedSamples {
@@ -674,12 +786,9 @@ impl LoadedSamples {
                     Self::System(samples) => samples.as_slice(),
                     Self::Managed(samples) => samples.as_slice(),
                 };
-                samples.iter().try_fold(i128::default(), |sum, sample| {
-                    sum.checked_add(i128::from(*sample))
-                        .ok_or(AppError::ArithmeticOverflow)
-                })
+                sum_samples(samples)
             },
-            on_error: move |error| publish_error(E::from(error)),
+            on_error: move |_| publish_error(E::from(AppError::ArithmeticOverflow)),
         }
     }
 }
@@ -687,9 +796,15 @@ impl LoadedSamples {
 /// Ordinary or memory-backed output payload retained until its staging-file write finishes.
 enum StagedOutput {
     /// Use the ordinary system-backed representation retained here.
-    System(#[doc = "Numeric observation or computed output preserved in its native representation."] i128),
+    System(
+        #[doc = "Numeric observation or computed output preserved in its native representation."]
+        i128,
+    ),
     /// Use the managed data or scope backing retained by this variant.
-    Managed(#[doc = "Bounded formatted output retained until its staging-file write completes."] OutputBytes),
+    Managed(
+        #[doc = "Bounded formatted output retained until its staging-file write completes."]
+        OutputBytes,
+    ),
 }
 
 impl StagedOutput {
@@ -754,28 +869,32 @@ where
 /// Acquire the staging file and register rollback cleanup before output is written.
 fn staging_binding<E: From<AppError> + Send + 'static>(
     storage: &effect::EffectConstruction<AppEnv, SharedValue<E>>,
-    files: &Arc<AppEnv>,
+    files: Result<FilesOwner, effect::memory::MemoryError>,
     publish_create_error: impl FnOnce(AppError) -> SharedValue<E> + Send + 'static,
     publish_release_error: impl FnOnce(AppError) -> SharedValue<E> + Send + 'static,
 ) -> effect::ResourceBinding<File, SharedValue<E>, AppEnv> {
-    let create_files = files.clone();
     let acquire = effect_try_blocking! {
         once;
         storage: storage,
-        body |_cancel| { File::options().write(true).create_new(true).open(&create_files.files.staging) },
-        on_error: move |error| publish_create_error(AppError::Io(error)),
+        body |_cancel| {
+            let files = files.map_err(AppError::Memory)?;
+            File::options()
+                .write(true)
+                .create_new(true)
+                .open(&files.staging)
+                .map_err(AppError::Io)
+        },
+        on_error: publish_create_error,
     };
-    let release_files = files.clone();
     let release_error = effect::memory::MetadataLock::new(Some(publish_release_error));
     let binding = effect::effect_resource! {
         binding_future;
         storage: storage, acquire: acquire,
-        release |file: File, _outcome, _environment, _native| {
-            let files = release_files.clone();
+        release |file: File, _outcome, environment: Arc<AppEnv>, _native| {
             let publish_error = release_error.with(Option::take);
             async move {
                 drop(file);
-                match tokio::fs::remove_file(&files.files.staging).await {
+                match tokio::fs::remove_file(&environment.files.staging).await {
                     Ok(()) => Exit::Success(()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Exit::Success(()),
                     Err(error) => publish_error.map_or_else(
@@ -792,19 +911,31 @@ fn staging_binding<E: From<AppError> + Send + 'static>(
 /// Application Effect with shared error ownership and the concrete application environment.
 type AppEffect<A, E> = Effect<A, SharedValue<E>, AppEnv>;
 
+/// Retained staging file handle, formatted output payload, and file paths for commit.
+struct PreparedStage {
+    /// Open staging file handle managed by the resource scope.
+    file: effect::ResourceValue<File>,
+    /// Formatted output payload to write to the staging file.
+    output: StagedOutput,
+    /// Shared configured staging and output paths for final commit.
+    files: Result<FilesOwner, effect::memory::MemoryError>,
+}
+
 /// Write the prepared output to staging, close its resource, and commit it to the configured output path.
 fn write_staged_output<E: From<AppError> + Send + 'static>(
     selected: AppEffect<effect::EffectConstruction<AppEnv, SharedValue<E>>, E>,
-    stage: AppEffect<(effect::ResourceValue<File>, StagedOutput), E>,
-    files: Arc<AppEnv>,
+    stage: AppEffect<PreparedStage, E>,
     sum: i128,
     input_bytes: u64,
 ) -> AppEffect<Report, E> {
     effect! {
         let selected = selected.clone();
         let stage = stage.clone();
-        let files = files.clone();
-        let (stage, output) = stage?;
+        let PreparedStage {
+            file: stage,
+            output,
+            files,
+        } = stage?;
         let selected = selected?;
         let publish_write_error = admit_error(&selected)?;
         let publish_commit_error = admit_error(&selected)?;
@@ -817,8 +948,15 @@ fn write_staged_output<E: From<AppError> + Send + 'static>(
         effect_try_future! {
             once;
             storage: &selected,
-            body |_cancel| { async move { tokio::fs::rename(&files.files.staging, &files.files.output).await } },
-            on_error: move |error| publish_commit_error(AppError::Io(error)),
+            body |_cancel| {
+                async move {
+                    let files = files.map_err(AppError::Memory)?;
+                    tokio::fs::rename(&files.staging, &files.output)
+                        .await
+                        .map_err(AppError::Io)
+                }
+            },
+            on_error: publish_commit_error,
         }?;
         Report { sum, input_bytes }
     }
@@ -911,13 +1049,9 @@ fn application_stages<E: From<AppError> + Send + 'static>(
                 result: scope.map_err(|error| body_storage.capacity_error(error)),
             }?;
             let selected = retain?;
-            let (files, capacity, ttl) = effect::effect_future! {
-                with_env; storage: &selected,
-                body: |environment: Arc<AppEnv>, _| async move {
-                    let capacity = environment.metadata_capacity;
-                    let ttl = environment.metadata_ttl;
-                    (environment, capacity, ttl)
-                },
+            let (create_files, rename_files, capacity, ttl) = service! {
+                storage: &selected,
+                env |environment: &AppEnv| { (environment.files.try_clone(), environment.files.try_clone(), environment.metadata_capacity, environment.metadata_ttl) },
             }?;
             let samples = input?;
             let cache_scope = effect::effect_from_result! { once; storage: &selected,
@@ -931,10 +1065,7 @@ fn application_stages<E: From<AppError> + Send + 'static>(
                 load: move |_| metadata.clone(),
             }?;
             let compute = effect_scope! { fork; scope: scope, program: samples.sum::<_, E>(&selected), }?;
-            let inspect = effect_scope! {
-                fork; scope: scope,
-                program: cache! { cache: cache, get: DocumentId::Input, },
-            }?;
+            let inspect = effect_scope! { fork; scope: scope, program: cache! { cache: cache, get: DocumentId::Input, }, }?;
             let sum = effect_scope! { join; fiber: compute, }?;
             let input_bytes = effect_scope! { join; fiber: inspect, }?;
             let input_bytes = effect_try_sync! {
@@ -944,22 +1075,21 @@ fn application_stages<E: From<AppError> + Send + 'static>(
             let output = prepare_output(sum)?;
             let publish_create_error = admit_error(&selected)?;
             let publish_release_error = admit_error(&selected)?;
-            let binding = staging_binding(&selected, &files, publish_create_error, publish_release_error);
+            let binding = staging_binding(&selected, create_files, publish_create_error, publish_release_error);
             let resource_execution = resource_execution?;
             let body_storage = effect! { retain_construction; storage: &selected, };
-            let output = effect::memory::MetadataLock::new(Some(output));
+            let output = effect::memory::MetadataLock::new(Some((output, rename_files)));
             effect::effect_resource! {
                 use;
                 binding: binding, storage: &selected, execution: &resource_execution,
                 body: move |stage: effect::ResourceValue<File>| {
-                    let files = files.clone();
                     let selected = body_storage.clone();
                     let stage = effect::effect_from_option! {
                         once;
-                        value: output.with(Option::take).map(|output| (stage, output)),
+                        value: output.with(Option::take).map(|(output, files)| PreparedStage { file: stage, output, files }),
                         missing: || shared_error::<E>(AppError::Resource(effect::LibraryDefect::ResourceReleasedTwice.into())),
                     };
-                    write_staged_output(selected, stage, files, sum, input_bytes)
+                    write_staged_output(selected, stage, sum, input_bytes)
                 },
             }?
             }
@@ -1082,6 +1212,28 @@ fn append_cleanup(
     }
 }
 
+/// Run the CPU summation stage for one document, adding into `total` and reusing one shared overflow error.
+fn sum_document_into(
+    storage: &effect::EffectConstruction<AppEnv, Error>,
+    total: i128,
+    samples: Vec<i64>,
+    overflow: &Error,
+) -> Effect<i128, Error, AppEnv> {
+    let overflow = match overflow.try_clone() {
+        Ok(overflow) => overflow,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    effect_try_cpu! {
+        once;
+        storage: storage,
+        body |_cancel| {
+            let partial = sum_samples(samples.as_slice())?;
+            total.checked_add(partial).ok_or(ArithmeticOverflow)
+        },
+        on_error: move |_| overflow,
+    }
+}
+
 /// Sequential application state across async CPU boundaries uses ordinary Rust
 /// mutation. Each document and each partial sum moves into its next step.
 ///
@@ -1113,14 +1265,17 @@ pub fn sum_documents(
             Err(error) => Effect::construction_refused(&selected, error),
         }?;
         let mut total = i128::default();
-        for input in documents {
-            let partial = LoadedSamples::System(input.samples).sum::<_, AppError>(&selected)?;
-            let publish_error = admit_error(&selected)?;
-            total = effect_try_sync! {
-                once; storage: &selected,
-                body: move || total.checked_add(partial).ok_or(AppError::ArithmeticOverflow),
-                on_error: publish_error,
+        if !documents.is_empty() {
+            let overflow = effect::effect_from_result! {
+                once;
+                storage: &selected,
+                result: SharedValue::<AppError>::reserve_with_construction(&selected)
+                    .map(|publish| publish(AppError::ArithmeticOverflow))
+                    .map_err(|error| selected.capacity_error(error)),
             }?;
+            for input in documents {
+                total = sum_document_into(&selected, total, input.samples, &overflow)?;
+            }
         }
         total
     }

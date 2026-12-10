@@ -33,7 +33,9 @@ pub(super) trait WakeTarget: Send + Sync + 'static {
 }
 
 /// One independently counted owner of an actual, self-owned region allocation.
-pub(super) struct WakeOwner<S>(/** Stable pointer carrying one strong reference to this signal allocation. */ NonNull<Cell<S>>);
+pub(super) struct WakeOwner<S>(
+    /** Stable pointer carrying one strong reference to this signal allocation. */ NonNull<Cell<S>>,
+);
 
 // SAFETY: owners share only S and atomic ownership state; the final owner
 // destroys S and releases its allocation, so S must also be Send.
@@ -194,7 +196,10 @@ impl<S: WakeTarget> WakeOwner<S> {
 
 /// A permanent signal per physical entry, not an owner of the entry or of
 /// any future generation. The entry and each Waker own one counted reference.
-pub(super) struct WakeSignal<F: 'static, T: 'static, D: 'static>(/** Counted permanent entry signal retaining readiness and provider-control backing. */ WakeOwner<Signal<F, T, D>>);
+pub(super) struct WakeSignal<F: 'static, T: 'static, D: 'static>(
+    /** Counted permanent entry signal retaining readiness and provider-control backing. */
+    WakeOwner<Signal<F, T, D>>,
+);
 
 impl<F, T, D> WakeSignal<F, T, D> {
     /// Exact layout of the counted wake cell including its ownership and allocation metadata.
@@ -232,10 +237,14 @@ impl<F, T, D> WakeSignal<F, T, D> {
 impl<F: Send, T: Send, D: Send> WakeTarget for Signal<F, T, D> {
     /// Publishes the sticky readiness predicate before notifying the waiting driver or worker.
     fn notify(&self) {
+        // Fast-return if readiness was already published; workers clear `ready`
+        // with `swap(false, AcqRel)` so any `AcqRel` store sequenced before that
+        // clear is observed by the polling worker, and any later swap sees `false`.
+        if self.ready.swap(true, Ordering::AcqRel) {
+            return;
+        }
         // Keep the existing worker queue synchronization and notification.
-        let queue = lock(&self.control.queue);
-        self.ready.store(true, Ordering::Release);
-        drop(queue);
+        drop(lock(&self.control.queue));
         self.control.changed.notify_one();
     }
 }

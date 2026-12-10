@@ -141,30 +141,62 @@ impl ContainerProps {
     }
 }
 
+/// Computes the class fragments for a container element with an optional trailing class.
+fn container_class_parts<'a>(props: &'a ContainerProps, extra_class: &'a str) -> [&'a str; 6] {
+    let max_width_class = if props.full_bleed {
+        ""
+    } else {
+        match props.max_width {
+            "sm" => "max-w-screen-sm",
+            "md" => "max-w-screen-md",
+            "lg" => "max-w-screen-lg",
+            "2xl" => "max-w-screen-2xl",
+            "full" => "max-w-full",
+            _ => "max-w-screen-xl",
+        }
+    };
+    let padding_class = match props.padding {
+        "none" => "",
+        "sm" => "px-4 py-2",
+        "lg" => "px-8 py-4 sm:px-12 sm:py-6",
+        _ => "px-6 py-3 sm:px-8 sm:py-4",
+    };
+    [
+        "w-full",
+        max_width_class,
+        padding_class,
+        if props.centered { "mx-auto" } else { "" },
+        props.class.as_str(),
+        extra_class,
+    ]
+}
+
 /// Render tag for the component's rendered output.
 fn render_tag(
     tag: &str,
     props: &ContainerProps,
+    extra_class: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let classes = props.build_classes();
-    let attrs = props.build_attributes();
+    let class_parts = container_class_parts(props, extra_class);
+    let classes = shared::render_classes(&class_parts);
+    let attrs = &props.attributes;
 
     match tag {
         "section" => html! {
             section
                 class=(classes)
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
-                role=[shared::attr_value(&attrs, "role")]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-                data-on:load=[shared::attr_value(&attrs, "data-on:load")]
-                data-show=[shared::attr_value(&attrs, "data-show")]
-                data-bind=[shared::attr_value(&attrs, "data-bind")]
-                data-signals=[shared::attr_value(&attrs, "data-signals")]
-                data-init=[shared::attr_value(&attrs, "data-init")]
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+                role=[shared::attr_value(attrs, "role")]
+                aria-label=[shared::attr_value(attrs, "aria-label")]
+                data-on:click=[shared::attr_value(attrs, "data-on:click")]
+                data-on:load=[shared::attr_value(attrs, "data-on:load")]
+                data-show=[shared::attr_value(attrs, "data-show")]
+                data-bind=[shared::attr_value(attrs, "data-bind")]
+                data-signals=[shared::attr_value(attrs, "data-signals")]
+                data-init=[shared::attr_value(attrs, "data-init")]
             {
                 (children)
             }
@@ -172,16 +204,16 @@ fn render_tag(
         "article" => html! {
             article
                 class=(classes)
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
-                role=[shared::attr_value(&attrs, "role")]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-                data-on:load=[shared::attr_value(&attrs, "data-on:load")]
-                data-show=[shared::attr_value(&attrs, "data-show")]
-                data-bind=[shared::attr_value(&attrs, "data-bind")]
-                data-signals=[shared::attr_value(&attrs, "data-signals")]
-                data-init=[shared::attr_value(&attrs, "data-init")]
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+                role=[shared::attr_value(attrs, "role")]
+                aria-label=[shared::attr_value(attrs, "aria-label")]
+                data-on:click=[shared::attr_value(attrs, "data-on:click")]
+                data-on:load=[shared::attr_value(attrs, "data-on:load")]
+                data-show=[shared::attr_value(attrs, "data-show")]
+                data-bind=[shared::attr_value(attrs, "data-bind")]
+                data-signals=[shared::attr_value(attrs, "data-signals")]
+                data-init=[shared::attr_value(attrs, "data-init")]
             {
                 (children)
             }
@@ -189,16 +221,16 @@ fn render_tag(
         "main" => html! {
             main
                 class=(classes)
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
-                role=[shared::attr_value(&attrs, "role")]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-                data-on:load=[shared::attr_value(&attrs, "data-on:load")]
-                data-show=[shared::attr_value(&attrs, "data-show")]
-                data-bind=[shared::attr_value(&attrs, "data-bind")]
-                data-signals=[shared::attr_value(&attrs, "data-signals")]
-                data-init=[shared::attr_value(&attrs, "data-init")]
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+                role=[shared::attr_value(attrs, "role")]
+                aria-label=[shared::attr_value(attrs, "aria-label")]
+                data-on:click=[shared::attr_value(attrs, "data-on:click")]
+                data-on:load=[shared::attr_value(attrs, "data-on:load")]
+                data-show=[shared::attr_value(attrs, "data-show")]
+                data-bind=[shared::attr_value(attrs, "data-bind")]
+                data-signals=[shared::attr_value(attrs, "data-signals")]
+                data-init=[shared::attr_value(attrs, "data-init")]
             {
                 (children)
             }
@@ -206,16 +238,16 @@ fn render_tag(
         _ => html! {
             div
                 class=(classes)
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
-                role=[shared::attr_value(&attrs, "role")]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-                data-on:load=[shared::attr_value(&attrs, "data-on:load")]
-                data-show=[shared::attr_value(&attrs, "data-show")]
-                data-bind=[shared::attr_value(&attrs, "data-bind")]
-                data-signals=[shared::attr_value(&attrs, "data-signals")]
-                data-init=[shared::attr_value(&attrs, "data-init")]
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+                role=[shared::attr_value(attrs, "role")]
+                aria-label=[shared::attr_value(attrs, "aria-label")]
+                data-on:click=[shared::attr_value(attrs, "data-on:click")]
+                data-on:load=[shared::attr_value(attrs, "data-on:load")]
+                data-show=[shared::attr_value(attrs, "data-show")]
+                data-bind=[shared::attr_value(attrs, "data-bind")]
+                data-signals=[shared::attr_value(attrs, "data-signals")]
+                data-init=[shared::attr_value(attrs, "data-init")]
             {
                 (children)
             }
@@ -223,28 +255,64 @@ fn render_tag(
     }
 }
 
+/// Renders container markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_container_with_extra_class(
+    props: &ContainerProps,
+    extra_class: &str,
+    children: Markup,
+) -> Markup {
+    render_tag("div", props, extra_class, children)
+}
+
+/// Renders section markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_section_with_extra_class(
+    props: &ContainerProps,
+    extra_class: &str,
+    children: Markup,
+) -> Markup {
+    render_tag("section", props, extra_class, children)
+}
+
+/// Renders article markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_article_with_extra_class(
+    props: &ContainerProps,
+    extra_class: &str,
+    children: Markup,
+) -> Markup {
+    render_tag("article", props, extra_class, children)
+}
+
+/// Renders main markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_main_with_extra_class(
+    props: &ContainerProps,
+    extra_class: &str,
+    children: Markup,
+) -> Markup {
+    render_tag("main", props, extra_class, children)
+}
+
 #[must_use]
 /// Renders container markup.
 pub fn Container(props: &ContainerProps, children: Markup) -> Markup {
-    render_tag("div", props, children)
+    render_tag("div", props, "", children)
 }
 
 #[must_use]
 /// Renders section markup.
 pub fn Section(props: &ContainerProps, children: Markup) -> Markup {
-    render_tag("section", props, children)
+    render_tag("section", props, "", children)
 }
 
 #[must_use]
 /// Renders article markup.
 pub fn Article(props: &ContainerProps, children: Markup) -> Markup {
-    render_tag("article", props, children)
+    render_tag("article", props, "", children)
 }
 
 #[must_use]
 /// Renders main markup.
 pub fn Main(props: &ContainerProps, children: Markup) -> Markup {
-    render_tag("main", props, children)
+    render_tag("main", props, "", children)
 }
 
 #[cfg(test)]

@@ -78,37 +78,72 @@ impl PreparedIdentityCrypto {
                 AdmissionError::Full,
             )))?;
         Ok(PreparedPasswordWork {
-            permit: reservation.publish(permit),
-            owner: Arc::clone(self),
-            workers,
+            kind: PasswordWorkKind::Admitted {
+                permit: reservation.publish(permit),
+                owner: Arc::clone(self),
+                workers,
+            },
         })
     }
+}
+
+/// Private admission state for password-work ownership transferred to native manager construction.
+enum PasswordWorkKind {
+    /// Admitted worker quota minted by `PreparedIdentityCrypto::reserve`.
+    Admitted {
+        /// Retained worker permit following native child aliases.
+        permit: SharedValue<PreparedSemaphorePermit>,
+        /// Exact crypto-owner identity that minted this work token.
+        owner: Arc<PreparedIdentityCrypto>,
+        /// Exact worker count admitted for this native-manager token.
+        workers: NonZeroUsize,
+    },
+    /// Internal marker for non-password workflows that never hash or verify passwords.
+    DeferredNonPassword,
 }
 
 /// Affine admission token transferred to one selected native manager.
 /// The underlying work quota follows any retained native child alias.
 pub struct PreparedPasswordWork {
-    /// Retained worker permit following native child aliases.
-    permit: SharedValue<PreparedSemaphorePermit>,
-    /// Exact crypto-owner identity that minted this work token.
-    owner: Arc<PreparedIdentityCrypto>,
-    /// Exact worker count admitted for this native-manager token.
-    workers: NonZeroUsize,
+    /// Private kind distinguishing genuine admitted work from non-password construction.
+    kind: PasswordWorkKind,
 }
 
 impl PreparedPasswordWork {
-    /// Transfer the retained permit only for the exact selected owner and worker count.
+    /// Construct an internal non-password marker without claiming a password-crypto permit.
+    pub(crate) const fn non_password() -> Self {
+        Self {
+            kind: PasswordWorkKind::DeferredNonPassword,
+        }
+    }
+
+    /// Report whether this token owns a reserved password-crypto permit.
+    pub(crate) const fn is_admitted(&self) -> bool {
+        matches!(self.kind, PasswordWorkKind::Admitted { .. })
+    }
+
+    /// Transfer the retained permit only for the exact selected owner and worker count,
+    /// or return `Ok(None)` for internal non-password manager construction.
     ///
     /// Mismatched composition returns `WrongConfiguration` and retires this token.
-    pub(super) fn admitted_hasher(
+    pub(super) fn into_permit(
         self,
         owner: &Arc<PreparedIdentityCrypto>,
         workers: NonZeroUsize,
-    ) -> Result<SharedValue<PreparedSemaphorePermit>, IdentityError> {
-        if !Arc::ptr_eq(&self.owner, owner) || self.workers != workers {
-            return Err(IdentityError::WrongConfiguration);
+    ) -> Result<Option<SharedValue<PreparedSemaphorePermit>>, IdentityError> {
+        match self.kind {
+            PasswordWorkKind::Admitted {
+                permit,
+                owner: token_owner,
+                workers: token_workers,
+            } => {
+                if !Arc::ptr_eq(&token_owner, owner) || token_workers != workers {
+                    return Err(IdentityError::WrongConfiguration);
+                }
+                Ok(Some(permit))
+            }
+            PasswordWorkKind::DeferredNonPassword => Ok(None),
         }
-        Ok(self.permit)
     }
 }
 

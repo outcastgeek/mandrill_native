@@ -64,7 +64,10 @@ impl<T> Slot<T> {
 /// Nominal storage keeps slot representation private to the waiter module.
 pub struct OrdinarySlots<T>(#[doc = "Growable table of occupied and reusable slots."] Vec<Slot<T>>);
 /// Fixed-capacity prepared backing for an indexed waiting queue.
-pub struct PreparedSlots<T>(#[doc = "Fixed-capacity table admitted before the queue is used."] FixedVector<'static, Slot<T>>);
+pub struct PreparedSlots<T>(
+    #[doc = "Fixed-capacity table admitted before the queue is used."]
+    FixedVector<'static, Slot<T>>,
+);
 /// Borrowed access to the concrete slot table used by the indexed waiting queue.
 pub trait SlotStorage<T> {
     /// Borrow the slot table without changing entry ownership or queue links.

@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::dashboard as base;
 use maud::Markup;
 
@@ -60,78 +59,33 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addHeaderNeomorphClasses(props: &DashboardHeaderProps) -> DashboardHeaderProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `DashboardHeader` using the base markup with this family's styling applied.
 pub fn DashboardHeader(props: &DashboardHeaderProps) -> Markup {
-    let neo_props = addHeaderNeomorphClasses(props);
-    base::DashboardHeader(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addAnalysisNeomorphClasses(props: &AIAnalysisPanelProps) -> AIAnalysisPanelProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_dashboard_header_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `AIAnalysisPanel` using the base markup with this family's styling applied.
 pub fn AIAnalysisPanel(props: &AIAnalysisPanelProps) -> Markup {
-    let neo_props = addAnalysisNeomorphClasses(props);
-    base::AIAnalysisPanel(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addTableNeomorphClasses(props: &DataTableProps) -> DataTableProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_ai_analysis_panel_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `DataTable` using the base markup with this family's styling applied.
 pub fn DataTable(props: &DataTableProps) -> Markup {
-    let neo_props = addTableNeomorphClasses(props);
-    base::DataTable(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addHistoryItemNeomorphClasses(props: &HistoryItemProps) -> HistoryItemProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_data_table_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `HistoryItem` using the base markup with this family's styling applied.
 pub fn HistoryItem(props: &HistoryItemProps) -> Markup {
-    let neo_props = addHistoryItemNeomorphClasses(props);
-    base::HistoryItem(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addHistoryPanelNeomorphClasses(props: &HistoryPanelProps) -> HistoryPanelProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_history_item_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `HistoryPanel` using the base markup with this family's styling applied.
 pub fn HistoryPanel(props: &HistoryPanelProps) -> Markup {
-    let neo_props = addHistoryPanelNeomorphClasses(props);
-    base::HistoryPanel(&neo_props)
+    base::render_history_panel_with_extra_class(props, "neomorph-flat")
 }
 
 #[cfg(test)]

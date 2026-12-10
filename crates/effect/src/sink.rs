@@ -4,10 +4,10 @@
 mod prepared;
 pub use prepared::{PreparedFoldPool, PreparedFoldValue};
 
+use crate::effect_scope;
 use crate::internal::runtime;
 use crate::internal::workflow::{self, bind, success};
 use crate::{Chunk, Defect, Effect, Exit, LibraryDefect, Stream, StreamReader};
-use crate::{effect_die, effect_scope, effect_sync, sink};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -233,17 +233,78 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Sink<A, Vec
     /// # Returns
     /// Type: `Self`.
     pub fn collect(limit: Option<usize>) -> Self {
-        sink! {
-            fold_effect;
-            initial: Vec::new,
-            step: move |mut values, value| {
-            if limit.is_some_and(|limit| values.len() >= limit) {
-                effect_die! { defect: Defect::from(LibraryDefect::StreamCollectionLimitExceeded), }
-            } else {
-                values.push(value);
-                effect_sync! { once; body: move || values, }
+        Self {
+            consume: Arc::new(move |reader| {
+                collect_reader(reader, Arc::new(std::sync::Mutex::new(Vec::new())), limit)
+            }),
+        }
+    }
+}
+
+/// Append one pulled chunk into the collection vector, returning `false` on limit overflow.
+fn append_collected_chunk<A>(
+    values: &std::sync::Mutex<Vec<A>>,
+    chunk: Chunk<A>,
+    limit: Option<usize>,
+) -> Option<bool> {
+    match chunk {
+        Chunk::End => None,
+        Chunk::One(value) => {
+            let mut guard = values
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if limit.is_some_and(|limit| guard.len() >= limit) {
+                drop(guard);
+                return Some(false);
             }
-            },
+            guard.push(value);
+            drop(guard);
+            Some(true)
+        }
+        Chunk::Values(chunk) => {
+            let mut guard = values
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if limit.is_some_and(|limit| chunk.len() > limit.saturating_sub(guard.len())) {
+                drop(guard);
+                return Some(false);
+            }
+            if guard.is_empty() {
+                *guard = chunk;
+            } else {
+                guard.extend(chunk);
+            }
+            drop(guard);
+            Some(true)
+        }
+    }
+}
+
+/// Pull whole chunks into a collection vector while enforcing the optional item bound.
+fn collect_reader<A, E, R>(
+    reader: StreamReader<A, E, R>,
+    values: Arc<std::sync::Mutex<Vec<A>>>,
+    limit: Option<usize>,
+) -> Effect<Vec<A>, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    crate::effect! {
+        let next_reader = reader.clone();
+        let next_values = Arc::clone(&values);
+        let chunk = next_reader.pull()?;
+        match append_collected_chunk(&next_values, chunk, limit) {
+            None => std::mem::take(
+                &mut *next_values
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            Some(false) => crate::effect_die! {
+                defect: Defect::from(LibraryDefect::StreamCollectionLimitExceeded),
+            }?,
+            Some(true) => collect_reader(next_reader, next_values, limit)?,
         }
     }
 }

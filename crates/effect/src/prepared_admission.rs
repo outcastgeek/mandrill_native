@@ -180,13 +180,13 @@ impl PreparedProviderAdmission {
 
     /// Close admission independently of listener availability.
     pub fn stop_now(&self) {
-        let first = {
+        let notify = {
             let mut counts = self.state.counts.lock();
             let first = !counts.closed;
             counts.closed = true;
-            first
+            first && counts.drivers == 0
         };
-        if first {
+        if notify {
             self.state.changed.notify_all();
         }
     }
@@ -225,12 +225,12 @@ impl Drop for PreparedDriverPermit {
     /// Release driver ownership and wake drain observers after the last driver retires.
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
-            let empty = {
+            let drained = {
                 let mut counts = state.counts.lock();
                 counts.drivers -= 1;
-                counts.drivers == 0
+                counts.closed && counts.drivers == 0
             };
-            if empty {
+            if drained {
                 state.changed.notify_all();
             }
         }

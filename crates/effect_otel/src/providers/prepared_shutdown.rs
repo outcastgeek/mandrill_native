@@ -50,7 +50,10 @@ type Submission<D> = PreparedSubmission<ShutdownJob, (), WorkingSet<D>>;
 type WorkingSetSlot<D> = Mutex<Option<D>>;
 
 /// Shared working-set lease whose last owner releases the admitted native allocation domain.
-struct WorkingSet<D: ProviderWorkingSet>(#[doc = "Optional shared slot retaining the admitted native working-set domain."] Option<SharedSlot<'static, WorkingSetSlot<D>>>);
+struct WorkingSet<D: ProviderWorkingSet>(
+    #[doc = "Optional shared slot retaining the admitted native working-set domain."]
+    Option<SharedSlot<'static, WorkingSetSlot<D>>>,
+);
 
 impl<D: ProviderWorkingSet> WorkingSet<D> {
     /// Retain another handle to the same backing, propagating refusal before publishing an alias.
@@ -449,10 +452,10 @@ impl<D: ProviderWorkingSet> PreparedShutdownWorkers<D> {
         budget: ProviderBudget<D>,
     ) -> Result<PreparedShutdown<D>, PreparedShutdownRefusal> {
         let submission = self.worker.submitter()?.reserve()?;
-        let mut records = self.reports.try_checkout()?;
-        let mut working_set = self.working_sets.try_checkout()?;
+        let mut records = self.reports.checkout()?;
+        let mut working_set = self.working_sets.checkout()?;
         let report_guard = self.report_guards.reserve()?;
-        let mut staged = self.staging.try_checkout()?;
+        let mut staged = self.staging.checkout()?;
         *staged
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Stage::default();
@@ -628,7 +631,10 @@ fn update_stage(stage: &Staging, update: impl FnOnce(&mut Stage)) {
 // Core drops this frame only after actual command, result, budget and provider
 // entry retirement. The submitter independently commits the handoff decision.
 /// Drop guard publishing the shutdown command’s completion even during unwinding.
-struct Publish(#[doc = "Shared shutdown stage published when this completion guard leaves scope."] SharedSlot<'static, Staging>);
+struct Publish(
+    #[doc = "Shared shutdown stage published when this completion guard leaves scope."]
+    SharedSlot<'static, Staging>,
+);
 
 impl Drop for Publish {
     /// Retire this owner’s resources, releasing retained payloads when their last owner leaves.

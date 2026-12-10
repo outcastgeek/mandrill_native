@@ -26,7 +26,7 @@ pub fn contract_video_value(
         "url".to_owned(),
         serde_json::Value::String(view_text(video.url.trim())),
     );
-    let mut provider = BTreeMap::new();
+    let mut provider = serde_json::Map::new();
     provider.insert(
         "name".to_owned(),
         serde_json::Value::String(view_text(video.provider.name.trim())),
@@ -35,21 +35,20 @@ pub fn contract_video_value(
         "base-url".to_owned(),
         serde_json::Value::String(video.provider.base_url.trim().to_owned()),
     );
-    value.insert(
-        "provider".to_owned(),
-        serde_json::Value::Object(provider.into_iter().collect()),
-    );
-    let mut metadata = BTreeMap::new();
-    if !video.metadata.description.trim().is_empty() {
+    value.insert("provider".to_owned(), serde_json::Value::Object(provider));
+    let mut metadata = serde_json::Map::new();
+    let description = video.metadata.description.trim();
+    if !description.is_empty() {
         metadata.insert(
             "description".to_owned(),
-            serde_json::Value::String(view_text(video.metadata.description.trim())),
+            serde_json::Value::String(view_text(description)),
         );
     }
-    if !video.metadata.thumbnail.trim().is_empty() {
+    let thumbnail = video.metadata.thumbnail.trim();
+    if !thumbnail.is_empty() {
         metadata.insert(
             "thumbnail".to_owned(),
-            serde_json::Value::String(view_text(video.metadata.thumbnail.trim())),
+            serde_json::Value::String(view_text(thumbnail)),
         );
     }
     if video.metadata.duration > 0 {
@@ -58,22 +57,25 @@ pub fn contract_video_value(
             serde_json::Value::Number(video.metadata.duration.into()),
         );
     }
-    if !video.metadata.provider_id.trim().is_empty() {
+    let provider_id = video.metadata.provider_id.trim();
+    if !provider_id.is_empty() {
         metadata.insert(
             "provider-id".to_owned(),
-            serde_json::Value::String(video.metadata.provider_id.trim().to_owned()),
+            serde_json::Value::String(provider_id.to_owned()),
         );
     }
-    if !video.metadata.provider_url.trim().is_empty() {
+    let provider_url = video.metadata.provider_url.trim();
+    if !provider_url.is_empty() {
         metadata.insert(
             "provider-url".to_owned(),
-            serde_json::Value::String(video.metadata.provider_url.trim().to_owned()),
+            serde_json::Value::String(provider_url.to_owned()),
         );
     }
-    if !video.metadata.published_at.trim().is_empty() {
+    let published_at = video.metadata.published_at.trim();
+    if !published_at.is_empty() {
         metadata.insert(
             "published-at".to_owned(),
-            serde_json::Value::String(video.metadata.published_at.trim().to_owned()),
+            serde_json::Value::String(published_at.to_owned()),
         );
     }
     if video.metadata.width > 0 {
@@ -88,10 +90,7 @@ pub fn contract_video_value(
             serde_json::Value::Number(video.metadata.height.into()),
         );
     }
-    value.insert(
-        "metadata".to_owned(),
-        serde_json::Value::Object(metadata.into_iter().collect()),
-    );
+    value.insert("metadata".to_owned(), serde_json::Value::Object(metadata));
     Some(value)
 }
 

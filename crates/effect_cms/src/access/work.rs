@@ -88,7 +88,7 @@ impl<E> PreparedAccessWork<E> {
             .path_and_query()
             .map_or(0, |target| target.as_str().len());
         check_bytes(Bytes::new(target), self.limits.request)?;
-        self.slots.try_checkout()
+        self.slots.checkout()
     }
 
     pub(super) fn check_principal(&self, principal: &AccessPrincipal) -> Result<(), MemoryError> {

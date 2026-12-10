@@ -10,27 +10,47 @@ pub enum EffectInput {
     /// Existing Effect statements and macro-local binding syntax.
     Statements(#[doc = "Statements using macro-local Effect binding syntax."] Vec<Stmt>),
     /// Ordinary statements paired with explicitly selected construction storage.
-    StoredStatements(#[doc = "Explicit construction storage expression."] Box<Expr>, #[doc = "Statements constructed using the selected storage."] Vec<Stmt>),
+    StoredStatements(
+        #[doc = "Explicit construction storage expression."] Box<Expr>,
+        #[doc = "Statements constructed using the selected storage."] Vec<Stmt>,
+    ),
     /// Statements paired with construction storage and prepared scope authority.
-    StoredScopedStatements(#[doc = "Explicit construction storage expression."] Box<Expr>, #[doc = "Explicit prepared scope authority expression."] Box<Expr>, #[doc = "Statements constructed with both selected authorities."] Vec<Stmt>),
+    StoredScopedStatements(
+        #[doc = "Explicit construction storage expression."] Box<Expr>,
+        #[doc = "Explicit prepared scope authority expression."] Box<Expr>,
+        #[doc = "Statements constructed with both selected authorities."] Vec<Stmt>,
+    ),
     /// `bind;` selects a native reusable Effect-returning continuation.
-    Continuation(#[doc = "Ordered source and continuation callback fields."] crate::domain_expand::Fields),
+    Continuation(
+        #[doc = "Ordered source and continuation callback fields."] crate::domain_expand::Fields,
+    ),
     /// Native guard/body factories retain their lazy loop boundary.
-    WhileLoop(#[doc = "Ordered guard, body and capacity callback fields."] crate::domain_expand::Fields),
+    WhileLoop(
+        #[doc = "Ordered guard, body and capacity callback fields."] crate::domain_expand::Fields,
+    ),
     /// A reusable factory constructs one typed computation on every run.
     Defer(#[doc = "Ordered deferred factory fields."] crate::domain_expand::Fields),
     /// Wait using the environment's monotonic clock capability.
     Sleep(#[doc = "Ordered clock and duration selection fields."] crate::domain_expand::Fields),
     /// Observe only the typed expected error of an existing computation.
-    Either(#[doc = "Ordered program and expected-error observation fields."] crate::domain_expand::Fields),
+    Either(
+        #[doc = "Ordered program and expected-error observation fields."]
+        crate::domain_expand::Fields,
+    ),
     /// Emit through the environment's logger capability.
     Log(#[doc = "Ordered logging event and capability fields."] crate::domain_expand::Fields),
     /// Write through the selected console capability.
     ConsoleWrite(#[doc = "Ordered console stream and output fields."] crate::domain_expand::Fields),
     /// Select an existing named ordinary interpreter primitive.
-    NativePrimitive(#[doc = "Name selecting the supported interpreter primitive."] Ident, #[doc = "Ordered primitive constructor fields."] crate::domain_expand::Fields),
+    NativePrimitive(
+        #[doc = "Name selecting the supported interpreter primitive."] Ident,
+        #[doc = "Ordered primitive constructor fields."] crate::domain_expand::Fields,
+    ),
     /// Execute at the explicitly selected interpreter boundary.
-    Interpret(#[doc = "Name selecting the interpreter execution mode."] Ident, #[doc = "Ordered execution boundary fields."] crate::domain_expand::Fields),
+    Interpret(
+        #[doc = "Name selecting the interpreter execution mode."] Ident,
+        #[doc = "Ordered execution boundary fields."] crate::domain_expand::Fields,
+    ),
 }
 
 impl Parse for EffectInput {

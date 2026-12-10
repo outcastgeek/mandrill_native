@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::datetimepicker as base;
 use maud::Markup;
 
@@ -25,18 +24,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Computes build neo classes for the component's markup or client-side bindings.
-fn buildNeoClasses(props: &DateTimePickerProps) -> DateTimePickerProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat rounded-xl"]);
-    props
-}
-
-#[must_use]
 /// Renders `DateTimePicker` using the base markup with this family's styling applied.
 pub fn DateTimePicker(props: &DateTimePickerProps) -> Markup {
-    let neo_props = buildNeoClasses(props);
-    base::DateTimePicker(&neo_props)
+    base::render_with_extra_class(props, "neomorph-flat rounded-xl")
 }
 
 #[cfg(test)]

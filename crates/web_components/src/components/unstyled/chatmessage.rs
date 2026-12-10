@@ -553,63 +553,81 @@ pub fn isMermaidOnlyHTML(html_content: &str) -> bool {
     starts_mermaid_pre || starts_mermaid_widget
 }
 
-#[must_use]
-/// Renders chat message markup. Emits client-side event bindings for its controls.
-pub fn ChatMessage(props: &ChatMessageProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders chat message markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_chat_message_with_extra_class(
+    props: &ChatMessageProps,
+    extra_class: &str,
+) -> Markup {
+    let is_user = props.is_user();
+    let class_parts = [
+        if is_user {
+            "flex justify-end"
+        } else {
+            "flex justify-start"
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
+    let avatar_fallback = if !props.avatar_fallback.is_empty() {
+        props.avatar_fallback.as_str()
+    } else if is_user {
+        "U"
+    } else {
+        "AI"
+    };
     let message_content_id = props.get_message_content_id();
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
-            div class=(getInnerContainerClasses(props.is_user())) {
-                div class=(getAvatarClasses(props.is_user())) aria-hidden="true" {
+            div class=(getInnerContainerClasses(is_user)) {
+                div class=(getAvatarClasses(is_user)) aria-hidden="true" {
                     @if !props.avatar.is_empty() {
-                        img src=(&props.avatar) alt=(getAvatarAlt(props.is_user())) class="w-8 h-8 rounded-full object-cover";
+                        img src=(&props.avatar) alt=(getAvatarAlt(is_user)) class="w-8 h-8 rounded-full object-cover";
                     } @else if let Some(avatar) = &props.avatar_content {
-                        (avatar.clone())
+                        (avatar)
                     } @else {
-                        (props.get_avatar_fallback())
+                        (avatar_fallback)
                     }
                 }
-                div class=(getColumnClasses(props.is_user())) {
+                div class=(getColumnClasses(is_user)) {
                     div
-                        class=(getBubbleWrapperClasses(&props.max_width, props.is_user(), &props.html_content))
+                        class=(getBubbleWrapperClasses(&props.max_width, is_user, &props.html_content))
                         data-chat-bubble-wrapper=""
                     {
                         div
-                            class=(getBubbleClasses(props.is_user(), ""))
+                            class=(getBubbleClasses(is_user, ""))
                             data-chat-bubble=""
                             id=[if message_content_id.is_empty() { None } else { Some(message_content_id.as_str()) }]
                         {
                             @if !props.html_content.is_empty() {
                                 div
-                                    class=(getRichContentClasses(props.is_user(), &props.html_content))
+                                    class=(getRichContentClasses(is_user, &props.html_content))
                                     data-rich-content="true"
                                     data-on:load="window.processChatContent?.($el)"
                                 {
                                     (RawHtml(&props.html_content))
                                 }
                             } @else {
-                                div class=(getContentClasses(props.is_user())) {
+                                div class=(getContentClasses(is_user)) {
                                     (&props.content)
                                 }
                             }
                         }
                         @if props.show_copy_button && !props.message_id.is_empty() {
                             (CopyButton(&CopyButtonProps::default()
-                                .with_target_id(message_content_id.clone())
+                                .with_target_id(&message_content_id)
                                 .with_aria_label(props.get_copy_button_aria_label())
-                                .with_class(getCopyButtonColorClasses(props.is_user()))))
+                                .with_class(getCopyButtonColorClasses(is_user))))
                         }
                     }
                     @if props.show_timestamp {
                         (TimeAgo(&TimeAgoProps::default()
                             .with_datetime(&props.timestamp_iso)
                             .with_display(props.get_timestamp_display())
-                            .with_class(getTimestampClasses(props.is_user()))))
+                            .with_class(getTimestampClasses(is_user))))
                     }
                 }
             }
@@ -618,21 +636,39 @@ pub fn ChatMessage(props: &ChatMessageProps) -> Markup {
 }
 
 #[must_use]
-/// Renders chat input markup.
-pub fn ChatInput(props: &ChatInputProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders chat message markup. Emits client-side event bindings for its controls.
+pub fn ChatMessage(props: &ChatMessageProps) -> Markup {
+    render_chat_message_with_extra_class(props, "")
+}
+
+/// Renders chat input markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_chat_input_with_extra_class(
+    props: &ChatInputProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = ["flex items-end gap-3", props.class.as_str(), extra_class];
+    let placeholder = if props.placeholder.is_empty() {
+        "Type a message..."
+    } else {
+        props.placeholder.as_str()
+    };
+    let submit_label = if props.submit_label.is_empty() {
+        "Send"
+    } else {
+        props.submit_label.as_str()
+    };
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             div class="flex-1" {
                 textarea
                     id=[shared::optional_attr(&props.id)]
                     name=[shared::optional_attr(&props.name)]
                     class="w-full resize-none rounded-xl border px-4 py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-h-[48px] max-h-32"
-                    placeholder=(chatInputPlaceholder(props))
+                    placeholder=(placeholder)
                     rows="1"
                     disabled[props.disabled]
                 {
@@ -647,22 +683,35 @@ pub fn ChatInput(props: &ChatInputProps) -> Markup {
                 @if props.loading {
                     span class="animate-spin w-4 h-4 border-2 border-current border-t-transparent rounded-full" {}
                 }
-                (chatInputSubmitLabel(props))
+                (submit_label)
             }
         }
     }
 }
 
 #[must_use]
-/// Renders typing indicator markup.
-pub fn TypingIndicator(props: &TypingIndicatorProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders chat input markup.
+pub fn ChatInput(props: &ChatInputProps) -> Markup {
+    render_chat_input_with_extra_class(props, "")
+}
+
+/// Renders typing indicator markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_typing_indicator_with_extra_class(
+    props: &TypingIndicatorProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = ["flex items-center gap-2", props.class.as_str(), extra_class];
+    let text = if props.text.is_empty() {
+        shared::default_strings().chat_typing_aria_label
+    } else {
+        props.text.as_str()
+    };
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             aria-label=(shared::default_strings().chat_typing_aria_label)
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             @if props.variant == VARIANT_DOTS {
                 div class="flex items-center gap-1.5 shimmer rounded-full px-3 py-1.5" {
@@ -672,11 +721,17 @@ pub fn TypingIndicator(props: &TypingIndicatorProps) -> Markup {
                 }
             } @else {
                 span class="text-sm text-muted-foreground" {
-                    (typingIndicatorText(props))
+                    (text)
                 }
             }
         }
     }
+}
+
+#[must_use]
+/// Renders typing indicator markup.
+pub fn TypingIndicator(props: &TypingIndicatorProps) -> Markup {
+    render_typing_indicator_with_extra_class(props, "")
 }
 
 #[must_use]

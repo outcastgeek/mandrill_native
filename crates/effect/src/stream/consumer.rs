@@ -36,7 +36,7 @@ where
     crate::effect_future! { exit_with_context; storage: storage, body: move |environment, native: NativeContext| {
         // A physical destination and every per-run alias precede scope admission
         // and opening. A refused destination never invokes the source factory.
-        let admitted = (|| Ok::<_, MemoryError>((source.try_clone()?, selected.try_clone()?, execution.try_clone()?, output.try_checkout()?)))();
+        let admitted = (|| Ok::<_, MemoryError>((source.try_clone()?, selected.try_clone()?, execution.try_clone()?, output.checkout()?)))();
         async move {
             let (source, selected, execution, values) = match admitted {
                 Ok(admitted) => admitted,

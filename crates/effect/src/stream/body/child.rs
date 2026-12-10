@@ -43,7 +43,9 @@ impl<E: Send + 'static> Recorded<E> {
     }
 }
 /// Publishes retirement after the prepared child close future has dropped its locals.
-struct Ended<E: Send + 'static>(/** Shared child close record updated on future retirement. */ SharedFrameValue<Recorded<E>>);
+struct Ended<E: Send + 'static>(
+    /** Shared child close record updated on future retirement. */ SharedFrameValue<Recorded<E>>,
+);
 impl<E: Send + 'static> Drop for Ended<E> {
     /// Marks canonical future retirement and wakes any acknowledgement waiter.
     fn drop(&mut self) {
@@ -54,7 +56,9 @@ impl<E: Send + 'static> Drop for Ended<E> {
     }
 }
 /// Marks the canonical result consumer ended even if it is dropped before taking the result.
-struct ConsumerEnded<E: Send + 'static>(/** Shared child close record updated on consumer retirement. */ SharedFrameValue<Recorded<E>>);
+struct ConsumerEnded<E: Send + 'static>(
+    /** Shared child close record updated on consumer retirement. */ SharedFrameValue<Recorded<E>>,
+);
 impl<E: Send + 'static> Drop for ConsumerEnded<E> {
     /// Marks consumer retirement and wakes any acknowledgement waiter.
     fn drop(&mut self) {

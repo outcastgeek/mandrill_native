@@ -228,7 +228,8 @@ def static_headers_1[
     v0: StaticString,
     protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
 ]() -> Array[CAsgiHeaderPair, 1]:
-    """Compile-time validated 1-element static header array (zero runtime validation)."""
+    """Compile-time validated 1-element static header array (zero runtime validation).
+    """
     return Array[CAsgiHeaderPair, 1](
         fill=StaticHeader[n0, v0, protocols].to_c_pair()
     )
@@ -241,7 +242,8 @@ def static_headers_2[
     v1: StaticString,
     protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
 ]() -> Array[CAsgiHeaderPair, 2]:
-    """Compile-time validated 2-element static header array (zero runtime validation)."""
+    """Compile-time validated 2-element static header array (zero runtime validation).
+    """
     var arr = Array[CAsgiHeaderPair, 2](
         fill=StaticHeader[n0, v0, protocols].to_c_pair()
     )

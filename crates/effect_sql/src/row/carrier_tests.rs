@@ -694,7 +694,9 @@ async fn regional_row_owner_refuses_while_an_alias_holds_the_last_slot()
         drop(first);
         assert!(matches!(
             program.own_row(refused),
-            Err(RowError::Memory(MemoryError::NoSlot))
+            Err(super::prepared::RowAdmissionError::Memory(
+                MemoryError::NoSlot
+            ))
         ));
         assert_eq!(
             native_column_ref::<i64>(alias.value(), "number").ok(),
@@ -866,7 +868,7 @@ async fn public_program_scope_refusal_releases_row_before_factory_and_then_reuse
             .expect("regional program")
             .own_row(probe_row)
     });
-    drop(probe?);
+    drop(probe.map_err(super::prepared::RowAdmissionError::into_row_error)?);
     assert_eq!(owner_allocations, 0);
     drop(held);
     let (success, success_allocations) =
@@ -998,7 +1000,7 @@ async fn resource_public_decode_fixture(
     }
 
     /// Fixture retaining externally observable prepared execution handles across row invocation.
-type Handles = (effect::ResourceValue<u8>, effect::ResourceValue<u8>);
+    type Handles = (effect::ResourceValue<u8>, effect::ResourceValue<u8>);
     let decoder: RowDecoder<Handles, ResourceRowEnvironment> = crate::row! {capacity(memory,region,1,execution);factory:move |context:RowContext<ResourceRowEnvironment>| {
         let binding=binding.clone();
         async move {

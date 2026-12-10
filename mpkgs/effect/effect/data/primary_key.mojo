@@ -1,5 +1,6 @@
 """Canonical namespaced identities with physically admitted shared byte owners."""
 from std.collections import Array
+from std.memory import unsafe_memcpy
 from std.sys import size_of
 from std.builtin.comparable import Equatable
 from std.hash import Hashable, Hasher
@@ -66,9 +67,14 @@ def _copy_bytes(
     source: Span[mut=False, UInt8, _], memory: PreparedMemory
 ) raises MemoryError -> SharedSlot[BufferLease]:
     var owner = memory.reserve[BufferLease]()
-    var buffer = memory.allocate_bytes(len(source), alignment=1)
-    for index in range(len(source)):
-        buffer.set(index, source[index])
+    var count = len(source)
+    var buffer = memory.allocate_bytes(count, alignment=1)
+    if count > 0:
+        var dest = Pointer[UInt8, MutUntrackedOrigin](
+            unsafe_from_address=buffer.address()
+        )
+        unsafe_memcpy(dest=dest, src=source.unsafe_ptr(), count=count)
+        _ = buffer.address()
     return owner^.initialize(buffer^).share()
 
 
@@ -489,35 +495,92 @@ def _encoded_key_size[
     return required
 
 
-def _write_word[
-    Write: def(UInt8) raises MemoryError
-](value: UInt64, write: Write) raises MemoryError:
+def _write_word_ptr(
+    dest: Pointer[UInt8, MutUntrackedOrigin], mut cursor: Int, value: UInt64
+):
     for offset in range(8):
-        write(UInt8((value >> UInt64((7 - offset) * 8)) & 255))
+        dest[unsafe_offset=cursor + offset] = UInt8(
+            (value >> UInt64((7 - offset) * 8)) & 255
+        )
+    cursor += 8
 
 
-def _write_key[
-    D: KeyDomain, Parts: KeyParts, Write: def(UInt8) raises MemoryError
+def _write_key_to_ptr[
+    D: KeyDomain, Parts: KeyParts
 ](
-    namespace: KeyNamespace[D], parts: Parts, count: Int, write: Write
-) raises MemoryError:
-    write(1)
+    dest: Pointer[UInt8, MutUntrackedOrigin],
+    namespace: KeyNamespace[D],
+    parts: Parts,
+    count: Int,
+):
+    var cursor = 0
+    dest[unsafe_offset=cursor] = 1
+    cursor += 1
     comptime domain = len(D.TAG.as_bytes())
-    _write_word(UInt64(domain), write)
+    _write_word_ptr(dest, cursor, UInt64(domain))
     comptime for index in range(domain):
         comptime byte = D.TAG.as_bytes()[index]
-        write(byte)
+        dest[unsafe_offset=cursor + index] = byte
+    cursor += domain
     var name = namespace.name_bytes()
-    _write_word(UInt64(len(name)), write)
-    for index in range(len(name)):
-        write(name[index])
-    _write_word(UInt64(count), write)
+    var name_len = len(name)
+    _write_word_ptr(dest, cursor, UInt64(name_len))
+    if name_len > 0:
+        unsafe_memcpy(
+            dest=dest.unsafe_offset(cursor),
+            src=name.unsafe_ptr(),
+            count=name_len,
+        )
+        cursor += name_len
+    _write_word_ptr(dest, cursor, UInt64(count))
     for segment in range(count):
-        write(parts.segment_kind(segment))
+        dest[unsafe_offset=cursor] = parts.segment_kind(segment)
+        cursor += 1
         var length = parts.segment_length(segment)
-        _write_word(UInt64(length), write)
+        _write_word_ptr(dest, cursor, UInt64(length))
         for index in range(length):
-            write(parts.segment_byte(segment, index))
+            dest[unsafe_offset=cursor + index] = parts.segment_byte(
+                segment, index
+            )
+        cursor += length
+
+
+def _write_word_bytes(
+    mut output: PreparedBytes, value: UInt64
+) raises MemoryError:
+    var bytes = Array[UInt8, 8](fill=0)
+    for offset in range(8):
+        bytes[offset] = UInt8((value >> UInt64((7 - offset) * 8)) & 255)
+    output.extend(Span(bytes))
+
+
+def _write_key_to_bytes[
+    D: KeyDomain, Parts: KeyParts
+](
+    mut output: PreparedBytes,
+    namespace: KeyNamespace[D],
+    parts: Parts,
+    count: Int,
+) raises MemoryError:
+    output.append(1)
+    comptime domain = len(D.TAG.as_bytes())
+    _write_word_bytes(output, UInt64(domain))
+    comptime if domain > 0:
+        var tag = Array[UInt8, domain](fill=0)
+        comptime for index in range(domain):
+            comptime byte = D.TAG.as_bytes()[index]
+            tag[index] = byte
+        output.extend(Span(tag))
+    var name = namespace.name_bytes()
+    _write_word_bytes(output, UInt64(len(name)))
+    output.extend(name)
+    _write_word_bytes(output, UInt64(count))
+    for segment in range(count):
+        output.append(parts.segment_kind(segment))
+        var length = parts.segment_length(segment)
+        _write_word_bytes(output, UInt64(length))
+        for index in range(length):
+            output.append(parts.segment_byte(segment, index))
 
 
 def encode_key[
@@ -538,13 +601,11 @@ def encode_key[
     try:
         var record = memory.reserve[BufferLease]()
         var bytes = memory.allocate_bytes(length, alignment=1)
-        var cursor = 0
-
-        def write(byte: UInt8) raises MemoryError {mut bytes, mut cursor}:
-            bytes.set(cursor, byte)
-            cursor += 1
-
-        _write_key(namespace, parts, count, write)
+        var dest = Pointer[UInt8, MutUntrackedOrigin](
+            unsafe_from_address=bytes.address()
+        )
+        _write_key_to_ptr(dest, namespace, parts, count)
+        _ = bytes.address()
         owner = record^.initialize(bytes^).share()
     except error:
         raise PreparedKeyError.refused(error^)
@@ -708,10 +769,7 @@ struct PreparedKeyPool(Movable):
                     MemoryError.ValueTooLarge, length, self._limit
                 )
 
-            def write(byte: UInt8) raises MemoryError {mut output}:
-                output.append(byte)
-
-            _write_key(namespace, parts, count, write)
+            _write_key_to_bytes(output, namespace, parts, count)
             # Reserve counted result ownership before publishing the key.
             owner = SharedPreparedBytes(
                 unsafe_bytes=owner_slot^.initialize(output^).share()

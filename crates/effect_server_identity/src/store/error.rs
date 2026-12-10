@@ -92,7 +92,10 @@ pub(crate) fn provider_category(error: impl std::borrow::Borrow<sqlx::Error>) ->
 /// Shared ownership retains a provider diagnostic while a native trait returns
 /// only its stable category. This contains no copied bindings or credential data.
 #[derive(Clone)]
-pub(crate) struct ProviderFailure(#[doc = "Original provider diagnostic retained without copying credential bindings."] pub(crate) std::sync::Arc<sqlx::Error>);
+pub(crate) struct ProviderFailure(
+    #[doc = "Original provider diagnostic retained without copying credential bindings."]
+    pub(crate) std::sync::Arc<sqlx::Error>,
+);
 impl std::fmt::Debug for ProviderFailure {
     /// Omit provider wording and binding values from ordinary Debug output.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

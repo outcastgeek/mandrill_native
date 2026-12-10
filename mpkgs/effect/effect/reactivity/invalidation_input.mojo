@@ -11,6 +11,27 @@ from ..memory.buffer import PreparedValues
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 
 
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T], memory: PreparedMemory, required: Int
+) raises MemoryError:
+    if required < 0:
+        raise MemoryError(MemoryError.InvalidRange)
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var doubled = cap * 2 if cap <= Int.max // 2 else required
+    var target = max(required, doubled)
+    if target > required:
+        try:
+            values.reserve_capacity(memory, target)
+            return
+        except:
+            pass
+    values.reserve_capacity(memory, required)
+
+
 trait InvalidationInput(Deinitable, Movable):
     def normalize(
         deinit self,
@@ -79,7 +100,7 @@ struct OwnedInput[I: IterableOwned & Movable & Deinitable](
                     present = True
                     break
             if not present:
-                values.reserve_capacity(memory, _checked_add(len(values), 1))
+                _reserve_geometric(values, memory, _checked_add(len(values), 1))
                 values._unsafe_append_reserved(exact^)
         var ordered = values.mutable_span()
         for index in range(1, len(ordered)):

@@ -351,25 +351,42 @@ pub const fn resolveAlertCloseAriaLabel(props: &AlertCloseProps) -> &str {
     }
 }
 
-#[must_use]
-/// Renders alert markup.
-pub fn Alert(props: &AlertProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders `Alert` with optional prefix classes before `props.class` without cloning props or attributes.
+pub(crate) fn render_alert_with_prefixes(
+    props: &AlertProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let class_parts = [
+        "relative w-full rounded-lg p-4 transition-all duration-200",
+        shared::alert_variant_classes(props.variant),
+        prefix_a,
+        prefix_b,
+        props.class.as_str(),
+    ];
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            role=[shared::attr_value(&attrs, "role")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-live=[shared::attr_value(&attrs, "aria-live")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-            data-dismissible=[shared::attr_value(&attrs, "data-dismissible")]
-            title=[shared::attr_value(&attrs, "title")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_or(attrs, "id", &props.id)]
+            role=[shared::attr_or(attrs, "role", props.role)]
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            aria-live=[shared::attr_or(attrs, "aria-live", props.aria_live)]
+            aria-describedby=[shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)]
+            data-dismissible=[if props.dismissible { Some("true") } else { shared::attr_value(attrs, "data-dismissible") }]
+            title=[shared::attr_value(attrs, "title")]
         {
             (children)
         }
     }
+}
+
+#[must_use]
+/// Renders alert markup.
+pub fn Alert(props: &AlertProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_alert_with_prefixes(props, "", "", children)
 }
 
 #[must_use]

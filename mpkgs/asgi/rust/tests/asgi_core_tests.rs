@@ -270,7 +270,14 @@ fn disjoint_partition_isolation_and_foreign_lease_reclamation() -> Result<(), St
     let (vtable, dropped) = make_segment_vtable(budget.total_segment_bytes + 4 * 1024 * 1024);
 
     let mut status = -1;
-    let rt = unsafe { asgi_tokio_runtime_create(&raw const vtable, &raw const budget, &raw const tokio_cfg, &raw mut status) };
+    let rt = unsafe {
+        asgi_tokio_runtime_create(
+            &raw const vtable,
+            &raw const budget,
+            &raw const tokio_cfg,
+            &raw mut status,
+        )
+    };
     if rt.is_null() || status != AsgiStatus::Ok.as_i32() {
         return Err(format!("runtime create failed: {status}"));
     }
@@ -387,7 +394,14 @@ fn tokio_sleep_blocking_and_outer_runner_work_without_spinning() -> Result<(), S
     let (vtable, _) = make_segment_vtable(budget.total_segment_bytes + 4 * 1024 * 1024);
 
     let mut st = -1;
-    let rt = unsafe { asgi_tokio_runtime_create(&raw const vtable, &raw const budget, &raw const tokio_cfg, &raw mut st) };
+    let rt = unsafe {
+        asgi_tokio_runtime_create(
+            &raw const vtable,
+            &raw const budget,
+            &raw const tokio_cfg,
+            &raw mut st,
+        )
+    };
     if rt.is_null() {
         return Err("runtime create failed".into());
     }
@@ -518,18 +532,10 @@ struct FakeAppState {
 }
 
 enum FakeDriverKind {
-    Lifespan {
-        started: bool,
-    },
+    Lifespan { started: bool },
     Health,
-    Echo {
-        started: bool,
-        with_trailers: bool,
-    },
-    WebSocket {
-        accepted: bool,
-        deny: bool,
-    },
+    Echo { started: bool, with_trailers: bool },
+    WebSocket { accepted: bool, deny: bool },
 }
 
 struct FakeInvocationDriver {
@@ -747,12 +753,7 @@ unsafe extern "C" fn app_poll(mojo_driver: *mut c_void) -> i32 {
                     }];
                     let sub = AsgiSlice::from_bytes(b"chat.v1");
                     let acc = unsafe {
-                        asgi_bridge_send_ws_accept(
-                            drv.inv,
-                            &raw const sub,
-                            hdr.as_ptr(),
-                            hdr.len(),
-                        )
+                        asgi_bridge_send_ws_accept(drv.inv, &raw const sub, hdr.as_ptr(), hdr.len())
                     };
                     if acc != AsgiStatus::Ok.as_i32() {
                         return acc;
@@ -804,7 +805,12 @@ fn live_tcp_http_streaming_trailers_extensions_websocket_and_lifespan() -> Resul
 
     let mut st = -1;
     let rt = unsafe {
-        asgi_tokio_runtime_create(&raw const vtable, &raw const budget, &raw const tokio_cfg, &raw mut st)
+        asgi_tokio_runtime_create(
+            &raw const vtable,
+            &raw const budget,
+            &raw const tokio_cfg,
+            &raw mut st,
+        )
     };
     if rt.is_null() || st != AsgiStatus::Ok.as_i32() {
         return Err(format!("runtime create failed: {st}"));
@@ -828,12 +834,7 @@ fn live_tcp_http_streaming_trailers_extensions_websocket_and_lifespan() -> Resul
     let ext_hdr = AsgiSlice::from_bytes(b"x-asgi-demo-ext");
     let ext_val = AsgiSlice::from_bytes(b"ext-active");
     unsafe {
-        asgi_extensions_add_demo_tag(
-            ext_list,
-            777,
-            &raw const ext_hdr,
-            &raw const ext_val,
-        );
+        asgi_extensions_add_demo_tag(ext_list, 777, &raw const ext_hdr, &raw const ext_val);
     }
 
     let ready_sig = Box::new(WaitSignal::new());
@@ -1191,7 +1192,9 @@ fn live_tcp_http_streaming_trailers_extensions_websocket_and_lifespan() -> Resul
         return Err("scope extension projection was not observed".into());
     }
     if shut_st != AsgiStatus::Ok.as_i32() {
-        return Err(format!("graceful shutdown failed: {shut_st}; diag={last_err:?}"));
+        return Err(format!(
+            "graceful shutdown failed: {shut_st}; diag={last_err:?}"
+        ));
     }
     if !app_state.shutdown_seen.load(Ordering::Acquire) {
         return Err("lifespan.shutdown did not run during host shutdown".into());

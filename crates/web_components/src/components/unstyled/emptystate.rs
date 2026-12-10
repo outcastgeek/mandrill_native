@@ -228,17 +228,31 @@ fn bar_chart_icon(class: &str) -> Markup {
     }
 }
 
-#[must_use]
-/// Renders empty state markup.
-pub fn EmptyState(props: &EmptyStateProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders empty state markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_empty_state_with_extra_class(
+    props: &EmptyStateProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let variant_class = match props.variant {
+        VARIANT_FULL_PAGE => "min-h-[400px] py-12 px-6",
+        VARIANT_CARD => "p-8 rounded-xl border border-border",
+        _ => "py-8 px-4",
+    };
+    let class_parts = [
+        "flex flex-col items-center justify-center text-center",
+        variant_class,
+        props.class.as_str(),
+        extra_class,
+    ];
+    let attrs = &props.attributes;
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if let Some(icon) = &props.icon_content {
                 div class=(empty_state_icon_class(props)) { (icon) }
@@ -272,6 +286,12 @@ pub fn EmptyState(props: &EmptyStateProps, children: impl std::borrow::Borrow<Ma
             (children)
         }
     }
+}
+
+#[must_use]
+/// Renders empty state markup.
+pub fn EmptyState(props: &EmptyStateProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_empty_state_with_extra_class(props, "", children)
 }
 
 #[must_use]

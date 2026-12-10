@@ -33,6 +33,27 @@ from ..reactivity.invalidation import (
 from ..concurrent.pub_sub import PublishReport
 
 
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T], memory: PreparedMemory, required: Int
+) raises MemoryError:
+    if required < 0:
+        raise MemoryError(MemoryError.InvalidRange)
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var doubled = cap * 2 if cap <= Int.max // 2 else required
+    var target = max(required, doubled)
+    if target > required:
+        try:
+            values.reserve_capacity(memory, target)
+            return
+        except:
+            pass
+    values.reserve_capacity(memory, required)
+
+
 @fieldwise_init
 struct EventObservationReport(Movable):
     var next: JournalCursor
@@ -230,8 +251,8 @@ def _observed[
             var part = capture.value().observation._keys.value()(entry)
             while case .some(var key) = part.pop_front():
                 maximum_bytes = max(maximum_bytes, len(key.as_bytes()))
-                values.reserve_capacity(
-                    env.memory(), _checked_add(len(values), 1)
+                _reserve_geometric(
+                    values, env.memory(), _checked_add(len(values), 1)
                 )
                 values._unsafe_append_reserved(key^)
         keys = InvalidationKeys.prepare(

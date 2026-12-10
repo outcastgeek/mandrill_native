@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::collapsible as base;
 use maud::Markup;
 
@@ -30,46 +29,21 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addCollapsibleClasses(props: &CollapsibleProps) -> CollapsibleProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `Collapsible` using the base markup with this family's styling applied.
 pub fn Collapsible(props: &CollapsibleProps, children: Markup) -> Markup {
-    let neo_props = addCollapsibleClasses(props);
-    base::Collapsible(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addTriggerClasses(props: &CollapsibleTriggerProps) -> CollapsibleTriggerProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-hover-lift"]);
-    props
+    base::render_collapsible_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[must_use]
 /// Renders `CollapsibleTrigger` using the base markup with this family's styling applied.
 pub fn CollapsibleTrigger(props: &CollapsibleTriggerProps, children: Markup) -> Markup {
-    let neo_props = addTriggerClasses(props);
-    base::CollapsibleTrigger(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addContentClasses(props: &CollapsibleContentProps) -> CollapsibleContentProps {
-    props.clone()
+    base::render_collapsible_trigger_with_extra_class(props, "neomorph-hover-lift", children)
 }
 
 #[must_use]
 /// Renders `CollapsibleContent` using the base markup with this family's styling applied.
 pub fn CollapsibleContent(props: &CollapsibleContentProps, children: Markup) -> Markup {
-    let neo_props = addContentClasses(props);
-    base::CollapsibleContent(&neo_props, children)
+    base::CollapsibleContent(props, children)
 }
 
 #[cfg(test)]

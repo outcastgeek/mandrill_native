@@ -214,25 +214,65 @@ impl BlockquoteProps {
     }
 }
 
-#[must_use]
-/// Renders blockquote markup.
-pub fn Blockquote(props: &BlockquoteProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders `Blockquote` with an optional prefix class before `props.class` without cloning props or attributes.
+pub(crate) fn render_blockquote_with_prefix(
+    props: &BlockquoteProps,
+    prefix_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let size_class = match props.size {
+        shared::SIZE_XS => "text-xs p-2",
+        shared::SIZE_SM => "text-sm p-3",
+        shared::SIZE_LG => "text-lg p-5",
+        shared::SIZE_XL => "text-xl p-6",
+        _ => "text-base p-4",
+    };
+    let (variant_class, border_color) = match props.variant {
+        shared::VARIANT_PRIMARY => ("bg-primary/5", "border-primary"),
+        "accent" => ("bg-accent/10", "border-accent"),
+        "muted" => ("bg-muted/50", "border-muted-foreground/30"),
+        _ => ("bg-muted/30", "border-muted-foreground/50"),
+    };
+    let border_side = match props.border_position {
+        "top" => "border-t-4",
+        "none" => "",
+        _ => "border-l-4",
+    };
+    let border_color_part = if props.border_position == "none" {
+        ""
+    } else {
+        border_color
+    };
+    let class_parts = [
+        "blockquote relative",
+        size_class,
+        variant_class,
+        border_side,
+        border_color_part,
+        "rounded-lg",
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let quote_parts = [
+        "quote-content italic",
+        if props.show_icon { "pl-8" } else { "" },
+    ];
     html! {
         blockquote
             cite=[if props.cite.is_empty() { None } else { Some(props.cite.as_str()) }]
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-show=[shared::attr_value(attrs, "data-show")]
         {
             @if props.show_icon {
                 svg class="absolute top-4 left-4 w-6 h-6 text-muted-foreground/30" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true" {
                     path d="M14.017 21v-7.391c0-5.704 3.731-9.57 8.983-10.609l.995 2.151c-2.432.917-3.995 3.638-3.995 5.849h4v10h-9.983zm-14.017 0v-7.391c0-5.704 3.748-9.57 9-10.609l.996 2.151c-2.433.917-3.996 3.638-3.996 5.849h3.983v10h-9.983z" {}
                 }
             }
-            div class=(props.build_quote_classes()) {
+            div class=(shared::render_classes(&quote_parts)) {
                 (children)
             }
             @if props.has_citation() {
@@ -258,6 +298,12 @@ pub fn Blockquote(props: &BlockquoteProps, children: impl std::borrow::Borrow<Ma
             }
         }
     }
+}
+
+#[must_use]
+/// Renders blockquote markup.
+pub fn Blockquote(props: &BlockquoteProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_blockquote_with_prefix(props, "", children)
 }
 
 #[must_use]

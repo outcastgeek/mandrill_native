@@ -15,6 +15,7 @@ pub struct ObserverBatchPool<E: Send + 'static, R: Send + Sync + 'static> {
 pub struct ObserverBatch<E: Send + 'static, R: Send + Sync + 'static> {
     slot: SlotLease<'static, FixedVector<'static, Effect<(), E, R>>>,
     _quota: Option<AdmissionBundle<'static, 1>>,
+    reversed: bool,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatchPool<E, R> {
     /// Return the concrete pool layout used to account for its shared owner.
@@ -67,6 +68,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatchPool<E, R> {
         Ok(ObserverBatch {
             slot,
             _quota: quota,
+            reversed: false,
         })
     }
 }
@@ -77,16 +79,28 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatch<E, R> {
     }
     /// Append an owned Effect or return that same Effect when the list is full.
     pub(crate) fn push(&mut self, effect: Effect<(), E, R>) -> Result<(), Effect<(), E, R>> {
+        if self.reversed {
+            self.slot.as_mut_slice().reverse();
+            self.reversed = false;
+        }
         self.slot.push(effect)
     }
     /// Remove the earliest observer Effect, preserving registration order.
     pub(crate) fn pop_front(&mut self) -> Option<Effect<(), E, R>> {
-        self.slot.remove_first()
+        if !self.reversed {
+            self.slot.as_mut_slice().reverse();
+            self.reversed = true;
+        }
+        self.slot.pop()
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for ObserverBatch<E, R> {
     /// Destroy unconsumed observer Effects before the list slot becomes reusable.
     fn drop(&mut self) {
+        if self.reversed {
+            self.slot.as_mut_slice().reverse();
+            self.reversed = false;
+        }
         self.slot.clear();
     }
 }

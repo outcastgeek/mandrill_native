@@ -259,28 +259,50 @@ impl CheckboxProps {
     }
 }
 
-#[must_use]
-/// Renders a native checkbox with checked, required, and disabled attributes. Mixed state emits `aria-checked="mixed"` and `data-indeterminate`; enabled error messages appear after the input.
-pub fn Checkbox(props: &CheckboxProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders `Checkbox` with optional prefix classes before `props.class` without cloning props or attributes.
+pub(crate) fn render_checkbox_with_prefixes(
+    props: &CheckboxProps,
+    prefix_a: &str,
+    prefix_b: &str,
+) -> Markup {
+    let attrs = &props.attributes;
+    let class_parts = [
+        "rounded border-2 border-border text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 cursor-pointer",
+        props.get_size_classes(),
+        if props.validation.error {
+            "border-destructive focus-visible:ring-destructive"
+        } else {
+            ""
+        },
+        prefix_a,
+        prefix_b,
+        props.class.as_str(),
+    ];
+    let described_by: Option<std::borrow::Cow<'_, str>> =
+        if props.validation.error && !props.id.is_empty() {
+            Some(std::borrow::Cow::Owned(format!("{}-error", props.id)))
+        } else {
+            shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)
+                .map(std::borrow::Cow::Borrowed)
+        };
     html! {
         input
             type="checkbox"
             name=[shared::optional_attr(&props.name)]
             id=[shared::optional_attr(&props.id)]
             value=[shared::optional_attr(&props.value)]
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             checked[props.selection.checked]
             disabled[props.disabled]
             required[props.required]
             data-indeterminate=[if props.selection.indeterminate { Some("true") } else { None }]
-            aria-describedby=[if props.validation.error && !props.get_error_id().is_empty() { Some(props.get_error_id()) } else { shared::attr_value(&attrs, "aria-describedby").map(str::to_string) }]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-invalid=[shared::attr_value(&attrs, "aria-invalid")]
-            aria-checked=[shared::attr_value(&attrs, "aria-checked")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
-            data-attr:disabled=[shared::attr_value(&attrs, "data-attr:disabled")]
+            aria-describedby=[described_by.as_deref()]
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            aria-invalid=[if props.validation.aria_invalid { Some("true") } else { shared::attr_value(attrs, "aria-invalid") }]
+            aria-checked=[if props.selection.indeterminate { Some("mixed") } else { shared::attr_value(attrs, "aria-checked") }]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+            data-bind=[shared::attr_value(attrs, "data-bind")]
+            data-attr:disabled=[shared::attr_value(attrs, "data-attr:disabled")]
         {}
         @if props.validation.error && props.validation.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1 text-sm text-destructive" role="alert" {
@@ -291,9 +313,16 @@ pub fn Checkbox(props: &CheckboxProps) -> Markup {
 }
 
 #[must_use]
-/// Renders the checkbox alongside a label and optional helper text, preserving the supplied validation state.
-pub fn CheckboxWithLabel(
+/// Renders a native checkbox with checked, required, and disabled attributes. Mixed state emits `aria-checked="mixed"` and `data-indeterminate`; enabled error messages appear after the input.
+pub fn Checkbox(props: &CheckboxProps) -> Markup {
+    render_checkbox_with_prefixes(props, "", "")
+}
+
+/// Renders `CheckboxWithLabel` with optional prefix classes before `props.class` without cloning props.
+pub(crate) fn render_checkbox_with_label_prefixes(
     props: &CheckboxProps,
+    prefix_a: &str,
+    prefix_b: &str,
     label: impl Into<String>,
     helper_text: impl Into<String>,
 ) -> Markup {
@@ -301,7 +330,7 @@ pub fn CheckboxWithLabel(
     let helper_text = helper_text.into();
     html! {
         div class="flex items-start space-x-2" {
-            div class="flex items-center h-5" { (Checkbox(props)) }
+            div class="flex items-center h-5" { (render_checkbox_with_prefixes(props, prefix_a, prefix_b)) }
             div class="flex flex-col" {
                 @if !label.is_empty() {
                     label
@@ -322,6 +351,16 @@ pub fn CheckboxWithLabel(
             }
         }
     }
+}
+
+#[must_use]
+/// Renders the checkbox alongside a label and optional helper text, preserving the supplied validation state.
+pub fn CheckboxWithLabel(
+    props: &CheckboxProps,
+    label: impl Into<String>,
+    helper_text: impl Into<String>,
+) -> Markup {
+    render_checkbox_with_label_prefixes(props, "", "", label, helper_text)
 }
 
 #[must_use]
@@ -361,10 +400,11 @@ pub fn CheckboxGroup(
     }
 }
 
-#[must_use]
-/// Renders a checkbox beside title and description content inside a bordered card.
-pub fn CheckboxCard(
+/// Renders `CheckboxCard` with optional prefix classes before `props.class` without cloning props.
+pub(crate) fn render_checkbox_card_prefixes(
     props: &CheckboxProps,
+    prefix_a: &str,
+    prefix_b: &str,
     title: impl Into<String>,
     description: impl Into<String>,
 ) -> Markup {
@@ -376,7 +416,7 @@ pub fn CheckboxCard(
             class="relative flex cursor-pointer rounded-lg border border-border p-4 hover:bg-accent/50 transition-colors duration-150"
         {
             div class="flex items-start space-x-3 w-full" {
-                div class="flex items-center h-5 mt-0.5" { (Checkbox(props)) }
+                div class="flex items-center h-5 mt-0.5" { (render_checkbox_with_prefixes(props, prefix_a, prefix_b)) }
                 div class="flex-1" {
                     @if !title.is_empty() {
                         p class="font-medium text-sm" {
@@ -395,6 +435,16 @@ pub fn CheckboxCard(
             }
         }
     }
+}
+
+#[must_use]
+/// Renders a checkbox beside title and description content inside a bordered card.
+pub fn CheckboxCard(
+    props: &CheckboxProps,
+    title: impl Into<String>,
+    description: impl Into<String>,
+) -> Markup {
+    render_checkbox_card_prefixes(props, "", "", title, description)
 }
 
 #[cfg(test)]

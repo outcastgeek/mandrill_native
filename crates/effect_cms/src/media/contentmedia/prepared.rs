@@ -243,14 +243,11 @@ impl PreparedMediaDecoder {
             return Ok(None);
         }
         let mut result = PreparedContentMedia {
-            items: self
-                .items
-                .try_checkout()
-                .map_err(PreparedMediaError::Memory)?,
+            items: self.items.checkout().map_err(PreparedMediaError::Memory)?,
         };
         let mut scratch = self
             .scratch
-            .try_checkout()
+            .checkout()
             .map_err(PreparedMediaError::Memory)?;
         let document = Self::document(raw, &mut scratch)?;
         let present = decode::fixed_items(document, &mut result.items)?;
@@ -271,12 +268,9 @@ impl PreparedMediaDecoder {
         }
         let mut scratch = self
             .scratch
-            .try_checkout()
+            .checkout()
             .map_err(PreparedMediaError::Memory)?;
-        let mut result = self
-            .videos
-            .try_checkout()
-            .map_err(PreparedMediaError::Memory)?;
+        let mut result = self.videos.checkout().map_err(PreparedMediaError::Memory)?;
         let document = Self::document(raw, &mut scratch)?;
         result.write(decode::bounded_video_document(
             document,

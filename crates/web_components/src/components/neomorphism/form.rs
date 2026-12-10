@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::form as base;
 use maud::{Markup, html};
 
@@ -35,19 +34,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &FormProps) -> FormProps {
-    let mut props = props.clone();
-    props.class =
-        shared::build_classes(&[props.class.as_str(), "neomorph-container p-6 rounded-xl"]);
-    props
-}
-
-#[must_use]
 /// Renders `Form` using the base markup with this family's styling applied.
 pub fn Form(props: &FormProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Form(&neo_props, children)
+    base::render_form_with_extra_class(props, "neomorph-container p-6 rounded-xl", children)
 }
 
 #[must_use]

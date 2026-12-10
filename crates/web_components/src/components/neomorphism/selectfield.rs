@@ -44,34 +44,35 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &SelectProps) -> SelectProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[
-        "neomorph-input pr-10",
-        if props.validation.error {
-            "border-destructive"
-        } else {
-            ""
-        },
-        props.class.as_str(),
-    ]);
-    props
+/// Returns the optional error border class for neomorphism select inputs.
+const fn neomorph_error_class(props: &SelectProps) -> &'static str {
+    if props.validation.error {
+        "border-destructive"
+    } else {
+        ""
+    }
 }
 
 #[must_use]
 /// Renders `Select` using the base markup with this family's styling applied.
 pub fn Select(props: &SelectProps, options: &[SelectOption]) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Select(&neo_props, options)
+    base::render_select_with_prefix_classes(
+        props,
+        "neomorph-input pr-10",
+        neomorph_error_class(props),
+        options,
+    )
 }
 
 #[must_use]
 /// Renders `SelectWithGroups` using the base markup with this family's styling applied.
 pub fn SelectWithGroups(props: &SelectProps, groups: &[SelectOptionGroup]) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::SelectWithGroups(&neo_props, groups)
+    base::render_select_with_groups_with_prefix_classes(
+        props,
+        "neomorph-input pr-10",
+        neomorph_error_class(props),
+        groups,
+    )
 }
 
 #[must_use]
@@ -82,8 +83,14 @@ pub fn SelectWithLabel(
     label: impl Into<String>,
     helper_text: impl Into<String>,
 ) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::SelectWithLabel(&neo_props, options, label, helper_text)
+    base::render_select_with_label_with_prefix_classes(
+        props,
+        "neomorph-input pr-10",
+        neomorph_error_class(props),
+        options,
+        &label.into(),
+        &helper_text.into(),
+    )
 }
 
 #[must_use]
@@ -94,8 +101,14 @@ pub fn SelectWithGroupsAndLabel(
     label: impl Into<String>,
     helper_text: impl Into<String>,
 ) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::SelectWithGroupsAndLabel(&neo_props, groups, label, helper_text)
+    base::render_select_with_groups_and_label_with_prefix_classes(
+        props,
+        "neomorph-input pr-10",
+        neomorph_error_class(props),
+        groups,
+        &label.into(),
+        &helper_text.into(),
+    )
 }
 
 #[must_use]

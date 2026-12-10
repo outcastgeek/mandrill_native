@@ -70,7 +70,7 @@ impl<D: Send + Sync + 'static> PreparedDependencyPool<D> {
     /// # Errors
     /// Returns the slot-checkout error if no dependency cell can be admitted.
     pub fn try_writer(&self) -> Result<PreparedDependencyWriter<D>, MemoryError> {
-        let slot = self.slots.try_checkout()?;
+        let slot = self.slots.checkout()?;
         let maximum = slot.capacity();
         Ok(PreparedDependencyWriter {
             slot: Some(slot),
@@ -486,7 +486,7 @@ impl<K: Send + Sync + 'static, D: Send + Sync + 'static, A: Send + 'static, E: S
 
     /// Admit a value publication cell from the optional prepared pool.
     fn reserve_value(values: Option<&ValueCells<A>>) -> Result<Option<ValueLease<A>>, MemoryError> {
-        values.map(SlotPool::try_checkout).transpose()
+        values.map(SlotPool::checkout).transpose()
     }
 
     /// Publish a value and its retained dependency identities through the selected storage.

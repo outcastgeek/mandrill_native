@@ -900,21 +900,21 @@ where
             None => failed_value::<Request, R>("request is nil")?,
         };
         let (body, query_values, request) = match initialized_form.as_ref() {
-            Some(form) => (Some(ByteFormData { values: form.values.clone() }), BTreeMap::new(), request),
+            Some(_) => (None, BTreeMap::new(), request),
             None => {
-                let body_capture = request.try_clone();
-                let query_capture = request.try_clone();
-                let body_request = match body_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-                let query_request = match query_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-                let body = effect_try_future! {
-                    once;
-                    body: move |_| async move { read_validation_body(&body_request, form_policy).await },
-                    on_error: |error| ActionValidationError::invalid_request(format!("parse form: {error}")),
-                }?;
-                let query_values = effect_try_sync! {
-                    once;
-                    body: move || query_form_values(&query_request),
-                }?;
+            let body_capture = request.try_clone();
+            let query_capture = request.try_clone();
+            let body_request = match body_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+            let query_request = match query_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+            let body = effect_try_future! {
+                once;
+                body: move |_| async move { read_validation_body(&body_request, form_policy).await },
+                on_error: |error| ActionValidationError::invalid_request(format!("parse form: {error}")),
+            }?;
+            let query_values = effect_try_sync! {
+                once;
+                body: move || query_form_values(&query_request),
+            }?;
                 (body, query_values, request)
             }
         };
@@ -931,7 +931,10 @@ where
             action,
             list_query,
             detail_query,
-            form_values: merged_form_values(body.as_ref(), &query_values),
+            form_values: merged_form_values(
+                initialized_form.as_deref().or(body.as_ref()),
+                &query_values,
+            ),
         }
     }
 }
@@ -1130,7 +1133,8 @@ async fn read_validation_body(
             return Err(ServerError::Invalid(format!("parse form: {error}")));
         }
         Some(ByteFormData {
-            values: body.values.clone(),
+            values: Arc::try_unwrap(body)
+                .map_or_else(|shared| shared.values.clone(), |owned| owned.values),
         })
     } else {
         None
@@ -1145,46 +1149,51 @@ fn merged_form_values(
     body: Option<&ByteFormData>,
     query: &BTreeMap<InputBytes, Vec<InputBytes>>,
 ) -> BTreeMap<InputBytes, InputBytes> {
-    let merged = merged_values(body, query);
-    merged
-        .into_iter()
-        .map(|(key, values)| {
-            let value = values.first().map_or_default(|value| {
-                InputBytes::from(trim_unicode_whitespace(value.as_bytes()))
-            });
-            (key, value)
-        })
-        .collect()
+    collect_first_form_values(body, query, true)
 }
 
 fn untrimmed_form_values(
     body: Option<&ByteFormData>,
     query: &BTreeMap<InputBytes, Vec<InputBytes>>,
 ) -> BTreeMap<InputBytes, InputBytes> {
-    merged_values(body, query)
-        .into_iter()
-        .map(|(key, values)| (key, values.first().cloned().unwrap_or_default()))
-        .collect()
+    collect_first_form_values(body, query, false)
 }
 
-fn merged_values(
+fn collect_first_form_values(
     body: Option<&ByteFormData>,
     query: &BTreeMap<InputBytes, Vec<InputBytes>>,
-) -> BTreeMap<InputBytes, Vec<InputBytes>> {
-    let mut values: BTreeMap<InputBytes, Vec<InputBytes>> = BTreeMap::new();
+    trim: bool,
+) -> BTreeMap<InputBytes, InputBytes> {
+    let project = |bytes: &[u8]| {
+        if trim {
+            InputBytes::from(trim_unicode_whitespace(bytes))
+        } else {
+            InputBytes::from(bytes)
+        }
+    };
+    let mut values = BTreeMap::new();
     if let Some(body) = body {
         for (key, body_values) in &body.values {
-            values.insert(
-                InputBytes::from(key.clone()),
-                body_values.iter().cloned().map(InputBytes::from).collect(),
+            let first = body_values.first().map_or_else(
+                || {
+                    query
+                        .get(key.as_slice())
+                        .and_then(|query_values| query_values.first())
+                        .map_or_else(InputBytes::default, |value| project(value.as_bytes()))
+                },
+                |value| project(value.as_slice()),
             );
+            values.insert(InputBytes::from(key.as_slice()), first);
         }
     }
     for (key, query_values) in query {
-        values
-            .entry(key.clone())
-            .or_default()
-            .extend(query_values.iter().cloned());
+        if body.is_some_and(|body| body.values.contains_key(key.as_bytes())) {
+            continue;
+        }
+        let first = query_values
+            .first()
+            .map_or_else(InputBytes::default, |value| project(value.as_bytes()));
+        values.insert(key.clone(), first);
     }
     values
 }

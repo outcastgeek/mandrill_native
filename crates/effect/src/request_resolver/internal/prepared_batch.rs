@@ -43,7 +43,9 @@ type Errors<E> = FixedVector<'static, PayloadSlot<E>>;
 pub(super) type ErrorLists<E> = SlotPool<'static, Errors<E>>;
 
 /// Retirement guard returning unused error payloads before their list slot.
-struct ReservedErrors<E: Send + 'static>(/** Exclusive list holding the preadmitted error cells. */ SlotLease<'static, Errors<E>>);
+struct ReservedErrors<E: Send + 'static>(
+    /** Exclusive list holding the preadmitted error cells. */ SlotLease<'static, Errors<E>>,
+);
 
 impl<E: Send + 'static> Drop for ReservedErrors<E> {
     /// Return unused payload slots while the error list is still leased.
@@ -133,12 +135,12 @@ impl<A, E: Send + 'static> CompletionPools<A, E> {
 
     /// Admit value, error and diagnostic ownership before executing the request.
     pub(super) fn reserve(&self) -> Result<CompletionStorage<A, E>, MemoryError> {
-        let mut errors = ReservedErrors(self.lists.try_checkout()?);
+        let mut errors = ReservedErrors(self.lists.checkout()?);
         for _ in 0..errors.0.capacity() {
-            errors.0.push_reserved(self.errors.try_checkout()?);
+            errors.0.push_reserved(self.errors.checkout()?);
         }
         Ok(CompletionStorage {
-            value: self.values.try_checkout()?,
+            value: self.values.checkout()?,
             errors,
             // Resolver completion projects to its declared retained suffix;
             // admit a carrier that preserves every entry of that projection.
@@ -511,16 +513,21 @@ impl<Q, A, E: Send + 'static> PreparedRequestBatch<Q, A, E> {
         self.failure.map_or(Ok(self.written), Err)
     }
 
-    /// Transfer the outcome at a verified position.
-    pub(super) fn take_outcome(&self, offset: usize) -> Option<Exit<A, E>> {
+    /// Transfer both the written outcome and its completion reservation under one table lock.
+    pub(super) fn take_outcome_and_completion(
+        &self,
+        offset: usize,
+    ) -> Option<(Exit<A, E>, CompletionStorage<A, E>)> {
         let index = self.range.clone().nth(offset)?;
-        self.values
-            .table()
-            .ok()?
-            .as_mut_slice()
-            .get_mut(index)?
-            .outcome
-            .take()
+        let mut table = self.values.table().ok()?;
+        let position = table.as_mut_slice().get_mut(index)?;
+        if position.outcome.is_none() || position.completion.is_none() {
+            return None;
+        }
+        let outcome = position.outcome.take()?;
+        let completion = position.completion.take()?;
+        drop(table);
+        Some((outcome, completion))
     }
 
     /// Check that every position has an outcome and a completion reservation.

@@ -164,7 +164,7 @@ impl AsgiExtensionList {
         if max_entries == 0 || self.hooks.is_empty() {
             return Vec::new();
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.hooks.len().min(max_entries));
         for hook in &self.hooks {
             if out.len() >= max_entries {
                 break;

@@ -128,7 +128,10 @@ enum Routes {
     /// No matching route or retained child entries.
     Empty,
     /// Explicit prepared route storage admitted for this operation.
-    Allocated(/** Explicit prepared route storage admitted for this operation. */ PreparedJsonArray<usize>),
+    Allocated(
+        /** Explicit prepared route storage admitted for this operation. */
+        PreparedJsonArray<usize>,
+    ),
 }
 #[derive(Clone, Copy)]
 /// Distinguishes decoding names from validating typed property names for path decoration.
@@ -136,7 +139,10 @@ enum NameMode<'a> {
     /// Decodes owned encoded input into the typed application value.
     Decode,
     /// Property-name validation of already-typed object values.
-    Typed(/** Selected writer state retained through this operation's completion. */ Option<&'a JsonWriter>),
+    Typed(
+        /** Selected writer state retained through this operation's completion. */
+        Option<&'a JsonWriter>,
+    ),
 }
 impl Routes {
     /// Borrows retained values in their existing order for the lifetime of this owner.

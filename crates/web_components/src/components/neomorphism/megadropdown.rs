@@ -64,12 +64,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphNavClasses(props: &MegaDropdownNavProps) -> MegaDropdownNavProps {
-    props.clone()
-}
-
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphFeatureLinkClasses(
@@ -82,6 +77,7 @@ fn addNeomorphFeatureLinkClasses(
     props
 }
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphFeaturedCardClasses(
@@ -97,30 +93,27 @@ fn addNeomorphFeaturedCardClasses(
 #[must_use]
 /// Renders `MegaDropdownNav` using the base markup with this family's styling applied.
 pub fn MegaDropdownNav(props: &MegaDropdownNavProps) -> Markup {
-    let neo_props = addNeomorphNavClasses(props);
-    base::MegaDropdownNav(&neo_props)
+    base::MegaDropdownNav(props)
 }
 
 #[must_use]
 /// Renders `MegaDropdownFeatureLink` using the base markup with this family's styling applied.
 pub fn MegaDropdownFeatureLink(props: &MegaDropdownFeatureLinkProps) -> Markup {
-    let neo_props = addNeomorphFeatureLinkClasses(props);
-    base::MegaDropdownFeatureLink(&neo_props)
+    base::render_feature_link_with_fallback_class(props, "neomorph-hover-subtle")
 }
 
 #[must_use]
 /// Renders `MegaDropdownFeaturedCard` using the base markup with this family's styling applied.
 pub fn MegaDropdownFeaturedCard(props: &MegaDropdownFeaturedCardProps) -> Markup {
-    let neo_props = addNeomorphFeaturedCardClasses(props);
-    base::MegaDropdownFeaturedCard(&neo_props)
+    base::render_featured_card_with_fallback_class(props, "neomorph-card")
 }
 
 #[must_use]
 /// Renders `panelShowExpr` using the base markup with this family's styling applied.
 pub fn MegaDropdownPanelNoCard(props: &MegaDropdownPanelProps, children: Markup) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_panel_classes()) style=(format!("display: none; {}", props.build_panel_style())) data-show=(base::panelShowExpr(props)) data-testid=[shared::attr_value(&attrs, "data-testid")] {
+        div class=(props.build_panel_classes()) style=(maud::display(format_args!("display: none; {}", props.build_panel_style()))) data-show=(base::panelShowExpr(props)) data-testid=[shared::attr_value(attrs, "data-testid")] {
             div class=(props.build_content_classes()) { (children) }
         }
     }

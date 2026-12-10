@@ -1,7 +1,7 @@
 //! Startup-backed publication and subscriber ownership.
 use crate::memory::{
-    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool,
-    prepared_notification,
+    Bytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId, SharedSlot,
+    SlotLease, SlotPool, prepared_notification,
 };
 use crate::{
     PreparedPayloadLink, PreparedPayloadPool, PreparedPayloadReservation, PreparedPayloadView,
@@ -43,10 +43,100 @@ impl From<MemoryError> for PreparedPubSubError {
         Self::Memory(value)
     }
 }
+/// Fixed-capacity regional FIFO ring buffer backed by optional slots.
+struct FixedRing<T> {
+    /// Pre-populated optional slots indexed circularly without shifting elements.
+    slots: FixedVector<'static, Option<T>>,
+    /// Index of the oldest occupied slot when `len > 0`.
+    head: usize,
+    /// Number of currently occupied items in FIFO order.
+    len: usize,
+}
+impl<T> FixedRing<T> {
+    /// Provision fixed regional storage for circular FIFO buffering.
+    fn prepare(allocator: RegionAllocator<'static>, capacity: usize) -> Result<Self, MemoryError> {
+        let mut slots = FixedVector::prepare(allocator, capacity)?;
+        for _ in 0..capacity {
+            slots.push_reserved(None);
+        }
+        Ok(Self {
+            slots,
+            head: 0,
+            len: 0,
+        })
+    }
+    /// Return the number of buffered items.
+    const fn len(&self) -> usize {
+        self.len
+    }
+    /// Report whether no items are currently buffered.
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// Append one item after capacity admission has proven a vacant slot exists.
+    fn push_reserved(&mut self, value: T) {
+        let capacity = self.slots.capacity();
+        debug_assert!(self.len < capacity);
+        if capacity == 0 || self.len == capacity {
+            return;
+        }
+        let tail = if self.head < capacity - self.len {
+            self.head + self.len
+        } else {
+            self.head - (capacity - self.len)
+        };
+        if let Some(slot) = self.slots.as_mut_slice().get_mut(tail) {
+            *slot = Some(value);
+            self.len += 1;
+        }
+    }
+    /// Remove and return the oldest buffered item in FIFO order.
+    fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let capacity = self.slots.capacity();
+        let value = self.slots.as_mut_slice().get_mut(self.head)?.take();
+        self.head += 1;
+        if self.head == capacity {
+            self.head = 0;
+        }
+        self.len -= 1;
+        value
+    }
+    /// Borrow buffered items in FIFO order without removing them.
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        let capacity = self.slots.capacity();
+        let slice = self.slots.as_slice();
+        let first_len = self.len.min(capacity.saturating_sub(self.head));
+        let second_len = self.len - first_len;
+        let first = slice
+            .get(self.head..self.head + first_len)
+            .unwrap_or_default();
+        let second = slice.get(..second_len).unwrap_or_default();
+        first.iter().chain(second).filter_map(Option::as_ref)
+    }
+}
+impl<T> Drop for FixedRing<T> {
+    /// Retire buffered items in FIFO order while preserving the first unwind.
+    fn drop(&mut self) {
+        if !std::mem::needs_drop::<T>() {
+            self.head = 0;
+            self.len = 0;
+            self.slots.clear();
+            return;
+        }
+        let mut failures = CleanupPanics::new();
+        while let Some(value) = self.pop_front() {
+            failures.capture(|| drop(value));
+        }
+        failures.finish();
+    }
+}
 /// Physical subscriber record shared by its subscription and outstanding takes.
 struct Subscriber<T: Send + Sync + 'static> {
     /// Bounded queue of payload views awaiting this subscriber.
-    buffer: Mutex<FixedVector<'static, PreparedPayloadView<T>>>,
+    buffer: Mutex<FixedRing<PreparedPayloadView<T>>>,
     /// Event notifying waiting takes when messages or terminal state become available.
     changed: prepared_notification::Event,
 }
@@ -56,6 +146,8 @@ struct Indexed<T: Send + Sync + 'static> {
     id: u64,
     /// Lag count delivered on the next observation.
     dropped: usize,
+    /// Current buffered item count synchronized under the hub state gate.
+    buffered: usize,
     /// Lease retaining the subscriber record.
     subscriber: SubRef<T>,
 }
@@ -68,7 +160,7 @@ struct HubState<T: Send + Sync + 'static> {
     /// Registry of currently subscribed records.
     subscribers: FixedVector<'static, Indexed<T>>,
     /// Bounded replay history for newly admitted subscriptions.
-    history: FixedVector<'static, PreparedPayloadView<T>>,
+    history: FixedRing<PreparedPayloadView<T>>,
     /// Latest retained payload when current-value tracking is enabled.
     current: Option<PreparedPayloadView<T>>,
 }
@@ -84,7 +176,7 @@ struct PublishScratch<T: Send + Sync + 'static> {
 /// Independent scratch backing subscription close.
 struct CloseScratch<T: Send + Sync + 'static> {
     /// Queued payload views retired by closing the subscriber.
-    discarded: FixedVector<'static, PreparedPayloadView<T>>,
+    discarded: FixedRing<PreparedPayloadView<T>>,
 }
 /// Shared hub backing connecting admission pools to synchronized publication state.
 struct Hub<T: Send + Sync + 'static> {
@@ -104,8 +196,8 @@ struct Hub<T: Send + Sync + 'static> {
     shutdown: Mutex<Option<SlotLease<'static, PublishScratch<T>>>>,
     /// Logical buffer capacity, replay, and overflow policy.
     options: PubSubOptions,
-    /// Physical capacities selected at preparation.
-    capacity: PreparedPubSubCapacity,
+    /// Cached preclaimed link count required for each admitted publication.
+    links_per_publication: usize,
     /// Whether publication updates the retained current value.
     retain_current: bool,
     /// Diagnostic pool used to capture publication panics.
@@ -191,7 +283,9 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
             .checked_add(PreparedPayloadPool::<T>::storage_bytes(capacity.payloads)?)?
             .checked_add(SlotPool::<Subscriber<T>>::storage_bytes(s)?)?
             .checked_add(array::<SubRef<T>>(s)?)?
-            .checked_add(array::<PreparedPayloadView<T>>(options.capacity.get())?.checked_mul(s)?)?
+            .checked_add(
+                array::<Option<PreparedPayloadView<T>>>(options.capacity.get())?.checked_mul(s)?,
+            )?
             .checked_add(
                 prepared_notification::Event::storage_bytes(capacity.takers_per_subscriber)?
                     .checked_mul(s)?,
@@ -200,7 +294,7 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
                 capacity.publishers,
             )?)?
             .checked_add(array::<Indexed<T>>(s)?)?
-            .checked_add(array::<PreparedPayloadView<T>>(replay)?)?
+            .checked_add(array::<Option<PreparedPayloadView<T>>>(replay)?)?
             .checked_add(SlotPool::<PublishScratch<T>>::storage_bytes(
                 capacity.publishers,
             )?)?
@@ -209,7 +303,7 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
             .checked_add(shutdown_arrays)?
             .checked_add(SlotPool::<CloseScratch<T>>::storage_bytes(s)?)?
             .checked_add(
-                array::<PreparedPayloadView<T>>(options.capacity.get())?.checked_mul(s)?,
+                array::<Option<PreparedPayloadView<T>>>(options.capacity.get())?.checked_mul(s)?,
             )?;
         Ok(PreparedPubSubDemand {
             region_bytes: bytes,
@@ -305,7 +399,7 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         let payloads = PreparedPayloadPool::prepare(memory, region, capacity.payloads)?;
         let subscribers = memory.slots(region, s, |_| {
             Ok(Subscriber {
-                buffer: Mutex::new(FixedVector::prepare(
+                buffer: Mutex::new(FixedRing::prepare(
                     memory.allocator(region)?,
                     options.capacity.get(),
                 )?),
@@ -323,14 +417,14 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         let subscribers = Mutex::new(registry);
         let closes = memory.slots(region, s, |_| {
             Ok(CloseScratch {
-                discarded: FixedVector::prepare(memory.allocator(region)?, options.capacity.get())?,
+                discarded: FixedRing::prepare(memory.allocator(region)?, options.capacity.get())?,
             })
         })?;
         let state = HubState {
             closed: false,
             next_id: Some(0),
             subscribers: FixedVector::prepare(memory.allocator(region)?, s)?,
-            history: FixedVector::prepare(memory.allocator(region)?, replay)?,
+            history: FixedRing::prepare(memory.allocator(region)?, replay)?,
             current: None,
         };
         let hub = Hub {
@@ -342,7 +436,7 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
             closes,
             shutdown: Mutex::new(Some(shutdown)),
             options,
-            capacity,
+            links_per_publication: demand.links_per_publication,
             retain_current,
             panics: panics.try_clone()?,
         };
@@ -424,7 +518,7 @@ impl<T: Send + Sync + 'static> CloseOwner<T> {
     /// Drain discarded payloads before giving the close slot back to its pool.
     fn clear(&mut self) {
         let mut failures = CleanupPanics::new();
-        while let Some(value) = self.slot.discarded.remove_first() {
+        while let Some(value) = self.slot.discarded.pop_front() {
             failures.capture(|| drop(value));
         }
         failures.finish();
@@ -536,25 +630,27 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         // History views are copied into pre-reserved close scratch first. A failed
         // retain cannot change the subscriber/index or destroy history under the gate.
         let scratch = &mut close.slot;
-        if !current_only {
-            for value in state.history.as_slice() {
+        let buffered = if current_only || state.history.is_empty() {
+            0
+        } else {
+            for value in state.history.iter() {
                 scratch.discarded.push_reserved(value.try_clone()?);
             }
-        }
-        {
+            let count = scratch.discarded.len();
             let mut buffer = subscriber
                 .buffer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while let Some(value) = scratch.discarded.remove_first() {
-                buffer.push_reserved(value);
-            }
+            debug_assert!(buffer.is_empty());
+            std::mem::swap(&mut *buffer, &mut scratch.discarded);
             drop(buffer);
-        }
+            count
+        };
         state.next_id = id.checked_add(1);
         state.subscribers.push_reserved(Indexed {
             id,
             dropped: 0,
+            buffered,
             subscriber: index_owner,
         });
         drop(state);
@@ -596,9 +692,8 @@ impl<T: Send + Sync + 'static> PreparedSubscription<T> {
                 .buffer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while let Some(value) = buffer.remove_first() {
-                scratch.discarded.push_reserved(value);
-            }
+            debug_assert!(scratch.discarded.is_empty());
+            std::mem::swap(&mut *buffer, &mut scratch.discarded);
         }
         drop(state);
         let mut failures = CleanupPanics::new();
@@ -763,19 +858,30 @@ impl<T: Send + Sync + 'static> std::future::Future for PreparedSubscriptionTake<
             state.subscribers.as_mut_slice().iter_mut().find(|entry| {
                 entry.id == this.id && Arc::ptr_eq(&entry.subscriber, &this.subscriber)
             });
-        let (outcome, freed) = match found {
+        let backpressure = matches!(
+            this.hub.hub.options.overflow,
+            crate::PubSubOverflow::Backpressure
+        );
+        let limit = this.hub.hub.options.capacity.get();
+        let (outcome, notify_space) = match found {
             None => (Some(PreparedSubscriptionEvent::End), false),
             Some(entry) => {
                 if let Some(lag) = std::num::NonZeroUsize::new(std::mem::take(&mut entry.dropped)) {
                     (Some(PreparedSubscriptionEvent::Lagged(lag)), false)
                 } else {
-                    let value = {
-                        entry
+                    let (value, was_full) = {
+                        let mut buffer = entry
                             .subscriber
                             .buffer
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove_first()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let was_full = buffer.len() == limit;
+                        let value = buffer.pop_front();
+                        if value.is_some() {
+                            entry.buffered = buffer.len();
+                        }
+                        drop(buffer);
+                        (value, was_full)
                     };
                     value.map_or_else(
                         || {
@@ -785,13 +891,18 @@ impl<T: Send + Sync + 'static> std::future::Future for PreparedSubscriptionTake<
                                 (None, false)
                             }
                         },
-                        |value| (Some(PreparedSubscriptionEvent::Item(value)), true),
+                        |value| {
+                            (
+                                Some(PreparedSubscriptionEvent::Item(value)),
+                                backpressure && was_full,
+                            )
+                        },
                     )
                 }
             }
         };
         drop(state);
-        if freed {
+        if notify_space {
             this.hub.hub.space.notify_all();
         }
         outcome.map_or(std::task::Poll::Pending, |value| {
@@ -805,24 +916,6 @@ struct PublishOwner<T: Send + Sync + 'static> {
     /// Reserved scratch containing fanout links, notifications, and retired views.
     slot: SlotLease<'static, PublishScratch<T>>,
 }
-/// One scratch entry pending destruction during publication cleanup.
-enum PublishDrop<T: Send + Sync + 'static> {
-    /// An unused preclaimed payload link.
-    Link(
-        /// Link held until publication scratch retires.
-        PreparedPayloadLink<T>,
-    ),
-    /// A subscriber reference retained for notification.
-    Notification(
-        /// Lease alias to release during notification cleanup.
-        SubRef<T>,
-    ),
-    /// A retired payload view.
-    Value(
-        /// View to destroy outside the hub lock.
-        PreparedPayloadView<T>,
-    ),
-}
 impl<T: Send + Sync + 'static> PublishOwner<T> {
     /// Borrow the active publication scratch mutably.
     fn get(&mut self) -> &mut PublishScratch<T> {
@@ -830,31 +923,30 @@ impl<T: Send + Sync + 'static> PublishOwner<T> {
     }
     /// Deliver queued notifications and retire discarded views, collecting cleanup panics.
     fn notify_and_retire_into(&mut self, failures: &mut CleanupPanics) {
-        while let Some(owner) = self.slot.notifications.remove_first() {
+        self.slot.notifications.as_mut_slice().reverse();
+        while let Some(owner) = self.slot.notifications.pop() {
             failures.capture(|| owner.changed.notify_all());
             failures.capture(|| drop(owner));
         }
-        while let Some(value) = self.slot.discarded.remove_first() {
+        self.slot.discarded.as_mut_slice().reverse();
+        while let Some(value) = self.slot.discarded.pop() {
             failures.capture(|| drop(value));
         }
     }
     /// Drain remaining scratch entries before releasing the slot.
     fn clear(&mut self) {
         let mut failures = CleanupPanics::new();
-        loop {
-            let slot = &mut self.slot;
-            let next = slot
-                .notifications
-                .remove_first()
-                .map(PublishDrop::Notification)
-                .or_else(|| slot.discarded.remove_first().map(PublishDrop::Value))
-                .or_else(|| slot.links.remove_first().map(PublishDrop::Link));
-            let Some(value) = next else { break };
-            failures.capture(|| match value {
-                PublishDrop::Link(value) => drop(value),
-                PublishDrop::Notification(value) => drop(value),
-                PublishDrop::Value(value) => drop(value),
-            });
+        let slot = &mut self.slot;
+        slot.notifications.as_mut_slice().reverse();
+        slot.discarded.as_mut_slice().reverse();
+        while let Some(owner) = slot.notifications.pop() {
+            failures.capture(|| drop(owner));
+        }
+        while let Some(value) = slot.discarded.pop() {
+            failures.capture(|| drop(value));
+        }
+        while let Some(link) = slot.links.pop() {
+            failures.capture(|| drop(link));
         }
         failures.finish();
     }
@@ -896,13 +988,7 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         let mut scratch = PublishOwner {
             slot: self.hub.publishers.checkout()?,
         };
-        let count = Self::demand(self.hub.options, self.hub.capacity, self.hub.retain_current)
-            .map_err(|error| match error {
-                PreparedPubSubError::Memory(error) => error,
-                PreparedPubSubError::Policy(_) => MemoryError::InvalidLayout,
-            })?
-            .links_per_publication;
-        for _ in 0..count {
+        for _ in 0..self.hub.links_per_publication {
             scratch.get().links.push_reserved(writer.try_link()?);
         }
         let diagnostic = if diagnostic_required {
@@ -1036,34 +1122,18 @@ fn publication_capacity_locked<T: Send + Sync + 'static>(
     scratch: &mut PublishOwner<T>,
 ) -> Result<(usize, bool, usize), Attempt> {
     let limit = options.capacity.get();
-    let full = state
-        .subscribers
-        .as_slice()
-        .iter()
-        .filter(|entry| {
-            entry
-                .subscriber
-                .buffer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len()
-                == limit
-        })
-        .count();
-    if full != 0 && matches!(options.overflow, crate::PubSubOverflow::Backpressure) {
-        return Err(Attempt::Wait);
-    }
-    if state.subscribers.as_slice().iter().any(|entry| {
-        entry.dropped == usize::MAX
-            && entry
-                .subscriber
-                .buffer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len()
-                == limit
-    }) {
-        return Err(Attempt::Failed(PubSubError::LagCountOverflow));
+    let backpressure = matches!(options.overflow, crate::PubSubOverflow::Backpressure);
+    let mut full = 0usize;
+    for entry in state.subscribers.as_slice() {
+        if entry.buffered == limit {
+            if backpressure {
+                return Err(Attempt::Wait);
+            }
+            if entry.dropped == usize::MAX {
+                return Err(Attempt::Failed(PubSubError::LagCountOverflow));
+            }
+            full += 1;
+        }
     }
     let replay = matches!(options.replay, ReplayPolicy::Last(_));
     let recipients = if matches!(options.overflow, crate::PubSubOverflow::DropNewest) {
@@ -1158,43 +1228,46 @@ fn attempt_locked<T: Send + Sync + 'static>(
     };
     // A skipped preflight can drop these aliases under the gate: value retains
     // the same published cell, so none can release its last payload owner.
-    for entry in state.subscribers.as_slice() {
-        notifications.push_reserved(Arc::clone(&entry.subscriber));
-    }
     if guard.is_some_and(|guard| !guard(value)) {
         return Attempt::Skipped;
     }
     // Takes, subscription changes, close and every other publication hold this
     // same hub gate before touching a buffer. Its preflight length stays valid.
-    let recipients = state
-        .subscribers
-        .as_mut_slice()
-        .iter_mut()
-        .filter_map(|entry| {
+    let mut delivered = 0;
+    for entry in state.subscribers.as_mut_slice() {
+        notifications.push_reserved(Arc::clone(&entry.subscriber));
+        if entry.buffered == limit {
+            entry.dropped += 1;
+            if matches!(options.overflow, crate::PubSubOverflow::DropNewest) {
+                continue;
+            }
+        }
+        let pushed = {
             let mut buffer = entry
                 .subscriber
                 .buffer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if buffer.len() == limit {
-                entry.dropped += 1;
-                if matches!(options.overflow, crate::PubSubOverflow::DropNewest) {
-                    return None;
-                }
-                if let Some(old) = buffer.remove_first() {
-                    discarded.push_reserved(old);
-                }
+            if buffer.len() == limit
+                && let Some(old) = buffer.pop_front()
+            {
+                discarded.push_reserved(old);
             }
-            Some(buffer)
-        });
-    let mut delivered = 0;
-    for (mut buffer, view) in recipients.zip(views) {
-        buffer.push_reserved(view);
-        delivered += 1;
+            if let Some(view) = views.next() {
+                buffer.push_reserved(view);
+                entry.buffered = buffer.len();
+                true
+            } else {
+                false
+            }
+        };
+        if pushed {
+            delivered += 1;
+        }
     }
     if let (ReplayPolicy::Last(limit), Some(view)) = (options.replay, replay_view) {
         if state.history.len() == limit.get()
-            && let Some(old) = state.history.remove_first()
+            && let Some(old) = state.history.pop_front()
         {
             discarded.push_reserved(old);
         }
@@ -1507,22 +1580,24 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
                 .push_reserved(Arc::clone(&entry.subscriber));
         }
         state.closed = true;
-        while let Some(value) = state.history.remove_first() {
+        while let Some(value) = state.history.pop_front() {
             scratch.get().discarded.push_reserved(value);
         }
         if let Some(value) = state.current.take() {
             scratch.get().discarded.push_reserved(value);
         }
         if matches!(mode, crate::PubSubShutdown::Discard) {
-            for entry in state.subscribers.as_slice() {
+            for entry in state.subscribers.as_mut_slice() {
                 let mut buffer = entry
                     .subscriber
                     .buffer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while let Some(value) = buffer.remove_first() {
+                while let Some(value) = buffer.pop_front() {
                     scratch.get().discarded.push_reserved(value);
                 }
+                drop(buffer);
+                entry.buffered = 0;
             }
         }
         drop(state);
@@ -1760,7 +1835,7 @@ mod preflight_tests {
             .scratch
             .get()
             .links
-            .remove_first()
+            .pop()
             .ok_or_else(|| "required preclaimed link is missing from the fixture".to_owned())?;
         drop(removed);
         let callbacks = AtomicUsize::new(0);
@@ -1790,7 +1865,6 @@ mod preflight_tests {
             assert!(
                 state
                     .history
-                    .as_slice()
                     .iter()
                     .all(|value| value.same_payload(&original))
             );
@@ -1808,12 +1882,7 @@ mod preflight_tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert_eq!(buffer.len(), 1);
-            assert!(
-                buffer
-                    .as_slice()
-                    .iter()
-                    .all(|value| value.same_payload(&original))
-            );
+            assert!(buffer.iter().all(|value| value.same_payload(&original)));
         }
         // The original committed payload occupies one of three physical cells.
         // Both remaining cells must be available again after refused publication.

@@ -36,6 +36,27 @@ from ...core.outcome import (
 from ...runtime.poll import PendingOperation, RunContext
 
 
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T], memory: PreparedMemory, required: Int
+) raises MemoryError:
+    if required < 0:
+        raise MemoryError(MemoryError.InvalidRange)
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var doubled = cap * 2 if cap <= Int.max // 2 else required
+    var target = max(required, doubled)
+    if target > required:
+        try:
+            values.reserve_capacity(memory, target)
+            return
+        except:
+            pass
+    values.reserve_capacity(memory, required)
+
+
 @fieldwise_init
 struct _Location(Movable):
     var id: EventId
@@ -249,7 +270,9 @@ struct MemoryEventJournal(JournalCompaction, UnsafeAuditedCapture):
             var id = event.id.try_clone()
             stream.entries.reserve_capacity(state.memory, 1)
             stream.ids.reserve_capacity(state.memory, 1)
-            state.streams.reserve_capacity(state.memory, len(state.streams) + 1)
+            _reserve_geometric(
+                state.streams, state.memory, len(state.streams) + 1
+            )
             stream.ids.append(_Location(id^, 0, False))
             stream.entries.append(JournalEntry(1, event^))
             stream.cursor = 1
@@ -276,8 +299,10 @@ struct MemoryEventJournal(JournalCompaction, UnsafeAuditedCapture):
         var next = stream.cursor + 1
         var echoed = event.try_clone()
         var id = event.id.try_clone()
-        stream.entries.reserve_capacity(state.memory, len(stream.entries) + 1)
-        stream.ids.reserve_capacity(state.memory, len(stream.ids) + 1)
+        _reserve_geometric(
+            stream.entries, state.memory, len(stream.entries) + 1
+        )
+        _reserve_geometric(stream.ids, state.memory, len(stream.ids) + 1)
         stream.ids.append(_Location(id^, len(stream.entries), False))
         stream.entries.append(JournalEntry(next, event^))
         stream.cursor = next

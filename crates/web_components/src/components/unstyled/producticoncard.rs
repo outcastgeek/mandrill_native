@@ -150,18 +150,35 @@ impl ProductIconCardProps {
     }
 }
 
+/// Formats an optional `animation-delay` style declaration without allocating.
+struct CardDelayStyle<'a>(&'a str);
+
+impl maud::Render for CardDelayStyle<'_> {
+    fn render_to(&self, output: &mut String) {
+        maud::display(format_args!("animation-delay: {};", self.0)).render_to(output);
+    }
+}
+
 #[must_use]
 /// Renders product icon card markup.
 pub fn ProductIconCard(props: &ProductIconCardProps) -> Markup {
-    let attrs = props.build_attributes();
-    let style = props.build_styles();
+    let attrs = &props.attributes;
+    let style = if props.animated && !props.animation_delay.is_empty() {
+        Some(CardDelayStyle(props.animation_delay.as_str()))
+    } else {
+        None
+    };
     html! {
         div
-            class=(props.build_classes())
-            style=[shared::optional_attr(&style)]
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "flex flex-col items-center gap-2 p-4 rounded-2xl",
+                if props.animated { "animate-float" } else { "" },
+                props.class.as_str(),
+            ]))
+            style=[style]
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if !props.emoji.is_empty() {
                 (IconBox(

@@ -315,19 +315,39 @@ fn expression(expr: &Expr, path: &TokenStream, storage: Option<&Ident>) -> Token
     success_tokens(&quote!(#expr), path, storage)
 }
 
+/// Emit a tail workflow conversion with the selected construction-storage policy.
+fn tail_tokens(
+    program: &TokenStream,
+    path: &TokenStream,
+    storage: Option<&Ident>,
+    span: Span,
+) -> TokenStream {
+    storage.map_or_else(
+        || quote_spanned!(span=> #path::Bindable::into_workflow(#program)),
+        |storage| {
+            quote_spanned!(span=> #path::StoredBindable::into_stored_workflow(#program, #storage))
+        },
+    )
+}
+
 /// A tail bind uses the same typed kernel in branches and at the top level.
 fn binding_result(step: &syn::ExprTry, path: &TokenStream, storage: Option<&Ident>) -> TokenStream {
     let program = &step.expr;
-    let value = Ident::new("__effect_bound_value", Span::mixed_site());
-    let body = success_tokens(&quote!(#value), path, storage);
-    bind_expression(
-        program,
-        &quote!(#value),
-        &body,
-        path,
-        storage,
-        step.question_token.span.resolved_at(Span::mixed_site()),
-    )
+    let span = step.question_token.span.resolved_at(Span::mixed_site());
+    if is_control_flow(program) {
+        let selected = Ident::new("__effect_grouped_program", Span::mixed_site());
+        let execute = tail_tokens(&quote!(#selected), path, storage, span);
+        bind_tokens(
+            &expression(program, path, storage),
+            &quote!(#selected),
+            &execute,
+            path,
+            storage,
+            span,
+        )
+    } else {
+        tail_tokens(&quote!(#program), path, storage, span)
+    }
 }
 
 /// Lower a callback's owned inputs through a one-shot body rather than cloning captures.

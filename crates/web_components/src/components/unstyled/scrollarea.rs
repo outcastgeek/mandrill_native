@@ -89,23 +89,42 @@ impl ScrollAreaProps {
 }
 
 #[must_use]
-/// Renders scroll area markup.
-pub fn ScrollArea(props: &ScrollAreaProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders scroll area markup with optional extra classes appended.
+pub(crate) fn render_scroll_area_with_extra_class(
+    props: &ScrollAreaProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let scroll_class = match props.orientation {
+        SCROLL_ORIENTATION_HORIZONTAL => "overflow-x-auto overflow-y-hidden",
+        SCROLL_ORIENTATION_BOTH => "overflow-auto",
+        _ => "overflow-y-auto overflow-x-hidden",
+    };
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            role=[shared::attr_value(&attrs, "role")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "relative overflow-hidden",
+                props.class.as_str(),
+                extra_class,
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            role=[shared::attr_value(attrs, "role")]
+            aria-label=[shared::attr_value(attrs, "aria-label")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
-            div class=(props.build_scroll_classes()) {
+            div class=(shared::render_classes(&["h-full w-full rounded-[inherit]", scroll_class])) {
                 (children)
             }
         }
     }
+}
+
+#[must_use]
+/// Renders scroll area markup.
+pub fn ScrollArea(props: &ScrollAreaProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_scroll_area_with_extra_class(props, children, "")
 }
 
 #[cfg(test)]

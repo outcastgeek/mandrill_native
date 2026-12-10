@@ -526,22 +526,38 @@ fn attrs_described_by<'a>(
 #[must_use]
 /// Renders input markup.
 pub fn Input(props: &InputProps) -> Markup {
-    render_input::<&str>(props, None)
+    render_input::<&str>(props, "", None)
+}
+
+/// Renders `Input` with an optional extra class appended without cloning props.
+pub(crate) fn render_input_with_extra_class(props: &InputProps, extra_class: &str) -> Markup {
+    render_input::<&str>(props, extra_class, None)
 }
 
 /// Render an additional borrowed/formatted attribute without an owned value copy.
 #[must_use]
 pub fn InputWithAttribute<V: maud::Render>(props: &InputProps, name: &str, value: &V) -> Markup {
-    render_input(props, Some((name, value)))
+    render_input(props, "", Some((name, value)))
 }
 /// Render input for the component's rendered output.
-fn render_input<V: maud::Render>(props: &InputProps, extra: Option<(&str, &V)>) -> Markup {
+fn render_input<V: maud::Render>(
+    props: &InputProps,
+    extra_class: &str,
+    extra: Option<(&str, &V)>,
+) -> Markup {
     let mut attrs = props.build_attributes();
     if let Some(value) = attrs_described_by(props, &attrs) {
         attrs.insert("aria-describedby".into(), value);
     }
-    let slots = crate::html_spread::AttributeSlots::default();
-    let markup = crate::html! {
+    let class_parts = [
+        props.base_classes(),
+        shared::input_size_classes(props.size),
+        props.state_classes(),
+        if props.full_width { "w-full" } else { "" },
+        props.class.as_str(),
+        extra_class,
+    ];
+    crate::html! {
         div class=(props.build_wrapper_classes()) {
             input
                 type=(props.input_type)
@@ -549,18 +565,17 @@ fn render_input<V: maud::Render>(props: &InputProps, extra: Option<(&str, &V)>) 
                 id=[optional(&props.id)]
                 placeholder=[optional(&props.placeholder)]
                 value=[optional(&props.value)]
-                class=(props.build_classes())
+                class=(shared::render_classes(&class_parts))
                 disabled[props.interaction.disabled]
                 readonly[props.interaction.read_only]
                 required[props.interaction.required]
-                data-web-components-spread=(slots.spread_rendered(crate::html_spread::override_attribute(&attrs, extra)))
+                s=[crate::html_spread::spread_rendered_opt(crate::html_spread::override_attribute(&attrs, extra))]
             {}
         }
         @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
         }
-    };
-    slots.finish(markup)
+    }
 }
 
 #[must_use]
@@ -1088,34 +1103,63 @@ pub fn CommaSeparatedCSVSignal(props: &InputProps) -> String {
 #[must_use]
 /// Renders comma separated signals markup.
 pub fn CommaSeparatedSignals(props: &InputProps) -> String {
-    let values = NormalizeCommaSeparatedValues(&props.value)
-        .into_iter()
-        .map(|value| format!("\"{}\"", js_string_content(&value)))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{{ {}: [{}], {}: '', {}: '{}' }}",
-        CommaSeparatedValuesSignal(props),
-        values,
-        CommaSeparatedDraftSignal(props),
-        CommaSeparatedCSVSignal(props),
-        js_string_content(&CommaSeparatedValueString(&props.value)),
-    )
+    let stem = commaSeparatedSignalStem(props);
+    comma_separated_signals(props, &stem)
+}
+
+/// Builds the comma-separated signals object literal reusing a precomputed signal stem.
+fn comma_separated_signals(props: &InputProps, stem: &str) -> String {
+    let normalized = NormalizeCommaSeparatedValues(&props.value);
+    let mut output = String::with_capacity(stem.len() * 3 + props.value.len() * 2 + 48);
+    output.push_str("{ ");
+    output.push_str(stem);
+    output.push_str("_values: [");
+    for (idx, value) in normalized.iter().enumerate() {
+        if idx > 0 {
+            output.push(',');
+        }
+        output.push('"');
+        push_js_string_content(&mut output, value);
+        output.push('"');
+    }
+    output.push_str("], ");
+    output.push_str(stem);
+    output.push_str("_draft: '', ");
+    output.push_str(stem);
+    output.push_str("_csv: '");
+    for (idx, value) in normalized.iter().enumerate() {
+        if idx > 0 {
+            output.push_str(", ");
+        }
+        push_js_string_content(&mut output, value);
+    }
+    output.push_str("' }");
+    output
 }
 
 #[must_use]
 /// Renders comma separated root attributes markup. Initializes the client-side signals used by its bindings.
 pub fn CommaSeparatedRootAttributes(props: &InputProps) -> BTreeMap<String, String> {
+    let stem = commaSeparatedSignalStem(props);
+    let values_expr = comma_separated_normalized_values_expr(&stem);
+    comma_separated_root_attrs(props, &stem, &values_expr)
+}
+
+/// Builds comma-separated root attributes reusing a precomputed stem and normalized-values expression.
+fn comma_separated_root_attrs(
+    props: &InputProps,
+    stem: &str,
+    values_expr: &str,
+) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::from([
         ("data-comma-token-input".to_string(), "true".to_string()),
-        ("data-signals".to_string(), CommaSeparatedSignals(props)),
+        (
+            "data-signals".to_string(),
+            comma_separated_signals(props, stem),
+        ),
         (
             "data-effect".to_string(),
-            format!(
-                "${} = ({}).join(', ')",
-                CommaSeparatedCSVSignal(props),
-                commaSeparatedNormalizedValuesExpr(props),
-            ),
+            format!("${stem}_csv = ({values_expr}).join(', ')"),
         ),
     ]);
     if props.interaction.disabled || props.interaction.read_only {
@@ -1127,19 +1171,32 @@ pub fn CommaSeparatedRootAttributes(props: &InputProps) -> BTreeMap<String, Stri
 #[must_use]
 /// Renders comma separated hidden attributes markup.
 pub fn CommaSeparatedHiddenAttributes(props: &InputProps) -> BTreeMap<String, String> {
+    let stem = commaSeparatedSignalStem(props);
+    comma_separated_hidden_attrs(props, &stem)
+}
+
+/// Builds comma-separated hidden input attributes reusing a precomputed signal stem.
+fn comma_separated_hidden_attrs(props: &InputProps, stem: &str) -> BTreeMap<String, String> {
     let mut attrs = props.build_attributes();
-    attrs.insert("data-bind".to_string(), CommaSeparatedCSVSignal(props));
+    attrs.insert("data-bind".to_string(), format!("{stem}_csv"));
     attrs
 }
 
 #[must_use]
 /// Renders comma separated shell attributes markup. Emits client-side event bindings for its controls.
 pub fn CommaSeparatedShellAttributes(props: &InputProps) -> BTreeMap<String, String> {
+    let stem = commaSeparatedSignalStem(props);
+    let values_expr = comma_separated_normalized_values_expr(&stem);
+    comma_separated_shell_attrs(&stem, &values_expr)
+}
+
+/// Builds comma-separated shell attributes reusing a precomputed stem and normalized-values expression.
+fn comma_separated_shell_attrs(stem: &str, values_expr: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("data-comma-token-shell".to_string(), "true".to_string()),
         (
             "data-on:click".to_string(),
-            commaSeparatedShellClickExpr(props),
+            comma_separated_shell_click_expr(stem, values_expr),
         ),
     ])
 }
@@ -1147,11 +1204,18 @@ pub fn CommaSeparatedShellAttributes(props: &InputProps) -> BTreeMap<String, Str
 #[must_use]
 /// Renders comma separated list attributes markup.
 pub fn CommaSeparatedListAttributes(props: &InputProps) -> BTreeMap<String, String> {
+    let stem = commaSeparatedSignalStem(props);
+    let values_expr = comma_separated_normalized_values_expr(&stem);
+    comma_separated_list_attrs(&values_expr)
+}
+
+/// Builds comma-separated list attributes reusing a precomputed normalized-values expression.
+fn comma_separated_list_attrs(values_expr: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("data-comma-token-list".to_string(), "true".to_string()),
         (
             "data-effect".to_string(),
-            commaSeparatedRenderEffectExpr(props),
+            comma_separated_render_effect_expr(values_expr),
         ),
     ])
 }
@@ -1159,25 +1223,32 @@ pub fn CommaSeparatedListAttributes(props: &InputProps) -> BTreeMap<String, Stri
 #[must_use]
 /// Renders comma separated entry attributes markup. Emits client-side event bindings for its controls.
 pub fn CommaSeparatedEntryAttributes(props: &InputProps) -> BTreeMap<String, String> {
+    let stem = commaSeparatedSignalStem(props);
+    let values_expr = comma_separated_normalized_values_expr(&stem);
+    comma_separated_entry_attrs(props, &stem, &values_expr)
+}
+
+/// Builds comma-separated entry attributes reusing a precomputed stem and normalized-values expression.
+fn comma_separated_entry_attrs(
+    props: &InputProps,
+    stem: &str,
+    values_expr: &str,
+) -> BTreeMap<String, String> {
+    let commit = comma_separated_commit_expr(stem, values_expr, "evt.target.value");
+    let keydown = format!(
+        "if ((evt.key === 'Enter' || evt.key === ',') && !evt.isComposing) {{\n  evt.preventDefault();\n  {commit}\n}} else if (evt.key === 'Backspace' && String(${stem}_draft || '').trim() === '' && ({values_expr}).length > 0) {{\n  ${stem}_values = ({values_expr}).slice(0, -1);\n}}"
+    );
+    let input_expr = format!("if (/[,\\n]/.test(String(evt.target.value || ''))) {{ {commit} }}");
     let mut attrs = BTreeMap::from([
         ("data-comma-token-entry".to_string(), "true".to_string()),
-        ("data-bind".to_string(), CommaSeparatedDraftSignal(props)),
-        (
-            "data-on:keydown".to_string(),
-            commaSeparatedEntryKeydownExpr(props),
-        ),
-        (
-            "data-on:input".to_string(),
-            commaSeparatedEntryInputExpr(props),
-        ),
-        (
-            "data-on:blur".to_string(),
-            commaSeparatedEntryBlurExpr(props),
-        ),
+        ("data-bind".to_string(), format!("{stem}_draft")),
+        ("data-on:keydown".to_string(), keydown),
+        ("data-on:input".to_string(), input_expr),
+        ("data-on:blur".to_string(), commit),
         ("autocomplete".to_string(), "off".to_string()),
         ("spellcheck".to_string(), "false".to_string()),
     ]);
-    if props.feedback.error && !props.get_error_id().is_empty() {
+    if props.feedback.error && !props.id.is_empty() {
         attrs.insert("aria-describedby".to_string(), props.get_error_id());
     }
     if props.feedback.error {
@@ -1186,65 +1257,77 @@ pub fn CommaSeparatedEntryAttributes(props: &InputProps) -> BTreeMap<String, Str
     attrs
 }
 
-#[must_use]
-/// Computes comma separated base id for the component's markup or client-side bindings.
-pub fn commaSeparatedBaseID(props: &InputProps) -> String {
+/// Borrows the trimmed base ID for comma-separated inputs without allocating.
+fn comma_separated_base_id_str(props: &InputProps) -> &str {
     let id = props.id.trim();
     if !id.is_empty() {
-        return id.to_string();
+        return id;
     }
     let name = props.name.trim();
     if !name.is_empty() {
-        return name.to_string();
+        return name;
     }
-    "comma-values".to_string()
+    "comma-values"
+}
+
+#[must_use]
+/// Computes comma separated base id for the component's markup or client-side bindings.
+pub fn commaSeparatedBaseID(props: &InputProps) -> String {
+    comma_separated_base_id_str(props).to_string()
 }
 
 #[must_use]
 /// Computes comma separated signal stem for the component's markup or client-side bindings.
 pub fn commaSeparatedSignalStem(props: &InputProps) -> String {
-    let mut result = String::new();
-    for ch in commaSeparatedBaseID(props).chars() {
+    let base = comma_separated_base_id_str(props);
+    let mut chars = base.chars();
+    let Some(first_alnum) = chars.find(char::is_ascii_alphanumeric) else {
+        return "comma_values".to_string();
+    };
+    let prefix_len = usize::from(first_alnum.is_ascii_digit()) * 4;
+    let mut stem = String::with_capacity(prefix_len + base.len());
+    if first_alnum.is_ascii_digit() {
+        stem.push_str("csv_");
+    }
+    stem.push(first_alnum.to_ascii_lowercase());
+    let mut pending_underscore = false;
+    for ch in chars {
         if ch.is_ascii_alphanumeric() {
-            result.push(ch.to_ascii_lowercase());
+            if pending_underscore {
+                stem.push('_');
+                pending_underscore = false;
+            }
+            stem.push(ch.to_ascii_lowercase());
         } else {
-            result.push('_');
+            pending_underscore = true;
         }
     }
-    while result.contains("__") {
-        result = result.replace("__", "_");
-    }
-    let trimmed = result.trim_matches('_').to_string();
-    let mut stem = if trimmed.is_empty() {
-        "comma_values".to_string()
-    } else {
-        trimmed
-    };
-    if stem.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        stem = format!("csv_{stem}");
-    }
     stem
+}
+
+/// Builds the shell click handler expression from a precomputed signal stem and values expression.
+fn comma_separated_shell_click_expr(stem: &str, values_expr: &str) -> String {
+    format!(
+        "if (el.dataset.commaTokenLocked === 'true') {{ return; }}\nconst remove = evt.target instanceof HTMLElement ? evt.target.closest('[data-comma-token-remove=\"true\"]') : null;\nif (remove instanceof HTMLButtonElement) {{\n  evt.preventDefault();\n  const index = Number(remove.dataset.commaTokenIndex || '-1');\n  if (index >= 0) {{\n    ${stem}_values = ({values_expr}).filter((_, itemIndex) => itemIndex !== index);\n  }}\n  return;\n}}\nif (!(evt.target instanceof HTMLElement && evt.target.closest('[data-comma-token-entry=\"true\"]'))) {{\n  const entry = el.querySelector('[data-comma-token-entry=\"true\"]');\n  if (entry instanceof HTMLInputElement) {{\n    entry.focus();\n  }}\n}}"
+    )
 }
 
 #[must_use]
 /// Computes comma separated shell click expr for the component's markup or client-side bindings.
 pub fn commaSeparatedShellClickExpr(props: &InputProps) -> String {
-    let values_signal = format!("${}", CommaSeparatedValuesSignal(props));
-    let values_expr = commaSeparatedNormalizedValuesExpr(props);
-    format!(
-        "if (el.dataset.commaTokenLocked === 'true') {{ return; }}\nconst remove = evt.target instanceof HTMLElement ? evt.target.closest('[data-comma-token-remove=\"true\"]') : null;\nif (remove instanceof HTMLButtonElement) {{\n  evt.preventDefault();\n  const index = Number(remove.dataset.commaTokenIndex || '-1');\n  if (index >= 0) {{\n    {values_signal} = ({values_expr}).filter((_, itemIndex) => itemIndex !== index);\n  }}\n  return;\n}}\nif (!(evt.target instanceof HTMLElement && evt.target.closest('[data-comma-token-entry=\"true\"]'))) {{\n  const entry = el.querySelector('[data-comma-token-entry=\"true\"]');\n  if (entry instanceof HTMLInputElement) {{\n    entry.focus();\n  }}\n}}"
-    )
+    let stem = commaSeparatedSignalStem(props);
+    let values_expr = comma_separated_normalized_values_expr(&stem);
+    comma_separated_shell_click_expr(&stem, &values_expr)
 }
 
 #[must_use]
 /// Computes comma separated entry keydown expr for the component's markup or client-side bindings.
 pub fn commaSeparatedEntryKeydownExpr(props: &InputProps) -> String {
-    let values_signal = format!("${}", CommaSeparatedValuesSignal(props));
-    let draft_signal = format!("${}", CommaSeparatedDraftSignal(props));
-    let values_expr = commaSeparatedNormalizedValuesExpr(props);
-    let commit = commaSeparatedCommitExpr(props, "evt.target.value");
+    let stem = commaSeparatedSignalStem(props);
+    let values_expr = comma_separated_normalized_values_expr(&stem);
+    let commit = comma_separated_commit_expr(&stem, &values_expr, "evt.target.value");
     format!(
-        "if ((evt.key === 'Enter' || evt.key === ',') && !evt.isComposing) {{\n  evt.preventDefault();\n  {commit}\n}} else if (evt.key === 'Backspace' && String({draft_signal} || '').trim() === '' && ({values_expr}).length > 0) {{\n  {values_signal} = ({values_expr}).slice(0, -1);\n}}"
+        "if ((evt.key === 'Enter' || evt.key === ',') && !evt.isComposing) {{\n  evt.preventDefault();\n  {commit}\n}} else if (evt.key === 'Backspace' && String(${stem}_draft || '').trim() === '' && ({values_expr}).length > 0) {{\n  ${stem}_values = ({values_expr}).slice(0, -1);\n}}"
     )
 }
 
@@ -1263,41 +1346,71 @@ pub fn commaSeparatedEntryBlurExpr(props: &InputProps) -> String {
     commaSeparatedCommitExpr(props, "evt.target.value")
 }
 
-#[must_use]
-/// Computes comma separated commit expr for the component's markup or client-side bindings.
-pub fn commaSeparatedCommitExpr(props: &InputProps, source_expr: &str) -> String {
-    let values_signal = format!("${}", CommaSeparatedValuesSignal(props));
-    let draft_signal = format!("${}", CommaSeparatedDraftSignal(props));
-    let values_expr = commaSeparatedNormalizedValuesExpr(props);
+/// Builds the commit expression from a precomputed signal stem and normalized-values expression.
+fn comma_separated_commit_expr(stem: &str, values_expr: &str, source_expr: &str) -> String {
     format!(
-        "const raw = String({source_expr} || '').trim();\nif (raw === '') {{\n  {draft_signal} = '';\n}} else {{\n  const next = raw.split(/[,\\n]/g).map((value) => value.trim()).filter((value) => value !== '');\n  if (next.length === 0) {{\n    {draft_signal} = '';\n  }} else {{\n    const seen = new Set({values_expr});\n    const additions = next.filter((value) => {{\n      if (seen.has(value)) {{\n        return false;\n      }}\n      seen.add(value);\n      return true;\n    }});\n    {values_signal} = [...({values_expr}), ...additions];\n    {draft_signal} = '';\n  }}\n}}"
+        "const raw = String({source_expr} || '').trim();\nif (raw === '') {{\n  ${stem}_draft = '';\n}} else {{\n  const next = raw.split(/[,\\n]/g).map((value) => value.trim()).filter((value) => value !== '');\n  if (next.length === 0) {{\n    ${stem}_draft = '';\n  }} else {{\n    const seen = new Set({values_expr});\n    const additions = next.filter((value) => {{\n      if (seen.has(value)) {{\n        return false;\n      }}\n      seen.add(value);\n      return true;\n    }});\n    ${stem}_values = [...({values_expr}), ...additions];\n    ${stem}_draft = '';\n  }}\n}}"
     )
 }
 
 #[must_use]
-/// Computes comma separated render effect expr for the component's markup or client-side bindings.
-pub fn commaSeparatedRenderEffectExpr(props: &InputProps) -> String {
-    let values_expr = commaSeparatedNormalizedValuesExpr(props);
+/// Computes comma separated commit expr for the component's markup or client-side bindings.
+pub fn commaSeparatedCommitExpr(props: &InputProps, source_expr: &str) -> String {
+    let stem = commaSeparatedSignalStem(props);
+    let values_expr = comma_separated_normalized_values_expr(&stem);
+    comma_separated_commit_expr(&stem, &values_expr, source_expr)
+}
+
+/// Builds the list render effect expression from a precomputed normalized-values expression.
+fn comma_separated_render_effect_expr(values_expr: &str) -> String {
     format!(
         "const root = el.closest('[data-comma-token-input=\"true\"]');\nconst template = root instanceof HTMLElement ? root.querySelector('template[data-comma-token-template=\"true\"]') : null;\nif (!(root instanceof HTMLElement) || !(template instanceof HTMLTemplateElement)) {{\n  return;\n}}\nel.replaceChildren();\nconst values = {values_expr};\nfor (let index = 0; index < values.length; index += 1) {{\n  const value = values[index];\n  const fragment = template.content.cloneNode(true);\n  const label = fragment.querySelector('[data-comma-token-label=\"true\"]');\n  const remove = fragment.querySelector('[data-comma-token-remove=\"true\"]');\n  if (label instanceof HTMLElement) {{\n    label.textContent = value;\n  }}\n  if (remove instanceof HTMLButtonElement) {{\n    remove.dataset.commaTokenIndex = String(index);\n    remove.dataset.commaTokenValue = value;\n    const templateText = root.dataset.commaTokenRemoveLabelTemplate || 'Remove %s';\n    remove.setAttribute('aria-label', templateText.replace('%s', value));\n  }}\n  el.appendChild(fragment);\n}}\nroot.dataset.commaTokenEmpty = values.length === 0 ? 'true' : 'false';"
     )
 }
 
 #[must_use]
-/// Computes comma separated normalized values expr for the component's markup or client-side bindings.
-pub fn commaSeparatedNormalizedValuesExpr(props: &InputProps) -> String {
-    let values_signal = format!("${}", CommaSeparatedValuesSignal(props));
+/// Computes comma separated render effect expr for the component's markup or client-side bindings.
+pub fn commaSeparatedRenderEffectExpr(props: &InputProps) -> String {
+    let stem = commaSeparatedSignalStem(props);
+    let values_expr = comma_separated_normalized_values_expr(&stem);
+    comma_separated_render_effect_expr(&values_expr)
+}
+
+/// Builds the normalized-values expression from a precomputed signal stem.
+fn comma_separated_normalized_values_expr(stem: &str) -> String {
     format!(
-        "(Array.isArray({values_signal}) ? {values_signal} : String({values_signal} || '').split(',').map((value) => value.trim()).filter((value) => value !== ''))"
+        "(Array.isArray(${stem}_values) ? ${stem}_values : String(${stem}_values || '').split(',').map((value) => value.trim()).filter((value) => value !== ''))"
     )
 }
 
-/// Computes js string content for the component's markup or client-side bindings.
-fn js_string_content(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('\'', "\\'")
-        .replace('"', "\\\"")
+#[must_use]
+/// Computes comma separated normalized values expr for the component's markup or client-side bindings.
+pub fn commaSeparatedNormalizedValuesExpr(props: &InputProps) -> String {
+    let stem = commaSeparatedSignalStem(props);
+    comma_separated_normalized_values_expr(&stem)
+}
+
+/// Appends `value` escaped for JS string literals (`\`, `'`, `"`) in a single byte scan.
+fn push_js_string_content(output: &mut String, value: &str) {
+    let mut last = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        let escaped = match byte {
+            b'\\' => "\\\\",
+            b'\'' => "\\'",
+            b'"' => "\\\"",
+            _ => continue,
+        };
+        if index > last
+            && let Some(chunk) = value.get(last..index)
+        {
+            output.push_str(chunk);
+        }
+        output.push_str(escaped);
+        last = index + 1;
+    }
+    if let Some(tail) = value.get(last..) {
+        output.push_str(tail);
+    }
 }
 
 #[must_use]
@@ -1309,15 +1422,18 @@ pub fn CommaSeparatedInputWithLabel(
 ) -> Markup {
     let label = label.into();
     let helper_text = helper_text.into();
-    let root_attrs = CommaSeparatedRootAttributes(props);
-    let hidden_attrs = CommaSeparatedHiddenAttributes(props);
-    let shell_attrs = CommaSeparatedShellAttributes(props);
-    let list_attrs = CommaSeparatedListAttributes(props);
-    let entry_attrs = CommaSeparatedEntryAttributes(props);
+    let stem = commaSeparatedSignalStem(props);
+    let values_expr = comma_separated_normalized_values_expr(&stem);
+    let root_attrs = comma_separated_root_attrs(props, &stem, &values_expr);
+    let hidden_attrs = comma_separated_hidden_attrs(props, &stem);
+    let shell_attrs = comma_separated_shell_attrs(&stem, &values_expr);
+    let list_attrs = comma_separated_list_attrs(&values_expr);
+    let entry_attrs = comma_separated_entry_attrs(props, &stem, &values_expr);
+    let entry_id = CommaSeparatedEntryID(props);
     crate::html! {
         div class="space-y-1.5" {
             @if !label.is_empty() {
-                label for=(CommaSeparatedEntryID(props)) class=(label_classes(props)) {
+                label for=(&entry_id) class=(label_classes(props)) {
                     (&label)
                     @if props.interaction.required {
                         span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
@@ -1348,7 +1464,7 @@ pub fn CommaSeparatedInputWithLabel(
                     {}
                     input
                         type="text"
-                        id=(CommaSeparatedEntryID(props))
+                        id=(&entry_id)
                         class=(CommaSeparatedEntryClasses(props))
                         placeholder=[optional(&props.placeholder)]
                         disabled[props.interaction.disabled]
@@ -1857,6 +1973,38 @@ pub fn CommandSearchInputID(p: &CommandSearchInputProps) -> String {
         "command-search".into()
     }
 }
+/// Escapes `\`, `'`, `\n`, and `\r` for a single-quoted JS string in a single byte scan.
+fn escape_js_single_quoted(value: &str) -> std::borrow::Cow<'_, str> {
+    if !value
+        .bytes()
+        .any(|byte| matches!(byte, b'\\' | b'\'' | b'\n' | b'\r'))
+    {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    let mut output = String::with_capacity(value.len() + 8);
+    let mut last = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        let escaped = match byte {
+            b'\\' => "\\\\",
+            b'\'' => "\\'",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            _ => continue,
+        };
+        if index > last
+            && let Some(chunk) = value.get(last..index)
+        {
+            output.push_str(chunk);
+        }
+        output.push_str(escaped);
+        last = index + 1;
+    }
+    if let Some(tail) = value.get(last..) {
+        output.push_str(tail);
+    }
+    std::borrow::Cow::Owned(output)
+}
+
 #[must_use]
 /// Renders command search input attributes markup. Emits client-side event bindings for its controls.
 pub fn CommandSearchInputAttributes(p: &CommandSearchInputProps) -> BTreeMap<String, String> {
@@ -1867,11 +2015,8 @@ pub fn CommandSearchInputAttributes(p: &CommandSearchInputProps) -> BTreeMap<Str
     }
     attrs.entry("data-on:keydown".into()).or_insert_with(||"if (evt.key === 'Enter') { evt.preventDefault(); evt.currentTarget.form?.requestSubmit(); }".into());
     if p.enable_global_shortcut {
-        let id = CommandSearchInputID(p)
-            .replace('\\', "\\\\")
-            .replace('\'', "\\'")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r");
+        let raw_id = CommandSearchInputID(p);
+        let id = escape_js_single_quoted(&raw_id);
         attrs.insert("data-on:keydown__window".into(),format!("if ((evt.ctrlKey || evt.metaKey) && evt.key && evt.key.toLowerCase() === 'k') {{ evt.preventDefault(); document.getElementById('{id}')?.focus(); }}"));
     }
     attrs

@@ -9,8 +9,8 @@ use futures_util::lock::{Mutex, MutexGuard};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 // These gates protect only short ownership moves; no callback, poll or wake runs inside.
-/// Spin only around short ownership moves; callers keep polling, wakes and callbacks
-/// outside this completion-control metadata gate.
+/// Lock a completion-control metadata gate without global allocations; callers keep
+/// polling, wakes and callbacks outside this lock.
 fn control_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     loop {
         if let Some(guard) = mutex.try_lock() {
@@ -183,8 +183,7 @@ impl BodyPool {
             }
         }
         let mut controls = Some(controls);
-        let registry =
-            memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
+        let registry = memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
             registry: registry.checkout()?.share(),
             cursor: AtomicUsize::new(0),

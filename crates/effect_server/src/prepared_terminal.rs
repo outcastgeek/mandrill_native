@@ -11,7 +11,10 @@ use std::{
     future::Future,
     ops::Deref,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -28,12 +31,19 @@ enum Origin<E: Send + 'static, R: Send + Sync + 'static> {
         LeasedRunResult<(), (), E>,
     ),
 }
+/// Mutable origin and admission permit guarded under one record lock.
+struct EntryState<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Installed origin, taken once by the request retirement or group drain.
+    origin: Option<Origin<E, R>>,
+    /// Admission permit released after the origin and entry slot retire.
+    quota: Option<AdmissionBundle<'static, 1>>,
+}
 /// One terminal result origin and quota retained independently of its host list entry.
 struct EntryPayload<E: Send + 'static, R: Send + Sync + 'static> {
-    /// Installed origin, taken once by the request retirement or group drain.
-    origin: Mutex<Option<Origin<E, R>>>,
-    /// Admission permit released after the origin and entry slot retire.
-    quota: Mutex<Option<AdmissionBundle<'static, 1>>>,
+    /// Installed origin and admission permit guarded under one record lock.
+    state: Mutex<EntryState<E, R>>,
+    /// Current position in `Inner::entries` while retained, or `usize::MAX` when absent.
+    index: AtomicUsize,
 }
 /// Shared regional slot retaining a terminal entry payload.
 type EntrySlot<E, R> = SharedSlot<'static, EntryPayload<E, R>>;
@@ -48,16 +58,12 @@ fn retire_terminal_entry<E: Send + 'static, R: Send + Sync + 'static>(slot: Entr
     let Some(mut slot) = slot.into_last() else {
         return;
     };
-    quota = slot
-        .quota
+    let state = slot
+        .state
         .get_mut()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    let origin = slot
-        .origin
-        .get_mut()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    quota = state.quota.take();
+    let origin = state.origin.take();
     let mut failures = effect::__private::CleanupUnwinds::new();
     failures.capture(|| drop(origin));
     failures.capture(|| drop(slot));
@@ -265,8 +271,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalPool<E, R> {
                 Ok(State {
                     records: memory.slots(region, records, |_| {
                         Ok(EntryPayload {
-                            origin: Mutex::new(None),
-                            quota: Mutex::new(None),
+                            state: Mutex::new(EntryState {
+                                origin: None,
+                                quota: None,
+                            }),
+                            index: AtomicUsize::new(usize::MAX),
                         })
                     })?,
                     inner: Mutex::new(Inner {
@@ -368,6 +377,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalHandle<E, R> {
                 return Err(error);
             }
         };
+        let position = inner.entries.len();
         if let Err(retained) = inner.entries.push(retained) {
             drop(inner);
             drop(retained);
@@ -375,6 +385,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalHandle<E, R> {
             drop(group);
             return Err(MemoryError::NoSlot);
         }
+        entry.index.store(position, Ordering::Relaxed);
         inner.pending = pending;
         let request = TerminalRequest {
             group,
@@ -385,11 +396,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalHandle<E, R> {
         drop(inner);
         if let Some(admission) = &self.admission {
             let quota = admission.reserve([1], [0])?;
-            *request
+            request
                 .entry
-                .quota
+                .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(quota);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .quota = Some(quota);
         }
         Ok(request)
     }
@@ -425,9 +437,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalRequest<E, R> {
     fn install_origin(mut self, origin: Origin<E, R>) -> InstalledTerminalRequest<E, R> {
         let retired = self
             .entry
-            .origin
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .origin
             .replace(origin);
         let mut failures = effect::__private::CleanupUnwinds::new();
         failures.capture(|| drop(retired));
@@ -437,7 +450,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalRequest<E, R> {
     }
     /// Settles pending admission and removes the entry when its origin can retire.
     fn retire(&mut self, release: bool) {
-        let removed = {
+        let (removed, should_drain) = {
             let mut inner = self
                 .group
                 .inner
@@ -448,31 +461,49 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalRequest<E, R> {
                 self.pending = false;
             }
             let removed = if release || !self.installed {
-                let index = inner
+                let index = self.entry.index.load(Ordering::Relaxed);
+                if inner
                     .entries
                     .as_slice()
-                    .iter()
-                    .position(|entry| entry.same_slot(&self.entry));
-                index.and_then(|index| {
+                    .get(index)
+                    .is_some_and(|entry| entry.same_slot(&self.entry))
+                {
                     let last = inner.entries.len() - 1;
-                    inner.entries.as_mut_slice().swap(index, last);
-                    inner.entries.pop()
-                })
+                    if index != last {
+                        inner.entries.as_mut_slice().swap(index, last);
+                        if let Some(moved) = inner.entries.as_slice().get(index) {
+                            moved.index.store(index, Ordering::Relaxed);
+                        }
+                    }
+                    let popped = inner.entries.pop();
+                    self.entry.index.store(usize::MAX, Ordering::Relaxed);
+                    popped
+                } else {
+                    None
+                }
             } else {
                 None
             };
+            let should_drain = inner.released
+                && inner.pending == 0
+                && !inner.draining
+                && !inner.entries.is_empty();
             drop(inner);
-            removed
+            (removed, should_drain)
         };
         // If releasing this origin unwinds, the last pending request must still
         // resume any terminal drain that an abandoned host already requested.
-        let continuation = DrainAfterRetire { group: &self.group };
+        let continuation = DrainAfterRetire {
+            group: &self.group,
+            should_drain,
+        };
         let mut failures = effect::__private::CleanupUnwinds::new();
         if let Some(entry) = removed {
             let origin = entry
-                .origin
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .origin
                 .take();
             failures.capture(|| drop(origin));
             failures.capture(|| drop(entry));
@@ -485,11 +516,15 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalRequest<E, R> {
 struct DrainAfterRetire<'a, E: Send + 'static, R: Send + Sync + 'static> {
     /// Host group whose released entries may be ready to drain.
     group: &'a Group<E, R>,
+    /// Whether the host group was already released and ready to drain on retire.
+    should_drain: bool,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for DrainAfterRetire<'_, E, R> {
     /// Tries to resume origin retirement even when dropping an entry unwinds.
     fn drop(&mut self) {
-        drain_if_released(self.group);
+        if self.should_drain {
+            drain_if_released(self.group);
+        }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> InstalledTerminalRequest<E, R> {
@@ -540,29 +575,31 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drain<'_, E, R> {
     fn run(&mut self) {
         let mut failures = effect::__private::CleanupUnwinds::new();
         loop {
-            let entry = self
-                .group
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entries
-                .pop();
+            let entry = {
+                let mut inner = self
+                    .group
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry = inner.entries.pop();
+                if entry.is_none() {
+                    inner.draining = false;
+                }
+                entry
+            };
             let Some(entry) = entry else {
                 break;
             };
+            entry.index.store(usize::MAX, Ordering::Relaxed);
             let origin = entry
-                .origin
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .origin
                 .take();
             failures.capture(|| drop(origin));
             failures.capture(|| drop(entry));
         }
-        self.group
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .draining = false;
         self.active = false;
         failures.finish();
     }
@@ -582,7 +619,7 @@ fn drain_if_released<E: Send + 'static, R: Send + Sync + 'static>(group: &Group<
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inner.released || inner.pending != 0 || inner.draining {
+        if !inner.released || inner.pending != 0 || inner.draining || inner.entries.is_empty() {
             return;
         }
         inner.draining = true;

@@ -61,9 +61,15 @@ impl Waiters {
 /// Prepared or ordinary publication/context authority for the same close lifecycle.
 pub(super) enum CloseContext<V: Send + 'static, E: Send + 'static> {
     /// Counted prepared backing retaining the selected physical generation.
-    Prepared(/** Owned payload whose lifetime is retained by this variant or adapter. */ PreparedRunContext<V, E>),
+    Prepared(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */
+        PreparedRunContext<V, E>,
+    ),
     /// Ordinary scope/context ownership using the same canonical lifecycle protocol.
-    Ordinary(/** Owned payload whose lifetime is retained by this variant or adapter. */ crate::internal::runtime::Context),
+    Ordinary(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */
+        crate::internal::runtime::Context,
+    ),
 }
 impl<V: Send + 'static, E: Send + 'static> CloseContext<V, E> {
     /// Fallibly retains the same backing owners without creating a new scope or resource generation.

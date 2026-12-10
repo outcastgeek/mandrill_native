@@ -1,9 +1,41 @@
 //! Typed D17 capability selection with storage-configuration ownership fences.
 use crate::{CapabilityName, IdentityError};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Private composition identity carried by actual providers and selected hooks.
-pub(crate) struct StorageIdentity;
+pub(crate) struct StorageIdentity {
+    /// Monotonic user-state mutation epoch for SQLx-backed stores; `None` for custom backends.
+    user_epoch: Option<AtomicU64>,
+}
+impl StorageIdentity {
+    /// Create a storage identity for non-SQLx or externally-managed configurations.
+    pub(crate) const fn untracked() -> Self {
+        Self { user_epoch: None }
+    }
+    /// Create a storage identity with atomic user-mutation tracking.
+    #[cfg(feature = "sqlx-turso")]
+    pub(crate) const fn tracked() -> Self {
+        Self {
+            user_epoch: Some(AtomicU64::new(0)),
+        }
+    }
+    /// Read the current user-mutation epoch when this storage configuration tracks mutations.
+    pub(crate) fn user_epoch(&self) -> Option<u64> {
+        self.user_epoch
+            .as_ref()
+            .map(|epoch| epoch.load(Ordering::SeqCst))
+    }
+    /// Advance the user-mutation epoch after any user-table write so cached user state invalidates.
+    #[cfg(feature = "sqlx-turso")]
+    pub(crate) fn bump_user_epoch(&self) {
+        if let Some(epoch) = &self.user_epoch {
+            epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
 /// Provider-neutral configuration ownership; cloning retains one generation.
 #[derive(Clone)]
 pub struct StorageConfiguration {
@@ -21,7 +53,7 @@ impl StorageConfiguration {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            identity: Arc::new(StorageIdentity),
+            identity: Arc::new(StorageIdentity::untracked()),
         }
     }
     /// Compare two retained configurations without exposing a forgeable identifier.
@@ -103,7 +135,9 @@ pub trait StorageBound: Send + Sync + 'static {
 /// Explicitly absent optional selection; no native memory/default service is created.
 pub struct Missing;
 /// A retained selected service handle; Clone copies only its Arc configuration.
-pub struct Selected<T>(#[doc = "Exact installed service generation retained by configuration handles."] Arc<T>);
+pub struct Selected<T>(
+    #[doc = "Exact installed service generation retained by configuration handles."] Arc<T>,
+);
 impl<T> Selected<T> {
     /// Retain an explicitly selected component once without performing provider work.
     pub(crate) fn new(value: T) -> Self {

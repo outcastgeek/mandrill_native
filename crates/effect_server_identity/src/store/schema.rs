@@ -80,6 +80,8 @@ struct SecurityLane {
 pub struct PreparedSecurityRecords {
     /// Independent security-record lanes admitted for concurrent native invocations.
     lanes: SlotPool<'static, SecurityLane>,
+    /// Maximum allowed byte length for one encoded or decoded security record.
+    max_bytes: Bytes,
 }
 
 impl PreparedSecurityRecords {
@@ -111,19 +113,28 @@ impl PreparedSecurityRecords {
                     records: memory.buffers(region, records.get(), bytes)?,
                 })
             })?,
+            max_bytes: bytes,
         })
     }
 
     /// Check out one exclusive invocation lane, failing when no prepared lane is free.
     pub(super) fn reserve(&self) -> Result<SecurityScope, MemoryError> {
-        Ok(SecurityScope(Some(self.lanes.try_checkout()?.share())))
+        Ok(SecurityScope {
+            lane: Some(self.lanes.checkout()?.share()),
+            max_bytes: self.max_bytes,
+        })
     }
 }
 
 #[derive(Default)]
 /// Optional retained security-record lane shared by clones of one invocation store.
 /// An absent lane uses the existing ordinary codec path.
-pub(super) struct SecurityScope(#[doc = "Selected invocation lane; absence retains the ordinary codec path."] Option<SharedSlot<'static, SecurityLane>>);
+pub(super) struct SecurityScope {
+    /// Selected invocation lane; absence retains the ordinary codec path.
+    lane: Option<SharedSlot<'static, SecurityLane>>,
+    /// Maximum allowed security-record byte length when a prepared lane is selected.
+    max_bytes: Bytes,
+}
 
 impl Clone for SecurityScope {
     #[expect(
@@ -141,23 +152,24 @@ impl Clone for SecurityScope {
 impl SecurityScope {
     /// Report whether this invocation owns prepared security-record backing.
     pub(super) fn is_prepared(&self) -> bool {
-        self.0.is_some()
+        self.lane.is_some()
     }
 
     /// Retain the same lane with an explicit memory-refusal result.
     pub(super) fn try_clone(&self) -> Result<Self, MemoryError> {
-        Ok(Self(
-            self.0.as_ref().map(SharedSlot::try_clone).transpose()?,
-        ))
+        Ok(Self {
+            lane: self.lane.as_ref().map(SharedSlot::try_clone).transpose()?,
+            max_bytes: self.max_bytes,
+        })
     }
 
     /// Reserve record bytes and retain the lane until those bytes have retired.
     /// Return None only for an invocation that selected ordinary codec storage.
     fn buffer(&self) -> Result<Option<SecurityBuffer>, MemoryError> {
-        self.0
+        self.lane
             .as_ref()
             .map(|lane| {
-                let bytes = lane.records.try_checkout()?;
+                let bytes = lane.records.checkout()?;
                 Ok(SecurityBuffer {
                     bytes,
                     _lane: lane.try_clone()?,
@@ -196,18 +208,20 @@ impl SecurityScope {
         Ok(SecurityText::Prepared(buffer))
     }
 
-    /// Decode the exact supported envelope generation using the selected lane's
-    /// bounded staging buffer, or the ordinary codec when no lane is installed.
+    /// Decode the exact supported envelope generation directly from borrowed bytes
+    /// after enforcing the selected lane's byte bound when prepared storage is active.
     pub(super) fn decode<T: serde::de::DeserializeOwned>(
         &self,
         payload: &str,
     ) -> Result<T, SecurityFailure> {
-        let Some(mut buffer) = self.buffer()? else {
-            return decode_security(payload).map_err(SecurityFailure::Native);
-        };
-        buffer.bytes.extend_from_slice(payload.as_bytes())?;
-        decode_envelope(serde_json::from_slice(buffer.bytes.as_slice()))
-            .map_err(SecurityFailure::Native)
+        if self.lane.is_some() && payload.len() > self.max_bytes.get() {
+            return Err(MemoryError::ValueTooLarge {
+                requested: Bytes::new(payload.len()),
+                capacity: self.max_bytes,
+            }
+            .into());
+        }
+        decode_security(payload).map_err(SecurityFailure::Native)
     }
 }
 

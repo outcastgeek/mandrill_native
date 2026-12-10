@@ -446,7 +446,7 @@ pub fn file_icon_name_and_class(file_type: &str) -> (&'static str, &'static str)
 /// Computes file icon for the component's markup or client-side bindings.
 pub fn file_icon(name: &str, class: &str) -> Markup {
     html! {
-        svg class=(shared::build_classes(&["h-6 w-6", class])) data-icon=(name) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
+        svg class=(shared::render_classes(&["h-6 w-6", class])) data-icon=(name) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
             path stroke-linecap="round" stroke-linejoin="round" d="M6 2.75h8.5L20 8.25v13H6z" {}
             path stroke-linecap="round" stroke-linejoin="round" d="M14.5 2.75V8.25H20" {}
         }
@@ -476,14 +476,24 @@ pub fn toolbar_icon(name: &str) -> Markup {
 #[must_use]
 /// Renders document list item markup. Emits client-side event bindings for its controls.
 pub fn DocumentListItem(props: &DocumentListItemProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let class_parts = [
+        "flex items-start gap-3 p-4 rounded-lg transition-colors duration-150",
+        if props.is_selected {
+            "bg-accent"
+        } else {
+            "hover:bg-muted"
+        },
+        props.class.as_str(),
+    ];
+    let classes = shared::render_classes(&class_parts);
     if props.href.is_empty() {
         html! {
             div
                 id=[shared::optional_attr(&props.id)]
-                class=(props.build_classes())
-                data-testid=[attr(&attrs, "data-testid")]
-                data-on:click=[attr(&attrs, "data-on:click")]
+                class=(classes)
+                data-testid=[attr(attrs, "data-testid")]
+                data-on:click=[attr(attrs, "data-on:click")]
             {
                 (documentItemContent(props))
             }
@@ -493,9 +503,9 @@ pub fn DocumentListItem(props: &DocumentListItemProps) -> Markup {
             a
                 href=(&props.href)
                 id=[shared::optional_attr(&props.id)]
-                class=(props.build_classes())
-                data-testid=[attr(&attrs, "data-testid")]
-                data-on:click=[attr(&attrs, "data-on:click")]
+                class=(classes)
+                data-testid=[attr(attrs, "data-testid")]
+                data-on:click=[attr(attrs, "data-on:click")]
             {
                 (documentItemContent(props))
             }
@@ -508,7 +518,12 @@ pub fn DocumentListItem(props: &DocumentListItemProps) -> Markup {
 pub fn documentItemContent(props: &DocumentListItemProps) -> Markup {
     html! {
         div class="flex-shrink-0 w-10 h-10 rounded-lg bg-muted flex items-center justify-center" {
-            (props.get_file_icon_content())
+            @if let Some(content) = &props.icon_content {
+                (content)
+            } @else {
+                @let (name, class) = file_icon_name_and_class(&props.file_type);
+                (file_icon(name, class))
+            }
         }
         div class="flex-1 min-w-0" {
             p class="font-medium truncate" { (&props.title) }
@@ -543,13 +558,25 @@ pub fn getAttachmentText(count: i32) -> String {
 #[must_use]
 /// Renders document attachments indicator markup.
 pub fn DocumentAttachmentsIndicator(props: &DocumentAttachmentsIndicatorProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        span class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        span
+            class=(shared::render_classes(&[
+                "inline-flex items-center gap-1.5 text-sm text-muted-foreground",
+                props.class.as_str(),
+            ]))
+            data-testid=[attr(attrs, "data-testid")]
+        {
             @if props.show_icon {
                 (paperclip_icon())
             }
-            span { (getAttachmentText(props.count)) }
+            span {
+                @match props.count {
+                    0 => "No attachments",
+                    1 => "1 attachment",
+                    count => { (count) " attachments" }
+                }
+            }
         }
     }
 }
@@ -591,11 +618,27 @@ pub fn LibraryPanel(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let title = if props.title.is_empty() {
+        "Library"
+    } else {
+        props.title.as_str()
+    };
+    let empty_text = if props.empty_text.is_empty() {
+        "No documents"
+    } else {
+        props.empty_text.as_str()
+    };
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div
+            class=(shared::render_classes(&[
+                "flex flex-col rounded-xl border border-border",
+                props.class.as_str(),
+            ]))
+            data-testid=[attr(attrs, "data-testid")]
+        {
             div class="flex items-center justify-between px-4 py-3 border-b border-border" {
-                h3 class="font-semibold" { (libraryPanelTitle(props)) }
+                h3 class="font-semibold" { (title) }
                 div class="flex items-center gap-2" {
                     @if props.show_search {
                         button type="button" class="p-2 rounded-md hover:bg-muted transition-colors duration-150" { (toolbar_icon("search")) }
@@ -609,7 +652,7 @@ pub fn LibraryPanel(
                 @if props.documents.is_empty() {
                     div class="flex flex-col items-center justify-center py-12 text-muted-foreground" {
                         span class="mb-2" { (file_icon("folder", "h-8 w-8")) }
-                        p class="text-sm" { (libraryPanelEmptyText(props)) }
+                        p class="text-sm" { (empty_text) }
                     }
                 } @else {
                     div class="divide-y divide-border" {
@@ -631,19 +674,28 @@ pub fn UserInfoBlock(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div
+            class=(shared::render_classes(&["flex items-center gap-3", props.class.as_str()]))
+            data-testid=[attr(attrs, "data-testid")]
+        {
             div class="relative flex-shrink-0" {
                 @if !props.avatar_src.is_empty() {
                     img src=(&props.avatar_src) alt=(&props.name) class="w-10 h-10 rounded-full object-cover";
                 } @else {
                     div class="w-10 h-10 rounded-full bg-primary text-primary-foreground flex items-center justify-center text-sm font-medium" {
-                        (props.get_avatar_fallback())
+                        @if !props.avatar_fallback.is_empty() {
+                            (&props.avatar_fallback)
+                        } @else if let Some(ch) = props.name.chars().next() {
+                            (ch)
+                        } @else {
+                            "?"
+                        }
                     }
                 }
                 @if props.show_status {
-                    span class=(shared::build_classes(&["absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-background", getOnlineStatusColor(props.is_online)])) {}
+                    span class=(shared::render_classes(&["absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-background", getOnlineStatusColor(props.is_online)])) {}
                 }
             }
             div class="flex-1 min-w-0" {

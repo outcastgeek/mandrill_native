@@ -7,12 +7,12 @@ use crate::abi::{
     ASGI_SCOPE_LIFESPAN, AsgiAppVTable, AsgiBoundAddr, AsgiDriverCancelFn, AsgiDriverDestroyFn,
     AsgiDriverInstallWakerFn, AsgiDriverPollFn, AsgiHostCapacities, AsgiStatus, AsgiWakeFn,
 };
+use crate::demand::compute_rust_demand;
 use crate::driver_future::MojoEffectFuture;
 use crate::extension_hooks::{AsgiBridgeEnv, AsgiExtensionList};
 use crate::http_bridge::AsgiInvocation;
 use crate::lifespan_bridge::{LifespanInvocation, LifespanStartupResult};
 use crate::memory_bridge::{REGION_BRIDGE, validate_rust_segment_budget};
-use crate::demand::compute_rust_demand;
 use crate::server::{HostExecutionStorage, build_prepared_server};
 use crate::tokio_runtime::AsgiRustRuntime;
 use crate::wake_bridge::{MojoWakeSlot, MojoWaker, WakeBridge};
@@ -141,12 +141,16 @@ impl AsgiRustHost {
         mojo_wake_ctx: *mut c_void,
         mojo_wake_fn: AsgiWakeFn,
     ) -> Result<Self, AsgiStatus> {
-        let floor = compute_rust_demand(&rt.config, &capacities).map_err(AsgiStatus::from_memory)?;
+        let floor =
+            compute_rust_demand(&rt.config, &capacities).map_err(AsgiStatus::from_memory)?;
         validate_rust_segment_budget(&rt.budget, &floor).map_err(AsgiStatus::from_memory)?;
 
         let storage = HostExecutionStorage::prepare(&rt.memory, &capacities)
             .map_err(AsgiStatus::from_memory)?;
-        let frames_diag = storage.frames.try_clone().map_err(AsgiStatus::from_memory)?;
+        let frames_diag = storage
+            .frames
+            .try_clone()
+            .map_err(AsgiStatus::from_memory)?;
 
         let bound_addr_slot = Arc::new(OnceLock::new());
         let ws_max = usize::try_from(capacities.max_ws_connections).unwrap_or(0);
@@ -178,11 +182,8 @@ impl AsgiRustHost {
         // connections via `host.stop()` + `host.drained().await` without prematurely interrupting
         // active scopes mid-drain.
         let root_cancel = Cancellation::try_new().map_err(AsgiStatus::from_memory)?;
-        let placeholder_req = Request::from_native(
-            http::Request::new(Body::empty()),
-            root_cancel,
-        )
-        .map_err(AsgiStatus::from_memory)?;
+        let placeholder_req = Request::from_native(http::Request::new(Body::empty()), root_cancel)
+            .map_err(AsgiStatus::from_memory)?;
 
         let root_env = Arc::new(AsgiBridgeEnv {
             runtime: Arc::new(rt.runtime.try_clone().map_err(AsgiStatus::from_memory)?),
@@ -345,26 +346,24 @@ impl AsgiRustHost {
                         ));
                         AsgiStatus::Defect
                     }
-                    Exit::FinalizationFailed(f) => {
-                        match &f.primary {
-                            effect::PrimaryOutcome::Succeeded
-                            | effect::PrimaryOutcome::WasInterrupted => AsgiStatus::Ok,
-                            effect::PrimaryOutcome::Failed(err) => {
-                                shared_task.record_error(format!(
-                                    "host primary failed with finalization: {err:?}; {}",
-                                    storage.diag_summary()
-                                ));
-                                AsgiStatus::Config
-                            }
-                            effect::PrimaryOutcome::Defected(d) => {
-                                shared_task.record_error(format!(
-                                    "host primary defected with finalization: {d:?}; {}",
-                                    storage.diag_summary()
-                                ));
-                                AsgiStatus::Defect
-                            }
+                    Exit::FinalizationFailed(f) => match &f.primary {
+                        effect::PrimaryOutcome::Succeeded
+                        | effect::PrimaryOutcome::WasInterrupted => AsgiStatus::Ok,
+                        effect::PrimaryOutcome::Failed(err) => {
+                            shared_task.record_error(format!(
+                                "host primary failed with finalization: {err:?}; {}",
+                                storage.diag_summary()
+                            ));
+                            AsgiStatus::Config
                         }
-                    }
+                        effect::PrimaryOutcome::Defected(d) => {
+                            shared_task.record_error(format!(
+                                "host primary defected with finalization: {d:?}; {}",
+                                storage.diag_summary()
+                            ));
+                            AsgiStatus::Defect
+                        }
+                    },
                 },
                 Exit::Interrupted => AsgiStatus::Ok,
                 Exit::Die(d) => {
@@ -473,7 +472,11 @@ impl AsgiRustHost {
         self.shared.shutdown_notify.notify_waiters();
     }
 
-    pub fn poll_shutdown(&self, mojo_wake_ctx: *mut c_void, mojo_wake_fn: AsgiWakeFn) -> AsgiStatus {
+    pub fn poll_shutdown(
+        &self,
+        mojo_wake_ctx: *mut c_void,
+        mojo_wake_fn: AsgiWakeFn,
+    ) -> AsgiStatus {
         let guard = self
             .shared
             .lifecycle
@@ -568,11 +571,7 @@ impl Future for OuterMojoEffectFuture {
             let wake_ptr = Arc::as_ptr(&this.wake_bridge).cast_mut().cast::<c_void>();
             // SAFETY: `mojo_driver` is live and `wake_bridge` outlives this future.
             unsafe {
-                (this.install_waker_fn)(
-                    this.mojo_driver,
-                    wake_ptr,
-                    WakeBridge::notify_from_mojo,
-                );
+                (this.install_waker_fn)(this.mojo_driver, wake_ptr, WakeBridge::notify_from_mojo);
             }
         }
 
@@ -593,9 +592,10 @@ impl Future for OuterMojoEffectFuture {
                 }
             }
 
-            this.wake_bridge.arm_before_poll();
+            let poll_guard = this.wake_bridge.enter_poll();
             // SAFETY: `mojo_driver` is live and exclusively polled here.
             let code = unsafe { (this.poll_fn)(this.mojo_driver) };
+            drop(poll_guard);
             let status = AsgiStatus::from_code(code);
             if status != AsgiStatus::Pending {
                 this.finished = true;

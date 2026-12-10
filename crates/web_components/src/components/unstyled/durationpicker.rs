@@ -5,7 +5,10 @@
 use super::input::{InputFeedback, InputInteraction};
 use crate::components::{ComponentInfo, shared};
 use maud::{Markup, html};
+use serde::Serialize;
+use serde::ser::{SerializeMap, Serializer};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// Ordered map of named HTML attributes available to component renderers.
 type Attrs = BTreeMap<String, String>;
@@ -964,6 +967,57 @@ pub const fn localizedDurationJoiner() -> &'static str {
     " "
 }
 
+/// Formats positive `minutes` into long human-readable form (e.g. `1 hour 30 minutes`) in one `String`.
+fn format_duration_minutes(minutes: i32) -> String {
+    if minutes <= 0 {
+        return String::new();
+    }
+    let parts = breakdownDuration(minutes);
+    let mut output = String::with_capacity(32);
+    let mut push_part = |value: i32, singular: &str, plural: &str| {
+        if value > 0 {
+            if !output.is_empty() {
+                output.push(' ');
+            }
+            let _ = write!(
+                output,
+                "{value} {}",
+                if value == 1 { singular } else { plural }
+            );
+        }
+    };
+    push_part(parts.weeks, "week", "weeks");
+    push_part(parts.days, "day", "days");
+    push_part(parts.hours, "hour", "hours");
+    push_part(parts.minutes, "minute", "minutes");
+    output
+}
+
+/// Formats positive `minutes` compactly (e.g. `1h 30m`) directly into a `fmt::Write` sink.
+fn display_compact_minutes(minutes: i32) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |output| {
+        if minutes <= 0 {
+            return Ok(());
+        }
+        let parts = breakdownDuration(minutes);
+        let mut need_space = false;
+        let mut write_unit = |value: i32, suffix: char| -> std::fmt::Result {
+            if value > 0 {
+                if need_space {
+                    output.write_char(' ')?;
+                }
+                write!(output, "{value}{suffix}")?;
+                need_space = true;
+            }
+            Ok(())
+        };
+        write_unit(parts.weeks, 'w')?;
+        write_unit(parts.days, 'd')?;
+        write_unit(parts.hours, 'h')?;
+        write_unit(parts.minutes, 'm')
+    })
+}
+
 #[must_use]
 /// Renders format duration markup.
 pub fn FormatDuration(value: &str) -> String {
@@ -974,10 +1028,7 @@ pub fn FormatDuration(value: &str) -> String {
     let Some(minutes) = ParseDurationMinutes(trimmed) else {
         return trimmed.to_string();
     };
-    if minutes <= 0 {
-        return String::new();
-    }
-    localizedDurationParts(minutes).join(localizedDurationJoiner())
+    format_duration_minutes(minutes)
 }
 
 #[must_use]
@@ -993,21 +1044,9 @@ pub fn FormatCompactDuration(value: &str) -> String {
     if minutes <= 0 {
         return String::new();
     }
-    let parts = breakdownDuration(minutes);
-    let mut output = Vec::new();
-    if parts.weeks > 0 {
-        output.push(format!("{}w", parts.weeks));
-    }
-    if parts.days > 0 {
-        output.push(format!("{}d", parts.days));
-    }
-    if parts.hours > 0 {
-        output.push(format!("{}h", parts.hours));
-    }
-    if parts.minutes > 0 {
-        output.push(format!("{}m", parts.minutes));
-    }
-    output.join(" ")
+    let mut output = String::with_capacity(16);
+    let _ = write!(output, "{}", display_compact_minutes(minutes));
+    output
 }
 
 #[must_use]
@@ -1096,70 +1135,171 @@ pub const fn max(a: i32, b: i32) -> i32 {
     if a > b { a } else { b }
 }
 
+/// Writes one `{base}_{suffix}` entry reusing `key` buffer without per-key heap allocation.
+fn write_signal_entry<M: SerializeMap, V: Serialize + ?Sized>(
+    map: &mut M,
+    key: &mut String,
+    prefix: usize,
+    suffix: &str,
+    value: &V,
+) -> Result<(), M::Error> {
+    key.truncate(prefix);
+    key.push_str(suffix);
+    map.serialize_entry(key.as_str(), value)
+}
+
+/// Direct-serialization payload for `DurationPicker` signals in alphabetical key order.
+struct DurationSignalsPayload<'a> {
+    base: &'a str,
+    breakdown: DurationParts,
+    display: &'a str,
+    error: &'a str,
+    max: i32,
+    placeholder: &'a str,
+    step: i32,
+    summary: &'a str,
+    total: i32,
+}
+
+impl Serialize for DurationSignalsPayload<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(27))?;
+        let mut key = String::with_capacity(self.base.len() + 20);
+        key.push_str(self.base);
+        key.push('_');
+        let prefix = key.len();
+        write_signal_entry(&mut map, &mut key, prefix, "day_one", "day")?;
+        write_signal_entry(&mut map, &mut key, prefix, "day_other", "days")?;
+        write_signal_entry(&mut map, &mut key, prefix, "days", &self.breakdown.days)?;
+        write_signal_entry(&mut map, &mut key, prefix, "display", self.display)?;
+        write_signal_entry(&mut map, &mut key, prefix, "done_editing", "Done")?;
+        write_signal_entry(&mut map, &mut key, prefix, "edit_parts", "Edit parts")?;
+        write_signal_entry(&mut map, &mut key, prefix, "error", self.error)?;
+        write_signal_entry(&mut map, &mut key, prefix, "hour_one", "hour")?;
+        write_signal_entry(&mut map, &mut key, prefix, "hour_other", "hours")?;
+        write_signal_entry(&mut map, &mut key, prefix, "hours", &self.breakdown.hours)?;
+        write_signal_entry(
+            &mut map,
+            &mut key,
+            prefix,
+            "joiner",
+            localizedDurationJoiner(),
+        )?;
+        write_signal_entry(&mut map, &mut key, prefix, "max", &self.max)?;
+        write_signal_entry(&mut map, &mut key, prefix, "minute_one", "minute")?;
+        write_signal_entry(&mut map, &mut key, prefix, "minute_other", "minutes")?;
+        write_signal_entry(
+            &mut map,
+            &mut key,
+            prefix,
+            "minutes",
+            &self.breakdown.minutes,
+        )?;
+        write_signal_entry(&mut map, &mut key, prefix, "no_duration", "No duration")?;
+        write_signal_entry(&mut map, &mut key, prefix, "open", &false)?;
+        write_signal_entry(&mut map, &mut key, prefix, "parts_open", &false)?;
+        write_signal_entry(&mut map, &mut key, prefix, "placeholder", self.placeholder)?;
+        write_signal_entry(&mut map, &mut key, prefix, "popover_left", &0_i32)?;
+        write_signal_entry(&mut map, &mut key, prefix, "popover_top", &0_i32)?;
+        write_signal_entry(&mut map, &mut key, prefix, "step", &self.step)?;
+        write_signal_entry(&mut map, &mut key, prefix, "summary", self.summary)?;
+        write_signal_entry(&mut map, &mut key, prefix, "total", &self.total)?;
+        write_signal_entry(&mut map, &mut key, prefix, "week_one", "week")?;
+        write_signal_entry(&mut map, &mut key, prefix, "week_other", "weeks")?;
+        write_signal_entry(&mut map, &mut key, prefix, "weeks", &self.breakdown.weeks)?;
+        map.end()
+    }
+}
+
+/// Pre-computed duration context hoisted once per render to avoid re-parsing `props.value`.
+struct DurationPickerContext {
+    control_id: String,
+    base: String,
+    initial_minutes: i32,
+    initial_hidden: String,
+    initial_summary: String,
+    initial_display: String,
+}
+
+impl DurationPickerContext {
+    /// Builds the hoisted render context parsing `props.value` at most once.
+    fn build(props: &DurationPickerProps) -> Self {
+        let control_id = props.control_id();
+        let base = sanitizeSignalBase(&control_id);
+        let trimmed_value = props.value.trim();
+        let parsed = if trimmed_value.is_empty() {
+            None
+        } else {
+            ParseDurationMinutes(trimmed_value)
+        };
+        let initial_minutes = parsed.map_or(0, |minutes| {
+            let (_, normalized, ok) = normalizeMinutes(minutes, props.max_minutes);
+            if ok { normalized } else { 0 }
+        });
+        let initial_hidden = parsed.map_or_else(
+            || trimmed_value.to_string(),
+            |minutes| {
+                if minutes <= 0 {
+                    String::new()
+                } else {
+                    minutes.to_string()
+                }
+            },
+        );
+        let formatted = parsed.map_or_else(|| trimmed_value.to_string(), format_duration_minutes);
+        let initial_summary = if formatted.trim().is_empty() {
+            trimmed_value.to_string()
+        } else {
+            formatted
+        };
+        let trimmed_display = props.display_value.trim();
+        let initial_display = if trimmed_display.is_empty() {
+            initial_summary.clone()
+        } else {
+            trimmed_display.to_string()
+        };
+        Self {
+            control_id,
+            base,
+            initial_minutes,
+            initial_hidden,
+            initial_summary,
+            initial_display,
+        }
+    }
+}
+
+/// Serializes `DurationPicker` signals directly from hoisted context without a `serde_json::Map`.
+fn build_signals_from_context(props: &DurationPickerProps, ctx: &DurationPickerContext) -> String {
+    let placeholder = if props.placeholder.trim().is_empty() {
+        "Enter duration"
+    } else {
+        props.placeholder.as_str()
+    };
+    let payload = DurationSignalsPayload {
+        base: &ctx.base,
+        breakdown: breakdownDuration(ctx.initial_minutes),
+        display: &ctx.initial_display,
+        error: props.error_message.trim(),
+        max: props.max_minutes,
+        placeholder,
+        step: props.step_minutes,
+        summary: &ctx.initial_summary,
+        total: ctx.initial_minutes,
+    };
+    let mut buf = Vec::with_capacity(1024);
+    if serde_json::to_writer(&mut buf, &payload).is_ok() {
+        String::from_utf8(buf).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 #[must_use]
 /// Computes build signals for the component's markup or client-side bindings.
 pub fn buildSignals(props: &DurationPickerProps) -> String {
-    let base = props.signal_base();
-    let initial_minutes = initialDurationMinutes(props);
-    let initial_breakdown = breakdownDuration(initial_minutes);
-    let initial_display = initialDisplayValue(props);
-    let mut initial_summary = FormatDuration(&props.value);
-    if initial_summary.trim().is_empty() {
-        initial_summary = props.value.trim().to_string();
-    }
-    let mut state = serde_json::Map::new();
-    state.insert(props.total_signal(), serde_json::json!(initial_minutes));
-    state.insert(props.open_signal(), serde_json::json!(false));
-    state.insert(props.parts_open_signal(), serde_json::json!(false));
-    state.insert(
-        props.weeks_signal(),
-        serde_json::json!(initial_breakdown.weeks),
-    );
-    state.insert(
-        props.days_signal(),
-        serde_json::json!(initial_breakdown.days),
-    );
-    state.insert(
-        props.hours_signal(),
-        serde_json::json!(initial_breakdown.hours),
-    );
-    state.insert(
-        props.minutes_signal(),
-        serde_json::json!(initial_breakdown.minutes),
-    );
-    state.insert(props.display_signal(), serde_json::json!(initial_display));
-    state.insert(props.summary_signal(), serde_json::json!(initial_summary));
-    state.insert(
-        props.error_signal(),
-        serde_json::json!(props.error_message.trim()),
-    );
-    state.insert(
-        format!("{base}_placeholder"),
-        serde_json::json!(resolvePlaceholder(props)),
-    );
-    state.insert(format!("{base}_week_one"), serde_json::json!("week"));
-    state.insert(format!("{base}_week_other"), serde_json::json!("weeks"));
-    state.insert(format!("{base}_day_one"), serde_json::json!("day"));
-    state.insert(format!("{base}_day_other"), serde_json::json!("days"));
-    state.insert(format!("{base}_hour_one"), serde_json::json!("hour"));
-    state.insert(format!("{base}_hour_other"), serde_json::json!("hours"));
-    state.insert(format!("{base}_minute_one"), serde_json::json!("minute"));
-    state.insert(format!("{base}_minute_other"), serde_json::json!("minutes"));
-    state.insert(
-        format!("{base}_joiner"),
-        serde_json::json!(localizedDurationJoiner()),
-    );
-    state.insert(
-        format!("{base}_step"),
-        serde_json::json!(props.step_minutes),
-    );
-    state.insert(format!("{base}_max"), serde_json::json!(props.max_minutes));
-    state.insert(props.no_duration_signal(), serde_json::json!("No duration"));
-    state.insert(props.edit_parts_signal(), serde_json::json!("Edit parts"));
-    state.insert(props.done_editing_signal(), serde_json::json!("Done"));
-    state.insert(props.popover_top_signal(), serde_json::json!(0));
-    state.insert(props.popover_left_signal(), serde_json::json!(0));
-    serde_json::to_string(&state).unwrap_or_default()
+    let ctx = DurationPickerContext::build(props);
+    build_signals_from_context(props, &ctx)
 }
 
 #[must_use]
@@ -1178,125 +1318,148 @@ const fn optional(value: &str) -> Option<&str> {
     if value.is_empty() { None } else { Some(value) }
 }
 
-/// Computes duration described by for the component's markup or client-side bindings.
-fn duration_described_by(props: &DurationPickerProps) -> String {
-    let helper_id = props.helper_id();
-    if !props.aria_described_by.is_empty() {
-        props.aria_described_by.clone()
-    } else if !props.helper_text.is_empty() {
-        helper_id
-    } else if props.feedback.error {
-        props.error_id()
-    } else {
-        String::new()
-    }
-}
-
 /// Clock SVG displayed with the duration picker input.
 const DURATION_CLOCK_ICON: maud::PreEscaped<&str> = maud::PreEscaped(
     "<svg class=\"h-4 w-4\" xmlns=\"http://www.w3.org/2000/svg\" fill=\"none\" viewBox=\"0 0 24 24\" stroke=\"currentColor\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"9\"></circle><path stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M12 7v5l3 2\"></path></svg>",
 );
 
+/// Renders the duration-picker disclosure popover reusing the hoisted context and class strings.
+fn render_duration_popover(
+    props: &DurationPickerProps,
+    ctx: &DurationPickerContext,
+    display_classes: &str,
+) -> Markup {
+    let control_id = ctx.control_id.as_str();
+    let base = ctx.base.as_str();
+    let locked = props.interaction.disabled || props.interaction.read_only;
+    let section_label_classes = props.build_section_label_classes();
+    let select_classes = props.build_select_classes();
+    let preset_classes = shared::build_classes(&[
+        "inline-flex min-h-9 items-center justify-center rounded-full border border-border bg-background px-3 text-sm",
+        props.preset_class.as_str(),
+    ]);
+    let part_input_expr = format!(
+        "const weeks = Number(${base}_weeks || 0); const days = Number(${base}_days || 0); const hours = Number(${base}_hours || 0); const minutes = Number(${base}_minutes || 0); ${base}_total = weeks * 10080 + days * 1440 + hours * 60 + minutes;"
+    );
+    html! {
+        div id=(maud::display(format_args!("{control_id}-popover"))) role="dialog" aria-label="Duration picker" class=(props.build_popover_classes()) style="display:none" data-attr:style=(maud::display(format_args!("'top:' + ${base}_popover_top + 'px;left:' + ${base}_popover_left + 'px;display:' + (${base}_open ? 'block' : 'none')"))) data-on:keydown=(maud::display(format_args!("if (evt.key === 'Escape') {{ evt.preventDefault(); ${base}_open = false }}"))) {
+            div class="flex flex-col gap-4" {
+                div class="space-y-2" {
+                    div class=(&section_label_classes) { "Duration" }
+                    input type="text" id=(maud::display(format_args!("{control_id}-editor"))) name=[optional(&props.text_field_name())] value=[optional(&ctx.initial_display)] class=(display_classes) disabled[locked] data-bind=(maud::display(format_args!("{base}_display"))) data-attr:aria-invalid=(maud::display(format_args!("${base}_error !== '' ? 'true' : null"))) data-on:input=(maud::display(format_args!("const rawInput = String(evt.target.value ?? ''); ${base}_display = rawInput;"))) data-on:blur=(maud::display(format_args!("if (${base}_display === '') {{ ${base}_summary = '' }}")));
+                    p class="text-xs text-destructive" role="alert" data-text=(maud::display(format_args!("${base}_error"))) data-class:hidden=(maud::display(format_args!("${base}_error === '' || !${base}_open"))) {}
+                }
+                div class="flex flex-wrap items-start justify-between gap-3" {
+                    div class="space-y-3" {
+                        div class="inline-flex items-center rounded-full border border-primary/20 bg-primary/5 px-3 py-1 text-xs font-semibold uppercase tracking-[0.12em] text-primary" { "Stored as minutes" }
+                        div class="space-y-2" {
+                            div class=(&section_label_classes) { "Summary" }
+                            p id=(maud::display(format_args!("{control_id}-summary"))) class="text-lg font-semibold leading-tight text-foreground sm:text-xl" aria-live="polite" data-text=(maud::display(format_args!("${base}_summary === '' ? ${base}_no_duration : ${base}_summary"))) {}
+                        }
+                    }
+                    div class="min-w-[9rem] rounded-xl border border-border/50 bg-card/80 p-3" {
+                        div class=(&section_label_classes) { "Total minutes" }
+                        p class="mt-1 text-2xl font-semibold leading-none text-foreground" data-text=(maud::display(format_args!("${base}_total"))) {}
+                    }
+                }
+                div class="space-y-3 rounded-2xl border border-border/50 bg-background/70 p-4" {
+                    div class=(&section_label_classes) { "Parts" }
+                    div class="flex flex-wrap gap-2" {
+                        @for (suffix, label) in [("weeks", "weeks"), ("days", "days"), ("hours", "hours"), ("minutes", "minutes")] {
+                            div class="inline-flex items-center gap-2 rounded-full border border-border/60 bg-card/70 px-3 py-1.5 text-sm text-foreground" {
+                                span class="font-semibold" data-text=(maud::display(format_args!("${base}_{suffix}"))) {}
+                                span { (label) }
+                            }
+                        }
+                    }
+                    div class="flex flex-wrap items-start justify-between gap-3" {
+                        p class="max-w-xl text-xs leading-relaxed text-muted-foreground" { "Edit the individual parts or type a compact duration." }
+                        button type="button" class="inline-flex min-h-9 items-center justify-center rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground" disabled[locked] data-on:click=(maud::display(format_args!("${base}_parts_open = !${base}_parts_open"))) data-attr:aria-expanded=(maud::display(format_args!("${base}_parts_open"))) data-text=(maud::display(format_args!("${base}_parts_open ? ${base}_done_editing : ${base}_edit_parts"))) {}
+                    }
+                    div class="grid grid-cols-2 gap-3 border-t border-border/50 pt-4 xl:grid-cols-4" style="display:none" data-show=(maud::display(format_args!("${base}_parts_open"))) {
+                        div class="space-y-1.5" { label for=(maud::display(format_args!("{control_id}-weeks"))) class="text-sm font-medium leading-none text-foreground" { "Weeks" } input type="number" id=(maud::display(format_args!("{control_id}-weeks"))) name=[optional(&props.weeks_field_name())] class=(&select_classes) disabled[locked] data-bind=(maud::display(format_args!("{base}_weeks"))) data-on:input=(&part_input_expr); }
+                        div class="space-y-1.5" { label for=(maud::display(format_args!("{control_id}-days"))) class="text-sm font-medium leading-none text-foreground" { "Days" } input type="number" id=(maud::display(format_args!("{control_id}-days"))) name=[optional(&props.days_field_name())] class=(&select_classes) disabled[locked] data-bind=(maud::display(format_args!("{base}_days"))) data-on:input=(&part_input_expr); }
+                        div class="space-y-1.5" { label for=(maud::display(format_args!("{control_id}-hours"))) class="text-sm font-medium leading-none text-foreground" { "Hours" } input type="number" id=(maud::display(format_args!("{control_id}-hours"))) name=[optional(&props.hours_field_name())] class=(&select_classes) disabled[locked] data-bind=(maud::display(format_args!("{base}_hours"))) data-on:input=(&part_input_expr); }
+                        div class="space-y-1.5" { label for=(maud::display(format_args!("{control_id}-minutes"))) class="text-sm font-medium leading-none text-foreground" { "Minutes" } input type="number" id=(maud::display(format_args!("{control_id}-minutes"))) name=[optional(&props.minutes_field_name())] class=(&select_classes) disabled[locked] data-bind=(maud::display(format_args!("{base}_minutes"))) data-on:input=(&part_input_expr); }
+                    }
+                }
+                div class="border-t border-border/50 pt-4" {
+                    div class=(&section_label_classes) { "Presets" }
+                    div class="mt-3 flex gap-2 overflow-x-auto pb-1 sm:flex-wrap" {
+                        @for &preset in &props.presets {
+                            button type="button" class=(&preset_classes) disabled[locked] data-on:click=(maud::display(format_args!("const rawTotal = Number({preset}); ${base}_total = rawTotal; ${base}_display = String(rawTotal);"))) {
+                                (maud::display(display_compact_minutes(preset)))
+                            }
+                        }
+                    }
+                }
+                div class="flex items-center justify-between gap-3 border-t border-border/50 pt-4" {
+                    @if !props.interaction.required {
+                        button type="button" class=(maud::display(shared::class_list(&["inline-flex min-h-9 items-center rounded-md border border-border px-4 text-sm", props.clear_button_class.as_str()]))) disabled[locked] data-on:click=(maud::display(format_args!("${base}_display = ''; ${base}_summary = ''; ${base}_total = 0"))) { "Clear" }
+                    } @else { div {} }
+                    button type="button" class="inline-flex min-h-9 items-center justify-center rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground" disabled[locked] data-on:click=(maud::display(format_args!("${base}_open = false; ${base}_parts_open = false"))) { "Apply" }
+                }
+            }
+        }
+    }
+}
+
 #[must_use]
 /// Renders duration picker markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn DurationPicker(props: &DurationPickerProps) -> Markup {
-    let described_by = duration_described_by(props);
+    let ctx = DurationPickerContext::build(props);
+    let control_id = ctx.control_id.as_str();
+    let base = ctx.base.as_str();
+    let described_by: std::borrow::Cow<'_, str> = if !props.aria_described_by.is_empty() {
+        std::borrow::Cow::Borrowed(props.aria_described_by.as_str())
+    } else if !props.helper_text.is_empty() {
+        std::borrow::Cow::Owned(format!("{control_id}-help"))
+    } else if props.feedback.error {
+        std::borrow::Cow::Owned(format!("{control_id}-error"))
+    } else {
+        std::borrow::Cow::Borrowed("")
+    };
+    let display_classes = props.build_display_classes();
+    let signals = build_signals_from_context(props, &ctx);
+    let locked = props.interaction.disabled || props.interaction.read_only;
     html! {
         div
             class=(props.build_wrapper_classes())
-            data-signals=(buildSignals(props))
-            data-on:click__outside=(props.close_expr(false))
-            data-on:resize__window=(format!("if (${}) {{ /* reposition */ }}", props.open_signal()))
-            data-on:scroll__window=(format!("if (${}) {{ /* reposition */ }}", props.open_signal()))
+            data-signals=(signals)
+            data-on:click__outside=(maud::display(format_args!("${base}_open = false")))
+            data-on:resize__window=(maud::display(format_args!("if (${base}_open) {{ /* reposition */ }}")))
+            data-on:scroll__window=(maud::display(format_args!("if (${base}_open) {{ /* reposition */ }}")))
         {
-            input type="hidden" id=(props.hidden_input_id()) name=[optional(&props.name)] value=[optional(&initialHiddenValue(props))] disabled[props.interaction.disabled] data-on:change=(format!("${} = evt.target.value", props.total_signal()));
+            input type="hidden" id=(maud::display(format_args!("{control_id}-value"))) name=[optional(&props.name)] value=[optional(&ctx.initial_hidden)] disabled[props.interaction.disabled] data-on:change=(maud::display(format_args!("${base}_total = evt.target.value")));
             div class="relative" {
                 input
                     type="text"
                     readonly
-                    id=(props.control_id())
-                    value=[optional(&initialDisplayValue(props))]
+                    id=(control_id)
+                    value=[optional(&ctx.initial_display)]
                     placeholder=[optional(&props.placeholder)]
-                    class=(props.build_display_classes())
+                    class=(&display_classes)
                     required[props.interaction.required]
-                    disabled[props.interaction.disabled || props.interaction.read_only]
+                    disabled[locked]
                     aria-label=[optional(&props.aria_label)]
                     aria-describedby=[optional(&described_by)]
                     aria-invalid=[if props.feedback.error || props.aria_invalid { Some("true") } else { None }]
-                    data-bind=(props.display_signal())
-                    data-attr:aria-expanded=(format!("String(${})", props.open_signal()))
-                    data-attr:aria-invalid=(format!("${} !== '' ? 'true' : null", props.error_signal()))
-                    data-on:focus=(props.open_expr())
-                    data-on:click=(props.open_expr())
-                    data-on:keydown=(format!("if (evt.key === 'Enter' || evt.key === ' ' || evt.key === 'ArrowDown') {{ evt.preventDefault(); {} }}", props.open_expr()));
-                button type="button" class=(shared::build_classes(&["absolute inset-y-0 right-0 flex items-center pr-3", props.trigger_button_class.as_str()])) aria-label="Open duration picker" disabled[props.interaction.disabled || props.interaction.read_only] data-attr:aria-expanded=(format!("String(${})", props.open_signal())) data-on:mousedown="evt.preventDefault();" data-on:click=(format!("evt.preventDefault(); evt.stopPropagation(); {}", props.toggle_open_expr())) {
+                    data-bind=(maud::display(format_args!("{base}_display")))
+                    data-attr:aria-expanded=(maud::display(format_args!("String(${base}_open)")))
+                    data-attr:aria-invalid=(maud::display(format_args!("${base}_error !== '' ? 'true' : null")))
+                    data-on:focus=(maud::display(format_args!("${base}_open = true")))
+                    data-on:click=(maud::display(format_args!("${base}_open = true")))
+                    data-on:keydown=(maud::display(format_args!("if (evt.key === 'Enter' || evt.key === ' ' || evt.key === 'ArrowDown') {{ evt.preventDefault(); ${base}_open = true }}")));
+                button type="button" class=(maud::display(shared::class_list(&["absolute inset-y-0 right-0 flex items-center pr-3", props.trigger_button_class.as_str()]))) aria-label="Open duration picker" disabled[locked] data-attr:aria-expanded=(maud::display(format_args!("String(${base}_open)"))) data-on:mousedown="evt.preventDefault();" data-on:click=(maud::display(format_args!("evt.preventDefault(); evt.stopPropagation(); ${base}_open = !${base}_open"))) {
                     (DURATION_CLOCK_ICON)
                 }
             }
             @if !props.helper_text.is_empty() {
-                p id=(props.helper_id()) class="text-xs leading-relaxed text-muted-foreground" { (&props.helper_text) }
+                p id=(maud::display(format_args!("{control_id}-help"))) class="text-xs leading-relaxed text-muted-foreground" { (&props.helper_text) }
             }
-            div id=(props.popover_id()) role="dialog" aria-label="Duration picker" class=(props.build_popover_classes()) style="display:none" data-attr:style=(popoverStyleExpr(props)) data-on:keydown=(format!("if (evt.key === 'Escape') {{ evt.preventDefault(); {} }}", props.close_expr(false))) {
-                div class="flex flex-col gap-4" {
-                    div class="space-y-2" {
-                        div class=(props.build_section_label_classes()) { "Duration" }
-                        input type="text" id=(props.editor_input_id()) name=[optional(&props.text_field_name())] value=[optional(&initialDisplayValue(props))] class=(props.build_display_classes()) disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(props.display_signal()) data-attr:aria-invalid=(format!("${} !== '' ? 'true' : null", props.error_signal())) data-on:input=(format!("const rawInput = String(evt.target.value ?? ''); ${} = rawInput;", props.display_signal())) data-on:blur=(format!("if (${} === '') {{ ${} = '' }}", props.display_signal(), props.summary_signal()));
-                        p class="text-xs text-destructive" role="alert" data-text=(format!("${}", props.error_signal())) data-class:hidden=(format!("${} === '' || !${}", props.error_signal(), props.open_signal())) {}
-                    }
-                    div class="flex flex-wrap items-start justify-between gap-3" {
-                        div class="space-y-3" {
-                            div class="inline-flex items-center rounded-full border border-primary/20 bg-primary/5 px-3 py-1 text-xs font-semibold uppercase tracking-[0.12em] text-primary" { "Stored as minutes" }
-                            div class="space-y-2" {
-                                div class=(props.build_section_label_classes()) { "Summary" }
-                                p id=(props.summary_id()) class="text-lg font-semibold leading-tight text-foreground sm:text-xl" aria-live="polite" data-text=(format!("${} === '' ? ${} : ${}", props.summary_signal(), props.no_duration_signal(), props.summary_signal())) {}
-                            }
-                        }
-                        div class="min-w-[9rem] rounded-xl border border-border/50 bg-card/80 p-3" {
-                            div class=(props.build_section_label_classes()) { "Total minutes" }
-                            p class="mt-1 text-2xl font-semibold leading-none text-foreground" data-text=(format!("${}", props.total_signal())) {}
-                        }
-                    }
-                    div class="space-y-3 rounded-2xl border border-border/50 bg-background/70 p-4" {
-                        div class=(props.build_section_label_classes()) { "Parts" }
-                        div class="flex flex-wrap gap-2" {
-                            @for (signal, label) in [(props.weeks_signal(), "weeks"), (props.days_signal(), "days"), (props.hours_signal(), "hours"), (props.minutes_signal(), "minutes")] {
-                                div class="inline-flex items-center gap-2 rounded-full border border-border/60 bg-card/70 px-3 py-1.5 text-sm text-foreground" {
-                                    span class="font-semibold" data-text=(format!("${signal}")) {}
-                                    span { (label) }
-                                }
-                            }
-                        }
-                        div class="flex flex-wrap items-start justify-between gap-3" {
-                            p class="max-w-xl text-xs leading-relaxed text-muted-foreground" { "Edit the individual parts or type a compact duration." }
-                            button type="button" class="inline-flex min-h-9 items-center justify-center rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground" disabled[props.interaction.disabled || props.interaction.read_only] data-on:click=(format!("${0} = !${0}", props.parts_open_signal())) data-attr:aria-expanded=(format!("${}", props.parts_open_signal())) data-text=(format!("${} ? ${} : ${}", props.parts_open_signal(), props.done_editing_signal(), props.edit_parts_signal())) {}
-                        }
-                        div class="grid grid-cols-2 gap-3 border-t border-border/50 pt-4 xl:grid-cols-4" style="display:none" data-show=(format!("${}", props.parts_open_signal())) {
-                            div class="space-y-1.5" { label for=(props.weeks_input_id()) class="text-sm font-medium leading-none text-foreground" { "Weeks" } input type="number" id=(props.weeks_input_id()) name=[optional(&props.weeks_field_name())] class=(props.build_select_classes()) disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(props.weeks_signal()) data-on:input=(props.part_input_expr()); }
-                            div class="space-y-1.5" { label for=(props.days_input_id()) class="text-sm font-medium leading-none text-foreground" { "Days" } input type="number" id=(props.days_input_id()) name=[optional(&props.days_field_name())] class=(props.build_select_classes()) disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(props.days_signal()) data-on:input=(props.part_input_expr()); }
-                            div class="space-y-1.5" { label for=(props.hours_select_id()) class="text-sm font-medium leading-none text-foreground" { "Hours" } input type="number" id=(props.hours_select_id()) name=[optional(&props.hours_field_name())] class=(props.build_select_classes()) disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(props.hours_signal()) data-on:input=(props.part_input_expr()); }
-                            div class="space-y-1.5" { label for=(props.minutes_select_id()) class="text-sm font-medium leading-none text-foreground" { "Minutes" } input type="number" id=(props.minutes_select_id()) name=[optional(&props.minutes_field_name())] class=(props.build_select_classes()) disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(props.minutes_signal()) data-on:input=(props.part_input_expr()); }
-                        }
-                    }
-                    div class="border-t border-border/50 pt-4" {
-                        div class=(props.build_section_label_classes()) { "Presets" }
-                        div class="mt-3 flex gap-2 overflow-x-auto pb-1 sm:flex-wrap" {
-                            @for preset in &props.presets {
-                                button type="button" class=(shared::build_classes(&["inline-flex min-h-9 items-center justify-center rounded-full border border-border bg-background px-3 text-sm", props.preset_class.as_str()])) disabled[props.interaction.disabled || props.interaction.read_only] data-on:click=(props.set_total_expr(*preset)) {
-                                    (FormatCompactDuration(&preset.to_string()))
-                                }
-                            }
-                        }
-                    }
-                    div class="flex items-center justify-between gap-3 border-t border-border/50 pt-4" {
-                        @if !props.interaction.required {
-                            button type="button" class=(shared::build_classes(&["inline-flex min-h-9 items-center rounded-md border border-border px-4 text-sm", props.clear_button_class.as_str()])) disabled[props.interaction.disabled || props.interaction.read_only] data-on:click=(props.clear_expr()) { "Clear" }
-                        } @else { div {} }
-                        button type="button" class="inline-flex min-h-9 items-center justify-center rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground" disabled[props.interaction.disabled || props.interaction.read_only] data-on:click=(props.apply_expr()) { "Apply" }
-                    }
-                }
-            }
+            (render_duration_popover(props, &ctx, &display_classes))
             @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
-                p id=(props.error_id()) class="mt-1.5 text-xs text-destructive" role="alert" data-text=(format!("${}", props.error_signal())) { (&props.error_message) }
+                p id=(maud::display(format_args!("{control_id}-error"))) class="mt-1.5 text-xs text-destructive" role="alert" data-text=(maud::display(format_args!("${base}_error"))) { (&props.error_message) }
             }
         }
     }

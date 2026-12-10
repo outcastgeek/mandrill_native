@@ -3,6 +3,7 @@
 One prepared slot retains the canonical outcome; each pending waiter owns its
 own stable slot. No payload is cloned by publication or shared observation.
 """
+from std.atomic import Atomic, Ordering
 from std.builtin._coroutine import AnyCoroutine, _suspend_async
 from std.sys import size_of, align_of
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
@@ -44,7 +45,7 @@ struct _WaitRecord(Movable):
     var handle: Optional[AnyCoroutine]
     var driver_wake: Optional[_RunWake]
     var linked: Bool
-    var cancelled: Bool
+    var cancelled: Atomic[Int64]
 
     def __init__(out self):
         self.next = None
@@ -52,7 +53,7 @@ struct _WaitRecord(Movable):
         self.handle = None
         self.driver_wake = None
         self.linked = False
-        self.cancelled = False
+        self.cancelled = Atomic[Int64](0)
 
 
 struct _State[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
@@ -60,7 +61,7 @@ struct _State[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
     var lock_owner: Int
     var inspection: OwnedSpinLock
     var outcome: Optional[Exit[Self.A, Self.E]]
-    var published: Bool
+    var published: Atomic[Int64]
     var consumed: Bool
     var observers: Int
     var head: Optional[Pointer[_WaitRecord, MutUntrackedOrigin]]
@@ -70,7 +71,7 @@ struct _State[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
         self.lock_owner = 0
         self.inspection = OwnedSpinLock()
         self.outcome = None
-        self.published = False
+        self.published = Atomic[Int64](0)
         self.consumed = False
         self.observers = 0
         self.head = None
@@ -79,7 +80,7 @@ struct _State[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
         """Caller holds gate; transfer canonical ownership through self's origin.
         """
         self.outcome = outcome^
-        self.published = True
+        self.published.store[ordering=Ordering.release](1)
 
     def take_locked(mut self) -> Exit[Self.A, Self.E]:
         """Caller checked published/unshared; transfer the original owner once.
@@ -127,7 +128,7 @@ struct _State[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
 
     def cancel(mut self, record: Pointer[_WaitRecord, MutUntrackedOrigin]):
         self.acquire()
-        record[].cancelled = True
+        record[].cancelled.store[ordering=Ordering.release](1)
         var handle, driver = self.take_notification(record)
         self.release()
         _resume_notification(handle, driver^)
@@ -329,11 +330,12 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
         return Self(unsafe_state=self._unsafe_state.try_clone())
 
     def _is_published(self) -> Bool:
-        var state = self._unsafe_state._unsafe_mut_pointer()
-        state[].acquire()
-        var published = state[].published
-        state[].release()
-        return published
+        return (
+            self._unsafe_state.value().published.load[
+                ordering=Ordering.acquire
+            ]()
+            != 0
+        )
 
     def _reset_exclusive(
         mut self,
@@ -343,7 +345,7 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
         # Uniqueness excludes other listeners, observers and producers.
         var state = self._unsafe_state._unsafe_mut_pointer()
         state[].outcome = None
-        state[].published = False
+        state[].published.store[ordering=Ordering.release](0)
         state[].consumed = False
 
     def publish_now(
@@ -351,9 +353,16 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
     ) -> Optional[Exit[Self.A, Self.E]]:
         """Publish an unclassified complete exit; return a duplicate unchanged.
         """
+        if (
+            self._unsafe_state.value().published.load[
+                ordering=Ordering.acquire
+            ]()
+            != 0
+        ):
+            return candidate^
         var state = self._unsafe_state._unsafe_mut_pointer()
         state[].acquire()
-        if state[].published:
+        if state[].published.load[ordering=Ordering.relaxed]() != 0:
             state[].release()
             return candidate^
         state[].install_locked(candidate^)
@@ -366,9 +375,16 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
     ) -> Optional[Outcome[Self.A, Self.E]]:
         """Lift success/expected E, preserving the original duplicate candidate.
         """
+        if (
+            self._unsafe_state.value().published.load[
+                ordering=Ordering.acquire
+            ]()
+            != 0
+        ):
+            return candidate^
         var state = self._unsafe_state._unsafe_mut_pointer()
         state[].acquire()
-        if state[].published:
+        if state[].published.load[ordering=Ordering.relaxed]() != 0:
             state[].release()
             return candidate^
         var stored: Exit[Self.A, Self.E]
@@ -384,15 +400,35 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
         return None
 
     def _notify(self):
+        comptime _NOTIFY_BATCH = 16
         var state = self._unsafe_state._unsafe_mut_pointer()
-        state[].acquire()
-        while state[].head:
-            var record = state[].head.value()
-            var handle, driver = state[].take_notification(record)
-            state[].release()
-            _resume_notification(handle, driver^)
+        var handles = Array[Optional[AnyCoroutine], _NOTIFY_BATCH]()
+        var drivers = Array[Optional[_RunWake], _NOTIFY_BATCH]()
+        while True:
+            var count = 0
+            var more = False
             state[].acquire()
-        state[].release()
+            while state[].head:
+                var record = state[].head.value()
+                var handle, driver = state[].take_notification(record)
+                if Bool(handle) or Bool(driver):
+                    handles[count] = handle
+                    drivers[count] = driver^
+                    count += 1
+                    if count == _NOTIFY_BATCH:
+                        more = Bool(state[].head)
+                        break
+            state[].release()
+            for index in range(count):
+                var handle: Optional[AnyCoroutine] = None
+                if handles[index]:
+                    handle = handles[index].take()
+                var driver: Optional[_RunWake] = None
+                if drivers[index]:
+                    driver = drivers[index].take()
+                _resume_notification(handle, driver^)
+            if not more:
+                break
         _ = self._unsafe_state
 
     def try_share(
@@ -405,12 +441,14 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
     def _share(
         owner: SharedSlot[_State[Self.A, Self.E]]
     ) raises DeferredError -> Optional[SharedExit[Self.A, Self.E]]:
+        if owner.value().published.load[ordering=Ordering.acquire]() == 0:
+            return None
         var state = owner._unsafe_mut_pointer()
         state[].acquire()
         if state[].consumed:
             state[].release()
             raise DeferredError(DeferredError.Consumed, 0)
-        if not state[].published:
+        if state[].published.load[ordering=Ordering.relaxed]() == 0:
             state[].release()
             return None
         try:
@@ -426,6 +464,13 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
         self,
     ) raises DeferredError -> Optional[Exit[Self.A, Self.E]]:
         """Move the canonical outcome once; refuse while shared owners exist."""
+        if (
+            self._unsafe_state.value().published.load[
+                ordering=Ordering.acquire
+            ]()
+            == 0
+        ):
+            return None
         var state = self._unsafe_state._unsafe_mut_pointer()
         state[].acquire()
         if state[].consumed:
@@ -434,7 +479,7 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
         if state[].observers != 0:
             state[].release()
             raise DeferredError(DeferredError.Shared, 0)
-        if not state[].published:
+        if state[].published.load[ordering=Ordering.relaxed]() == 0:
             state[].release()
             return None
         var result = state[].take_locked()
@@ -450,18 +495,24 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
         var record = (
             memory.reserve[_WaitRecord]().initialize(_WaitRecord()).share()
         )
-        var state = self._unsafe_state._unsafe_mut_pointer()
-        # SAFETY: record is pinned by the returned lease; its destructor unlinks
-        # under the state lock before releasing this storage.
-        var pointer = record._unsafe_mut_pointer()
-        state[].acquire()
-        if not state[].published:
-            pointer[].next = state[].head
-            if case .some(head) = state[].head:
-                head[].previous = pointer
-            pointer[].linked = True
-            state[].head = pointer
-        state[].release()
+        if (
+            self._unsafe_state.value().published.load[
+                ordering=Ordering.acquire
+            ]()
+            == 0
+        ):
+            var state = self._unsafe_state._unsafe_mut_pointer()
+            # SAFETY: record is pinned by the returned lease; its destructor unlinks
+            # under the state lock before releasing this storage.
+            var pointer = record._unsafe_mut_pointer()
+            state[].acquire()
+            if state[].published.load[ordering=Ordering.relaxed]() == 0:
+                pointer[].next = state[].head
+                if case .some(head) = state[].head:
+                    head[].previous = pointer
+                pointer[].linked = True
+                state[].head = pointer
+            state[].release()
         return DeferredWait[Self.A, Self.E](
             unsafe_state=retained^, unsafe_record=record^
         )
@@ -529,14 +580,20 @@ struct DeferredWait[A: Movable & Deinitable, E: Movable & Deinitable](
         """None is pending, True is published, False is local cancellation."""
         if context.interrupted():
             self.cancel()
-        var state = self._unsafe_state._unsafe_mut_pointer()
-        state[].acquire()
-        var cancelled = self._unsafe_record.value().cancelled
-        var ready = state[].published
-        state[].release()
-        if cancelled:
             return False
-        if ready:
+        if (
+            self._unsafe_record.value().cancelled.load[
+                ordering=Ordering.acquire
+            ]()
+            != 0
+        ):
+            return False
+        if (
+            self._unsafe_state.value().published.load[
+                ordering=Ordering.acquire
+            ]()
+            != 0
+        ):
             return True
         return None
 
@@ -547,13 +604,28 @@ struct DeferredWait[A: Movable & Deinitable, E: Movable & Deinitable](
             return self.poll(context)
         if context.interrupted():
             self.cancel()
+            return False
+        if (
+            self._unsafe_record.value().cancelled.load[
+                ordering=Ordering.acquire
+            ]()
+            != 0
+        ):
+            return False
+        if (
+            self._unsafe_state.value().published.load[
+                ordering=Ordering.acquire
+            ]()
+            != 0
+        ):
+            return True
         var state = self._unsafe_state._unsafe_mut_pointer()
         var record = self._unsafe_record._unsafe_mut_pointer()
         state[].acquire()
-        if record[].cancelled:
+        if record[].cancelled.load[ordering=Ordering.relaxed]() != 0:
             state[].release()
             return False
-        if state[].published:
+        if state[].published.load[ordering=Ordering.relaxed]() != 0:
             state[].release()
             return True
         try:
@@ -575,7 +647,10 @@ struct DeferredWait[A: Movable & Deinitable, E: Movable & Deinitable](
         var state = self._unsafe_state._unsafe_mut_pointer()
         var pointer = self._unsafe_record._unsafe_mut_pointer()
         state[].acquire()
-        var ready = state[].published or pointer[].cancelled
+        var ready = (
+            state[].published.load[ordering=Ordering.relaxed]() != 0
+            or pointer[].cancelled.load[ordering=Ordering.relaxed]() != 0
+        )
         if not ready:
             pointer[].handle = handle
         state[].release()

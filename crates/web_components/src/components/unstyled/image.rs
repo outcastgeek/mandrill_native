@@ -318,18 +318,23 @@ impl ImageGalleryProps {
 #[must_use]
 /// Renders image markup.
 pub fn Image(props: &ImageProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         img
-            class=(props.build_classes())
-            src=[shared::attr_value(&attrs, "src")]
-            alt=[shared::attr_value(&attrs, "alt")]
-            loading=[shared::attr_value(&attrs, "loading")]
-            width=[shared::attr_value(&attrs, "width")]
-            height=[shared::attr_value(&attrs, "height")]
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "max-w-full",
+                props.object_fit_class(),
+                props.aspect_ratio_class(),
+                props.class.as_str(),
+            ]))
+            src=[shared::optional_attr(&props.src)]
+            alt=[shared::optional_attr(&props.alt)]
+            loading=[shared::attr_or(attrs, "loading", &props.loading)]
+            width=[shared::attr_or(attrs, "width", &props.width)]
+            height=[shared::attr_or(attrs, "height", &props.height)]
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {}
     }
 }
@@ -337,14 +342,17 @@ pub fn Image(props: &ImageProps) -> Markup {
 #[must_use]
 /// Renders image gallery markup.
 pub fn ImageGallery(props: &ImageGalleryProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div
-            class=(props.build_classes())
-            style=(props.style())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&["grid", props.class.as_str()]))
+            style=(maud::display(format_args!(
+                "grid-template-columns: repeat({}, minmax(0, 1fr)); gap: {}rem;",
+                props.cols, props.gap
+            )))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @for img in &props.images {
                 figure class="relative group" {

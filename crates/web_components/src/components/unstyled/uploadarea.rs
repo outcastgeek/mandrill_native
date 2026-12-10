@@ -223,7 +223,7 @@ const fn optional(value: &str) -> Option<&str> {
 /// Computes upload icon for the component's markup or client-side bindings.
 pub fn upload_icon(name: &str, class: &str) -> Markup {
     html! {
-        svg class=(shared::build_classes(&["h-6 w-6", class])) data-icon=(name) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
+        svg class=(shared::render_classes(&["h-6 w-6", class])) data-icon=(name) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
             path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0 4 4m-4-4-4 4M4 16.5V19a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2.5" {}
         }
     }
@@ -263,17 +263,49 @@ pub fn resolveUploadDescription(props: &UploadAreaProps) -> String {
 }
 
 #[must_use]
-/// Renders upload area markup. Emits client-side event bindings for its controls.
-pub fn UploadArea(props: &UploadAreaProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders upload area markup with optional extra classes appended.
+pub(crate) fn render_upload_area_with_extra_class(
+    props: &UploadAreaProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let state = if props.is_drag_active {
+        "border-primary bg-primary/5"
+    } else if props.disabled {
+        "border-muted bg-muted/50 cursor-not-allowed opacity-60"
+    } else {
+        "border-border hover:border-primary/50 hover:bg-muted/30"
+    };
+    let title_text = {
+        let trimmed = props.title.trim();
+        if trimmed.is_empty() {
+            "Upload files"
+        } else {
+            trimmed
+        }
+    };
+    let description_text = {
+        let trimmed = props.description.trim();
+        if trimmed.is_empty() {
+            "Drag and drop files here, or click to browse."
+        } else {
+            trimmed
+        }
+    };
     html! {
         label
-            class=(props.build_classes())
+            class=(shared::render_classes(&[
+                "flex flex-col items-center justify-center p-8 border-2 border-dashed rounded-xl transition-colors duration-150 cursor-pointer",
+                state,
+                props.class.as_str(),
+                extra_class,
+            ]))
             for=[optional(&props.id)]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            data-on:dragover=[shared::attr_value(&attrs, "data-on:dragover")]
-            data-on:drop=[shared::attr_value(&attrs, "data-on:drop")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+            data-on:dragover=[shared::attr_value(attrs, "data-on:dragover")]
+            data-on:drop=[shared::attr_value(attrs, "data-on:drop")]
         {
             input
                 type="file"
@@ -285,7 +317,11 @@ pub fn UploadArea(props: &UploadAreaProps, children: impl std::borrow::Borrow<Ma
                 disabled[props.disabled]
             {}
             div class="flex flex-col items-center gap-3 text-center sm:gap-4" {
-                @if let Some(icon) = props.resolve_icon() {
+                @if let Some(icon) = &props.icon_content {
+                    div class="flex h-10 w-10 items-center justify-center rounded-full bg-muted/50 sm:h-12 sm:w-12" {
+                        (icon)
+                    }
+                } @else if let Some(icon) = icon_from_symbol(props.icon.trim()) {
                     div class="flex h-10 w-10 items-center justify-center rounded-full bg-muted/50 sm:h-12 sm:w-12" {
                         (icon)
                     }
@@ -295,19 +331,13 @@ pub fn UploadArea(props: &UploadAreaProps, children: impl std::borrow::Borrow<Ma
                     }
                 }
                 div class="max-w-full space-y-1" {
-                    @if let Some(title) = props.title_content.clone() {
+                    @if let Some(title) = &props.title_content {
                         (title)
-                    } @else {
-                        @let title = resolveUploadTitle(props);
-                        @if !title.is_empty() {
-                            p class="text-sm font-medium sm:text-base" { (title) }
-                        }
+                    } @else if !title_text.is_empty() {
+                        p class="text-sm font-medium sm:text-base" { (title_text) }
                     }
-                    @if !props.visibility.hide_description {
-                        @let description = resolveUploadDescription(props);
-                        @if !description.is_empty() {
-                            p class="text-xs leading-relaxed text-muted-foreground sm:text-sm" { (description) }
-                        }
+                    @if !props.visibility.hide_description && !description_text.is_empty() {
+                        p class="text-xs leading-relaxed text-muted-foreground sm:text-sm" { (description_text) }
                     }
                 }
                 @if !props.visibility.hide_hints {
@@ -324,6 +354,12 @@ pub fn UploadArea(props: &UploadAreaProps, children: impl std::borrow::Borrow<Ma
             (children)
         }
     }
+}
+
+#[must_use]
+/// Renders upload area markup. Emits client-side event bindings for its controls.
+pub fn UploadArea(props: &UploadAreaProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_upload_area_with_extra_class(props, children, "")
 }
 
 #[must_use]

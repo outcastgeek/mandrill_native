@@ -181,8 +181,58 @@ fn seeds<A: Send + 'static>(owner: RunHandle<A>) -> Result<Seeds<A>, SchemaIssue
 const fn invalid() -> SchemaIssue {
     SchemaIssue::new(super::SchemaIssueKind::InvalidDefinition)
 }
+/// Removes and returns the last element in O(1) without shifting remaining entries.
+fn pop_last<T: Send + 'static>(values: &mut PreparedJsonArray<T>) -> Option<T> {
+    let last = values.as_slice().len().checked_sub(1)?;
+    values.remove_at(last)
+}
+/// Removes the next element for in-place validation in O(1).
+fn take_validate_item<T: Send + 'static>(
+    values: &mut PreparedJsonArray<T>,
+    index: usize,
+    failed: bool,
+) -> Option<T> {
+    let slice = values.as_mut_slice();
+    let last = slice.len().checked_sub(1)?;
+    if !failed && index < last {
+        slice.swap(index, last);
+    }
+    values.remove_at(last)
+}
+/// Restores a validated element back to its original position in O(1).
+fn restore_validate_item<T: Send + 'static>(
+    values: &mut PreparedJsonArray<T>,
+    index: usize,
+    value: T,
+) -> Result<(), SchemaIssue> {
+    values
+        .push(value)
+        .map_err(|_| super::prepared_alternatives::memory(MemoryError::NoSlot))?;
+    let slice = values.as_mut_slice();
+    if let Some(last) = slice.len().checked_sub(1)
+        && index < last
+    {
+        slice.swap(index, last);
+    }
+    Ok(())
+}
+/// Switches remaining unvalidated elements to reversed-tail pop order on the first accumulated error.
+fn enter_failed_validate<T: Send + 'static>(values: &mut PreparedJsonArray<T>, index: usize) {
+    if let Some(tail) = values.as_mut_slice().get_mut(index..)
+        && tail.len() > 1
+    {
+        tail.rotate_left(1);
+        tail.reverse();
+    }
+}
 
 impl<A: Send + 'static> RunState<A> {
+    /// Reports whether any child failure has already been accumulated for this run.
+    fn has_errors(&self) -> bool {
+        self.errors
+            .as_ref()
+            .is_some_and(|errors| !errors.is_empty())
+    }
     /// Reports whether an unprocessed child remains and no terminal issue has stopped this run.
     const fn more(&self) -> bool {
         self.stop.is_none() && self.index < self.count
@@ -366,11 +416,11 @@ where
     fn admit_decode(
         &self,
         slot: SlotLease<'static, Mutex<Option<RunState<A>>>>,
-        input: SharedPreparedJsonValue,
+        input: &SharedPreparedJsonValue,
         context: Option<ParseContext>,
     ) -> Result<RunHandle<A>, SchemaIssue> {
         let policy = super::parse_context::policy(context.as_ref(), self.policy);
-        self.validation.check_parse_limits(&input, &policy.limits)?;
+        self.validation.check_parse_limits(input, &policy.limits)?;
         if input.view().kind() != Some(super::PreparedJsonKind::Array) {
             return Err(SchemaIssue::new(super::SchemaIssueKind::TypeMismatch {
                 expected: super::ValueKind::Sequence,
@@ -400,12 +450,19 @@ where
                 count.min(policy.limits.issues.get()),
             )?)
         };
+        let first = if count > 0 {
+            input
+                .try_first_child()
+                .map_err(super::prepared_alternatives::memory)?
+        } else {
+            None
+        };
         let budget = Budget::new(context.as_ref(), policy);
         let initial = budget.used();
         Ok(PreparedArrayOperationPool::publish(
             slot,
             RunState {
-                input: Some(input),
+                input: first,
                 values: Some(values),
                 assembly: None,
                 writer: None,
@@ -445,7 +502,7 @@ where
     fn admit_values(
         &self,
         slot: SlotLease<'static, Mutex<Option<RunState<A>>>>,
-        values: PreparedJsonArray<A>,
+        mut values: PreparedJsonArray<A>,
         context: Option<ParseContext>,
         direction: Direction,
         writer: Option<JsonWriter>,
@@ -481,6 +538,9 @@ where
                 count.min(policy.limits.issues.get()),
             )?)
         };
+        if matches!(direction, Direction::Encode | Direction::Write) {
+            values.as_mut_slice().reverse();
+        }
         let budget = Budget::new(context.as_ref(), policy);
         let initial = budget.used();
         Ok(PreparedArrayOperationPool::publish(
@@ -608,7 +668,7 @@ where
             let (handle,guard_seed,body_seed) = effect_try_sync! { once; body: move || {
                 (|| -> Result<_,SchemaIssue> {
                     let slot=build.operations.reserve().map_err(super::prepared_alternatives::memory)?;
-                    seeds(build.admit_decode(slot,input,context)?)
+                    seeds(build.admit_decode(slot,&input,context)?)
                 })().map_err(|issue| (build.map)(issue))
             }, }?;
             let _loop = effect! { while_loop;
@@ -632,7 +692,7 @@ where
                         }, }?;
                         let result=crate::effect_prepare! { description; program: effect_map_error! {
                             program: effect! {
-                                let (value,context)=effect_try_sync! { once; body: move || work.with(|s| { let context = super::parse_context::child(s.context.as_ref(),super::IssueSegment::Index(s.index))?; let value = s.input.as_ref().ok_or_else(invalid)?.try_get_index(s.index).map_err(super::prepared_alternatives::memory)?.ok_or_else(invalid)?; Ok((value,context)) }).map_err(|issue| (work_codec.map)(issue)), }?;
+                                let (value,context)=effect_try_sync! { once; body: move || work.with(|s| { let context = super::parse_context::child(s.context.as_ref(),super::IssueSegment::Index(s.index))?; let value = s.input.take().ok_or_else(invalid)?; if s.index + 1 < s.count { s.input = value.try_next_sibling().map_err(super::prepared_alternatives::memory)?; } Ok((value,context)) }).map_err(|issue| (work_codec.map)(issue)), }?;
                                 let value=<C as super::PreparedCodec<A,SharedPreparedJsonValue,D,E>>::decode(codec,value,context)?;
                                 value
                             },
@@ -697,7 +757,7 @@ where
                         }, }?;
                         let result=crate::effect_prepare! { description; program: effect_map_error! {
                             program: effect! {
-                                let (value,context)=effect_try_sync! { once; body: move || work.with(|s| { let context = super::parse_context::child(s.context.as_ref(),super::IssueSegment::Index(s.index))?; let value = s.values.as_mut().ok_or_else(invalid)?.remove_first().ok_or_else(invalid)?; Ok((value,context)) }).map_err(|issue| (work_codec.map)(issue)), }?;
+                                let (value,context)=effect_try_sync! { once; body: move || work.with(|s| { let context = super::parse_context::child(s.context.as_ref(),super::IssueSegment::Index(s.index))?; let value = pop_last(s.values.as_mut().ok_or_else(invalid)?).ok_or_else(invalid)?; Ok((value,context)) }).map_err(|issue| (work_codec.map)(issue)), }?;
                                 let value=<C as super::PreparedCodec<A,SharedPreparedJsonValue,D,E>>::encode(codec,value,context)?;
                                 value
                             },
@@ -762,7 +822,7 @@ where
                         }, }?;
                         let result=crate::effect_prepare! { description; program: effect_map_error! {
                             program: effect! {
-                                let (value,context)=effect_try_sync! { once; body: move || work.with(|s| { let context = super::parse_context::child(s.context.as_ref(),super::IssueSegment::Index(s.index))?; let value = s.values.as_mut().ok_or_else(invalid)?.remove_first().ok_or_else(invalid)?; Ok((value,context)) }).map_err(|issue| (work_codec.map)(issue)), }?;
+                                let (value,context)=effect_try_sync! { once; body: move || work.with(|s| { let context = super::parse_context::child(s.context.as_ref(),super::IssueSegment::Index(s.index))?; let failed = s.has_errors(); let value = take_validate_item(s.values.as_mut().ok_or_else(invalid)?,s.index,failed).ok_or_else(invalid)?; Ok((value,context)) }).map_err(|issue| (work_codec.map)(issue)), }?;
                                 let value=<C as super::PreparedCodec<A,SharedPreparedJsonValue,D,E>>::validate(codec,value,context)?;
                                 value
                             },
@@ -772,8 +832,8 @@ where
                             },
                         }, capture_errors: capture, classify_error: move |error| (capture_codec.classify)(error), }?;
                         let _done=effect_try_sync! { once; body: move || match result {
-                            Ok(value)=>owner.with(|s| { s.values.as_mut().ok_or_else(invalid)?.push(value).map_err(|_| super::prepared_alternatives::memory(MemoryError::NoSlot))?; s.index += 1; Ok(()) }).map_err(|issue| (complete.map)(issue)),
-                            Err(issue) => owner.with(|s| s.record_failure(issue)).map_err(|issue| (complete.map)(issue)),
+                            Ok(value)=>owner.with(|s| { if !s.has_errors() { restore_validate_item(s.values.as_mut().ok_or_else(invalid)?,s.index,value)?; } s.index += 1; Ok(()) }).map_err(|issue| (complete.map)(issue)),
+                            Err(issue) => owner.with(|s| { if !s.has_errors() { enter_failed_validate(s.values.as_mut().ok_or_else(invalid)?,s.index); } s.record_failure(issue) }).map_err(|issue| (complete.map)(issue)),
                         }, }?;
                         ()
                     }
@@ -824,7 +884,7 @@ where
                         }, }?;
                         let result=crate::effect_prepare! { description; program: effect_map_error! {
                             program: effect! {
-                                let (value,context)=effect_try_sync! { once; body: move || work.with(|s| { let value = s.values.as_mut().ok_or_else(invalid)?.remove_first().ok_or_else(invalid)?; let writer = s.writer.take().ok_or_else(invalid)?; Ok((value,writer)) }).map_err(|issue| (work_codec.map)(issue)), }?;
+                                let (value,context)=effect_try_sync! { once; body: move || work.with(|s| { let value = pop_last(s.values.as_mut().ok_or_else(invalid)?).ok_or_else(invalid)?; let writer = s.writer.take().ok_or_else(invalid)?; Ok((value,writer)) }).map_err(|issue| (work_codec.map)(issue)), }?;
                                 let value=<C as super::PreparedCodec<A,SharedPreparedJsonValue,D,E>>::write(codec,value,context)?;
                                 value
                             },

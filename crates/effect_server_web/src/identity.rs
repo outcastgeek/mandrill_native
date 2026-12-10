@@ -39,7 +39,10 @@ pub fn admitted_stage<E: Send + 'static, R: Send + Sync + 'static>(
         let on_capacity = on_capacity.clone();
         crate::admission::prepared_independent(
             owner.clone(),
-            move || stage(request.clone()),
+            move || match request.try_clone() {
+                Ok(request) => stage(request),
+                Err(error) => crate::admission::retained(Err(error)),
+            },
             move |error| on_capacity(error),
         )
     })

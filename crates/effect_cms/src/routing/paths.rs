@@ -29,7 +29,7 @@ use effect_server::Request;
 use crate::definitions::{
     RESOURCE_VIEW_MODE_DASHBOARD, RESOURCE_VIEW_MODE_DETAIL, RESOURCE_VIEW_MODE_EDIT,
     RESOURCE_VIEW_MODE_NEW, Registry, ResourceDefinition, ResourceKind, ResourceRouteSet,
-    ResourceViewMode, find_resource_definition,
+    ResourceViewMode,
 };
 use crate::localization::TranslateKeyFunc;
 use crate::queries::first_non_blank;
@@ -176,6 +176,21 @@ pub fn management_breadcrumb(
     }
 }
 
+fn page_meta_for_definition(
+    request: &Request,
+    definition: &ResourceDefinition,
+    mode: &ResourceViewMode,
+    translate_key: Option<&TranslateKeyFunc<Request>>,
+) -> ManagementPageMeta {
+    let breadcrumb = management_breadcrumb(request, definition, mode, translate_key);
+    ManagementPageMeta {
+        dashboard_route: breadcrumb.dashboard_route,
+        dashboard_label: breadcrumb.dashboard_label,
+        title: breadcrumb.current_label,
+        subtitle: breadcrumb.current_subtitle,
+    }
+}
+
 /// Build the page metadata for a definition and surface.
 ///
 /// An unregistered kind yields empty metadata.
@@ -187,16 +202,14 @@ pub fn resource_page_meta<R: Registry + ?Sized>(
     mode: &ResourceViewMode,
     translate_key: Option<&TranslateKeyFunc<Request>>,
 ) -> ManagementPageMeta {
-    let Some(definition) = find_resource_definition(resources, kind) else {
+    let Some(resources) = resources else {
         return ManagementPageMeta::default();
     };
-    let breadcrumb = management_breadcrumb(request, &definition, mode, translate_key);
-    ManagementPageMeta {
-        dashboard_route: breadcrumb.dashboard_route,
-        dashboard_label: breadcrumb.dashboard_label,
-        title: breadcrumb.current_label,
-        subtitle: breadcrumb.current_subtitle,
-    }
+    let mut meta = ManagementPageMeta::default();
+    let _ = resources.visit_definition(kind, &mut |definition| {
+        meta = page_meta_for_definition(request, definition, mode, translate_key);
+    });
+    meta
 }
 
 /// Build the list-surface page metadata for a registered kind.
@@ -211,17 +224,21 @@ pub fn resource_list_page_meta<R: Registry + ?Sized>(
     is_management_request: Option<&super::composition_helpers::ManagementRequestDetector>,
     translate_key: Option<&TranslateKeyFunc<Request>>,
 ) -> ManagementPageMeta {
-    let Some(definition) = find_resource_definition(resources, kind) else {
+    let Some(resources) = resources else {
         return ManagementPageMeta::default();
     };
-    let manage = is_management_request.is_some_and(|detector| detector(request))
-        && has_route_set(&definition.management_routes);
-    let mode = if manage {
-        ResourceViewMode::new(crate::definitions::RESOURCE_VIEW_MODE_MANAGE)
-    } else {
-        ResourceViewMode::new(crate::definitions::RESOURCE_VIEW_MODE_LIST)
-    };
-    resource_page_meta(request, resources, kind, &mode, translate_key)
+    let mut meta = ManagementPageMeta::default();
+    let _ = resources.visit_definition(kind, &mut |definition| {
+        let manage = is_management_request.is_some_and(|detector| detector(request))
+            && has_route_set(&definition.management_routes);
+        let mode = if manage {
+            ResourceViewMode::new(crate::definitions::RESOURCE_VIEW_MODE_MANAGE)
+        } else {
+            ResourceViewMode::new(crate::definitions::RESOURCE_VIEW_MODE_LIST)
+        };
+        meta = page_meta_for_definition(request, definition, &mode, translate_key);
+    });
+    meta
 }
 
 /// Build the detail-surface page metadata for a registered kind.
@@ -238,21 +255,24 @@ pub fn resource_detail_page_meta<R: Registry + ?Sized>(
     is_management_request: Option<&super::composition_helpers::ManagementRequestDetector>,
     translate_key: Option<&TranslateKeyFunc<Request>>,
 ) -> ManagementPageMeta {
-    let Some(definition) = find_resource_definition(resources, kind) else {
+    let Some(resources) = resources else {
         return ManagementPageMeta::default();
     };
-    let manage = is_management_request.is_some_and(|detector| detector(request))
-        && has_route_set(&definition.management_routes);
-    let mode = if manage {
-        ResourceViewMode::new(RESOURCE_VIEW_MODE_EDIT)
-    } else {
-        ResourceViewMode::new(RESOURCE_VIEW_MODE_DETAIL)
-    };
-    let mut meta = resource_page_meta(request, resources, kind, &mode, translate_key);
-    let current_title = current_title.trim();
-    if !current_title.is_empty() {
-        current_title.clone_into(&mut meta.title);
-    }
+    let mut meta = ManagementPageMeta::default();
+    let _ = resources.visit_definition(kind, &mut |definition| {
+        let manage = is_management_request.is_some_and(|detector| detector(request))
+            && has_route_set(&definition.management_routes);
+        let mode = if manage {
+            ResourceViewMode::new(RESOURCE_VIEW_MODE_EDIT)
+        } else {
+            ResourceViewMode::new(RESOURCE_VIEW_MODE_DETAIL)
+        };
+        meta = page_meta_for_definition(request, definition, &mode, translate_key);
+        let current_title = current_title.trim();
+        if !current_title.is_empty() {
+            current_title.clone_into(&mut meta.title);
+        }
+    });
     meta
 }
 

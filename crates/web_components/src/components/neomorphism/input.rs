@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::input as base;
 use maud::Markup;
 
@@ -80,18 +79,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &InputProps) -> InputProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-input"]);
-    props
-}
-
-#[must_use]
 /// Renders `Input` using the base markup with this family's styling applied.
 pub fn Input(props: &InputProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Input(&neo_props)
+    base::render_input_with_extra_class(props, "neomorph-input")
 }
 
 #[cfg(test)]

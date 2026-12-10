@@ -79,7 +79,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 /// is deliberately not claimed.
 #[derive(Debug)]
 pub struct SharedList<T> {
-    values: Arc<RwLock<Vec<T>>>,
+    values: Option<Arc<RwLock<Vec<T>>>>,
     start: usize,
     length: usize,
     capacity: usize,
@@ -103,27 +103,52 @@ impl<T> SharedList<T> {
     #[must_use]
     pub fn new(values: Vec<T>) -> Self {
         let length = values.len();
-        let mut detached = Vec::with_capacity(length);
-        detached.extend(values);
-        let capacity = if length == 0 { 0 } else { detached.capacity() };
+        if length == 0 {
+            return Self {
+                values: None,
+                start: 0,
+                length: 0,
+                capacity: 0,
+                nil: true,
+            };
+        }
+        let detached = if values.capacity() == length {
+            values
+        } else {
+            let mut detached = Vec::with_capacity(length);
+            detached.extend(values);
+            detached
+        };
+        let capacity = detached.capacity();
         Self {
+            values: Some(Arc::new(RwLock::new(detached))),
             start: 0,
             length,
             capacity,
-            nil: length == 0,
-            values: Arc::new(RwLock::new(detached)),
+            nil: false,
         }
     }
 
     /// Wrap supplied storage as a nonnil header, retaining its spare capacity.
     #[must_use]
     pub fn wrap(values: Vec<T>) -> Self {
+        let length = values.len();
+        let capacity = values.capacity();
+        if capacity == 0 {
+            return Self {
+                values: None,
+                start: 0,
+                length: 0,
+                capacity: 0,
+                nil: false,
+            };
+        }
         Self {
+            values: Some(Arc::new(RwLock::new(values))),
             start: 0,
-            length: values.len(),
-            capacity: values.capacity(),
+            length,
+            capacity,
             nil: false,
-            values: Arc::new(RwLock::new(values)),
         }
     }
 
@@ -140,11 +165,15 @@ impl<T> SharedList<T> {
         }
         let absolute_start = self.start.checked_add(start)?;
         let absolute_end = self.start.checked_add(end)?;
-        if absolute_end > read(&self.values).len() {
+        let backing_len = self
+            .values
+            .as_ref()
+            .map_or(0, |backing| read(backing).len());
+        if absolute_end > backing_len {
             return None;
         }
         Some(Self {
-            values: Arc::clone(&self.values),
+            values: self.values.as_ref().map(Arc::clone),
             start: absolute_start,
             length: end - start,
             capacity: self.capacity - start,
@@ -179,27 +208,59 @@ impl<T> SharedList<T> {
 
     /// Borrow this handle's elements for one read without copying them.
     pub fn with<R>(&self, reader: impl FnOnce(&[T]) -> R) -> R {
-        let values = read(&self.values);
-        reader(self.visible(&values))
+        if self.length == 0 {
+            return reader(&[]);
+        }
+        let Some(backing) = &self.values else {
+            return reader(&[]);
+        };
+        let values = read(backing);
+        let result = reader(self.visible(&values));
+        drop(values);
+        result
     }
 
     // Constructors and views publish initialized ranges; append only grows backing
     // length, and detachment resets start to zero. Thus this header's complete
-    // start..start+length range remains present. Slice iterator skips preserve that
-    // exact range without indexing or allocating, including an empty view.
+    // start..start+length range remains present.
     fn visible<'a>(&self, values: &'a [T]) -> &'a [T] {
-        let mut window = values.iter();
-        if let Some(skip) = self.start.checked_sub(1) {
-            let _ = window.nth(skip);
+        self.start
+            .checked_add(self.length)
+            .and_then(|end| values.get(self.start..end))
+            .unwrap_or(&[])
+    }
+
+    /// Compare two handles' visible slices without allocating detached copies.
+    pub(crate) fn eq_contents(&self, other: &Self) -> bool
+    where
+        T: PartialEq,
+    {
+        if self.length != other.length {
+            return false;
         }
-        if let Some(skip) = window
-            .len()
-            .checked_sub(self.length)
-            .and_then(|trailing| trailing.checked_sub(1))
-        {
-            let _ = window.nth_back(skip);
+        if self.length == 0 {
+            return true;
         }
-        window.as_slice()
+        match (&self.values, &other.values) {
+            (Some(left), Some(right)) if Arc::ptr_eq(left, right) => {
+                if self.start == other.start {
+                    return true;
+                }
+                let values = read(left);
+                let equal = self.visible(&values) == other.visible(&values);
+                drop(values);
+                equal
+            }
+            (Some(left), Some(right)) => {
+                let left_values = read(left);
+                let right_values = read(right);
+                let equal = self.visible(&left_values) == other.visible(&right_values);
+                drop(right_values);
+                drop(left_values);
+                equal
+            }
+            (None | Some(_), None) | (None, Some(_)) => false,
+        }
     }
 
     /// Inspect the view while avoiding nested waits on shared collection owners.
@@ -208,7 +269,10 @@ impl<T> SharedList<T> {
         reader: impl FnOnce(&[T]) -> R,
     ) -> Result<R, effect::memory::MemoryError> {
         use effect::memory::MemoryError;
-        let values = match self.values.try_read() {
+        let Some(backing) = &self.values else {
+            return Ok(reader(&[]));
+        };
+        let values = match backing.try_read() {
             Ok(values) => values,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return Err(MemoryError::Busy),
@@ -235,10 +299,13 @@ impl<T> SharedList<T> {
         if index >= self.length {
             return false;
         }
+        let Some(backing) = &self.values else {
+            return false;
+        };
         let Some(index) = self.start.checked_add(index) else {
             return false;
         };
-        let mut values = write(&self.values);
+        let mut values = write(backing);
         let Some(value) = values.get_mut(index) else {
             return false;
         };
@@ -258,8 +325,10 @@ impl<T: Clone> SharedList<T> {
     /// clone of this handle's visible prefix, and this handle moves to it; every other
     /// handle keeps the previous store (reallocation independence).
     pub fn push(&mut self, value: T) {
-        if self.length < self.capacity {
-            let mut values = write(&self.values);
+        if self.length < self.capacity
+            && let Some(backing) = &self.values
+        {
+            let mut values = write(backing);
             // The initialized header range ends at or before the backing length.
             let index = self.start + self.length;
             let replaced = if let Some(slot) = values.get_mut(index) {
@@ -279,14 +348,20 @@ impl<T: Clone> SharedList<T> {
             return;
         }
 
-        let visible = {
-            let values = read(&self.values);
-            self.visible(&values).to_vec()
+        let mut values = match &self.values {
+            Some(backing) if self.length > 0 => {
+                let guard = read(backing);
+                let visible = self.visible(&guard);
+                let mut next = Vec::with_capacity(visible.len() + 1);
+                next.extend_from_slice(visible);
+                drop(guard);
+                next
+            }
+            Some(_) | None => Vec::with_capacity(1),
         };
-        let mut values = visible;
         values.push(value);
         let capacity = values.capacity();
-        self.values = Arc::new(RwLock::new(values));
+        self.values = Some(Arc::new(RwLock::new(values)));
         self.start = 0;
         self.length += 1;
         self.capacity = capacity;
@@ -303,7 +378,7 @@ impl<T: Clone> SharedList<T> {
 impl<T> Clone for SharedList<T> {
     fn clone(&self) -> Self {
         Self {
-            values: Arc::clone(&self.values),
+            values: self.values.as_ref().map(Arc::clone),
             start: self.start,
             length: self.length,
             capacity: self.capacity,
@@ -314,7 +389,13 @@ impl<T> Clone for SharedList<T> {
 
 impl<T> Default for SharedList<T> {
     fn default() -> Self {
-        Self::new(Vec::new())
+        Self {
+            values: None,
+            start: 0,
+            length: 0,
+            capacity: 0,
+            nil: true,
+        }
     }
 }
 
@@ -337,6 +418,23 @@ impl<K, V> SharedMap<K, V> {
     /// Mutating through this borrow is observed by every handle to the same map.
     pub fn with_mut<R>(&self, writer: impl FnOnce(&mut BTreeMap<K, V>) -> R) -> R {
         writer(&mut write(&self.value))
+    }
+
+    /// Compare two shared maps without cloning or recursively locking the same backing store.
+    pub(crate) fn eq_contents(&self, other: &Self) -> bool
+    where
+        K: PartialEq,
+        V: PartialEq,
+    {
+        if Arc::ptr_eq(&self.value, &other.value) {
+            return true;
+        }
+        let left = read(&self.value);
+        let right = read(&other.value);
+        let equal = *left == *right;
+        drop(right);
+        drop(left);
+        equal
     }
 }
 
@@ -414,7 +512,7 @@ mod replacement_drop_tests {
             observed: Arc::clone(&observed),
             generation: 0,
         }]);
-        let backing = Arc::downgrade(&original.values);
+        let backing = Arc::downgrade(original.values.as_ref().ok_or("missing backing")?);
         assert!(original.with_element_mut(0, |value| value.backing = backing));
         let mut prefix = original.view(0, 0).ok_or("empty prefix view")?;
         prefix.push(Probe {

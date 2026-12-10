@@ -208,7 +208,10 @@ impl Identity {
 }
 
 /// An affine formatted series identity. Formatting uses its fixed text owner.
-pub struct PreparedMetricDraft(/** Exclusive draft slot retaining the name and labels under construction. */ SlotLease<'static, Identity>);
+pub struct PreparedMetricDraft(
+    /** Exclusive draft slot retaining the name and labels under construction. */
+    SlotLease<'static, Identity>,
+);
 
 impl PreparedMetricDraft {
     /// Add a label under the same byte and count bounds as a resident series.
@@ -303,7 +306,10 @@ impl PreparedMetricSeries {
 }
 
 /// An affine snapshot of all current aggregates in descriptor and label order.
-pub struct PreparedMetricSnapshot(/** Admitted snapshot entries and the backing they retain. */ PreparedChunkValues<PreparedMetricSeries>);
+pub struct PreparedMetricSnapshot(
+    /** Admitted snapshot entries and the backing they retain. */
+    PreparedChunkValues<PreparedMetricSeries>,
+);
 
 impl PreparedMetricSnapshot {
     /// Borrow records and their byte owners.
@@ -368,7 +374,7 @@ impl PreparedMetricRecorder {
         kind: MetricKind,
         domain: MetricDomain,
     ) -> Result<PreparedMetricDraft, PreparedMetricError> {
-        let mut identity = self.drafts.try_checkout()?;
+        let mut identity = self.drafts.checkout()?;
         identity.reset(kind, domain);
         identity.text.try_write_fmt(name)?;
         if identity.text.as_str().trim().is_empty() {
@@ -408,7 +414,7 @@ impl PreparedMetricRecorder {
     /// # Errors
     /// Returns a memory error if a snapshot slot or a retained series-identity owner cannot be admitted.
     pub fn snapshot(&self) -> Result<PreparedMetricSnapshot, PreparedMetricError> {
-        let mut snapshot = self.snapshots.try_checkout()?;
+        let mut snapshot = self.snapshots.checkout()?;
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         for entry in entries.as_slice() {
             snapshot.push_reserved(PreparedMetricSeries {
@@ -451,7 +457,7 @@ impl PreparedMetricRecorder {
             return Err(MetricError::CapacityReached.into());
         }
         let (name, kind, domain) = descriptor;
-        let mut identity = self.identities.try_checkout()?;
+        let mut identity = self.identities.checkout()?;
         identity.reset(kind, domain);
         identity.text.try_push_str(name)?;
         identity.name_length = name.len();

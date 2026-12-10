@@ -114,7 +114,10 @@ pub enum StoredOutcome<A, E> {
     /// Execution was interrupted.
     Interrupted,
     /// Cleanup failed after the primary operation settled. Contains `StoredFinalization<E>`.
-    FinalizationFailed(/** Original primary result and ordered cleanup failures preserved together. */ StoredFinalization<E>),
+    FinalizationFailed(
+        /** Original primary result and ordered cleanup failures preserved together. */
+        StoredFinalization<E>,
+    ),
 }
 
 impl<A, E> StoredOutcome<A, E> {

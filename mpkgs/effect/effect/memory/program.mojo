@@ -16,10 +16,12 @@ from .storage import (
     _PROGRAM_RESIZING,
     _allocation_root,
     _data,
-    _finish_return,
+    _finish_return_locked,
+    _lock,
     _record,
     _release,
     _retain,
+    _unlock,
 )
 
 
@@ -36,12 +38,17 @@ def _check_region(memory: PreparedMemory) raises MemoryError:
         raise MemoryError(MemoryError.InvalidLayout)
 
 
+@inline(.always)
 def _contains(header: _HeaderPointer, pointer: _BytePointer) -> Bool:
     var start = UInt(Int(header)) + UInt(header[].start)
     var address = UInt(Int(pointer))
-    return address >= start and (address - start) // UInt(
-        header[].stride
-    ) < UInt(header[].capacity)
+    var span_bytes: UInt
+    var shift = header[].stride_shift
+    if shift != 0:
+        span_bytes = UInt(header[].capacity) << UInt(shift)
+    else:
+        span_bytes = UInt(header[].capacity) * UInt(header[].stride)
+    return address >= start and (address - start) < span_bytes
 
 
 struct ProgramAllocator(Movable):
@@ -177,6 +184,7 @@ struct ProgramAllocator(Movable):
         forget_deinit(owner^)
         return address
 
+    @inline(.always)
     def _active_header(self) -> Optional[_HeaderPointer]:
         if case .some(ref activation) = self._unsafe_activation:
             var address = activation.value().load[ordering=Ordering.acquire]()
@@ -225,6 +233,7 @@ struct ProgramAllocator(Movable):
             process_reserved = self._unsafe_memory._unsafe_header[].committed
         return self._counters.snapshot(bootstrap_reserved, process_reserved)
 
+    @inline(.always)
     def _is_bootstrap(self, header: _HeaderPointer) -> Bool:
         # Provenance is permanent, including frees after process activation.
         return (
@@ -257,11 +266,13 @@ struct ProgramAllocator(Movable):
         self._counters.allocation_succeeded(size, bootstrap)
         return pointer
 
+    @inline(.always)
     def owns_address(self, pointer: _BytePointer) -> Bool:
         """Test address range for free dispatch. Interior addresses also match.
         """
         return Bool(self._region_for(pointer))
 
+    @inline(.always)
     def _region_for(self, pointer: _BytePointer) -> Optional[_HeaderPointer]:
         var bootstrap = self._unsafe_memory._unsafe_header
         if _contains(bootstrap, pointer):
@@ -271,12 +282,18 @@ struct ProgramAllocator(Movable):
                 return header
         return None
 
+    @inline(.always)
     def _locate(
         self, pointer: _BytePointer
     ) raises MemoryError -> Tuple[_HeaderPointer, Int]:
         guard case .some(header) = self._region_for(pointer) else:
             raise MemoryError(MemoryError.InvalidRange)
         var offset = UInt(Int(pointer)) - UInt(Int(_data(header, 0)))
+        var shift = header[].stride_shift
+        if shift != 0:
+            if (offset & (UInt(header[].stride) - 1)) != 0:
+                raise MemoryError(MemoryError.InvalidRange)
+            return (header, Int(offset >> UInt(shift)))
         if offset % UInt(header[].stride) != 0:
             raise MemoryError(MemoryError.InvalidRange)
         return (header, Int(offset // UInt(header[].stride)))
@@ -288,18 +305,17 @@ struct ProgramAllocator(Movable):
         misuse is outside Rust GlobalAlloc's valid-input contract.
         """
         var header, index = self._locate(pointer)
-        var gate = _Gate(header)
+        var key = _lock(header)
         var record = _record(header, index)
         if record[].owners == _PROGRAM_RESIZING:
+            _unlock(header, key)
             raise MemoryError(MemoryError.Busy)
         if record[].owners != _PROGRAM_ALLOCATION:
+            _unlock(header, key)
             raise MemoryError(MemoryError.InvalidRange)
-        # Claim retirement under the region gate before returning its cells.
         var payload = record[].bytes
-        record[].owners = -1
-        _ = gate
         self._counters.deallocated(payload, self._is_bootstrap(header))
-        _finish_return(header, index)
+        _finish_return_locked(header, key, index)
 
     def unsafe_resize(
         self, pointer: _BytePointer, size: Int, alignment: Int = 1
@@ -324,19 +340,17 @@ struct ProgramAllocator(Movable):
         var original_payload = record[].bytes
         var required_alignment = max(record[].next, alignment)
         record[].owners = _PROGRAM_RESIZING
-        _ = gate
+        _ = gate^
         var replacement: _BytePointer
         try:
             replacement = self.unsafe_allocate(size, required_alignment)
         except error:
             var restore = _Gate(header)
             record[].owners = _PROGRAM_ALLOCATION
-            _ = restore
+            _ = restore^
             raise error^
         unsafe_memcpy(dest=replacement, src=pointer, count=retained)
-        var retire = _Gate(header)
-        record[].owners = -1
-        _ = retire
+        var retire_key = _lock(header)
         self._counters.deallocated(original_payload, self._is_bootstrap(header))
-        _finish_return(header, index)
+        _finish_return_locked(header, retire_key, index)
         return replacement

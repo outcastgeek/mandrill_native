@@ -40,32 +40,21 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &FormErrorProps) -> FormErrorProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "mt-1"]);
-    props
-}
-
-#[must_use]
 /// Renders `FormError` using the base markup with this family's styling applied.
 pub fn FormError(props: &FormErrorProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::FormError(&neo_props)
+    base::render_form_error_with_extra_class(props, "mt-1")
 }
 
 #[must_use]
 /// Renders `FormErrorWithIcon` using the base markup with this family's styling applied.
 pub fn FormErrorWithIcon(props: &FormErrorProps, icon: Option<Markup>) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::FormErrorWithIcon(&neo_props, icon)
+    base::render_form_error_with_icon_with_extra_class(props, "mt-1", icon)
 }
 
 #[must_use]
 /// Renders `FormErrorList` using the base markup with this family's styling applied.
 pub fn FormErrorList(errors: &[&str], props: &FormErrorProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::FormErrorList(errors, &neo_props)
+    base::render_form_error_list_with_extra_class(errors, props, "mt-1")
 }
 
 #[must_use]

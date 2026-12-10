@@ -136,8 +136,8 @@ fn response_projection_keeps_last_duplicate_and_missing_field_fallback()
     let text = memory.buffers(region, 1, Bytes::new(256))?;
     let repair = memory.buffers(region, 1, Bytes::new(512))?;
     let mut scratch = ResponseScratch {
-        text: text.try_checkout()?,
-        repair: repair.try_checkout()?,
+        text: text.checkout()?,
+        repair: repair.checkout()?,
     };
     let _sealed = memory.seal();
     for (body, expected) in [
@@ -158,7 +158,7 @@ fn response_projection_keeps_last_duplicate_and_missing_field_fallback()
             "bad\\q",
         ),
     ] {
-        let mut fields = NormalizedFields(normalized.try_checkout()?);
+        let mut fields = NormalizedFields(normalized.checkout()?);
         for (name, value) in [("a", "first"), ("a", "last"), ("missing", "fallback")] {
             fields
                 .0

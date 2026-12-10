@@ -297,11 +297,31 @@ pub const fn expandedRotate(expanded: bool) -> &'static str {
     if expanded { "rotate-90" } else { "" }
 }
 
+/// Renders either a `$signal` expression or a raw `data-show` attribute without allocating.
+enum SidebarDataShow<'a> {
+    /// Signal name prefixed with `$`.
+    Signal(&'a str),
+    /// Borrowed custom `data-show` attribute value.
+    Raw(&'a str),
+}
+
+impl maud::Render for SidebarDataShow<'_> {
+    fn render_to(&self, output: &mut String) {
+        match *self {
+            Self::Signal(signal) => {
+                output.push('$');
+                signal.render_to(output);
+            }
+            Self::Raw(value) => value.render_to(output),
+        }
+    }
+}
+
 /// Computes item icon for the component's markup or client-side bindings.
 fn item_icon(props: &SidebarItemProps) -> Markup {
     html! {
         @if let Some(icon) = &props.icon_content {
-            span class="shrink-0 text-sidebar-muted-foreground" { (icon.clone()) }
+            span class="shrink-0 text-sidebar-muted-foreground" { (icon) }
         } @else if !props.icon.is_empty() {
             span class="text-lg shrink-0" { (&props.icon) }
         }
@@ -309,18 +329,32 @@ fn item_icon(props: &SidebarItemProps) -> Markup {
 }
 
 #[must_use]
-/// Renders sidebar item markup.
-pub fn SidebarItem(props: &SidebarItemProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders sidebar item markup with optional extra classes appended.
+pub(crate) fn render_sidebar_item_with_extra_class(
+    props: &SidebarItemProps,
+    extra_class: &str,
+) -> Markup {
+    let attrs = &props.attributes;
+    let state_class = if props.is_active {
+        "bg-sidebar-accent text-sidebar-accent-foreground border-l-[3px] border-l-sidebar-primary pl-[calc(0.75rem-3px)]"
+    } else {
+        "text-sidebar-muted-foreground hover:text-sidebar-foreground hover:bg-sidebar-accent/50"
+    };
     if props.has_children() {
         html! {
             div class="space-y-1" {
                 button
                     type="button"
-                    class=(format!("{} w-full justify-between", props.build_classes()))
+                    class=(shared::render_classes(&[
+                        "relative flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-[background-color,color] duration-150 whitespace-nowrap",
+                        state_class,
+                        props.class.as_str(),
+                        extra_class,
+                        "w-full justify-between",
+                    ]))
                     aria-expanded=(boolStr(props.is_expanded))
-                    id=[shared::attr_value(&attrs, "id")]
-                    data-testid=[shared::attr_value(&attrs, "data-testid")]
+                    id=[shared::attr_value(attrs, "id")]
+                    data-testid=[shared::attr_value(attrs, "data-testid")]
                 {
                     span class="flex items-center gap-3" {
                         (item_icon(props))
@@ -334,7 +368,7 @@ pub fn SidebarItem(props: &SidebarItemProps) -> Markup {
                         fill="none"
                         stroke="currentColor"
                         stroke-width="2"
-                        class=(format!("transition-transform {}", expandedRotate(props.is_expanded)))
+                        class=(if props.is_expanded { "transition-transform rotate-90" } else { "transition-transform " })
                     {
                         path d="m9 18 6-6-6-6" {}
                     }
@@ -352,16 +386,22 @@ pub fn SidebarItem(props: &SidebarItemProps) -> Markup {
         html! {
             a
                 href=(&props.href)
-                class=(format!("{} sidebar-item-tooltip", props.build_classes()))
+                class=(shared::render_classes(&[
+                    "relative flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-[background-color,color] duration-150 whitespace-nowrap",
+                    state_class,
+                    props.class.as_str(),
+                    extra_class,
+                    "sidebar-item-tooltip",
+                ]))
                 aria-current=[if props.is_active { Some("page") } else { None }]
                 data-tooltip=(&props.label)
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {
                 (item_icon(props))
                 span class="flex-1 sidebar-label" { (&props.label) }
                 @if let Some(badge) = &props.badge_content {
-                    (badge.clone())
+                    (badge)
                 } @else if !props.badge.is_empty() {
                     span class="min-w-[20px] h-5 px-1.5 text-xs font-medium bg-sidebar-primary text-sidebar-primary-foreground rounded-full flex items-center justify-center sidebar-badge" {
                         (&props.badge)
@@ -373,17 +413,43 @@ pub fn SidebarItem(props: &SidebarItemProps) -> Markup {
 }
 
 #[must_use]
-/// Renders sidebar markup.
-pub fn Sidebar(props: &SidebarProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders sidebar item markup.
+pub fn SidebarItem(props: &SidebarItemProps) -> Markup {
+    render_sidebar_item_with_extra_class(props, "")
+}
+
+#[must_use]
+/// Renders sidebar markup with optional extra classes appended.
+pub(crate) fn render_sidebar_with_extra_class(
+    props: &SidebarProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let collapsed_width = if props.collapsed_width.is_empty() {
+        "w-16"
+    } else {
+        props.collapsed_width.as_str()
+    };
+    let data_show = if props.signal.is_empty() {
+        shared::attr_value(attrs, "data-show").map(SidebarDataShow::Raw)
+    } else {
+        Some(SidebarDataShow::Signal(props.signal.as_str()))
+    };
     html! {
         aside
-            class=(props.build_classes())
+            class=(shared::render_classes(&[
+                "flex flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground h-screen overflow-hidden shrink-0 transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
+                if props.is_collapsed { collapsed_width } else { props.width.as_str() },
+                if props.is_collapsed { "sidebar-collapsed" } else { "" },
+                props.class.as_str(),
+                extra_class,
+            ]))
             aria-label=[shared::optional_attr(&props.header)]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            data-show=[data_show]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if !props.header.is_empty() {
                 div class="flex h-14 items-center border-b border-sidebar-border px-4" {
@@ -403,6 +469,12 @@ pub fn Sidebar(props: &SidebarProps, children: impl std::borrow::Borrow<Markup>)
             }
         }
     }
+}
+
+#[must_use]
+/// Renders sidebar markup.
+pub fn Sidebar(props: &SidebarProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_sidebar_with_extra_class(props, children, "")
 }
 
 #[must_use]

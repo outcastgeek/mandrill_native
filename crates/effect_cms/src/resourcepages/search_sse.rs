@@ -106,6 +106,60 @@ pub struct ResourceSearchReplacementSignals<'a> {
     /// Whether more pages are available.
     pub has_more: bool,
 }
+/// Borrowed signal value serialized directly into a JSON object without DOM allocation.
+#[derive(Clone, Copy)]
+enum ReplacementSignalValue<'a> {
+    Text(&'a str),
+    Bool(bool),
+}
+
+impl serde::Serialize for ReplacementSignalValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(value) => serializer.serialize_str(value),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+        }
+    }
+}
+
+/// Direct sorted-key JSON serializer matching `BTreeMap` overwrite semantics for 3 replacement signals.
+struct ReplacementSignalsJson<'a> {
+    entries: [(&'a str, ReplacementSignalValue<'a>); 3],
+}
+
+impl serde::Serialize for ReplacementSignalsJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        // Preserve `BTreeMap::insert` last-write-wins order before sorting keys.
+        let mut ordered: [Option<(&str, ReplacementSignalValue<'_>)>; 3] = [None, None, None];
+        let mut count = 0usize;
+        for &(key, value) in &self.entries {
+            if let Some(existing) = ordered
+                .iter_mut()
+                .take(count)
+                .flatten()
+                .find(|(existing_key, _)| *existing_key == key)
+            {
+                existing.1 = value;
+            } else if let Some(slot) = ordered.get_mut(count) {
+                *slot = Some((key, value));
+                count += 1;
+            }
+        }
+        let active = ordered.get_mut(..count).unwrap_or_default();
+        active.sort_unstable_by(|left, right| {
+            let left_key = left.map_or("", |(key, _)| key);
+            let right_key = right.map_or("", |(key, _)| key);
+            left_key.cmp(right_key)
+        });
+        let mut map = serializer.serialize_map(Some(count))?;
+        for (key, value) in active.iter().flatten() {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
 #[must_use]
 /// Publish the selected component patch mode before JSON-encoded pagination/loading signals.
 pub fn write_resource_search_replacement_with_mode<E: Send + 'static, R: Send + Sync + 'static>(
@@ -122,17 +176,15 @@ pub fn write_resource_search_replacement_with_mode<E: Send + 'static, R: Send + 
         has_more,
     } = *signals;
     let component: &Markup = std::borrow::Borrow::borrow(&component);
-    let mut signals = std::collections::BTreeMap::new();
-    signals.insert(
-        url_signal.to_owned(),
-        serde_json::Value::String(resource_append_sse_url(next_url)),
-    );
-    signals.insert(loading_signal.to_owned(), serde_json::Value::Bool(false));
-    signals.insert(
-        has_more_signal.to_owned(),
-        serde_json::Value::Bool(has_more),
-    );
-    let payload = serde_json::to_string(&signals).unwrap_or_default();
+    let append_url = resource_append_sse_url(next_url);
+    let signals_json = ReplacementSignalsJson {
+        entries: [
+            (url_signal, ReplacementSignalValue::Text(&append_url)),
+            (loading_signal, ReplacementSignalValue::Bool(false)),
+            (has_more_signal, ReplacementSignalValue::Bool(has_more)),
+        ],
+    };
+    let payload = serde_json::to_string(&signals_json).unwrap_or_default();
     event_stream_reply(vec![
         component_patch_event(selector, mode, component),
         signal_patch_event(&payload),
@@ -149,10 +201,10 @@ pub fn write_paginated_component_stream<E: Send + 'static, R: Send + Sync + 'sta
     has_more_signal: &str,
     has_more: bool,
 ) -> Reply<E, R> {
-    let mut events: Vec<_> = components
-        .iter()
-        .map(|c| component_patch_event(selector, "append", c))
-        .collect();
+    let mut events = Vec::with_capacity(components.len() + 1);
+    for component in components {
+        events.push(component_patch_event(selector, "append", component));
+    }
     let payload = if has_more {
         format!("{{\"{url_signal}\":\"{next_url}\",\"{loading_signal}\":false}}")
     } else {

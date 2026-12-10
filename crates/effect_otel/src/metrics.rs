@@ -11,10 +11,10 @@ use effect::{
 };
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 /// Checked metric failures never silently narrow integers or change identities.
 #[derive(Clone, Debug)]
@@ -162,26 +162,59 @@ impl MetricPolicy {
 #[derive(Clone)]
 pub enum NativeInstrument {
     /// Exact unsigned monotonic observations.
-    CounterU64(#[doc = "Native metric instrument retained after descriptor and series admission."] Counter<u64>),
+    CounterU64(
+        #[doc = "Native metric instrument retained after descriptor and series admission."]
+        Counter<u64>,
+    ),
     /// Native floating point monotonic observations.
-    CounterF64(#[doc = "Native metric instrument retained after descriptor and series admission."] Counter<f64>),
+    CounterF64(
+        #[doc = "Native metric instrument retained after descriptor and series admission."]
+        Counter<f64>,
+    ),
     /// Native signed deltas.
-    UpDownI64(#[doc = "Native metric instrument retained after descriptor and series admission."] UpDownCounter<i64>),
+    UpDownI64(
+        #[doc = "Native metric instrument retained after descriptor and series admission."]
+        UpDownCounter<i64>,
+    ),
     /// Native floating point deltas.
-    UpDownF64(#[doc = "Native metric instrument retained after descriptor and series admission."] UpDownCounter<f64>),
+    UpDownF64(
+        #[doc = "Native metric instrument retained after descriptor and series admission."]
+        UpDownCounter<f64>,
+    ),
     /// Native exact signed gauge.
-    GaugeI64(#[doc = "Native metric instrument retained after descriptor and series admission."] Gauge<i64>),
+    GaugeI64(
+        #[doc = "Native metric instrument retained after descriptor and series admission."]
+        Gauge<i64>,
+    ),
     /// Native exact unsigned gauge.
-    GaugeU64(#[doc = "Native metric instrument retained after descriptor and series admission."] Gauge<u64>),
+    GaugeU64(
+        #[doc = "Native metric instrument retained after descriptor and series admission."]
+        Gauge<u64>,
+    ),
     /// Native floating point gauge.
-    GaugeF64(#[doc = "Native metric instrument retained after descriptor and series admission."] Gauge<f64>),
+    GaugeF64(
+        #[doc = "Native metric instrument retained after descriptor and series admission."]
+        Gauge<f64>,
+    ),
     /// Native exact unsigned histogram.
-    HistogramU64(#[doc = "Native metric instrument retained after descriptor and series admission."] Histogram<u64>),
+    HistogramU64(
+        #[doc = "Native metric instrument retained after descriptor and series admission."]
+        Histogram<u64>,
+    ),
     /// Native floating point histogram.
-    HistogramF64(#[doc = "Native metric instrument retained after descriptor and series admission."] Histogram<f64>),
+    HistogramF64(
+        #[doc = "Native metric instrument retained after descriptor and series admission."]
+        Histogram<f64>,
+    ),
 }
 
 /// A single stable descriptor registration, including its bounded series set.
+/// Admitted label sets paired with their cached native OpenTelemetry attributes.
+type SeriesMap = HashMap<BTreeMap<Arc<str>, Arc<str>>, Arc<[KeyValue]>>;
+
+/// Admitted native instrument paired with optional cached label attributes.
+type AdmittedInstrument = (NativeInstrument, Option<Arc<[KeyValue]>>);
+
 struct Entry {
     /// Portable identity includes domain; native registrations omit it deliberately.
     descriptor: Option<MetricDescriptor>,
@@ -189,8 +222,8 @@ struct Entry {
     definition: MetricDefinition,
     /// SDK-owned instrument handle; cloning shares its aggregation, not samples.
     instrument: NativeInstrument,
-    /// Exact admitted label sets are bounded by the caller's policy.
-    series: BTreeSet<MetricLabels>,
+    /// Exact admitted label sets paired with cached native attributes, bounded by policy.
+    series: SeriesMap,
 }
 
 /// Region-allocated ownership of the prepared metric descriptor and series registry.
@@ -199,9 +232,15 @@ type PreparedRegistryOwner = RegionalOwner<prepared::Registry, RegionAllocator<'
 /// Selected ordinary or prepared metric identity and series admission registry.
 enum Registry {
     /// Use the ordinary shared ownership or admission route.
-    Ordinary(#[doc = "Shared owner retaining the selected native resource or ordered failure records."] Arc<Mutex<BTreeMap<String, Entry>>>),
+    Ordinary(
+        #[doc = "Shared owner retaining the selected native resource or ordered failure records."]
+        Arc<RwLock<HashMap<String, Entry>>>,
+    ),
     /// Use explicitly provisioned fixed storage and admission.
-    Prepared(#[doc = "Regional owner retaining prepared metric descriptor and series storage."] PreparedRegistryOwner),
+    Prepared(
+        #[doc = "Regional owner retaining prepared metric descriptor and series storage."]
+        PreparedRegistryOwner,
+    ),
 }
 
 impl Registry {
@@ -256,7 +295,7 @@ impl OtelMetricRecorder {
             providers,
             scope,
             policy,
-            Registry::Ordinary(Arc::new(Mutex::new(BTreeMap::new()))),
+            Registry::Ordinary(Arc::new(RwLock::new(HashMap::new()))),
         )
     }
 
@@ -351,37 +390,58 @@ impl OtelMetricRecorder {
     ) -> Result<NativeInstrument, OtelMetricError> {
         validate_metric_definition(name, &definition)?;
         match &self.entries {
-            Registry::Ordinary(entries) => {
-                self.admit_ordinary(entries, name, None, definition, None)
-            }
-            Registry::Prepared(entries) => entries
-                .admit(name, None, &definition, None, || {
-                    self.build(name.to_owned(), &definition)
-                })
+            Registry::Ordinary(entries) => self
+                .admit_ordinary(entries, name, None, definition, None)
                 .map(|(native, _)| native),
+            Registry::Prepared(entries) => entries.admit_native(name, &definition, || {
+                self.build(name.to_owned(), &definition)
+            }),
         }
     }
 
     /// Admit a metric definition and its label series into the ordinary registry.
     fn admit_ordinary(
         &self,
-        entries: &Mutex<BTreeMap<String, Entry>>,
+        entries: &RwLock<HashMap<String, Entry>>,
         name: &str,
         descriptor: Option<&MetricDescriptor>,
         definition: MetricDefinition,
         labels: Option<&MetricLabels>,
-    ) -> Result<NativeInstrument, OtelMetricError> {
+    ) -> Result<AdmittedInstrument, OtelMetricError> {
+        let hit = {
+            let entries = entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.get(name).and_then(|entry| {
+                if entry.definition != definition || entry.descriptor.as_ref() != descriptor {
+                    return Some(Err(OtelMetricError::ConflictingDefinition));
+                }
+                labels.map_or_else(
+                    || Some(Ok((entry.instrument.clone(), None))),
+                    |labels| {
+                        entry.series.get(labels.as_map()).map(|attributes| {
+                            Ok((entry.instrument.clone(), Some(Arc::clone(attributes))))
+                        })
+                    },
+                )
+            })
+        };
+        if let Some(result) = hit {
+            return result;
+        }
         let mut entries = entries
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(name) {
             if entry.definition != definition || entry.descriptor.as_ref() != descriptor {
                 return Err(OtelMetricError::ConflictingDefinition);
             }
-            if let Some(labels) = labels {
-                admit_series(entry, labels, self.policy.series_per_descriptor)?;
-            }
-            return Ok(entry.instrument.clone());
+            let attributes = labels
+                .map(|labels| admit_series(entry, labels, self.policy.series_per_descriptor))
+                .transpose()?;
+            let instrument = entry.instrument.clone();
+            drop(entries);
+            return Ok((instrument, attributes));
         }
         if entries.len() == self.policy.descriptors.get() {
             return Err(OtelMetricError::CapacityReached);
@@ -391,14 +451,14 @@ impl OtelMetricRecorder {
             descriptor: descriptor.cloned(),
             definition,
             instrument: instrument.clone(),
-            series: BTreeSet::new(),
+            series: HashMap::new(),
         };
-        if let Some(labels) = labels {
-            admit_series(&mut entry, labels, self.policy.series_per_descriptor)?;
-        }
+        let attributes = labels
+            .map(|labels| admit_series(&mut entry, labels, self.policy.series_per_descriptor))
+            .transpose()?;
         entries.insert(name.to_owned(), entry);
         drop(entries);
-        Ok(instrument)
+        Ok((instrument, attributes))
     }
 
     /// Native SDK builders preserve numeric identity and caller-supplied units.
@@ -480,10 +540,6 @@ impl MetricRecorder for OtelMetricRecorder {
     fn record(&self, sample: &MetricSample) -> Result<(), Self::Error> {
         let _permit = self.providers.admit().map_err(admission_error)?;
         catch_unwind(AssertUnwindSafe(|| {
-            let draft = match &self.entries {
-                Registry::Ordinary(_) => None,
-                Registry::Prepared(entries) => Some(entries.draft()?),
-            };
             let definition = (self.policy.define)(sample.descriptor())?;
             let labels = (self.policy.redact)(sample.labels())?;
             let measurement = exact(sample.value(), &definition)?;
@@ -491,31 +547,24 @@ impl MetricRecorder for OtelMetricRecorder {
             validate_metric_definition(name, &definition)?;
             match &self.entries {
                 Registry::Prepared(entries) => {
-                    let mut draft = draft.ok_or(OtelMetricError::CapacityReached)?;
-                    draft.stage(&labels)?;
-                    let (native, observation) = entries.admit(
+                    let (native, observation) = entries.admit_labels(
                         name,
-                        Some(sample.descriptor()),
+                        sample.descriptor(),
                         &definition,
-                        Some(draft),
+                        &labels,
                         || self.build(name.to_owned(), &definition),
                     )?;
-                    let observation = observation.ok_or(OtelMetricError::CapacityReached)?;
                     measure(native, measurement, observation.attributes())
                 }
                 Registry::Ordinary(entries) => {
-                    let native = self.admit_ordinary(
+                    let (native, attributes) = self.admit_ordinary(
                         entries,
                         name,
                         Some(sample.descriptor()),
                         definition,
                         Some(&labels),
                     )?;
-                    let attributes = labels
-                        .as_map()
-                        .iter()
-                        .map(|(k, v)| KeyValue::new(k.to_string(), v.to_string()))
-                        .collect::<Vec<_>>();
+                    let attributes = attributes.ok_or(OtelMetricError::CapacityReached)?;
                     measure(native, measurement, &attributes)
                 }
             }
@@ -554,11 +603,20 @@ fn measure(
 /// Numeric observations after checked conversion; no application payload is held.
 enum Measurement {
     /// Exact unsigned native quantity.
-    U64(#[doc = "Numeric observation or computed output preserved in its native representation."] u64),
+    U64(
+        #[doc = "Numeric observation or computed output preserved in its native representation."]
+        u64,
+    ),
     /// Exact signed native quantity.
-    I64(#[doc = "Numeric observation or computed output preserved in its native representation."] i64),
+    I64(
+        #[doc = "Numeric observation or computed output preserved in its native representation."]
+        i64,
+    ),
     /// Original finite floating point value.
-    F64(#[doc = "Numeric observation or computed output preserved in its native representation."] f64),
+    F64(
+        #[doc = "Numeric observation or computed output preserved in its native representation."]
+        f64,
+    ),
 }
 /// Convert core kinds without an `i128`/duration-to-f64 precision shortcut.
 fn exact(
@@ -595,12 +653,22 @@ fn admit_series(
     entry: &mut Entry,
     labels: &MetricLabels,
     limit: NonZeroUsize,
-) -> Result<(), OtelMetricError> {
-    if !entry.series.contains(labels) && entry.series.len() == limit.get() {
+) -> Result<Arc<[KeyValue]>, OtelMetricError> {
+    if let Some(attributes) = entry.series.get(labels.as_map()) {
+        return Ok(Arc::clone(attributes));
+    }
+    if entry.series.len() == limit.get() {
         return Err(OtelMetricError::CapacityReached);
     }
-    entry.series.insert(labels.clone());
-    Ok(())
+    let attributes: Arc<[KeyValue]> = labels
+        .as_map()
+        .iter()
+        .map(|(k, v)| KeyValue::new(k.to_string(), v.to_string()))
+        .collect();
+    entry
+        .series
+        .insert(labels.as_map().clone(), Arc::clone(&attributes));
+    Ok(attributes)
 }
 
 /// Preserve closed admission separately from overflow or native diagnostics.

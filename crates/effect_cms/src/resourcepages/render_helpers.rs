@@ -329,7 +329,7 @@ pub fn resource_delete_button_attrs(confirm: &str) -> BTreeMap<String, String> {
 #[must_use]
 /// Serialize supplied Maud markup and trim its outer whitespace; absence yields empty text.
 pub fn render_component_html(component: Option<&Markup>) -> String {
-    component.map_or_default(|m| m.clone().into_string().trim().to_owned())
+    component.map_or_default(|m| m.0.trim().to_owned())
 }
 /// Render indexed values in order and retain only callbacks producing markup.
 pub fn resource_components<T>(
@@ -392,13 +392,29 @@ pub const fn resource_nested_item_classes(depth: i64) -> &'static str {
 #[must_use]
 /// Escape backslashes, single quotes, and newlines for generated single-quoted JavaScript, removing carriage returns.
 pub fn js_string(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('\'', "\\'")
-        .replace('\n', "\\n")
-        .replace('\r', "")
+    if !value.contains(['\\', '\'', '\n', '\r']) {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len().saturating_add(8));
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out
 }
-/// Clone a supplied shared list into a vector, returning an empty vector when absent.
-pub(super) fn shared_values<T: Clone>(values: Option<&SharedList<T>>) -> Vec<T> {
-    values.map_or_default(|v| v.with(<[T]>::to_vec))
+/// Borrow a supplied shared list as a slice, passing an empty slice when absent.
+pub(super) fn with_shared<T, R>(
+    values: Option<&SharedList<T>>,
+    reader: impl FnOnce(&[T]) -> R,
+) -> R {
+    if let Some(values) = values {
+        values.with(reader)
+    } else {
+        reader(&[])
+    }
 }

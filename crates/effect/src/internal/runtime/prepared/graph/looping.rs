@@ -581,7 +581,7 @@ where
     M: Send + 'static,
 {
     let origin = output_origin_reserve::<N::Env, V, N::Error>(frames, environment, context)?;
-    let lane = storage.lanes.try_checkout()?;
+    let lane = storage.lanes.checkout()?;
     let parent = context.try_clone()?;
     let enclosing_frames = frames.try_clone()?;
     let environment = environment.try_clone()?;

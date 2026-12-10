@@ -1,6 +1,7 @@
 //! Immutable regional HTTP fields with a single transactional bounded builder.
 use crate::memory::{
-    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool,
+    Bytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId, SharedSlot,
+    SlotLease, SlotPool,
 };
 
 /// Physical field storage, selected independently by the composition root.
@@ -15,9 +16,39 @@ pub struct HttpHeadersCapacity {
     /// Maximum UTF-8 bytes stored in each field value.
     pub value_bytes: usize,
 }
+struct ByteCell {
+    values: Vec<u8, RegionAllocator<'static>>,
+    limit: usize,
+}
+impl ByteCell {
+    fn prepare(allocator: RegionAllocator<'static>, limit: usize) -> Result<Self, MemoryError> {
+        Ok(Self {
+            values: allocator.vector(limit)?,
+            limit,
+        })
+    }
+    const fn capacity(&self) -> usize {
+        self.limit
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.values
+    }
+    fn clear(&mut self) {
+        self.values.clear();
+    }
+    fn replace_reserved(&mut self, bytes: &[u8]) {
+        self.values.clear();
+        self.values.extend_from_slice(bytes);
+    }
+}
 struct Entry {
-    key: FixedVector<'static, u8>,
-    value: FixedVector<'static, u8>,
+    key: ByteCell,
+    value: ByteCell,
+}
+impl Entry {
+    fn key_bytes(&self) -> &[u8] {
+        self.key.as_slice()
+    }
 }
 struct Cell {
     entries: FixedVector<'static, Entry>,
@@ -33,8 +64,8 @@ impl Cell {
         for _ in 0..capacity.headers {
             entries
                 .push(Entry {
-                    key: FixedVector::prepare(memory.allocator(region)?, capacity.key_bytes)?,
-                    value: FixedVector::prepare(memory.allocator(region)?, capacity.value_bytes)?,
+                    key: ByteCell::prepare(memory.allocator(region)?, capacity.key_bytes)?,
+                    value: ByteCell::prepare(memory.allocator(region)?, capacity.value_bytes)?,
                 })
                 .map_err(|_| MemoryError::NoSlot)?;
         }
@@ -51,14 +82,19 @@ impl Cell {
         self.order.clear();
     }
     fn insert(&mut self, key: &str, value: &str) -> Result<(), MemoryError> {
-        let existing = self.order.as_slice().iter().copied().find(|index| {
-            self.entries
-                .as_slice()
-                .get(*index)
-                .is_some_and(|entry| entry.key.as_slice() == key.as_bytes())
+        let entries = self.entries.as_slice();
+        let position = self.order.as_slice().binary_search_by(|entry_index| {
+            entries
+                .get(*entry_index)
+                .map(Entry::key_bytes)
+                .cmp(&Some(key.as_bytes()))
         });
-        let index = if let Some(index) = existing {
-            index
+        let index = if let Ok(order_pos) = position {
+            *self
+                .order
+                .as_slice()
+                .get(order_pos)
+                .ok_or(MemoryError::UnsupportedRunContract)?
         } else {
             if self.order.len() == self.entries.len() {
                 return Err(MemoryError::NoSlot);
@@ -82,37 +118,46 @@ impl Cell {
                 capacity: Bytes::new(entry.value.capacity()),
             });
         }
-        // All capacity decisions precede mutation. Byte copies and sorting run
-        // no user callbacks and do not allocate or fail after admission.
+        // All capacity decisions precede mutation. Byte copies and order shifts
+        // run no user callbacks and do not allocate or fail after admission.
         let entry = self
             .entries
             .as_mut_slice()
             .get_mut(index)
             .ok_or(MemoryError::UnsupportedRunContract)?;
-        entry.key.clear();
-        entry.value.clear();
-        for byte in key.as_bytes() {
-            entry.key.push_reserved(*byte);
+        entry.value.replace_reserved(value.as_bytes());
+        if let Err(insert_pos) = position {
+            entry.key.replace_reserved(key.as_bytes());
+            self.order.push_reserved(index);
+            if let Some(tail) = self.order.as_mut_slice().get_mut(insert_pos..)
+                && tail.len() > 1
+            {
+                tail.rotate_right(1);
+            }
         }
-        for byte in value.as_bytes() {
-            entry.value.push_reserved(*byte);
-        }
-        if existing.is_none() {
+        Ok(())
+    }
+    fn copy_sorted(&mut self, headers: &HttpHeaders) -> Result<(), MemoryError> {
+        for (index, (key, value)) in headers.iter().enumerate() {
+            let Some(entry) = self.entries.as_mut_slice().get_mut(index) else {
+                return Err(MemoryError::NoSlot);
+            };
+            if key.len() > entry.key.capacity() {
+                return Err(MemoryError::ValueTooLarge {
+                    requested: Bytes::new(key.len()),
+                    capacity: Bytes::new(entry.key.capacity()),
+                });
+            }
+            if value.len() > entry.value.capacity() {
+                return Err(MemoryError::ValueTooLarge {
+                    requested: Bytes::new(value.len()),
+                    capacity: Bytes::new(entry.value.capacity()),
+                });
+            }
+            entry.key.replace_reserved(key.as_bytes());
+            entry.value.replace_reserved(value.as_bytes());
             self.order.push_reserved(index);
         }
-        let entries = &self.entries;
-        self.order.as_mut_slice().sort_unstable_by(|left, right| {
-            entries
-                .as_slice()
-                .get(*left)
-                .map(|entry| entry.key.as_slice())
-                .cmp(
-                    &entries
-                        .as_slice()
-                        .get(*right)
-                        .map(|entry| entry.key.as_slice()),
-                )
-        });
         Ok(())
     }
 }
@@ -145,16 +190,18 @@ impl HttpHeadersMemory {
     /// Returns slot admission refusal when a table cannot be checked out.
     pub fn builder(&self) -> Result<HttpHeadersBuilder, MemoryError> {
         Ok(HttpHeadersBuilder {
-            cell: Some(self.cells.try_checkout()?),
+            cell: Some(self.cells.checkout()?),
         })
     }
     /// # Errors
     /// Returns table admission or field capacity errors; a refused staging table is cleared and retired.
     pub fn copy(&self, headers: &HttpHeaders) -> Result<HttpHeadersBuilder, MemoryError> {
         let mut builder = self.builder()?;
-        for (key, value) in headers {
-            builder.insert(key, value)?;
-        }
+        builder
+            .cell
+            .as_mut()
+            .ok_or(MemoryError::UnsupportedRunContract)?
+            .copy_sorted(headers)?;
         Ok(builder)
     }
 }
@@ -189,8 +236,23 @@ impl HttpHeaders {
     #[must_use]
     /// Borrow the value whose stored name exactly matches the supplied key.
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.iter()
-            .find_map(|(candidate, value)| (candidate == key).then_some(value))
+        let cell = self.cell.as_ref()?;
+        let entries = cell.entries.as_slice();
+        let position = cell
+            .order
+            .as_slice()
+            .binary_search_by(|entry_index| {
+                entries
+                    .get(*entry_index)
+                    .map(Entry::key_bytes)
+                    .cmp(&Some(key.as_bytes()))
+            })
+            .ok()?;
+        let entry_index = *cell.order.as_slice().get(position)?;
+        let entry = entries.get(entry_index)?;
+        // SAFETY: insert and copy_sorted copy complete UTF-8 str inputs only after
+        // checking their full lengths. Immutable views cannot mutate these buffers.
+        Some(unsafe { std::str::from_utf8_unchecked(entry.value.as_slice()) })
     }
     #[must_use]
     /// Iterate borrowed names and values in the table's stored order.

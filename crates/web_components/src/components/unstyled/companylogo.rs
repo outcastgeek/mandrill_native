@@ -111,19 +111,26 @@ impl CompanyLogoProps {
 #[must_use]
 /// Renders company logo markup.
 pub fn CompanyLogo(props: &CompanyLogoProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let size_class = match props.size {
+        shared::SIZE_SM => "h-6",
+        shared::SIZE_MD => "h-8",
+        shared::SIZE_LG => "h-10",
+        shared::SIZE_XL => "h-12",
+        _ => "",
+    };
     html! {
         @if !props.logo_url.is_empty() {
             img
                 src=(&props.logo_url)
                 alt=(&props.logo_alt)
-                class=(props.build_classes())
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                class=(shared::render_classes(&["w-auto transition-opacity", size_class, props.class.as_str()]))
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {}
         } @else if !props.name.is_empty() {
-            div class=(format!("flex items-center justify-center font-semibold {}", props.class)) {
+            div class=(maud::display(format_args!("flex items-center justify-center font-semibold {}", props.class))) {
                 (&props.name)
             }
         }

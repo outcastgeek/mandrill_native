@@ -7,14 +7,12 @@ use crate::{
 };
 use crate::{PreparedSqlBatch, PreparedSqlBatchItem, PreparedSqlRowLanes};
 use crate::{
-    effect_fail, effect_from_result, effect_future, effect_provide_some, effect_resource,
-    effect_sync, row, sql,
+    effect_fail, effect_from_result, effect_future, effect_provide_some, effect_resource, sql,
 };
 use effect::__private::prepared_graph::{Description, Environment, FutureContext};
 use effect::memory::{FramePool, MemoryError, MemoryPolicy, MetadataLock, SharedFrameValue};
 use effect::{
     CleanupFailure, Defect, Effect, Exit, Finalization, NativeContext, PrimaryOutcome, effect,
-    service,
 };
 use effect::{sink, stream};
 use futures_util::FutureExt;
@@ -27,33 +25,27 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Common cancellation observation for ordinary and prepared SQL execution contexts.
-trait SqlCancellation {
-    /// Report whether execution has been asked to stop, or propagate failure to access its cancellation state.
-    fn requested(&self) -> Result<bool, MemoryError>;
+/// Borrowed or owned infallible cancellation probe hoisted before a row loop or connection wait.
+trait SqlCancellationProbe: Send {
+    /// Report whether cooperative cancellation has been requested.
+    fn is_requested(&self) -> bool;
 }
-impl SqlCancellation for NativeContext {
-    /// Read the bound native context token, preserving any context access failure.
-    fn requested(&self) -> Result<bool, MemoryError> {
-        Ok(self.cancellation()?.is_requested())
+impl SqlCancellationProbe for &effect::Cancellation {
+    /// Read the already-resolved native cancellation token directly.
+    fn is_requested(&self) -> bool {
+        effect::Cancellation::is_requested(self)
     }
 }
-impl SqlCancellation for effect::__private::prepared_graph::FutureContext<SqlError> {
+impl SqlCancellationProbe for effect::__private::prepared_graph::FutureContext<SqlError> {
     /// Read the cancellation flag tracked by the prepared graph.
-    fn requested(&self) -> Result<bool, MemoryError> {
-        Ok(self.is_requested())
+    fn is_requested(&self) -> bool {
+        Self::is_requested(self)
     }
 }
-impl<T: SqlCancellation + ?Sized> SqlCancellation for &T {
-    /// Delegate cancellation observation through the borrowed context.
-    fn requested(&self) -> Result<bool, MemoryError> {
-        (**self).requested()
-    }
-}
-impl<T: SqlCancellation + ?Sized> SqlCancellation for &mut T {
-    /// Delegate cancellation observation through the mutable reference.
-    fn requested(&self) -> Result<bool, MemoryError> {
-        (**self).requested()
+impl SqlCancellationProbe for &mut effect::__private::prepared_graph::FutureContext<SqlError> {
+    /// Read the cancellation flag tracked by the borrowed prepared graph context.
+    fn is_requested(&self) -> bool {
+        effect::__private::prepared_graph::FutureContext::is_requested(self)
     }
 }
 
@@ -599,7 +591,7 @@ impl SqlClient {
                         ));
                     }
                     let connection =
-                        match acquire_transaction_connection(&client.kernel, &context).await {
+                        match acquire_transaction_connection(&client.kernel, cancellation).await {
                             Ok(value) => value,
                             Err(exit) => return exit,
                         };
@@ -703,7 +695,7 @@ impl SqlClient {
                         ));
                     }
                     let connection =
-                        match acquire_prepared_connection(&client.kernel, &context).await {
+                        match acquire_prepared_connection(&client.kernel, cancellation).await {
                             Ok(value) => value,
                             Err(exit) => return exit,
                         };
@@ -727,15 +719,17 @@ impl SqlClient {
                         Ok(statement) => statement,
                         Err(error) => return error.into_exit(),
                     };
-                    run_transaction(
+                    run_transaction_async(
                         client.kernel,
                         reservation,
                         connection,
                         cleanup,
                         env,
                         context,
-                        move |tx| {
-                            session_query_rows_once(tx.session, statement, builder, decoder, first)
+                        move |tx, env, context| {
+                            let input =
+                                rows_cursor_input(tx.session, statement, builder, decoder, first);
+                            query_cursor(input, env, context)
                         },
                     )
                     .await
@@ -842,7 +836,7 @@ impl SqlClient {
                         Err(error) => return Exit::Fail(SqlError::Memory(error)),
                     };
                     let connection =
-                        match acquire_transaction_connection(&client.kernel, &context).await {
+                        match acquire_transaction_connection(&client.kernel, cancellation).await {
                             Ok(value) => value,
                             Err(exit) => return exit,
                         };
@@ -950,7 +944,7 @@ impl SqlClient {
                         Err(error) => return Exit::Fail(SqlError::Memory(error)),
                     };
                     let connection =
-                        match acquire_prepared_connection(&client.kernel, &context).await {
+                        match acquire_prepared_connection(&client.kernel, cancellation).await {
                             Ok(value) => value,
                             Err(exit) => return exit,
                         };
@@ -974,22 +968,25 @@ impl SqlClient {
                         Ok(statement) => statement,
                         Err(error) => return error.into_exit(),
                     };
-                    run_transaction(
+                    run_transaction_async(
                         client.kernel,
                         reservation,
                         connection,
                         cleanup,
                         env,
                         context,
-                        move |tx| {
-                            session_query_bytes_once(
-                                tx.session,
+                        move |tx, env, context| {
+                            let input = QueryCursorInput {
+                                session: tx.session,
                                 statement,
-                                destinations,
-                                column,
-                                kind,
+                                destinations: BytesDestination {
+                                    destinations,
+                                    column,
+                                    kind,
+                                },
                                 first,
-                            )
+                            };
+                            query_cursor(input, env, context)
                         },
                     )
                     .await
@@ -1087,23 +1084,21 @@ impl SqlClient {
                 if !decoder.has_borrowed_decoder_with_env() {
                     return Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder));
                 }
-                if let Err(error) = batch_needs_row(batch) {
-                    return error.into_exit();
-                }
+                let needs_row = match batch_needs_row(batch) {
+                    Ok(needs_row) => needs_row,
+                    Err(error) => return error.into_exit(),
+                };
                 let connection =
-                    match acquire_transaction_connection(&client.kernel, &context).await {
+                    match acquire_transaction_connection(&client.kernel, cancellation).await {
                         Ok(connection) => connection,
                         Err(exit) => return exit,
                     };
-                let first = match reserve_batch_first_row(batch, &client.kernel) {
-                    Ok(first) => first,
-                    Err(error) => return error.into_exit(),
-                };
                 #[expect(
                     clippy::result_large_err,
                     reason = "retains owned SQL diagnostics without an extra heap allocation"
                 )]
                 let input = (|| {
+                    let first = reserve_batch_first_row(batch, &client.kernel, Some(needs_row))?;
                     let frames = reserve_batch_cursor(
                         &context,
                         batch_cursor::<R, BatchRowsDestination<A, R>>,
@@ -1119,31 +1114,24 @@ impl SqlClient {
                         .reserve_optional_cleanup()
                         .map_err(SqlError::Memory)?;
                     let (batch, builder) = take_batch_input(batch, builder)?;
-                    Ok::<_, SqlError>((frames, batch, builder, reservation, cleanup))
+                    Ok::<_, SqlError>((frames, batch, builder, reservation, first, cleanup))
                 })();
-                let (frames, batch, builder, reservation, cleanup) = match input {
+                let (frames, batch, builder, reservation, first, cleanup) = match input {
                     Ok(input) => input,
                     Err(error) => return error.into_exit(),
                 };
-                run_transaction_async(
+                let destination = BatchRowsDestination {
+                    rows: builder,
+                    decoder,
+                };
+                run_framed_batch_transaction(
                     client.kernel,
-                    reservation,
-                    Some(connection),
-                    cleanup,
+                    connection,
+                    frames,
+                    (batch, destination, reservation, first, cleanup),
                     env,
                     context,
-                    move |tx, env, _| async move {
-                        let input = BatchCursorInput {
-                            session: tx.session,
-                            batch,
-                            destination: BatchRowsDestination {
-                                rows: builder,
-                                decoder,
-                            },
-                            first,
-                        };
-                        frames.run(input, env, batch_cursor::<R, _>).await
-                    },
+                    batch_cursor::<R, _>,
                 )
                 .await
             }
@@ -1263,19 +1251,17 @@ impl SqlClient {
                     Err(error) => return Exit::Fail(SqlError::Memory(error)),
                 };
                 let batch = batch.value();
-                if let Err(error) = batch_needs_row(batch) {
-                    return error.into_exit();
-                }
+                let needs_row = match batch_needs_row(batch) {
+                    Ok(needs_row) => needs_row,
+                    Err(error) => return error.into_exit(),
+                };
                 let connection =
-                    match acquire_transaction_connection(&client.kernel, &context).await {
+                    match acquire_transaction_connection(&client.kernel, cancellation).await {
                         Ok(connection) => connection,
                         Err(exit) => return exit,
                     };
-                let first = match reserve_batch_first_row(batch, &client.kernel) {
-                    Ok(first) => first,
-                    Err(error) => return Exit::Fail(error),
-                };
                 let input = (|| {
+                    let first = reserve_batch_first_row(batch, &client.kernel, Some(needs_row))?;
                     let frames =
                         reserve_batch_cursor(&context, batch_cursor::<R, BatchBytesDestination>)
                             .map_err(SqlError::Memory)?;
@@ -1290,28 +1276,20 @@ impl SqlClient {
                         .reserve_optional_cleanup()
                         .map_err(SqlError::Memory)?;
                     let (batch, destination) = take_bytes_batch(batch, destination)?;
-                    Ok((frames, batch, destination, reservation, cleanup))
+                    Ok((frames, batch, destination, reservation, first, cleanup))
                 })();
-                let (frames, batch, destination, reservation, cleanup) = match input {
+                let (frames, batch, destination, reservation, first, cleanup) = match input {
                     Ok(input) => input,
                     Err(error) => return Exit::Fail(error),
                 };
-                run_transaction_async(
+                run_framed_batch_transaction(
                     client.kernel,
-                    reservation,
-                    Some(connection),
-                    cleanup,
+                    connection,
+                    frames,
+                    (batch, destination, reservation, first, cleanup),
                     env,
                     context,
-                    move |tx, env, _| async move {
-                        let input = BatchCursorInput {
-                            session: tx.session,
-                            batch,
-                            destination,
-                            first,
-                        };
-                        frames.run(input, env, batch_cursor::<R, _>).await
-                    },
+                    batch_cursor::<R, _>,
                 )
                 .await
             }
@@ -1359,44 +1337,31 @@ impl SqlClient {
                 return effect_fail! {pool:recipes,error:error,on_capacity:SqlError::Memory,};
             }
         };
+        let factory = match storage.capture(statement.into_factory()) {
+            Ok(factory) => factory,
+            Err(error) => return Effect::construction_refused(&storage, error),
+        };
         let kernel = self.kernel.clone();
-        let statement = effect::effect_try_sync! {storage:&storage,body:statement.into_factory(),on_error:core::convert::identity,};
         effect_future! {
-            exit_with_context; storage:&storage, body: move |environment, context| {
-            let kernel = kernel.clone();
-            let statement = statement.try_clone_recipe();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() { return Exit::Interrupted; }
-                let statement = match statement {
-                    Ok(statement) => statement,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                let session = match kernel.session().await {
-                    Ok(session) => session,
-                    Err(error) => return error.into_exit(),
-                };
-                let result = AssertUnwindSafe(async {
-
-                    match effect! {run_in_context;context:context,program:statement,environment:environment,}.await {
-                        Exit::Success(statement) => match session.execute(statement).await {
-                            Ok(result) if !cancellation.is_requested() => Exit::Success(result.rows_affected()),
-                            Ok(_) => Exit::Interrupted,
-                            Err(error) => error.into_exit(),
-                        },
-                        Exit::Fail(error) => error.into_exit(),
-                        Exit::Die(defect) => Exit::Die(defect),
-                        Exit::Interrupted => Exit::Interrupted,
-                        Exit::FinalizationFailed(details) => Exit::FinalizationFailed(details),
+            exit_with_context; storage:&storage, body: move |_, context| {
+                let kernel = kernel.clone();
+                let factory = factory.try_clone();
+                async move {
+                    let cancellation = match context.cancellation() {
+                        Ok(cancellation) => cancellation,
+                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                    };
+                    if cancellation.is_requested() {
+                        return Exit::Interrupted;
                     }
-                }).catch_unwind().await;
-                let outcome = match result {
-                    Ok(outcome) => outcome,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                };
-                append_session_close(outcome, &session).await
-            }
-        }, }
+                    let factory = match factory {
+                        Ok(factory) => factory,
+                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                    };
+                    run_client_execute(&kernel, factory.value(), cancellation).await
+                }
+            },
+        }
     }
     /// Stage every native result before decoding into explicitly funded output.
     /// Both row quotas and all adapter diagnostics are admitted before provider work.
@@ -1460,56 +1425,36 @@ impl SqlClient {
                 return effect_fail! {pool:recipes,error:error,on_capacity:SqlError::Memory,};
             }
         };
+        let factory = match storage.capture(statement.into_factory()) {
+            Ok(factory) => factory,
+            Err(error) => return Effect::construction_refused(&storage, error),
+        };
         let kernel = self.kernel.clone();
-        let statement = effect::effect_try_sync! {storage:&storage,body:statement.into_factory(),on_error:core::convert::identity,};
         effect_future! {
             exit_with_context; storage:&storage, body: move |env, context| {
-            let kernel = kernel.clone();
-            let statement = statement.try_clone_recipe();
-            let decoder = decoder.try_clone();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let statement=match statement {Ok(statement)=>statement,Err(error)=>return Exit::Fail(SqlError::Memory(error)),};
-                let decoder = match decoder { Ok(decoder) => decoder, Err(error) => return Exit::Fail(SqlError::Memory(error)), };
-                let session = match kernel.session().await {
-                    Ok(session) => session,
-                    Err(error) => return error.into_exit(),
-                };
-                let work = AssertUnwindSafe(async {
-
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
+                let kernel = kernel.clone();
+                let factory = factory.try_clone();
+                let decoder = decoder.try_clone();
+                async move {
+                    {
+                        let cancellation = match context.cancellation() {
+                            Ok(cancellation) => cancellation,
+                            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                        };
+                        if cancellation.is_requested() {
+                            return Exit::Interrupted;
+                        }
                     }
-                    let statement = match effect! {run_in_context;context:context,program:statement,environment:Arc::clone(&env),}.await {
-                        Exit::Success(statement)=>statement,
-                        Exit::Fail(error)=>return error.into_exit(),
-                        Exit::Die(defect)=>return Exit::Die(defect),
-                        Exit::Interrupted=>return Exit::Interrupted,
-                        Exit::FinalizationFailed(details)=>return Exit::FinalizationFailed(details),
+                    let (factory, decoder) = match (factory, decoder) {
+                        (Ok(factory), Ok(decoder)) => (factory, decoder),
+                        (Err(error), _) | (_, Err(error)) => {
+                            return Exit::Fail(SqlError::Memory(error));
+                        }
                     };
-                    match session.first(statement).await {
-                        Ok(None) if cancellation.is_requested() => Exit::Interrupted,
-                        Ok(None) => Exit::Success(None),
-                        Ok(Some(row)) => match decoder
-                                .decode(row, env, context.clone())
-                                .await
-                                .map_error(SqlError::Decode)
-                                .into_failure::<Option<A>>() {
-                            Ok(value) => Exit::Success(Some(value)),
-                            Err(exit) => exit,
-                        },
-                        Err(error) => error.into_exit(),
-                    }
-                })
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
-                append_session_close(work, &session).await
-            }
-        }, }
+                    run_client_first(&kernel, factory.value(), &decoder, env, context).await
+                }
+            },
+        }
     }
     /// Read the first row of an explicitly selected read-only statement through
     /// a prepared cursor and synchronous borrowed projection. The cursor is
@@ -1597,10 +1542,6 @@ impl SqlClient {
     }
 
     /// Read a required scalar from ordinal zero through `SQLx` native Type/Decode.
-    #[expect(
-        clippy::result_large_err,
-        reason = "retains the owned SQL error representation without an extra heap allocation"
-    )]
     pub fn scalar<M, T, R>(&self, statement: impl StatementSource<M>) -> Effect<T, SqlError, R>
     where
         T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
@@ -1613,33 +1554,29 @@ impl SqlClient {
                 return effect_fail! {pool:recipes,error:error,on_capacity:SqlError::Memory,};
             }
         };
-        let selected = match recipes.try_clone() {
-            Ok(selected) => selected,
-            Err(error) => {
-                return effect_fail! {pool:recipes,error:error,on_capacity:SqlError::Memory,};
-            }
+        let factory = match storage.capture(statement.into_factory()) {
+            Ok(factory) => factory,
+            Err(error) => return Effect::construction_refused(&storage, error),
         };
-        effect! {
-            bind; storage:&storage,
-            program: sql! {
-                first;
-                client: self,
-                statement: statement,
-                decoder: row! {
-                    project: |row| {
-                        row.try_get(0).map_err(|source| crate::RowError::Native {
-                            column: crate::ColumnKey::Ordinal(0),
-                            source,
-                        })
-                    },
-                },
-            },
-            body: move |value| {
-                let storage=match effect! {construction;pool:&selected,on_capacity:SqlError::Memory,}{
-                    Ok(storage)=>storage,
-                    Err(error)=>return effect_fail! {pool:&selected,error:error,on_capacity:SqlError::Memory,},
-                };
-                value.map_or_else(|| effect_fail! { storage:&storage,error: SqlError::RowAbsent, }, |value| effect_sync! { once; storage:&storage, body: move || value, })
+        let kernel = self.kernel.clone();
+        effect_future! {
+            exit_with_context; storage:&storage, body: move |_, context| {
+                let kernel = kernel.clone();
+                let factory = factory.try_clone();
+                async move {
+                    let cancellation = match context.cancellation() {
+                        Ok(cancellation) => cancellation,
+                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                    };
+                    if cancellation.is_requested() {
+                        return Exit::Interrupted;
+                    }
+                    let factory = match factory {
+                        Ok(factory) => factory,
+                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                    };
+                    run_client_scalar(&kernel, factory.value(), cancellation).await
+                }
             },
         }
     }
@@ -1655,21 +1592,35 @@ impl SqlClient {
         let kernel = self.kernel.clone();
         let statements = Arc::new(statements);
         effect_future! {
-            exit_with_context; body: move |env, context| {
-            let kernel = kernel.clone();
-            let statements = statements.clone();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
+            exit_with_context; body: move |_, context| {
+                let kernel = kernel.clone();
+                let statements = statements.clone();
+                async move {
+                    let cancellation = match context.cancellation() {
+                        Ok(cancellation) => cancellation,
+                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                    };
+                    if cancellation.is_requested() {
+                        return Exit::Interrupted;
+                    }
+                    let session = match kernel.session().await {
+                        Ok(session) => session,
+                        Err(error) => return error.into_exit(),
+                    };
+                    let outcome = AssertUnwindSafe(run_session_batch(
+                        &session,
+                        statements.as_ref(),
+                        cancellation,
+                    ))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
+                    let outcome = append_session_close(outcome, &session).await;
+                    drop(session);
+                    outcome
                 }
-                let session = match kernel.session().await {
-                    Ok(session) => session,
-                    Err(error) => return error.into_exit(),
-                };
-                run_owned_session_batch(session, statements, env, context).await
-            }
-        }, }
+            },
+        }
     }
     /// Incrementally fold rows under a live private cursor; accumulator and row payloads move.
     pub fn fold_rows<M, A, S, R>(
@@ -1782,7 +1733,10 @@ impl SqlClient {
             let kernel = kernel.clone();
             let body = body.clone();
             async move {
-                let connection = match acquire_prepared_connection(&kernel, &context).await { Ok(value) => value, Err(exit) => return exit };
+                let connection = match acquire_prepared_connection_in(&kernel, &context).await {
+                    Ok(value) => value,
+                    Err(exit) => return exit,
+                };
                 let reservation = if connection.is_some() {
                     match kernel.reserve_optional_callback_session() { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) }
                 } else { None };
@@ -1813,7 +1767,7 @@ impl SqlClient {
                     let input = match crate::try_prepared_lock(&body) { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
                     if input.is_none() { return Exit::Fail(SqlError::Consumed); }
                 }
-                let connection = match acquire_prepared_connection(&client.kernel, &context).await { Ok(value) => value, Err(exit) => return exit };
+                let connection = match acquire_prepared_connection(&client.kernel, cancellation).await { Ok(value) => value, Err(exit) => return exit };
                 let reservation = if connection.is_some() {
                     match client.kernel.reserve_optional_callback_session() { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) }
                 } else { None };
@@ -2176,9 +2130,18 @@ impl SqlTransaction {
                         Ok(statement) => statement,
                         Err(error) => return error.into_exit(),
                     };
-                    run_savepoint(session, reservation, cleanup, env, context, move |tx| {
-                        session_query_rows_once(tx.session, statement, builder, decoder, first)
-                    })
+                    run_savepoint_async(
+                        session,
+                        reservation,
+                        cleanup,
+                        env,
+                        context,
+                        move |tx, env, context| {
+                            let input =
+                                rows_cursor_input(tx.session, statement, builder, decoder, first);
+                            query_cursor(input, env, context)
+                        },
+                    )
                     .await
                 })
                 .catch_unwind()
@@ -2408,16 +2371,26 @@ impl SqlTransaction {
                         Ok(statement) => statement,
                         Err(error) => return error.into_exit(),
                     };
-                    run_savepoint(session, reservation, cleanup, env, context, move |tx| {
-                        session_query_bytes_once(
-                            tx.session,
-                            statement,
-                            destinations,
-                            column,
-                            kind,
-                            first,
-                        )
-                    })
+                    run_savepoint_async(
+                        session,
+                        reservation,
+                        cleanup,
+                        env,
+                        context,
+                        move |tx, env, context| {
+                            let input = QueryCursorInput {
+                                session: tx.session,
+                                statement,
+                                destinations: BytesDestination {
+                                    destinations,
+                                    column,
+                                    kind,
+                                },
+                                first,
+                            };
+                            query_cursor(input, env, context)
+                        },
+                    )
                     .await
                 })
                 .catch_unwind()
@@ -2495,8 +2468,8 @@ impl SqlTransaction {
                         )))
                     } else {
                         (|| {
+                            let needs_row = batch_needs_row(&batch).map_err(Exit::Fail)?;
                             let session = if transaction.session.is_prepared() {
-                                batch_needs_row(&batch).map_err(Exit::Fail)?;
                                 Some(
                                     transaction
                                         .session
@@ -2507,7 +2480,7 @@ impl SqlTransaction {
                                 None
                             };
                             admit_savepoint_session(session, &transaction.session, |active| {
-                                let first = if batch_needs_row(&batch)? {
+                                let first = if needs_row {
                                     active.reserve_optional_rows()?
                                 } else {
                                     None
@@ -2547,24 +2520,17 @@ impl SqlTransaction {
                         effect::memory::MemoryError::InvalidLayout,
                     ));
                 };
-                run_savepoint_async(
+                let destination = BatchRowsDestination {
+                    rows: builder,
+                    decoder,
+                };
+                run_framed_batch_savepoint(
                     session,
-                    reservation,
-                    cleanup,
+                    frames,
+                    (batch, destination, reservation, first, cleanup),
                     env,
                     context,
-                    move |tx, env, _| async move {
-                        let input = BatchCursorInput {
-                            session: tx.session,
-                            batch,
-                            destination: BatchRowsDestination {
-                                rows: builder,
-                                decoder,
-                            },
-                            first,
-                        };
-                        frames.run(input, env, batch_cursor::<R, _>).await
-                    },
+                    batch_cursor::<R, _>,
                 )
                 .await
             }
@@ -2602,20 +2568,21 @@ impl SqlTransaction {
                         )))
                     } else {
                         (|| {
-                            let session = if transaction.session.is_prepared() {
-                                batch_needs_row(&batch).map_err(Exit::Fail)?;
-                                Some(
-                                    transaction
-                                        .session
-                                        .try_clone_prepared()
-                                        .map_err(|error| Exit::Fail(SqlError::Memory(error)))?,
-                                )
-                            } else {
-                                None
-                            };
+                            let (session, needs_row) =
+                                if transaction.session.is_prepared() {
+                                    let needs_row = batch_needs_row(&batch).map_err(Exit::Fail)?;
+                                    (
+                                        Some(transaction.session.try_clone_prepared().map_err(
+                                            |error| Exit::Fail(SqlError::Memory(error)),
+                                        )?),
+                                        Some(needs_row),
+                                    )
+                                } else {
+                                    (None, None)
+                                };
                             admit_savepoint_session(session, &transaction.session, |active| {
                                 let reservation = active.reserve_savepoint()?;
-                                let input = prepare_batch_input(&batch, &rows, active)?;
+                                let input = prepare_batch_input(&batch, &rows, active, needs_row)?;
                                 Ok((reservation, input))
                             })
                             .into_failure()
@@ -2639,9 +2606,25 @@ impl SqlTransaction {
                         effect::memory::MemoryError::InvalidLayout,
                     ));
                 };
-                run_savepoint(session, reservation, cleanup, env, context, move |tx| {
-                    session_batch_rows_once(tx.session, batch, builder, decoder, first)
-                })
+                run_savepoint_async(
+                    session,
+                    reservation,
+                    cleanup,
+                    env,
+                    context,
+                    move |tx, env, context| {
+                        let input = BatchCursorInput {
+                            session: tx.session,
+                            batch,
+                            destination: BatchRowsDestination {
+                                rows: builder,
+                                decoder,
+                            },
+                            first,
+                        };
+                        batch_cursor(input, env, context)
+                    },
+                )
                 .await
             }
         };
@@ -2716,9 +2699,7 @@ impl SqlTransaction {
                         Err(Exit::Interrupted)
                     } else {
                         (|| {
-                            if transaction.session.is_prepared() {
-                                batch_needs_row(&batch).map_err(Exit::Fail)?;
-                            }
+                            let needs_row = batch_needs_row(&batch).map_err(Exit::Fail)?;
                             let session = if transaction.session.is_prepared() {
                                 Some(
                                     transaction
@@ -2730,7 +2711,7 @@ impl SqlTransaction {
                                 None
                             };
                             admit_savepoint_session(session, &transaction.session, |active| {
-                                let first = if batch_needs_row(&batch)? {
+                                let first = if needs_row {
                                     active.reserve_optional_rows()?
                                 } else {
                                     None
@@ -2771,21 +2752,13 @@ impl SqlTransaction {
                         effect::memory::MemoryError::InvalidLayout,
                     ));
                 };
-                run_savepoint_async(
+                run_framed_batch_savepoint(
                     session,
-                    reservation,
-                    cleanup,
+                    frames,
+                    (batch, destination, reservation, first, cleanup),
                     env,
                     context,
-                    move |tx, env, _| async move {
-                        let input = BatchCursorInput {
-                            session: tx.session,
-                            batch,
-                            destination,
-                            first,
-                        };
-                        frames.run(input, env, batch_cursor::<R, _>).await
-                    },
+                    batch_cursor::<R, _>,
                 )
                 .await
             }
@@ -2825,17 +2798,18 @@ impl SqlTransaction {
                         Err(Exit::Interrupted)
                     } else {
                         (|| {
-                            let session = if transaction.session.is_prepared() {
-                                batch_needs_row(&batch).map_err(Exit::Fail)?;
-                                Some(
-                                    transaction
-                                        .session
-                                        .try_clone_prepared()
-                                        .map_err(|error| Exit::Fail(SqlError::Memory(error)))?,
-                                )
-                            } else {
-                                None
-                            };
+                            let (session, needs_row) =
+                                if transaction.session.is_prepared() {
+                                    let needs_row = batch_needs_row(&batch).map_err(Exit::Fail)?;
+                                    (
+                                        Some(transaction.session.try_clone_prepared().map_err(
+                                            |error| Exit::Fail(SqlError::Memory(error)),
+                                        )?),
+                                        Some(needs_row),
+                                    )
+                                } else {
+                                    (None, None)
+                                };
                             admit_savepoint_session(session, &transaction.session, |active| {
                                 let reservation = active.reserve_savepoint()?;
                                 let destination = BatchBytesDestination::reserve(
@@ -2845,11 +2819,12 @@ impl SqlTransaction {
                                     kind,
                                 )
                                 .map_err(SqlError::Memory)?;
-                                let first = if batch_needs_row(&batch)? {
-                                    active.reserve_optional_rows()?
-                                } else {
-                                    None
-                                };
+                                let first =
+                                    if needs_row.map_or_else(|| batch_needs_row(&batch), Ok)? {
+                                        active.reserve_optional_rows()?
+                                    } else {
+                                        None
+                                    };
                                 let cleanup = active
                                     .reserve_optional_cleanup()
                                     .map_err(SqlError::Memory)?;
@@ -2872,9 +2847,22 @@ impl SqlTransaction {
                         effect::memory::MemoryError::InvalidLayout,
                     ));
                 };
-                run_savepoint(session, reservation, cleanup, env, context, move |tx| {
-                    session_batch_destination_once(tx.session, batch, destination, first)
-                })
+                run_savepoint_async(
+                    session,
+                    reservation,
+                    cleanup,
+                    env,
+                    context,
+                    move |tx, env, context| {
+                        let input = BatchCursorInput {
+                            session: tx.session,
+                            batch,
+                            destination,
+                            first,
+                        };
+                        batch_cursor(input, env, context)
+                    },
+                )
                 .await
             }
         };
@@ -2967,27 +2955,7 @@ impl SqlTransaction {
         + Sync
         + 'static,
     ) -> Effect<A, SqlError, R> {
-        let session = self.session.clone();
-        let body = Arc::new(body);
-        effect_future! {
-            exit_with_context; body: move |_, context| {
-            let session = session.try_clone_prepared();
-            let body = body.clone();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let session = match session {
-                    Ok(session) => session,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                match sql! { session_native; session: session, body: |connection| body(connection), }.await {
-                    Ok(value) => Exit::Success(value),
-                    Err(error) => error.into_exit(),
-                }
-            }
-        }, }
+        session_native(self.session.clone(), body)
     }
 }
 
@@ -2995,25 +2963,33 @@ impl SqlTransaction {
 pub struct Sql;
 impl Sql {
     /// Execute a factory or transferred statement/Result in the selected client's independent session.
-    #[expect(
-        clippy::result_large_err,
-        reason = "retains the owned SQL error representation without an extra heap allocation"
-    )]
     pub fn execute<M, R: HasSqlClient + Send + Sync + 'static>(
         statement: impl StatementSource<M>,
     ) -> Effect<u64, SqlError, R> {
         let statement = Arc::new(statement.into_factory());
-        effect! {
-            let statement = statement.clone();
-            let client = service! { env |env: &R| { env.sql_client().clone() }, }?;
-            sql! { execute; client: client, statement: move || statement(), }?
+        effect_future! {
+            exit_with_context; body: move |environment: Arc<R>, context| {
+                let statement = statement.clone();
+                async move {
+                    let cancellation = match context.cancellation() {
+                        Ok(cancellation) => cancellation,
+                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                    };
+                    if cancellation.is_requested() {
+                        return Exit::Interrupted;
+                    }
+                    let kernel = match catch_unwind(AssertUnwindSafe(|| {
+                        environment.sql_client().kernel.clone()
+                    })) {
+                        Ok(kernel) => kernel,
+                        Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+                    };
+                    run_client_execute(&kernel, statement.as_ref(), cancellation).await
+                }
+            },
         }
     }
     /// Decode a fresh or transferred statement using the selected client and original R.
-    #[expect(
-        clippy::result_large_err,
-        reason = "retains the owned SQL error representation without an extra heap allocation"
-    )]
     pub fn query<M, A: Send + 'static, R: HasSqlClient + Send + Sync + 'static>(
         statement: impl StatementSource<M>,
         decoder: RowDecoder<A, R>,
@@ -3031,36 +3007,66 @@ impl Sql {
         effect_future! { exit_with_context; storage:storage, body:move |environment:Arc<R>,context| {
             let factory = factory.try_clone();
             let decoder = decoder.try_clone();
-            let memory = memory.try_clone();
+            let admission = memory.admit();
             async move {
                 let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
                 if cancellation.is_requested() { return Exit::Interrupted; }
-                let (factory,decoder,memory) = match (factory,decoder,memory) {
-                    (Ok(factory),Ok(decoder),Ok(memory)) => (factory,decoder,memory),
+                let (factory,decoder,admission) = match (factory,decoder,admission) {
+                    (Ok(factory),Ok(decoder),Ok(admission)) => (factory,decoder,admission),
                     (Err(error),_,_) | (_,Err(error),_) | (_,_,Err(error)) => return Exit::Fail(SqlError::Memory(error)),
                 };
-                let program = sql! {query;client:environment.sql_client(),memory:&memory,
-                    statement:move || factory.value()(),decoder:decoder,};
-                effect! {run_in_context;context:context,program:program,environment:environment,}.await
+                let kernel = match catch_unwind(AssertUnwindSafe(|| {
+                    environment.sql_client().kernel.clone()
+                })) {
+                    Ok(kernel) => kernel,
+                    Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+                };
+                crate::query::run(
+                    crate::query::QueryLease::Acquire(&kernel),
+                    factory.value(),
+                    &decoder,
+                    environment,
+                    context,
+                    admission,
+                )
+                .await
             }
         }, }
     }
     /// Decode one optional row from a factory or owned input; only true absence becomes `None`.
-    #[expect(
-        clippy::result_large_err,
-        reason = "retains the owned SQL error representation without an extra heap allocation"
-    )]
     pub fn first<M, A: Send + 'static, R: HasSqlClient + Send + Sync + 'static>(
         statement: impl StatementSource<M>,
         decoder: RowDecoder<A, R>,
     ) -> Effect<Option<A>, SqlError, R> {
         let statement = Arc::new(statement.into_factory());
-        effect! {
-            let statement = statement.clone();
-            let decoder = decoder.try_clone();
-            let decoder = effect_from_result! { once; result: decoder.map_err(SqlError::Memory), }?;
-            let client = service! { env |env: &R| { env.sql_client().clone() }, }?;
-            sql! { first; client: client, statement: move || statement(), decoder: decoder, }?
+        effect_future! {
+            exit_with_context; body: move |environment: Arc<R>, context| {
+                let statement = statement.clone();
+                let decoder = decoder.try_clone();
+                async move {
+                    {
+                        let cancellation = match context.cancellation() {
+                            Ok(cancellation) => cancellation,
+                            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                        };
+                        if cancellation.is_requested() {
+                            return Exit::Interrupted;
+                        }
+                    }
+                    let decoder = match decoder {
+                        Ok(decoder) => decoder,
+                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                    };
+                    let kernel = match catch_unwind(AssertUnwindSafe(|| {
+                        environment.sql_client().kernel.clone()
+                    })) {
+                        Ok(kernel) => kernel,
+                        Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+                    };
+                    run_client_first(&kernel, statement.as_ref(), &decoder, environment, context)
+                        .await
+                }
+            },
         }
     }
 }
@@ -3530,14 +3536,14 @@ async fn run_prepared_savepoint_batch<D: BatchDestination<()>>(
     reason = "retains the original SQL exit channels without heap allocation"
 )]
 /// Check out a connection early only for kernels configured to admit one before transaction execution.
-async fn acquire_prepared_connection<A, C: SqlCancellation + Send>(
+async fn acquire_prepared_connection<A, C: SqlCancellationProbe>(
     kernel: &SqlKernel,
-    context: C,
+    cancellation: C,
 ) -> Result<Option<sqlx::pool::PoolConnection<Turso>>, Exit<A, SqlError>> {
     if !kernel.early_checkout_configured() {
         return Ok(None);
     }
-    acquire_transaction_connection(kernel, context)
+    acquire_transaction_connection(kernel, cancellation)
         .await
         .map(Some)
 }
@@ -3546,28 +3552,37 @@ async fn acquire_prepared_connection<A, C: SqlCancellation + Send>(
     clippy::result_large_err,
     reason = "retains the original SQL exit channels without heap allocation"
 )]
-/// Verify write authority and check cancellation on both sides of native connection checkout.
-async fn acquire_transaction_connection<A, C: SqlCancellation + Send>(
+/// Check out an early prepared connection after validating the native context's cancellation handle.
+async fn acquire_prepared_connection_in<A>(
     kernel: &SqlKernel,
-    context: C,
+    context: &NativeContext,
+) -> Result<Option<sqlx::pool::PoolConnection<Turso>>, Exit<A, SqlError>> {
+    let cancellation = context
+        .cancellation()
+        .map_err(|error| Exit::Fail(SqlError::Memory(error)))?;
+    acquire_prepared_connection(kernel, cancellation).await
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "retains the original SQL exit channels without heap allocation"
+)]
+/// Verify write authority and check cancellation on both sides of native connection checkout.
+async fn acquire_transaction_connection<A, C: SqlCancellationProbe>(
+    kernel: &SqlKernel,
+    cancellation: C,
 ) -> Result<sqlx::pool::PoolConnection<Turso>, Exit<A, SqlError>> {
     if let Err(error) = kernel.require_authoritative() {
         return Err(error.into_exit());
     }
-    if context
-        .requested()
-        .map_err(|error| Exit::Fail(SqlError::Memory(error)))?
-    {
+    if cancellation.is_requested() {
         return Err(Exit::Interrupted);
     }
     let connection = kernel
         .acquire_connection()
         .await
         .map_err(SqlError::into_exit)?;
-    if context
-        .requested()
-        .map_err(|error| Exit::Fail(SqlError::Memory(error)))?
-    {
+    if cancellation.is_requested() {
         drop(connection);
         return Err(Exit::Interrupted);
     }
@@ -3611,7 +3626,9 @@ where
         Ok(cancellation) => cancellation,
         Err(error) => return Exit::Fail(SqlError::Memory(error)),
     };
-    if let Err(error) = kernel.require_authoritative() {
+    if connection.is_none()
+        && let Err(error) = kernel.require_authoritative()
+    {
         return error.into_exit();
     }
     if cancellation.is_requested() {
@@ -3678,9 +3695,6 @@ async fn run_prepared_transaction<B: PreparedTransactionBody>(
     cancellation: FutureContext<SqlError>,
     body: B,
 ) -> Exit<B::Output, SqlError> {
-    if let Err(error) = kernel.require_authoritative() {
-        return error.into_exit();
-    }
     if cancellation.is_requested() {
         return Exit::Interrupted;
     }
@@ -3807,9 +3821,11 @@ fn prepare_batch_input<A: Send + 'static>(
     batch: &BatchInput,
     rows: &PreparedSqlRowsPool<PreparedSqlBatchItem<A>>,
     session: &NativeSession,
+    needs_row: Option<bool>,
 ) -> Result<BatchRowsAdmission<A>, SqlError> {
     let builder = rows.reserve().map_err(SqlError::Memory)?;
-    let first = if batch_needs_row(batch)? {
+    let needs_row = needs_row.map_or_else(|| batch_needs_row(batch), Ok)?;
+    let first = if needs_row {
         session.reserve_optional_rows()?
     } else {
         None
@@ -3829,8 +3845,9 @@ fn prepare_batch_input<A: Send + 'static>(
 fn reserve_batch_first_row(
     batch: &BatchInput,
     kernel: &SqlKernel,
+    needs_row: Option<bool>,
 ) -> Result<Option<ReservedNativeRows>, SqlError> {
-    if batch_needs_row(batch)? {
+    if needs_row.map_or_else(|| batch_needs_row(batch), Ok)? {
         kernel.reserve_optional_rows()
     } else {
         Ok(None)
@@ -3846,12 +3863,13 @@ fn prepare_batch_input_with_session<A: Send + 'static>(
     batch: &BatchInput,
     rows: &PreparedSqlRowsPool<PreparedSqlBatchItem<A>>,
     kernel: &SqlKernel,
+    needs_row: Option<bool>,
 ) -> Result<BatchAdmission<A>, SqlError> {
     let builder = rows.reserve().map_err(SqlError::Memory)?;
     let reservation = kernel
         .reserve_optional_callback_session()
         .map_err(SqlError::Memory)?;
-    let first = reserve_batch_first_row(batch, kernel)?;
+    let first = reserve_batch_first_row(batch, kernel, needs_row)?;
     let cleanup = kernel
         .reserve_optional_cleanup()
         .map_err(SqlError::Memory)?;
@@ -3923,25 +3941,6 @@ fn take_batch_input<A: Send + 'static>(
         .ok_or(SqlError::Memory(MemoryError::Busy))??;
     batch.materialize_reserved_all()?;
     Ok((batch, builder))
-}
-
-/// Build a one-shot batch body for the provided session and typed output destination.
-fn session_batch_rows_once<A: Send + 'static, R: Send + Sync + 'static>(
-    session: NativeSession,
-    batch: PreparedSqlBatch,
-    builder: PreparedSqlRowsBuilder<PreparedSqlBatchItem<A>>,
-    decoder: RowDecoder<A, R>,
-    first: Option<ReservedNativeRows>,
-) -> Effect<PreparedSqlRows<PreparedSqlBatchItem<A>>, SqlError, R> {
-    session_batch_destination_once(
-        session,
-        batch,
-        BatchRowsDestination {
-            rows: builder,
-            decoder,
-        },
-        first,
-    )
 }
 
 /// Decode and publish batch results while preserving each producing statement index.
@@ -4093,37 +4092,6 @@ impl<A: Send + 'static, R: Send + Sync + 'static> BatchDestination<()>
         self.rows.finish()
     }
 }
-/// Build the one-shot session batch body around an admitted destination and first-row reservation.
-fn session_batch_destination_once<R: Send + Sync + 'static, D: BatchDestination<R>>(
-    session: NativeSession,
-    batch: PreparedSqlBatch,
-    destination: D,
-    first: Option<ReservedNativeRows>,
-) -> Effect<D::Output, SqlError, R> {
-    let prepared = session.is_prepared();
-    let inputs = Mutex::new(Some(BatchCursorInput {
-        session,
-        batch,
-        destination,
-        first,
-    }));
-    effect_future! {
-        exit_with_context; body: move |env: Arc<R>, context| {
-            let input = if prepared {
-                crate::try_prepared_lock(&inputs).map(|mut input| input.take())
-            } else {
-                Ok(inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
-            };
-            async move {
-                match input {
-                    Ok(Some(input)) => batch_cursor(input, env, context).await,
-                    Ok(None) => Exit::Fail(SqlError::Consumed),
-                    Err(error) => Exit::Fail(SqlError::Memory(error)),
-                }
-            }
-        },
-    }
-}
 
 /// Complete batch cursor capture: session, statements, output destination, and first row reservation.
 struct BatchCursorInput<D, S = NativeSession> {
@@ -4149,29 +4117,24 @@ async fn batch_cursor<R: Send + Sync + 'static, D: BatchDestination<R>>(
     env: Arc<R>,
     context: NativeContext,
 ) -> Exit<D::Output, SqlError> {
-    batch_cursor_shared(input, env.as_ref(), &context, None).await
-}
-
-/// Map a cancellation request or unavailable cancellation capability into a terminal SQL outcome.
-fn cursor_requested_exit<A, C: SqlCancellation + ?Sized>(context: &C) -> Option<Exit<A, SqlError>> {
-    match context.requested() {
-        Ok(false) => None,
-        Ok(true) => Some(Exit::Interrupted),
-        Err(error) => Some(Exit::Fail(SqlError::Memory(error))),
-    }
+    let cancellation = match context.cancellation() {
+        Ok(cancellation) => cancellation,
+        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+    };
+    batch_cursor_shared(input, env.as_ref(), cancellation, None).await
 }
 
 /// Drive the native batch incrementally, committing decoded items before requesting more.
 async fn batch_cursor_shared<R, D, C, S>(
     input: BatchCursorInput<D, S>,
     env: &R,
-    context: C,
+    cancellation: C,
     panic: Option<effect::PreparedPanicReservation>,
 ) -> Exit<D::Output, SqlError>
 where
     R: Send + Sync + 'static,
     D: BatchDestination<R>,
-    C: SqlCancellation + Send,
+    C: SqlCancellationProbe,
     S: Borrow<NativeSession> + Send,
 {
     let BatchCursorInput {
@@ -4184,8 +4147,8 @@ where
         let session = session.borrow();
         let mut index = 0usize;
         while !batch.is_empty() {
-            if let Some(exit) = cursor_requested_exit(&context) {
-                return exit;
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
             }
             if destination.remaining() < batch.len() {
                 return Exit::Fail(SqlError::RowLimit {
@@ -4211,15 +4174,15 @@ where
                 Err(error) => return error.into_exit(),
             };
             let outcome = loop {
-                if let Some(exit) = cursor_requested_exit(&context) {
-                    break exit;
+                if cancellation.is_requested() {
+                    break Exit::Interrupted;
                 }
                 let item = match cursor.next_item().await {
                     Ok(item) => item,
                     Err(error) => break error.into_exit(),
                 };
-                if let Some(exit) = cursor_requested_exit(&context) {
-                    break exit;
+                if cancellation.is_requested() {
+                    break Exit::Interrupted;
                 }
                 let Some(item) = item else {
                     break Exit::Success(());
@@ -4234,8 +4197,8 @@ where
                     Err(CursorDecodeError::Sql(error)) => break Exit::Fail(error),
                     Err(CursorDecodeError::Defect(defect)) => break Exit::Die(defect),
                 };
-                if let Some(exit) = cursor_requested_exit(&context) {
-                    break exit;
+                if cancellation.is_requested() {
+                    break Exit::Interrupted;
                 }
                 if let Err(error) = destination.commit(index, value) {
                     break Exit::Fail(error);
@@ -4303,26 +4266,139 @@ struct PreparedBytesDestinations {
     /// Number of output byte buffers committed as successfully copied rows.
     used: usize,
 }
-/// Prepared batch byte-output admission retaining buffers, first cursor, and cleanup state.
-type BytesBatchAdmission = (
+/// Prepared batch execution admission retaining its destination, callback session, row and cleanup state.
+type BatchTransactionAdmission<D> = (
     PreparedSqlBatch,
-    BatchBytesDestination,
+    D,
     Option<crate::kernel::PreparedSqlCallbackSessionReservation>,
     Option<ReservedNativeRows>,
     Option<effect::CleanupFailures<SqlError>>,
 );
+
+/// Prepared batch savepoint admission retaining its destination, reservation, row and cleanup state.
+type BatchSavepointAdmission<D> = (
+    PreparedSqlBatch,
+    D,
+    Option<crate::kernel::SavepointReservation>,
+    Option<ReservedNativeRows>,
+    Option<effect::CleanupFailures<SqlError>>,
+);
+
+/// Reserved contextual future frames for one batch cursor invocation.
+type BatchCursorReservation<R, D, F, A> =
+    effect::PreparedContextualFutureReservation<BatchCursorInput<D>, R, F, A, SqlError>;
+
+/// Execute an admitted batch cursor inside a transaction using its selected destination.
+fn run_batch_transaction<R: Send + Sync + 'static, D: BatchDestination<R>>(
+    kernel: SqlKernel,
+    connection: Option<sqlx::pool::PoolConnection<Turso>>,
+    prepared: BatchTransactionAdmission<D>,
+    env: Arc<R>,
+    context: NativeContext,
+) -> impl Future<Output = Exit<D::Output, SqlError>> {
+    let (batch, destination, reservation, first, cleanup) = prepared;
+    run_transaction_async(
+        kernel,
+        reservation,
+        connection,
+        cleanup,
+        env,
+        context,
+        move |tx, env, context| {
+            let input = BatchCursorInput {
+                session: tx.session,
+                batch,
+                destination,
+                first,
+            };
+            batch_cursor(input, env, context)
+        },
+    )
+}
+
+/// Run a pre-reserved framed batch cursor inside a transaction.
+fn run_framed_batch_transaction<R, D, F>(
+    kernel: SqlKernel,
+    connection: sqlx::pool::PoolConnection<Turso>,
+    frames: BatchCursorReservation<R, D, F, D::Output>,
+    prepared: BatchTransactionAdmission<D>,
+    env: Arc<R>,
+    context: NativeContext,
+    cursor: fn(BatchCursorInput<D>, Arc<R>, NativeContext) -> F,
+) -> impl Future<Output = Exit<D::Output, SqlError>>
+where
+    R: Send + Sync + 'static,
+    D: BatchDestination<R>,
+    F: Future<Output = Exit<D::Output, SqlError>> + Send + 'static,
+{
+    let (batch, destination, reservation, first, cleanup) = prepared;
+    run_transaction_async(
+        kernel,
+        reservation,
+        Some(connection),
+        cleanup,
+        env,
+        context,
+        move |tx, env, _| async move {
+            let input = BatchCursorInput {
+                session: tx.session,
+                batch,
+                destination,
+                first,
+            };
+            frames.run(input, env, cursor).await
+        },
+    )
+}
+
+/// Run a pre-reserved framed batch cursor inside a savepoint.
+fn run_framed_batch_savepoint<R, D, F>(
+    session: NativeSession,
+    frames: BatchCursorReservation<R, D, F, D::Output>,
+    prepared: BatchSavepointAdmission<D>,
+    env: Arc<R>,
+    context: NativeContext,
+    cursor: fn(BatchCursorInput<D>, Arc<R>, NativeContext) -> F,
+) -> impl Future<Output = Exit<D::Output, SqlError>>
+where
+    R: Send + Sync + 'static,
+    D: BatchDestination<R>,
+    F: Future<Output = Exit<D::Output, SqlError>> + Send + 'static,
+{
+    let (batch, destination, reservation, first, cleanup) = prepared;
+    run_savepoint_async(
+        session,
+        reservation,
+        cleanup,
+        env,
+        context,
+        move |tx, env, _| async move {
+            let input = BatchCursorInput {
+                session: tx.session,
+                batch,
+                destination,
+                first,
+            };
+            frames.run(input, env, cursor).await
+        },
+    )
+}
+
+/// Prepared batch byte-output admission retaining buffers, first cursor, and cleanup state.
+type BytesBatchAdmission = BatchTransactionAdmission<BatchBytesDestination>;
 
 /// Complete admission for a byte batch and take the pending input only once capacity is secured.
 fn finish_bytes_batch_admission(
     input: &BatchInput,
     kernel: &SqlKernel,
     destination: BatchBytesDestination,
+    needs_row: Option<bool>,
 ) -> Exit<BytesBatchAdmission, SqlError> {
     let reservation = match kernel.reserve_optional_callback_session() {
         Ok(reservation) => reservation,
         Err(error) => return Exit::Fail(SqlError::Memory(error)),
     };
-    let first = match reserve_batch_first_row(input, kernel) {
+    let first = match reserve_batch_first_row(input, kernel, needs_row) {
         Ok(first) => first,
         Err(error) => return Exit::Fail(error),
     };
@@ -4383,7 +4459,7 @@ impl BatchBytesDestination {
     ) -> Result<Self, effect::memory::MemoryError> {
         let mut rows = pool.reserve()?;
         while rows.remaining() != 0 {
-            let mut buffer = buffers.try_checkout()?;
+            let mut buffer = buffers.checkout()?;
             buffer.clear();
             if let Err(item) = rows.try_push(PreparedSqlBatchItem {
                 statement_index: 0,
@@ -4475,7 +4551,7 @@ impl PreparedBytesDestinations {
     ) -> Result<Self, effect::memory::MemoryError> {
         let mut rows = pool.reserve()?;
         while rows.remaining() != 0 {
-            let mut buffer = buffers.try_checkout()?;
+            let mut buffer = buffers.checkout()?;
             buffer.clear();
             if let Err(buffer) = rows.try_push(buffer) {
                 drop(buffer);
@@ -4691,59 +4767,6 @@ impl<A: Send + 'static, R: Send + Sync + 'static> QueryDestination<()>
     }
 }
 
-/// Build a one-shot byte query in the provided native session.
-fn session_query_bytes_once<R: Send + Sync + 'static>(
-    session: NativeSession,
-    statement: SqlStatement,
-    destinations: PreparedBytesDestinations,
-    column: crate::ColumnKey,
-    kind: PreparedSqlBytesKind,
-    first: Option<ReservedNativeRows>,
-) -> Effect<PreparedSqlRows<effect::memory::BufferLease<'static>>, SqlError, R> {
-    session_query_destination_once(
-        session,
-        statement,
-        BytesDestination {
-            destinations,
-            column,
-            kind,
-        },
-        first,
-    )
-}
-
-/// Build the contextual query future with its admitted destination and cursor input.
-fn session_query_destination_once<R: Send + Sync + 'static, D: QueryDestination<R>>(
-    session: NativeSession,
-    statement: SqlStatement,
-    destinations: D,
-    first: Option<ReservedNativeRows>,
-) -> Effect<D::Output, SqlError, R> {
-    let prepared = session.is_prepared();
-    let inputs = Mutex::new(Some(QueryCursorInput {
-        session,
-        statement,
-        destinations,
-        first,
-    }));
-    effect_future! {
-        exit_with_context; body: move |env: Arc<R>, context| {
-            let input = if prepared {
-                crate::try_prepared_lock(&inputs).map(|mut input| input.take())
-            } else {
-                Ok(inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
-            };
-            async move {
-                match input {
-                    Ok(Some(input)) => query_cursor(input, env, context).await,
-                    Ok(None) => Exit::Fail(SqlError::Consumed),
-                    Err(error) => Exit::Fail(SqlError::Memory(error)),
-                }
-            }
-        },
-    }
-}
-
 /// Capture owning one query session, statement, destination, and initial native row reservation.
 struct QueryCursorInput<D, S = NativeSession> {
     /// Session authority retained throughout cursor execution and cleanup.
@@ -4778,20 +4801,24 @@ async fn query_cursor<R: Send + Sync + 'static, D: QueryDestination<R>>(
     env: Arc<R>,
     context: NativeContext,
 ) -> Exit<D::Output, SqlError> {
-    query_cursor_shared(input, env.as_ref(), &context, None).await
+    let cancellation = match context.cancellation() {
+        Ok(cancellation) => cancellation,
+        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+    };
+    query_cursor_shared(input, env.as_ref(), cancellation, None).await
 }
 
 /// Drive incremental reads, cancellation checks and row publication into the admitted destination.
 async fn query_cursor_shared<R, D, C, S>(
     input: QueryCursorInput<D, S>,
     env: &R,
-    context: C,
+    cancellation: C,
     panic: Option<effect::PreparedPanicReservation>,
 ) -> Exit<D::Output, SqlError>
 where
     R: Send + Sync + 'static,
     D: QueryDestination<R>,
-    C: SqlCancellation + Send,
+    C: SqlCancellationProbe,
     S: Borrow<NativeSession> + Send,
 {
     let QueryCursorInput {
@@ -4801,10 +4828,7 @@ where
         first,
     } = input;
     match AssertUnwindSafe(async move {
-        if match context.requested() {
-            Ok(requested) => requested,
-            Err(error) => return Exit::Fail(SqlError::Memory(error)),
-        } {
+        if cancellation.is_requested() {
             return Exit::Interrupted;
         }
         let mut cursor = match session
@@ -4816,20 +4840,14 @@ where
             Err(error) => return error.into_exit(),
         };
         let outcome = loop {
-            if match context.requested() {
-                Ok(requested) => requested,
-                Err(error) => break Exit::Fail(SqlError::Memory(error)),
-            } {
+            if cancellation.is_requested() {
                 break Exit::Interrupted;
             }
             let row = match cursor.next_row().await {
                 Ok(row) => row,
                 Err(error) => break error.into_exit(),
             };
-            if match context.requested() {
-                Ok(requested) => requested,
-                Err(error) => break Exit::Fail(SqlError::Memory(error)),
-            } {
+            if cancellation.is_requested() {
                 break Exit::Interrupted;
             }
             let Some(row) = row else {
@@ -4840,10 +4858,7 @@ where
                 Err(CursorDecodeError::Sql(error)) => break Exit::Fail(error),
                 Err(CursorDecodeError::Defect(defect)) => break Exit::Die(defect),
             };
-            if match context.requested() {
-                Ok(requested) => requested,
-                Err(error) => break Exit::Fail(SqlError::Memory(error)),
-            } {
+            if cancellation.is_requested() {
                 break Exit::Interrupted;
             }
             if let Err(error) = destinations.commit(value) {
@@ -4895,25 +4910,6 @@ where
     context.reserve_prepared_exit_future()
 }
 
-/// Consume the admitted output on the already-selected transaction frame.
-fn session_query_rows_once<A: Send + 'static, R: Send + Sync + 'static>(
-    session: NativeSession,
-    statement: SqlStatement,
-    builder: PreparedSqlRowsBuilder<A>,
-    decoder: RowDecoder<A, R>,
-    first: Option<ReservedNativeRows>,
-) -> Effect<PreparedSqlRows<A>, SqlError, R> {
-    session_query_destination_once(
-        session,
-        statement,
-        RowsDestination {
-            rows: builder,
-            decoder,
-        },
-        first,
-    )
-}
-
 /// Execute one fresh statement on a scoped frame with cooperative cancellation at boundaries.
 fn session_execute<M, R: Send + Sync + 'static>(
     session: NativeSession,
@@ -4921,32 +4917,48 @@ fn session_execute<M, R: Send + Sync + 'static>(
     statement: impl StatementSource<M>,
 ) -> Effect<u64, SqlError, R> {
     // The concrete factory lives in the selected recipe frame. Construction and
-    // abandonment do not invoke it; each actual run evaluates it in this same
-    // inherited context only after session and nested-frame admission succeed.
-    let statement = effect::effect_try_sync! {storage:storage,body:statement.into_factory(),on_error:core::convert::identity,};
+    // abandonment do not invoke it; each actual run evaluates it directly in
+    // this future only after session and nested-frame admission succeed.
+    let factory = match storage.capture(statement.into_factory()) {
+        Ok(factory) => factory,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
     effect_future! {
-        exit_with_context; storage:storage, body: move |environment, context| {
-        let session = session.try_clone_prepared();
-        let statement = statement.try_clone_recipe();
-        async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-            if cancellation.is_requested() {return Exit::Interrupted;}
-            let session = match session {Ok(session)=>session,Err(error)=>return Exit::Fail(SqlError::Memory(error))};
-            let statement = match statement {Ok(statement)=>statement,Err(error)=>return Exit::Fail(SqlError::Memory(error))};
-            let statement = match effect! {run_in_context;context:context,program:statement,environment:environment,}.await {
-                Exit::Success(statement)=>statement,
-                Exit::Fail(error)=>return error.into_exit(),
-                Exit::Die(defect)=>return Exit::Die(defect),
-                Exit::Interrupted=>return Exit::Interrupted,
-                Exit::FinalizationFailed(details)=>return Exit::FinalizationFailed(details),
-            };
-            match session.execute(statement).await {
-                Ok(result) if !cancellation.is_requested()=>Exit::Success(result.rows_affected()),
-                Ok(_)=>Exit::Interrupted,
-                Err(error)=>error.into_exit(),
+        exit_with_context; storage:storage, body: move |_, context| {
+            let session = session.try_clone_prepared();
+            let factory = factory.try_clone();
+            async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let (session, factory) = match (session, factory) {
+                    (Ok(session), Ok(factory)) => (session, factory),
+                    (Err(error), _) | (_, Err(error)) => {
+                        return Exit::Fail(SqlError::Memory(error));
+                    }
+                };
+                let statement = match catch_unwind(AssertUnwindSafe(factory.value())) {
+                    Ok(Ok(statement)) => statement,
+                    Ok(Err(error)) => return error.into_exit(),
+                    Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                match session.execute(statement).await {
+                    Ok(result) if !cancellation.is_requested() => {
+                        Exit::Success(result.rows_affected())
+                    }
+                    Ok(_) => Exit::Interrupted,
+                    Err(error) => error.into_exit(),
+                }
             }
-        }
-    }, }
+        },
+    }
 }
 /// Decode rows on a transaction/session frame without opening another lease.
 fn session_query<M, A: Send + 'static, R: Send + Sync + 'static>(
@@ -4974,7 +4986,13 @@ fn session_query<M, A: Send + 'static, R: Send + Sync + 'static>(
         let decoder = decoder.try_clone();
         let admission = memory.admit();
         async move {
-            if match context.requested() { Ok(requested) => requested, Err(error) => return Exit::Fail(SqlError::Memory(error)) } { return Exit::Interrupted; }
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
             let (session,factory,decoder,admission) = match (session,factory,decoder,admission) {
                 (Ok(session),Ok(factory),Ok(decoder),Ok(admission)) => (session,factory,decoder,admission),
                 (Err(error),_,_,_) | (_,Err(error),_,_) | (_,_,Err(error),_) | (_,_,_,Err(error)) => return Exit::Fail(SqlError::Memory(error)),
@@ -5058,24 +5076,9 @@ macro_rules! scoped_operations {
             /// Decode only one optional native row under this frame; `NULL`/type failures remain errors.
             pub fn first<M, A: Send + 'static, R: Send + Sync + 'static>(&self, statement: impl StatementSource<M>, decoder: RowDecoder<A, R>) -> Effect<Option<A>, SqlError, R> { session_first(self.session.clone(), statement, decoder) }
             /// Decode a required native scalar from ordinal zero; absent rows remain `RowAbsent`.
-            #[expect(clippy::result_large_err, reason = "retains the owned SQL error representation without an extra heap allocation")]
             pub fn scalar<M, T, R>(&self, statement: impl StatementSource<M>) -> Effect<T, SqlError, R>
             where T: Send + 'static + Type<Turso>, for<'a> T: Decode<'a, Turso>, R: Send + Sync + 'static {
-                effect! {
- bind;
- program: sql! {
-    first;
-    client: self,
-    statement: statement,
-    decoder: row! {
-        project: |row| row.try_get(0).map_err(|source| crate::RowError::Native { column: crate::ColumnKey::Ordinal(0), source }),
-    },
- },
- body: |value| match value {
-    Some(value) => effect_sync! { once; body: move || value, },
-    None => effect_fail! { error: SqlError::RowAbsent, },
- },
- }
+                session_scalar(self.session.clone(), statement)
             }
             /// Incrementally fold native rows without buffering; the enclosing scope retains the lease.
             pub fn fold_rows<M, A, S, R>(&self, storage: &effect::EffectConstruction<R,SqlError>, execution: &effect::PreparedScopedExecution<SqlError>, statement: impl StatementSource<M>, decoder: RowDecoder<A, R>, initial: impl Fn() -> S + Send + Sync + 'static, step: impl Fn(S, A) -> Result<S, SqlError> + Send + Sync + 'static) -> Effect<S, SqlError, R>
@@ -5128,11 +5131,7 @@ impl SqlSession {
         + Sync
         + 'static,
     ) -> Effect<A, SqlError, R> {
-        sql! {
-            native;
-            client: SqlTransaction { session: self.session.clone() },
-            body: body,
-        }
+        session_native(self.session.clone(), body)
     }
 }
 impl SqlClient {
@@ -5210,24 +5209,238 @@ impl SqlClient {
 }
 impl Sql {
     /// Read a required scalar from a factory or transferred input through the selected capability.
-    #[expect(
-        clippy::result_large_err,
-        reason = "retains the owned SQL error representation without an extra heap allocation"
-    )]
     pub fn scalar<M, T, R>(statement: impl StatementSource<M>) -> Effect<T, SqlError, R>
     where
         T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
         R: HasSqlClient + Send + Sync + 'static,
     {
         let statement = Arc::new(statement.into_factory());
-        effect! {
-        bind;
-        program: service! { env: |env: &R| env.sql_client().clone(), },
-        body: move |client| {
-                   let statement = statement.clone();
-                   sql! { scalar; client: client, statement: move || statement(), }
-               },
+        effect_future! {
+            exit_with_context; body: move |environment: Arc<R>, context| {
+                let statement = statement.clone();
+                async move {
+                    let cancellation = match context.cancellation() {
+                        Ok(cancellation) => cancellation,
+                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                    };
+                    if cancellation.is_requested() {
+                        return Exit::Interrupted;
+                    }
+                    let kernel = match catch_unwind(AssertUnwindSafe(|| {
+                        environment.sql_client().kernel.clone()
+                    })) {
+                        Ok(kernel) => kernel,
+                        Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+                    };
+                    run_client_scalar(&kernel, statement.as_ref(), cancellation).await
+                }
+            },
         }
+    }
+}
+
+/// Acquire an independent session, execute one statement factory, and append close faults.
+async fn run_client_execute(
+    kernel: &SqlKernel,
+    statement: impl FnOnce() -> Result<SqlStatement, SqlError> + Send,
+    cancellation: &effect::Cancellation,
+) -> Exit<u64, SqlError> {
+    let session = match kernel.session().await {
+        Ok(session) => session,
+        Err(error) => return error.into_exit(),
+    };
+    let outcome = AssertUnwindSafe(async {
+        if cancellation.is_requested() {
+            return Exit::Interrupted;
+        }
+        let statement = match statement() {
+            Ok(statement) => statement,
+            Err(error) => return error.into_exit(),
+        };
+        match session.execute(statement).await {
+            Ok(result) if !cancellation.is_requested() => Exit::Success(result.rows_affected()),
+            Ok(_) => Exit::Interrupted,
+            Err(error) => error.into_exit(),
+        }
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
+    append_session_close(outcome, &session).await
+}
+
+/// Acquire an independent session, decode one optional row, and append close faults.
+async fn run_client_first<A: Send + 'static, R: Send + Sync + 'static>(
+    kernel: &SqlKernel,
+    statement: impl FnOnce() -> Result<SqlStatement, SqlError> + Send,
+    decoder: &RowDecoder<A, R>,
+    env: Arc<R>,
+    context: NativeContext,
+) -> Exit<Option<A>, SqlError> {
+    let session = match kernel.session().await {
+        Ok(session) => session,
+        Err(error) => return error.into_exit(),
+    };
+    let work = AssertUnwindSafe(async {
+        let cancellation = match context.cancellation() {
+            Ok(cancellation) => cancellation,
+            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+        };
+        if cancellation.is_requested() {
+            return Exit::Interrupted;
+        }
+        let statement = match statement() {
+            Ok(statement) => statement,
+            Err(error) => return error.into_exit(),
+        };
+        match session.first(statement).await {
+            Ok(None) if cancellation.is_requested() => Exit::Interrupted,
+            Ok(None) => Exit::Success(None),
+            Ok(Some(row)) => match decoder
+                .decode(row, env, context)
+                .await
+                .map_error(SqlError::Decode)
+                .into_failure::<Option<A>>()
+            {
+                Ok(value) => Exit::Success(Some(value)),
+                Err(exit) => exit,
+            },
+            Err(error) => error.into_exit(),
+        }
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
+    append_session_close(work, &session).await
+}
+
+/// Acquire an independent session, decode a required ordinal-0 scalar, and append close faults.
+async fn run_client_scalar<T>(
+    kernel: &SqlKernel,
+    statement: impl FnOnce() -> Result<SqlStatement, SqlError> + Send,
+    cancellation: &effect::Cancellation,
+) -> Exit<T, SqlError>
+where
+    T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+{
+    let session = match kernel.session().await {
+        Ok(session) => session,
+        Err(error) => return error.into_exit(),
+    };
+    let work = AssertUnwindSafe(async {
+        if cancellation.is_requested() {
+            return Exit::Interrupted;
+        }
+        let statement = match statement() {
+            Ok(statement) => statement,
+            Err(error) => return error.into_exit(),
+        };
+        match session.first(statement).await {
+            Ok(None) if cancellation.is_requested() => Exit::Interrupted,
+            Ok(None) => Exit::Fail(SqlError::RowAbsent),
+            Ok(Some(row)) => decode_scalar_row(&row, cancellation),
+            Err(error) => error.into_exit(),
+        }
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
+    append_session_close(work, &session).await
+}
+
+/// Decode a required native scalar at ordinal 0 while honoring cooperative cancellation boundaries.
+fn decode_scalar_row<T>(
+    row: &sqlx::TursoRow,
+    cancellation: &effect::Cancellation,
+) -> Exit<T, SqlError>
+where
+    T: Type<Turso> + for<'a> Decode<'a, Turso>,
+{
+    if cancellation.is_requested() {
+        return Exit::Interrupted;
+    }
+    match row.try_get::<T, _>(0) {
+        Ok(_) if cancellation.is_requested() => Exit::Interrupted,
+        Ok(value) => Exit::Success(value),
+        Err(source) => Exit::Fail(SqlError::Decode(crate::RowError::Native {
+            column: crate::ColumnKey::Ordinal(0),
+            source,
+        })),
+    }
+}
+
+/// Run a lifetime-bound native callback on a scoped session or transaction frame.
+fn session_native<A: Send + 'static, R: Send + Sync + 'static>(
+    session: NativeSession,
+    body: impl for<'a> Fn(&'a mut sqlx::TursoConnection) -> crate::NativeFuture<'a, A>
+    + Send
+    + Sync
+    + 'static,
+) -> Effect<A, SqlError, R> {
+    let body = Arc::new(body);
+    effect_future! {
+        exit_with_context; body: move |_, context| {
+            let session = session.try_clone_prepared();
+            let body = body.clone();
+            async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let session = match session {
+                    Ok(session) => session,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                match sql! { session_native; session: session, body: |connection| body(connection), }.await {
+                    Ok(value) => Exit::Success(value),
+                    Err(error) => error.into_exit(),
+                }
+            }
+        },
+    }
+}
+
+/// Read one required native scalar on a scoped frame without nested `bind` or `RowDecoder` hops.
+fn session_scalar<M, T, R>(
+    session: NativeSession,
+    statement: impl StatementSource<M>,
+) -> Effect<T, SqlError, R>
+where
+    T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+    R: Send + Sync + 'static,
+{
+    let statement = Arc::new(statement.into_factory());
+    effect_future! {
+        exit_with_context; body: move |_, context| {
+            let session = session.try_clone_prepared();
+            let statement = statement.clone();
+            async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let session = match session {
+                    Ok(session) => session,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let statement = match statement() {
+                    Ok(statement) => statement,
+                    Err(error) => return error.into_exit(),
+                };
+                match session.first(statement).await {
+                    Ok(None) if cancellation.is_requested() => Exit::Interrupted,
+                    Ok(None) => Exit::Fail(SqlError::RowAbsent),
+                    Ok(Some(row)) => decode_scalar_row(&row, cancellation),
+                    Err(error) => error.into_exit(),
+                }
+            }
+        },
     }
 }
 
@@ -5353,11 +5566,11 @@ fn batch_rows_atomic_selected_in<A: Send + 'static, R: Send + Sync + 'static>(
                 Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder))
             }
             Ok(_) if batch.is_selected() => match batch_needs_row(batch.get()) {
-                Ok(_) => Exit::Success(None),
+                Ok(needs_row) => Exit::Success(either::Either::Left(needs_row)),
                 Err(error) => Exit::Fail(error),
             },
-            Ok(_) => match prepare_batch_input_with_session(batch.get(), &rows, &kernel) {
-                Ok(input) => Exit::Success(Some(input)),
+            Ok(_) => match prepare_batch_input_with_session(batch.get(), &rows, &kernel, None) {
+                Ok(input) => Exit::Success(either::Either::Right(input)),
                 Err(error) => Exit::Fail(error),
             },
         };
@@ -5378,34 +5591,38 @@ fn batch_rows_atomic_selected_in<A: Send + 'static, R: Send + Sync + 'static>(
                 Ok(value) => value,
                 Err(error) => return Exit::Fail(SqlError::Memory(error)),
             };
-            let (connection, prepared) = if let Some(batch) = selected {
-                let connection = match acquire_prepared_connection(&kernel, &context).await {
-                    Ok(value) => value,
-                    Err(exit) => return exit,
-                };
-                let prepared = match prepare_batch_input_with_session(batch.value(), &rows, &kernel)
-                {
-                    Ok(value) => value,
-                    Err(error) => return error.into_exit(),
-                };
-                (connection, prepared)
-            } else {
-                let Some(prepared) = prepared else {
+            let (connection, prepared) = match (selected, prepared) {
+                (Some(batch), either::Either::Left(needs_row)) => {
+                    let connection = match acquire_prepared_connection_in(&kernel, &context).await {
+                        Ok(value) => value,
+                        Err(exit) => return exit,
+                    };
+                    let prepared = match prepare_batch_input_with_session(
+                        batch.value(),
+                        &rows,
+                        &kernel,
+                        Some(needs_row),
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => return error.into_exit(),
+                    };
+                    (connection, prepared)
+                }
+                (None, either::Either::Right(prepared)) => (None, prepared),
+                (Some(_), either::Either::Right(_)) | (None, either::Either::Left(_)) => {
                     return Exit::Fail(SqlError::Memory(
                         effect::memory::MemoryError::InvalidLayout,
                     ));
-                };
-                (None, prepared)
+                }
             };
-            let (batch, builder, reservation, first, cleanup) = prepared;
-            run_transaction(
+            let (batch, rows, reservation, first, cleanup) = prepared;
+            let destination = BatchRowsDestination { rows, decoder };
+            run_batch_transaction(
                 kernel,
-                reservation,
                 connection,
-                cleanup,
+                (batch, destination, reservation, first, cleanup),
                 env,
                 context,
-                move |tx| session_batch_rows_once(tx.session, batch, builder, decoder, first),
             )
             .await
         }
@@ -5440,7 +5657,7 @@ fn batch_bytes_atomic_selected_in<R: Send + Sync + 'static>(
             Err(error) => Exit::Fail(SqlError::Memory(error)),
             Ok(cancellation) if cancellation.is_requested() => Exit::Interrupted,
             Ok(_) if batch.is_selected() => match batch_needs_row(batch.get()) {
-                Ok(_) => Exit::Success(None),
+                Ok(needs_row) => Exit::Success(either::Either::Left(needs_row)),
                 Err(error) => Exit::Fail(error),
             },
             Ok(_) => match column.try_clone() {
@@ -5448,10 +5665,10 @@ fn batch_bytes_atomic_selected_in<R: Send + Sync + 'static>(
                 Ok(column) => match BatchBytesDestination::reserve(&rows, &buffers, column, kind) {
                     Err(error) => Exit::Fail(SqlError::Memory(error)),
                     Ok(destination) => {
-                        match finish_bytes_batch_admission(batch.get(), &kernel, destination)
+                        match finish_bytes_batch_admission(batch.get(), &kernel, destination, None)
                             .into_failure()
                         {
-                            Ok(prepared) => Exit::Success(Some(prepared)),
+                            Ok(prepared) => Exit::Success(either::Either::Right(prepared)),
                             Err(exit) => exit,
                         }
                     }
@@ -5476,43 +5693,38 @@ fn batch_bytes_atomic_selected_in<R: Send + Sync + 'static>(
                 Ok(value) => value,
                 Err(error) => return Exit::Fail(SqlError::Memory(error)),
             };
-            let (connection, prepared) = if let Some(batch) = selected {
-                let connection = match acquire_prepared_connection(&kernel, &context).await {
-                    Ok(value) => value,
-                    Err(exit) => return exit,
-                };
-                let destination =
-                    match BatchBytesDestination::reserve(&rows, &buffers, column, kind) {
-                        Ok(destination) => destination,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            let (connection, prepared) = match (selected, prepared) {
+                (Some(batch), either::Either::Left(needs_row)) => {
+                    let connection = match acquire_prepared_connection_in(&kernel, &context).await {
+                        Ok(value) => value,
+                        Err(exit) => return exit,
                     };
-                let prepared =
-                    match finish_bytes_batch_admission(batch.value(), &kernel, destination)
-                        .into_failure()
+                    let destination =
+                        match BatchBytesDestination::reserve(&rows, &buffers, column, kind) {
+                            Ok(destination) => destination,
+                            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                        };
+                    let prepared = match finish_bytes_batch_admission(
+                        batch.value(),
+                        &kernel,
+                        destination,
+                        Some(needs_row),
+                    )
+                    .into_failure()
                     {
                         Ok(value) => value,
                         Err(exit) => return exit,
                     };
-                (connection, prepared)
-            } else {
-                let Some(prepared) = prepared else {
+                    (connection, prepared)
+                }
+                (None, either::Either::Right(prepared)) => (None, prepared),
+                (Some(_), either::Either::Right(_)) | (None, either::Either::Left(_)) => {
                     return Exit::Fail(SqlError::Memory(
                         effect::memory::MemoryError::InvalidLayout,
                     ));
-                };
-                (None, prepared)
+                }
             };
-            let (batch, destination, reservation, first, cleanup) = prepared;
-            run_transaction(
-                kernel,
-                reservation,
-                connection,
-                cleanup,
-                env,
-                context,
-                move |tx| session_batch_destination_once(tx.session, batch, destination, first),
-            )
-            .await
+            run_batch_transaction(kernel, connection, prepared, env, context).await
         }
     };
     if selected {
@@ -5520,26 +5732,6 @@ fn batch_bytes_atomic_selected_in<R: Send + Sync + 'static>(
     } else {
         contextual_sql(factory, false).0
     }
-}
-
-/// Execute a batch in an owned session and append close faults after the body terminates.
-async fn run_owned_session_batch<R: Send + Sync + 'static>(
-    session: NativeSession,
-    statements: Arc<impl Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static>,
-    env: Arc<R>,
-    context: NativeContext,
-) -> Exit<Vec<BatchResult>, SqlError> {
-    let program = session_batch_exit(session.clone(), move || match statements() {
-        Ok(statements) => Exit::Success(statements),
-        Err(error) => error.into_exit(),
-    });
-    let outcome = AssertUnwindSafe(
-        effect::effect! { run_in_context; context: context, program: program, environment: env, },
-    )
-    .catch_unwind()
-    .await
-    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
-    append_session_close(outcome, &session).await
 }
 
 /// Close the taken cursor when present, preserving its typed close failure.
@@ -5601,66 +5793,77 @@ async fn collect_batch_cursor(
     }
 }
 
+/// Execute ordered statements sequentially on an active session with cancellation between steps.
+async fn run_session_batch(
+    session: &NativeSession,
+    statements: impl FnOnce() -> Result<Vec<SqlStatement>, SqlError> + Send,
+    cancellation: &effect::Cancellation,
+) -> Exit<Vec<BatchResult>, SqlError> {
+    if cancellation.is_requested() {
+        return Exit::Interrupted;
+    }
+    let statements = match statements() {
+        Ok(statements) => statements,
+        Err(error) => return error.into_exit(),
+    };
+    let mut results = Vec::new();
+    if results.try_reserve_exact(statements.len()).is_err() {
+        return Exit::Fail(SqlError::Memory(
+            effect::memory::MemoryError::CollectionReservationFailed,
+        ));
+    }
+    for statement in statements {
+        if cancellation.is_requested() {
+            return Exit::Interrupted;
+        }
+        let cursor = match session.cursor(statement).await {
+            Ok(cursor) => cursor,
+            Err(error) => return error.into_exit(),
+        };
+        match collect_batch_cursor(cursor, cancellation)
+            .await
+            .into_failure()
+        {
+            Ok(result) => results.push(result),
+            Err(exit) => return exit,
+        }
+    }
+    Exit::Success(results)
+}
+
 /// Execute ordered batch items without another lease and with cancellation between native result steps.
 fn session_batch<R: Send + Sync + 'static>(
     session: NativeSession,
     statements: impl Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static,
 ) -> Effect<Vec<BatchResult>, SqlError, R> {
-    session_batch_exit(session, move || match statements() {
-        Ok(statements) => Exit::Success(statements),
-        Err(error) => error.into_exit(),
-    })
-}
-
-/// Build the ordinary session batch runner while preserving the statement callback's full outcome.
-fn session_batch_exit<R: Send + Sync + 'static>(
-    session: NativeSession,
-    statements: impl Fn() -> Exit<Vec<SqlStatement>, SqlError> + Send + Sync + 'static,
-) -> Effect<Vec<BatchResult>, SqlError, R> {
     let statements = Arc::new(statements);
     effect_future! {
         exit_with_context; body: move |_, context| {
-        let session = session.try_clone_prepared();
-        let statements = statements.clone();
-        async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-            if cancellation.is_requested() {
-                return Exit::Interrupted;
-            }
-            let session = match session {
-                Ok(session) => session,
-                Err(error) => return Exit::Fail(SqlError::Memory(error)),
-            };
-            let statements = match statements().into_failure() {
-                Ok(statements) => statements,
-                Err(exit) => return exit,
-            };
-            let mut results = Vec::new();
-            if results.try_reserve_exact(statements.len()).is_err() {
-                return Exit::Fail(SqlError::Memory(effect::memory::MemoryError::CollectionReservationFailed));
-            }
-            for statement in statements {
+            let session = session.try_clone_prepared();
+            let statements = statements.clone();
+            async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
                 if cancellation.is_requested() {
                     return Exit::Interrupted;
                 }
-                let cursor = match session.cursor(statement).await {
-                    Ok(cursor) => cursor,
-                    Err(error) => return error.into_exit(),
+                let session = match session {
+                    Ok(session) => session,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
                 };
-                match collect_batch_cursor(cursor, cancellation).await.into_failure() {
-                    Ok(result) => results.push(result),
-                    Err(exit) => return exit,
-                }
+                run_session_batch(&session, statements.as_ref(), cancellation).await
             }
-            Exit::Success(results)
-        }
-    }, }
+        },
+    }
 }
 
 #[cfg(test)]
 /// Exercise transfer, abandonment and admission ordering for retained statement factories.
 mod owned_statement_factory_tests {
     use super::*;
+    use crate::row;
 
     #[test]
     /// Verify that selected atomic batches retain their caller frame until the last alias is released.

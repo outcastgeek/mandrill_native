@@ -31,7 +31,10 @@ pub(super) type Cleanup<E> = CleanupFailures<SharedValue<E>>;
 /// Shared regional ownership of a published cache cell.
 type SharedCellSlot<T> = SharedSlot<'static, MaybeUninit<T>>;
 /// Shared prepared value cell whose final owner retires the initialized slot.
-pub struct Cell<T: 'static>(/** Initialized shared generation paired with last-owner retirement. */ std::mem::DropGuard<SharedCellSlot<T>, fn(SharedCellSlot<T>)>);
+pub struct Cell<T: 'static>(
+    /** Initialized shared generation paired with last-owner retirement. */
+    std::mem::DropGuard<SharedCellSlot<T>, fn(SharedCellSlot<T>)>,
+);
 
 /// Destroy the published value on final release while retaining the lease through unwinding.
 fn retire_cell<T>(slot: SharedCellSlot<T>) {
@@ -461,11 +464,11 @@ impl<A: Send + 'static, E: Send + 'static> PreparedOutcomePool<A, E> {
 
     /// Admit a value cell, a complete error row, and its cleanup suffix.
     pub(crate) fn reserve(&self) -> Result<PreparedOutcome<A, E>, MemoryError> {
-        let value = self.values.try_checkout()?;
+        let value = self.values.checkout()?;
         let rest = self.cleanup.reserve_failures()?;
         let mut errors = WorkList::checkout(&self.error_rows)?;
         for _ in 0..self.width {
-            errors.push_reserved(self.errors.try_checkout()?);
+            errors.push_reserved(self.errors.checkout()?);
         }
         Ok(PreparedOutcome {
             value,
@@ -503,24 +506,24 @@ pub(super) struct Payloads<K: Send + Sync + 'static, A: Send + 'static, E: Send 
 impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Payloads<K, A, E> {
     /// Check out an uninitialized cell from the ordinary key inventory.
     pub(super) fn reserve_key(&self) -> Result<CellLease<K>, MemoryError> {
-        self.keys.try_checkout()
+        self.keys.checkout()
     }
 
     /// Check out a key cell from the maintenance-only inventory.
     pub(super) fn reserve_maintenance_key(&self) -> Result<CellLease<K>, MemoryError> {
-        self.maintenance_keys.try_checkout()
+        self.maintenance_keys.checkout()
     }
 
     /// Check out a regional cell for sharing an expected error.
     pub(super) fn reserve_error(
         &self,
     ) -> Result<CellLease<crate::memory::MetadataLock<E>>, MemoryError> {
-        self.outcomes.errors.try_checkout()
+        self.outcomes.errors.checkout()
     }
 
     /// Reserve exclusive backing for one cache entry before publication.
     pub(super) fn reserve_entry(&self) -> Result<EntryLease<K, A, E>, MemoryError> {
-        self.entries.try_checkout()
+        self.entries.checkout()
     }
 
     /// Publish the key in its prepared cell and attach this cache's identity.
@@ -544,7 +547,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Payloads<K,
     /// Admit success and cleanup backing when no expected error needs a cell.
     pub(super) fn reserve_success(&self) -> Result<OutcomeStorage<A, E>, MemoryError> {
         Ok(OutcomeStorage::Prepared(PreparedOutcome {
-            value: self.outcomes.values.try_checkout()?,
+            value: self.outcomes.values.checkout()?,
             errors: WorkList::default(),
             rest: self.reserve_cleanup()?,
             retained: self.outcomes.retained,

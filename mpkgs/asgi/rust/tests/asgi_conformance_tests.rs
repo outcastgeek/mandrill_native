@@ -15,14 +15,14 @@
 //! - Lifespan 2.0 (`startup.failed` aborts bind; silent exit = lifespan-unsupported fallback)
 
 use asgi_server::abi::{
-    ASGI_EVENT_HTTP_DISCONNECT, ASGI_EVENT_LIFESPAN_SHUTDOWN,
-    ASGI_EVENT_LIFESPAN_STARTUP, ASGI_EVENT_WS_CONNECT, ASGI_EVENT_WS_DISCONNECT,
-    ASGI_EVENT_WS_RECEIVE_BYTES, ASGI_EVENT_WS_RECEIVE_TEXT, ASGI_LIFESPAN_SHUTDOWN_COMPLETE,
-    ASGI_LIFESPAN_STARTUP_COMPLETE, ASGI_LIFESPAN_STARTUP_FAILED, ASGI_QUICK_BODY_MOJO_OWNED,
-    ASGI_QUICK_BODY_NONE, ASGI_QUICK_BODY_STATIC, ASGI_SCOPE_HTTP, ASGI_SCOPE_LIFESPAN,
-    ASGI_SCOPE_WEBSOCKET, AsgiAllocatorVTable, AsgiAppVTable, AsgiBoundAddr, AsgiHeaderPair,
-    AsgiHostCapacities, AsgiMojoOwnedBytes, AsgiQuickReply, AsgiReceiveEvent,
-    AsgiRustSegmentBudget, AsgiScopeHeaderView, AsgiSlice, AsgiStatus, AsgiTokioConfig, AsgiWakeFn,
+    ASGI_EVENT_HTTP_DISCONNECT, ASGI_EVENT_LIFESPAN_SHUTDOWN, ASGI_EVENT_LIFESPAN_STARTUP,
+    ASGI_EVENT_WS_CONNECT, ASGI_EVENT_WS_DISCONNECT, ASGI_EVENT_WS_RECEIVE_BYTES,
+    ASGI_EVENT_WS_RECEIVE_TEXT, ASGI_LIFESPAN_SHUTDOWN_COMPLETE, ASGI_LIFESPAN_STARTUP_COMPLETE,
+    ASGI_LIFESPAN_STARTUP_FAILED, ASGI_QUICK_BODY_MOJO_OWNED, ASGI_QUICK_BODY_NONE,
+    ASGI_QUICK_BODY_STATIC, ASGI_SCOPE_HTTP, ASGI_SCOPE_LIFESPAN, ASGI_SCOPE_WEBSOCKET,
+    AsgiAllocatorVTable, AsgiAppVTable, AsgiBoundAddr, AsgiHeaderPair, AsgiHostCapacities,
+    AsgiMojoOwnedBytes, AsgiQuickReply, AsgiReceiveEvent, AsgiRustSegmentBudget,
+    AsgiScopeHeaderView, AsgiSlice, AsgiStatus, AsgiTokioConfig, AsgiWakeFn,
 };
 use asgi_server::demand::compute_rust_demand;
 use asgi_server::ws_bridge::{AsgiUpgradeSlot, WsUpgradeLayer};
@@ -122,14 +122,20 @@ impl WaitSignal {
     }
 
     fn notify(&self) {
-        let mut g = self.mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self
+            .mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *g = true;
         drop(g);
         self.cv.notify_all();
     }
 
     fn wait_timeout(&self, dur: Duration) -> bool {
-        let g = self.mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let g = self
+            .mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *g {
             return true;
         }
@@ -398,15 +404,16 @@ unsafe extern "C" fn http_conf_fast_sync(
         reply.header_count = 0;
         return AsgiStatus::DoneQuickReply.as_i32();
     }
-    if path.starts_with(b"/inspect") || method == b"PROPFIND" || path.starts_with("/café/".as_bytes())
+    if path.starts_with(b"/inspect")
+        || method == b"PROPFIND"
+        || path.starts_with("/café/".as_bytes())
     {
         let scheme = String::from_utf8_lossy(unsafe { view.scheme.as_bytes() }.unwrap_or(b""));
         let path_str = String::from_utf8_lossy(path);
         let raw_path = String::from_utf8_lossy(unsafe { view.raw_path.as_bytes() }.unwrap_or(b""));
         let root_path =
             String::from_utf8_lossy(unsafe { view.root_path.as_bytes() }.unwrap_or(b""));
-        let query =
-            String::from_utf8_lossy(unsafe { view.query_string.as_bytes() }.unwrap_or(b""));
+        let query = String::from_utf8_lossy(unsafe { view.query_string.as_bytes() }.unwrap_or(b""));
         let method_str = String::from_utf8_lossy(method);
         let mut dup_values = Vec::new();
         for i in 0..view.header_count {
@@ -816,9 +823,8 @@ unsafe extern "C" fn h2_poll(raw_drv: *mut c_void) -> i32 {
                 name: AsgiSlice::from_bytes(b"x-h2-ver"),
                 value: AsgiSlice::from_bytes(if ver == 20 { b"2.0" } else { b"other" }),
             }];
-            let st = unsafe {
-                asgi_bridge_send_http_start(drv.inv, 200, hdrs.as_ptr(), hdrs.len(), 1)
-            };
+            let st =
+                unsafe { asgi_bridge_send_http_start(drv.inv, 200, hdrs.as_ptr(), hdrs.len(), 1) };
             if st != AsgiStatus::Ok.as_i32() {
                 return st;
             }
@@ -864,7 +870,9 @@ unsafe extern "C" fn h2_cancel(raw_drv: *mut c_void) {
     if !raw_drv.is_null() {
         let drv = unsafe { &*raw_drv.cast::<H2DriverBox>() };
         drv.cancelled.store(true, Ordering::Release);
-        unsafe { &*drv.spy }.cancel_seen.store(true, Ordering::Release);
+        unsafe { &*drv.spy }
+            .cancel_seen
+            .store(true, Ordering::Release);
     }
 }
 
@@ -940,7 +948,9 @@ fn http2_h2_wire_conformance_multiplexing_trailers_and_rst_stream_cancel() -> Re
                 let (retry_fut, _send) = client
                     .send_request(req, true)
                     .map_err(|e| format!("h2 retry send {i}: {e}"))?;
-                resp = retry_fut.await.map_err(|e| format!("h2 retry resp {i}: {e}"))?;
+                resp = retry_fut
+                    .await
+                    .map_err(|e| format!("h2 retry resp {i}: {e}"))?;
             }
             if resp.status() != http::StatusCode::OK {
                 return Err(format!("h2 stream {i} status {}", resp.status()));
@@ -964,7 +974,9 @@ fn http2_h2_wire_conformance_multiplexing_trailers_and_rst_stream_cancel() -> Re
                 .and_then(|t| t.get("x-h2-trailer"))
                 .and_then(|v| v.to_str().ok());
             if data.as_slice() != b"h2-stream-ok" || tr_val != Some("ok") {
-                return Err(format!("h2 stream {i} mismatch: data={data:?} tr={tr_val:?}"));
+                return Err(format!(
+                    "h2 stream {i} mismatch: data={data:?} tr={tr_val:?}"
+                ));
             }
         }
 
@@ -982,7 +994,8 @@ fn http2_h2_wire_conformance_multiplexing_trailers_and_rst_stream_cancel() -> Re
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if spy.disconnect_seen.load(Ordering::Acquire) && spy.cancel_seen.load(Ordering::Acquire)
+            if spy.disconnect_seen.load(Ordering::Acquire)
+                && spy.cancel_seen.load(Ordering::Acquire)
             {
                 break;
             }
@@ -997,7 +1010,8 @@ fn http2_h2_wire_conformance_multiplexing_trailers_and_rst_stream_cancel() -> Re
         // `RequestDisconnect` fires `vtable.cancel` first; requiring `cancel_seen` above proves
         // cancellation reached the Mojo driver, and checking `disconnect_seen || cancel_seen`
         // prevents release-mode scheduling races between the body stream and scope cancellation.
-        if !spy.disconnect_seen.load(Ordering::Acquire) && !spy.cancel_seen.load(Ordering::Acquire) {
+        if !spy.disconnect_seen.load(Ordering::Acquire) && !spy.cancel_seen.load(Ordering::Acquire)
+        {
             return Err("mid-stream H2 RST_STREAM did not deliver disconnect or cancel".into());
         }
         Ok(())
@@ -1069,7 +1083,12 @@ unsafe extern "C" fn ws_conf_poll(raw_drv: *mut c_void) -> i32 {
                         value: AsgiSlice::from_bytes(b"true"),
                     }];
                     let st = unsafe {
-                        asgi_bridge_send_ws_accept(drv.inv, &raw const sub, hdrs.as_ptr(), hdrs.len())
+                        asgi_bridge_send_ws_accept(
+                            drv.inv,
+                            &raw const sub,
+                            hdrs.as_ptr(),
+                            hdrs.len(),
+                        )
                     };
                     if st != AsgiStatus::Ok.as_i32() {
                         return st;
@@ -1078,14 +1097,16 @@ unsafe extern "C" fn ws_conf_poll(raw_drv: *mut c_void) -> i32 {
                 }
             }
             ASGI_EVENT_WS_RECEIVE_TEXT => {
-                let st = unsafe { asgi_bridge_send_ws_frame_foreign(drv.inv, 1, &raw const ev.payload) };
+                let st =
+                    unsafe { asgi_bridge_send_ws_frame_foreign(drv.inv, 1, &raw const ev.payload) };
                 if st != AsgiStatus::Ok.as_i32() {
                     unsafe { asgi_foreign_bytes_release(ev.payload.lease_handle) };
                     return st;
                 }
             }
             ASGI_EVENT_WS_RECEIVE_BYTES => {
-                let st = unsafe { asgi_bridge_send_ws_frame_foreign(drv.inv, 0, &raw const ev.payload) };
+                let st =
+                    unsafe { asgi_bridge_send_ws_frame_foreign(drv.inv, 0, &raw const ev.payload) };
                 if st != AsgiStatus::Ok.as_i32() {
                     unsafe { asgi_foreign_bytes_release(ev.payload.lease_handle) };
                     return st;
@@ -1093,9 +1114,11 @@ unsafe extern "C" fn ws_conf_poll(raw_drv: *mut c_void) -> i32 {
             }
             ASGI_EVENT_WS_DISCONNECT => {
                 let spy = unsafe { &*drv.spy };
-                spy.close_code.store(usize::from(ev.close_code), Ordering::Release);
+                spy.close_code
+                    .store(usize::from(ev.close_code), Ordering::Release);
                 let reason_str = if ev.payload.len > 0 && !ev.payload.data.is_null() {
-                    let slice = unsafe { core::slice::from_raw_parts(ev.payload.data, ev.payload.len) };
+                    let slice =
+                        unsafe { core::slice::from_raw_parts(ev.payload.data, ev.payload.len) };
                     String::from_utf8_lossy(slice).into_owned()
                 } else {
                     String::new()
@@ -1161,7 +1184,8 @@ fn websocket_2_4_wire_conformance_over_tokio_tungstenite() -> Result<(), String>
             .await
             .map_err(|e| e.to_string())?;
         match tokio_tungstenite::client_async(deny_req, deny_tcp).await {
-            Err(tungstenite::Error::Http(resp)) if resp.status() == http::StatusCode::FORBIDDEN => {}
+            Err(tungstenite::Error::Http(resp)) if resp.status() == http::StatusCode::FORBIDDEN => {
+            }
             other => return Err(format!("expected 403 WS denial, got {other:?}")),
         }
 
@@ -1257,7 +1281,9 @@ fn websocket_2_4_wire_conformance_over_tokio_tungstenite() -> Result<(), String>
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if code != 1001 || reason != "going away 🦀" {
-            return Err(format!("WS disconnect mismatch: code={code} reason={reason:?}"));
+            return Err(format!(
+                "WS disconnect mismatch: code={code} reason={reason:?}"
+            ));
         }
         Ok(())
     });
@@ -1381,7 +1407,13 @@ unsafe extern "C" fn ls_poll(raw_drv: *mut c_void) -> i32 {
     if drv.scope_kind == ASGI_SCOPE_HTTP {
         let body = AsgiSlice::from_bytes(b"alive");
         return unsafe {
-            asgi_bridge_send_http_complete_static(drv.inv, 200, core::ptr::null(), 0, &raw const body)
+            asgi_bridge_send_http_complete_static(
+                drv.inv,
+                200,
+                core::ptr::null(),
+                0,
+                &raw const body,
+            )
         };
     }
     if drv.scope_kind != ASGI_SCOPE_LIFESPAN {

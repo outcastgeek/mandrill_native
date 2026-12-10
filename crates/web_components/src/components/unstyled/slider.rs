@@ -180,30 +180,40 @@ impl SliderProps {
 }
 
 #[must_use]
-/// Renders slider markup. Emits client-side event bindings for its controls.
-pub fn Slider(props: &SliderProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders slider markup with optional extra classes appended.
+pub(crate) fn render_slider_with_extra_class(props: &SliderProps, extra_class: &str) -> Markup {
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_container_classes()) {
+        div class=(shared::render_classes(&[
+            "relative flex w-full touch-none select-none items-center",
+            props.class.as_str(),
+            extra_class,
+        ])) {
             input
                 type="range"
                 class=(props.build_input_classes())
-                min=[shared::attr_value(&attrs, "min")]
-                max=[shared::attr_value(&attrs, "max")]
-                step=[shared::attr_value(&attrs, "step")]
-                value=[shared::attr_value(&attrs, "value")]
-                id=[shared::attr_value(&attrs, "id")]
-                name=[shared::attr_value(&attrs, "name")]
+                min=(props.min)
+                max=(props.max)
+                step=(props.step)
+                value=(props.value)
+                id=[shared::attr_or(attrs, "id", &props.id)]
+                name=[shared::attr_or(attrs, "name", &props.name)]
                 disabled[props.disabled]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
-                data-on:input=[shared::attr_value(&attrs, "data-on:input")]
+                aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
+                data-on:input=[shared::attr_value(attrs, "data-on:input")]
             {}
             @if props.show_value {
-                span class="ml-4 text-sm font-medium tabular-nums" { (props.value_string()) }
+                span class="ml-4 text-sm font-medium tabular-nums" { (props.value) }
             }
         }
     }
+}
+
+#[must_use]
+/// Renders slider markup. Emits client-side event bindings for its controls.
+pub fn Slider(props: &SliderProps) -> Markup {
+    render_slider_with_extra_class(props, "")
 }
 
 #[must_use]

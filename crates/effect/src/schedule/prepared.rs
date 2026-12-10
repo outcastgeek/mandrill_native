@@ -138,7 +138,7 @@ impl<State: Send + 'static, Transition> PreparedSchedule<State, Transition> {
         if context.is_requested() {
             return Exit::Interrupted;
         }
-        let slot = match self.slots.try_checkout() {
+        let slot = match self.slots.checkout() {
             Ok(slot) => slot,
             Err(error) => return Exit::Fail(on_capacity(error)),
         };
@@ -240,7 +240,10 @@ impl<State: Send + 'static, Transition> PreparedSchedule<State, Transition> {
 }
 
 /// Retirement guard that clears initialized transition state before the slot returns.
-struct SeriesState<State: Send + 'static>(/** Exclusive lease holding the current series state, if initialized. */ SlotLease<'static, Option<State>>);
+struct SeriesState<State: Send + 'static>(
+    /** Exclusive lease holding the current series state, if initialized. */
+    SlotLease<'static, Option<State>>,
+);
 
 impl<State: Send + 'static> Drop for SeriesState<State> {
     /// Clear the state while the slot is still exclusively held.

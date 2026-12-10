@@ -365,26 +365,79 @@ impl RadioGroupProps {
     }
 }
 
-#[must_use]
-/// Renders radio markup. Emits client-side event bindings for its controls.
-pub fn Radio(props: &RadioProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders radio markup with extra prefix classes inserted before `props.class` without cloning `props`.
+pub(crate) fn render_radio_with_prefix_classes(
+    props: &RadioProps,
+    prefix_a: &str,
+    prefix_b: &str,
+) -> Markup {
+    let class_parts = [
+        "rounded-full border-2 border-border text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150 cursor-pointer",
+        props.get_size_classes(),
+        if props.validation.error {
+            "border-destructive focus-visible:ring-destructive"
+        } else {
+            ""
+        },
+        prefix_a,
+        prefix_b,
+        props.class.as_str(),
+    ];
     html! {
         input
             type="radio"
             name=[shared::optional_attr(&props.name)]
             id=[shared::optional_attr(&props.id)]
             value=[shared::optional_attr(&props.value)]
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             checked[props.checked]
             disabled[props.disabled]
             required[props.required]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-            aria-invalid=[shared::attr_value(&attrs, "aria-invalid")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            data-on:change=[shared::attr_value(&attrs, "data-on:change")]
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            aria-describedby=[shared::attr_or(&props.attributes, "aria-describedby", &props.aria_described_by)]
+            aria-invalid=[if props.validation.aria_invalid { Some("true") } else { shared::attr_value(&props.attributes, "aria-invalid") }]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+            data-on:change=[shared::attr_value(&props.attributes, "data-on:change")]
         {}
+    }
+}
+
+#[must_use]
+/// Renders radio markup. Emits client-side event bindings for its controls.
+pub fn Radio(props: &RadioProps) -> Markup {
+    render_radio_with_prefix_classes(props, "", "")
+}
+
+/// Renders radio with label markup using extra prefix classes without cloning `props`.
+pub(crate) fn render_radio_with_label_with_prefix_classes(
+    props: &RadioProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    label: &str,
+    helper_text: &str,
+) -> Markup {
+    html! {
+        div class="flex items-start space-x-2" {
+            div class="flex items-center h-5" { (render_radio_with_prefix_classes(props, prefix_a, prefix_b)) }
+            div class="flex flex-col" {
+                @if !label.is_empty() {
+                    label
+                        for=[shared::optional_attr(&props.id)]
+                        class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70 cursor-pointer"
+                    {
+                        (label)
+                        @if props.required {
+                            span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
+                                (shared::default_strings().input_required_symbol)
+                            }
+                        }
+                    }
+                }
+                @if !helper_text.is_empty() {
+                    p class="text-sm text-muted-foreground mt-1" { (helper_text) }
+                }
+            }
+        }
     }
 }
 
@@ -397,29 +450,7 @@ pub fn RadioWithLabel(
 ) -> Markup {
     let label = label.into();
     let helper_text = helper_text.into();
-    html! {
-        div class="flex items-start space-x-2" {
-            div class="flex items-center h-5" { (Radio(props)) }
-            div class="flex flex-col" {
-                @if !label.is_empty() {
-                    label
-                        for=[shared::optional_attr(&props.id)]
-                        class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70 cursor-pointer"
-                    {
-                        (&label)
-                        @if props.required {
-                            span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
-                                (shared::default_strings().input_required_symbol)
-                            }
-                        }
-                    }
-                }
-                @if !helper_text.is_empty() {
-                    p class="text-sm text-muted-foreground mt-1" { (&helper_text) }
-                }
-            }
-        }
-    }
+    render_radio_with_label_with_prefix_classes(props, "", "", &label, &helper_text)
 }
 
 /// Computes option props for the component's markup or client-side bindings.
@@ -490,6 +521,41 @@ fn group_error(group: &RadioGroupProps) -> Markup {
     }
 }
 
+/// Renders radio card markup using extra prefix classes without cloning `props`.
+pub(crate) fn render_radio_card_with_prefix_classes(
+    props: &RadioProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    title: &str,
+    description: &str,
+) -> Markup {
+    html! {
+        label
+            for=[shared::optional_attr(&props.id)]
+            class="relative flex cursor-pointer rounded-lg border border-border p-4 hover:bg-accent/50 transition-colors duration-150"
+        {
+            div class="flex items-start space-x-3 w-full" {
+                div class="flex items-center h-5 mt-0.5" { (render_radio_with_prefix_classes(props, prefix_a, prefix_b)) }
+                div class="flex-1" {
+                    @if !title.is_empty() {
+                        p class="font-medium text-sm" {
+                            (title)
+                            @if props.required {
+                                span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
+                                    (shared::default_strings().input_required_symbol)
+                                }
+                            }
+                        }
+                    }
+                    @if !description.is_empty() {
+                        p class="text-sm text-muted-foreground mt-1" { (description) }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[must_use]
 /// Renders radio card markup.
 pub fn RadioCard(
@@ -499,31 +565,7 @@ pub fn RadioCard(
 ) -> Markup {
     let title = title.into();
     let description = description.into();
-    html! {
-        label
-            for=[shared::optional_attr(&props.id)]
-            class="relative flex cursor-pointer rounded-lg border border-border p-4 hover:bg-accent/50 transition-colors duration-150"
-        {
-            div class="flex items-start space-x-3 w-full" {
-                div class="flex items-center h-5 mt-0.5" { (Radio(props)) }
-                div class="flex-1" {
-                    @if !title.is_empty() {
-                        p class="font-medium text-sm" {
-                            (&title)
-                            @if props.required {
-                                span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
-                                    (shared::default_strings().input_required_symbol)
-                                }
-                            }
-                        }
-                    }
-                    @if !description.is_empty() {
-                        p class="text-sm text-muted-foreground mt-1" { (&description) }
-                    }
-                }
-            }
-        }
-    }
+    render_radio_card_with_prefix_classes(props, "", "", &title, &description)
 }
 
 /// Value describing raw html in component rendering.

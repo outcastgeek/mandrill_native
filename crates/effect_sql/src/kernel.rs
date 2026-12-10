@@ -15,14 +15,16 @@ use sqlx::{
     TursoQueryResult, TursoRow,
 };
 use std::{
+    cell::UnsafeCell,
     future::Future,
+    ops::{Deref, DerefMut},
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 /// Exact native result sequence retained by an owned cursor.
 type OrdinaryCursorItems =
@@ -88,6 +90,15 @@ where
         self,
         connection: &'a mut TursoConnection,
     ) -> impl Future<Output = Result<A, SqlError>> + Send + 'a
+    where
+        Self: 'a,
+        A: 'a,
+    {
+        (self.0)(connection)
+    }
+
+    /// Return the closure's boxed future directly without adding a second heap allocation.
+    fn run_boxed<'a>(self, connection: &'a mut TursoConnection) -> NativeFuture<'a, A>
     where
         Self: 'a,
         A: 'a,
@@ -400,7 +411,7 @@ impl SqlKernel {
         connection.close_on_drop();
         if let Some(reservation) = reservation {
             let session = reservation.open_acquired(connection).await;
-            let state = session.state.clone().lock_owned().await;
+            let state = session.authority.lock_owned().await;
             Ok(NativeOperationLease::Prepared { state, session })
         } else {
             Ok(NativeOperationLease::Ordinary(connection))
@@ -616,7 +627,7 @@ enum NativeOperationLease {
     Prepared {
         // On abandonment the guard must retire before the final session loan.
         /// Shared lock-protected connection ownership and lifecycle state.
-        state: OwnedMutexGuard<SessionState>,
+        state: StateGuard,
         /// Session ownership retained by the active operation or callback.
         session: NativeSession,
     },
@@ -742,7 +753,7 @@ async fn rollback_frame_with(
 }
 
 /// Remove the connection owner and release its state lock before asynchronous disposal.
-fn take_operation_owner(mut state: OwnedMutexGuard<SessionState>) -> Option<ConnectionOwner> {
+fn take_operation_owner(mut state: StateGuard) -> Option<ConnectionOwner> {
     state.owner.take()
 }
 
@@ -889,12 +900,77 @@ impl SessionState {
 }
 
 // A frame generation is meaningful only within the owning SessionState.
-/// Transaction frame identities held in ordinary dynamic storage or a prepared fixed vector.
+/// Inline root and first transaction frame identities with heap overflow only for deeper savepoints.
+struct OrdinaryFrames {
+    /// Root session (index 0) and root transaction (index 1) identities kept inline.
+    inline: [u64; 2],
+    /// Active frame count across inline and overflow storage.
+    len: usize,
+    /// Nested savepoint frame identities beyond the inline entries.
+    overflow: Vec<u64>,
+}
+impl OrdinaryFrames {
+    /// Start with the root session frame (identity 0) without any heap allocation.
+    const fn new_root() -> Self {
+        Self {
+            inline: [0, 0],
+            len: 1,
+            overflow: Vec::new(),
+        }
+    }
+    /// Check whether the requested frame index matches the expected generation identity.
+    fn matches(&self, frame: usize, identity: u64) -> bool {
+        if frame >= self.len {
+            return false;
+        }
+        let stored = if frame < self.inline.len() {
+            self.inline.get(frame)
+        } else {
+            self.overflow.get(frame - self.inline.len())
+        };
+        stored == Some(&identity)
+    }
+    /// Reserve overflow space only when pushing past inline frame storage.
+    fn preflight(&mut self) -> Result<(), MemoryError> {
+        if self.len >= self.inline.len() {
+            self.overflow
+                .try_reserve(1)
+                .map_err(|_| MemoryError::CollectionReservationFailed)?;
+        }
+        Ok(())
+    }
+    /// Publish a frame identity into inline storage or overflow.
+    fn push(&mut self, generation: u64) {
+        let index = self.len;
+        self.len += 1;
+        if let Some(slot) = self.inline.get_mut(index) {
+            *slot = generation;
+            return;
+        }
+        self.overflow.push(generation);
+    }
+    /// Remove the innermost frame identity.
+    fn pop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        if self.len > self.inline.len() {
+            self.overflow.pop();
+        }
+        self.len -= 1;
+    }
+    /// Discard all frame identities when the session closes.
+    fn clear(&mut self) {
+        self.len = 0;
+        self.overflow.clear();
+    }
+}
+/// Transaction frame identities held in ordinary inline/overflow storage or a prepared fixed vector.
 enum FrameStorage {
-    /// Growable frame identities for ordinary sessions.
+    /// Inline root/transaction frame identities with growable overflow for ordinary sessions.
     Ordinary(
-        /// The stack of frame identities in ordinary dynamic backing.
-        Vec<u64>,
+        /// The stack of frame identities in ordinary inline-first backing.
+        OrdinaryFrames,
     ),
     /// Fixed, allocator-backed frame identities for prepared sessions.
     Prepared(
@@ -905,21 +981,16 @@ enum FrameStorage {
 impl FrameStorage {
     /// Check that the requested frame still has the handle's observed identity.
     fn matches(&self, frame: usize, identity: u64) -> bool {
-        let frames = match self {
-            Self::Ordinary(frames) => frames.as_slice(),
-            Self::Prepared(frames) => frames.as_slice(),
-        };
-        frames.get(frame) == Some(&identity)
+        match self {
+            Self::Ordinary(frames) => frames.matches(frame, identity),
+            Self::Prepared(frames) => frames.as_slice().get(frame) == Some(&identity),
+        }
     }
 
     /// Ensure room for another frame and compute the next generation without publishing it.
     fn preflight(&mut self, generation: u64) -> Result<u64, MemoryError> {
         match self {
-            Self::Ordinary(frames) => {
-                frames
-                    .try_reserve(1)
-                    .map_err(|_| MemoryError::CollectionReservationFailed)?;
-            }
+            Self::Ordinary(frames) => frames.preflight()?,
             Self::Prepared(frames) if frames.len() == frames.capacity() => {
                 return Err(MemoryError::NoSlot);
             }
@@ -942,9 +1013,7 @@ impl FrameStorage {
     /// Remove the last frame after its native transition completes.
     fn pop(&mut self) {
         match self {
-            Self::Ordinary(frames) => {
-                frames.pop();
-            }
+            Self::Ordinary(frames) => frames.pop(),
             Self::Prepared(frames) => {
                 frames.pop();
             }
@@ -980,14 +1049,14 @@ pub struct PreparedSqlSessionDemand {
     /// Startup busy `Arc` payload layout.
     pub busy_payload: std::alloc::Layout,
 }
-/// Shared cursor busy flag, deferred savepoint indicator, and live callback loan accounting.
+/// Shared cursor busy flag, deferred savepoint indicator, and lock-free callback loan accounting.
 struct SessionSignals {
     /// Atomic exclusive-cursor ownership flag.
     busy: AtomicBool,
     /// Atomic indicator that a deferred savepoint transition must be settled.
     pending_savepoint: AtomicBool,
-    /// Synchronized live callback loan accounting.
-    loans: std::sync::Mutex<SessionLoans>,
+    /// Lock-free live callback loan accounting.
+    loans: SessionLoans,
 }
 /// Independent rollback, settlement, and disposal faults retained in native close order.
 pub(crate) struct CloseFailures {
@@ -1110,31 +1179,163 @@ impl CommitFault {
         }
     }
 }
-/// Live callback loan count used to prevent premature prepared session control reuse.
+/// Lock-free live callback loan count used to prevent premature prepared session control reuse.
 struct SessionLoans {
     /// Live callback loans preventing prepared control reuse.
-    count: usize,
+    count: AtomicUsize,
 }
-#[derive(Clone)]
-/// Busy-state ownership for ordinary cursors or prepared session controls.
-enum CursorSignals {
-    /// Standalone busy flag for ordinary cursors.
+impl SessionLoans {
+    /// Upper bound aligned with `Arc` strong-owner saturation.
+    const MAX: usize = isize::MAX.cast_unsigned();
+    /// Initialize a lock-free loan counter.
+    const fn new(count: usize) -> Self {
+        Self {
+            count: AtomicUsize::new(count),
+        }
+    }
+    /// Reset the loan count while holding exclusive ownership of an idle slot.
+    fn reset(&self) {
+        self.count.store(0, Ordering::Release);
+    }
+    /// Record one live loan when an existing owner already retains the state `Arc`.
+    fn increment(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Fallibly record one live loan without acquiring any lock.
+    fn try_increment(&self) -> Result<(), MemoryError> {
+        if self.count.fetch_add(1, Ordering::Relaxed) >= Self::MAX {
+            self.count.fetch_sub(1, Ordering::Relaxed);
+            return Err(MemoryError::OwnerLimit);
+        }
+        Ok(())
+    }
+    /// Release one live loan and report whether it was the last live loan.
+    fn decrement_is_last(&self) -> bool {
+        self.count.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+}
+/// Coalesced ordinary session state and cursor busy flag sharing one `Arc` allocation.
+struct OrdinarySession {
+    /// Lock-protected connection ownership and lifecycle state.
+    state: Mutex<SessionState>,
+    /// Atomic exclusive-cursor ownership flag checked before locking `state`.
+    busy: AtomicBool,
+}
+/// Owned lock guard borrowing `Mutex<SessionState>` from its retained `Arc<OrdinarySession>`.
+struct OrdinaryStateGuard {
+    // Declared first so the lock guard drops before `owner` can release the `Arc`.
+    /// Exclusive lock guard borrowing `owner.state`.
+    guard: MutexGuard<'static, SessionState>,
+    /// Retained session owner keeping the heap-allocated mutex pinned and live.
+    owner: Arc<OrdinarySession>,
+}
+impl OrdinaryStateGuard {
+    /// Acquire the ordinary session's mutex while retaining its `Arc` owner.
+    async fn lock(owner: Arc<OrdinarySession>) -> Self {
+        let future = {
+            // SAFETY: `owner` keeps the heap-allocated `OrdinarySession` pinned at a
+            // stable address across the await and inside `Self` (where `guard` is
+            // declared before `owner` so `guard` drops first).
+            let state: &'static Mutex<SessionState> = unsafe { &(*Arc::as_ptr(&owner)).state };
+            state.lock()
+        };
+        let guard = future.await;
+        Self { guard, owner }
+    }
+    /// Borrow the coalesced cursor-busy flag while the lock guard is held.
+    fn busy(&self) -> &AtomicBool {
+        &self.owner.busy
+    }
+}
+/// Owned exclusive state guard unified across ordinary coalesced sessions and prepared controls.
+enum StateGuard {
+    /// Owned guard on a single-allocation ordinary session.
     Ordinary(
-        /// The shared busy flag owned by an ordinary session and cursor.
-        Arc<AtomicBool>,
+        /// Lock guard and retained ordinary session owner.
+        OrdinaryStateGuard,
     ),
-    /// Busy-state owner shared with the prepared session-control registry.
-    Prepared(
-        /// The shared prepared session signals carrying cursor busy state.
-        Arc<SessionSignals>,
-    ),
+    /// Owned guard on a prepared session control together with its shared signals.
+    Prepared {
+        /// Owned lock guard on the prepared session state.
+        guard: OwnedMutexGuard<SessionState>,
+        /// Shared prepared session signals carrying cursor busy state.
+        signals: Arc<SessionSignals>,
+    },
 }
-impl CursorSignals {
-    /// Borrow the flag used to exclude concurrent cursor access.
+impl StateGuard {
+    /// Borrow the cursor-busy flag associated with this locked session.
     fn busy(&self) -> &AtomicBool {
         match self {
-            Self::Ordinary(value) => value,
-            Self::Prepared(value) => &value.busy,
+            Self::Ordinary(guard) => guard.busy(),
+            Self::Prepared { signals, .. } => &signals.busy,
+        }
+    }
+}
+impl Deref for StateGuard {
+    type Target = SessionState;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Ordinary(guard) => &guard.guard,
+            Self::Prepared { guard, .. } => guard,
+        }
+    }
+}
+impl DerefMut for StateGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Ordinary(guard) => &mut guard.guard,
+            Self::Prepared { guard, .. } => guard,
+        }
+    }
+}
+#[derive(Clone)]
+/// Shared ownership of session state and cursor-busy flag for ordinary or prepared sessions.
+enum SessionAuthority {
+    /// Single coalesced `Arc` owning both session state and cursor-busy flag.
+    Ordinary(
+        /// Shared ordinary session owner.
+        Arc<OrdinarySession>,
+    ),
+    /// Prepared session state and signals separately retained by the pool.
+    Prepared {
+        /// Shared lock-protected connection ownership and lifecycle state.
+        state: Arc<Mutex<SessionState>>,
+        /// Shared busy, pending-savepoint, and callback loan signals.
+        signals: Arc<SessionSignals>,
+    },
+}
+impl SessionAuthority {
+    /// Borrow the lock-protected session state.
+    fn state(&self) -> &Mutex<SessionState> {
+        match self {
+            Self::Ordinary(owner) => &owner.state,
+            Self::Prepared { state, .. } => state,
+        }
+    }
+    /// Borrow the atomic cursor-busy rejection flag.
+    fn busy(&self) -> &AtomicBool {
+        match self {
+            Self::Ordinary(owner) => &owner.busy,
+            Self::Prepared { signals, .. } => &signals.busy,
+        }
+    }
+    /// Acquire an owned lock guard retaining this session's authority and busy flag.
+    async fn lock_owned(&self) -> StateGuard {
+        match self {
+            Self::Ordinary(owner) => {
+                StateGuard::Ordinary(OrdinaryStateGuard::lock(Arc::clone(owner)).await)
+            }
+            Self::Prepared { state, signals } => StateGuard::Prepared {
+                guard: Arc::clone(state).lock_owned().await,
+                signals: Arc::clone(signals),
+            },
+        }
+    }
+    /// Check whether a prepared loan's state `Arc` matches this session authority.
+    fn matches_prepared_state(&self, other: &Arc<Mutex<SessionState>>) -> bool {
+        match self {
+            Self::Ordinary(_) => false,
+            Self::Prepared { state, .. } => Arc::ptr_eq(state, other),
         }
     }
 }
@@ -1145,8 +1346,65 @@ struct SessionControl {
     /// Shared busy, pending-savepoint, and callback loan signals.
     signals: Arc<SessionSignals>,
 }
-/// Fixed control registry scanned for an idle prepared session slot.
-type SessionRegistry = std::sync::Mutex<FixedVector<'static, SessionControl>>;
+/// Per-slot nonblocking exclusive cell avoiding a global registry mutex on checkout.
+struct SessionSlot {
+    /// Nonblocking claim flag serializing checkout inspection of this slot.
+    locked: AtomicBool,
+    /// Reusable session control inspected and updated only while `locked` is held.
+    control: UnsafeCell<SessionControl>,
+}
+// SAFETY: `try_lock` serializes every `&mut SessionControl` borrow via acquire/release
+// on `locked`, and `SessionControl` itself is `Send`.
+unsafe impl Sync for SessionSlot {}
+impl SessionSlot {
+    /// Wrap one prepared session control in an unlocked per-slot cell.
+    const fn new(control: SessionControl) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            control: UnsafeCell::new(control),
+        }
+    }
+    /// Claim exclusive inspection access to this slot without blocking.
+    fn try_lock(&self) -> Option<SessionSlotGuard<'_>> {
+        if self.locked.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| SessionSlotGuard { slot: self })
+    }
+}
+/// Exclusive nonblocking guard on one `SessionSlot`, released on drop.
+struct SessionSlotGuard<'a> {
+    /// Claimed session slot whose lock is released when this guard drops.
+    slot: &'a SessionSlot,
+}
+impl Deref for SessionSlotGuard<'_> {
+    type Target = SessionControl;
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `SessionSlotGuard` holds exclusive access via `slot.locked`.
+        unsafe { &*self.slot.control.get() }
+    }
+}
+impl DerefMut for SessionSlotGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: `SessionSlotGuard` holds exclusive access via `slot.locked`.
+        unsafe { &mut *self.slot.control.get() }
+    }
+}
+impl Drop for SessionSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.locked.store(false, Ordering::Release);
+    }
+}
+/// Fixed control registry scanned with a rotating cursor for an idle prepared session slot.
+struct SessionRegistry {
+    /// Immutable fixed vector of independently claimable session slots.
+    slots: FixedVector<'static, SessionSlot>,
+    /// Rotating start index spreading concurrent checkouts across slots.
+    cursor: AtomicUsize,
+}
 /// Region-backed registry of startup native session controls.
 pub struct PreparedSqlSessionPool {
     /// Retained fixed session-control registry.
@@ -1162,7 +1420,7 @@ impl PreparedSqlSessionCapacity {
     /// # Errors
     /// Returns a memory error if the session control or frame storage layout overflows.
     pub fn demand(self) -> Result<PreparedSqlSessionDemand, MemoryError> {
-        let controls = std::alloc::Layout::array::<SessionControl>(self.sessions)
+        let controls = std::alloc::Layout::array::<SessionSlot>(self.sessions)
             .map_err(|_| MemoryError::InvalidLayout)?;
         let frames = std::alloc::Layout::array::<u64>(self.frames_per_session)
             .map_err(|_| MemoryError::InvalidLayout)?;
@@ -1279,7 +1537,7 @@ impl SavepointReservation {
             && self
                 .loan
                 .as_ref()
-                .is_some_and(|loan| Arc::ptr_eq(&loan.state, &session.state))
+                .is_some_and(|loan| session.authority.matches_prepared_state(&loan.state))
     }
 
     /// Release the pending-savepoint signal without releasing the session loan.
@@ -1304,21 +1562,18 @@ impl Drop for SavepointReservation {
     }
 }
 impl SessionLoan {
-    /// Attempt to retain another loan without waiting for the prepared loan-state lock.
+    /// Attempt to retain another loan lock-free.
     fn try_clone_prepared(&self) -> Result<Self, MemoryError> {
         Self::try_new(&self.state, &self.signals)
     }
-    /// Retain state and signals while recording one live loan under the prepared lock.
+    /// Retain state and signals while recording one live loan atomically.
     fn try_new(
         state: &Arc<Mutex<SessionState>>,
         signals: &Arc<SessionSignals>,
     ) -> Result<Self, MemoryError> {
-        let mut loans = crate::try_prepared_lock(&signals.loans)?;
-        let state = state.clone();
-        let signals = signals.clone();
-        // The Arc strong-owner limit is reached before this loan count can overflow.
-        loans.count += 1;
-        drop(loans);
+        let state = Arc::clone(state);
+        let signals = Arc::clone(signals);
+        signals.loans.try_increment()?;
         Ok(Self {
             state: std::mem::ManuallyDrop::new(state),
             signals,
@@ -1327,11 +1582,7 @@ impl SessionLoan {
     /// Record an ordinary loan while retaining the supplied state and signal owners.
     fn new(state: Arc<Mutex<SessionState>>, signals: Arc<SessionSignals>) -> Self {
         // Each loan already owns an Arc; Arc's strong-owner limit is reached first.
-        signals
-            .loans
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .count += 1;
+        signals.loans.increment();
         Self {
             state: std::mem::ManuallyDrop::new(state),
             signals,
@@ -1352,19 +1603,10 @@ impl Drop for SessionLoan {
         // SAFETY: every SessionLoan initializes this mandatory Arc once and
         // only Drop takes it. ManuallyDrop prevents automatic second release.
         let state_arc = unsafe { std::mem::ManuallyDrop::take(&mut self.state) };
-        {
-            let mut loans = self
-                .signals
-                .loans
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if loans.count != 1 {
-                // Another loan owns state, so this cannot destroy its contents.
-                drop(state_arc);
-                loans.count -= 1;
-                return;
-            }
-            loans.count = 0;
+        if !self.signals.loans.decrement_is_last() {
+            // Another loan owns state, so this cannot destroy its contents.
+            drop(state_arc);
+            return;
         }
         // An owned guard retains its Arc. On refusal owner and quota stay
         // together until it retires or an exclusive registry checkout resets it.
@@ -1398,10 +1640,12 @@ impl SessionCheckout {
         }
         let loan = SessionLoan::new(self.state.clone(), self.signals.clone());
         NativeSession {
-            state: self.state,
+            authority: SessionAuthority::Prepared {
+                state: self.state,
+                signals: self.signals,
+            },
             frame: 0,
             identity: self.identity,
-            cursor_busy: CursorSignals::Prepared(self.signals),
             rows_pool: None,
             cleanup: None,
             prepared_panic_diagnostics: None,
@@ -1424,7 +1668,7 @@ impl PreparedSqlSessionPool {
         for _ in 0..capacity.sessions {
             let frames =
                 FixedVector::prepare(memory.allocator(region)?, capacity.frames_per_session)?;
-            let control = SessionControl {
+            let slot = SessionSlot::new(SessionControl {
                 state: Arc::new(Mutex::new(SessionState {
                     owner: None,
                     quota: None,
@@ -1437,18 +1681,19 @@ impl PreparedSqlSessionPool {
                 signals: Arc::new(SessionSignals {
                     busy: AtomicBool::new(false),
                     pending_savepoint: AtomicBool::new(false),
-                    loans: std::sync::Mutex::new(SessionLoans { count: 0 }),
+                    loans: SessionLoans::new(0),
                 }),
-            };
-            if controls.push(control).is_err() {
+            });
+            if controls.push(slot).is_err() {
                 return Err(MemoryError::NoSlot);
             }
         }
         let mut controls = Some(controls);
         let pool = memory.slots(region, 1, |_| {
-            Ok(std::sync::Mutex::new(
-                controls.take().ok_or(MemoryError::NoSlot)?,
-            ))
+            Ok(SessionRegistry {
+                slots: controls.take().ok_or(MemoryError::NoSlot)?,
+                cursor: AtomicUsize::new(0),
+            })
         })?;
         Ok(Self {
             registry: pool.checkout()?.share(),
@@ -1472,64 +1717,73 @@ impl PreparedSqlSessionPool {
         self.cleanup = Some(cleanup);
         self
     }
-    /// Find an idle reusable control and advance its generation before handing it out.
+    /// Find an idle reusable control with per-slot atomic claiming and advance its generation before handing it out.
     fn checkout(&self) -> Result<SessionCheckout, MemoryError> {
-        let (mut checkout, old_owner, old_quota) = {
-            let mut registry = crate::try_prepared_lock(&self.registry)?;
-            let mut found = None;
-            let mut exhausted = false;
-            for control in registry.as_mut_slice() {
-                let Some(unique) = Arc::get_mut(&mut control.state) else {
-                    continue;
-                };
-                let state = unique.get_mut();
-                let FrameStorage::Prepared(frames) = &mut state.frames else {
-                    continue;
-                };
-                if frames.capacity() == 0 {
-                    continue;
-                }
-                let Some(generation) = state.generation.checked_add(1) else {
-                    exhausted = true;
-                    continue;
-                };
-                frames.clear();
-                if frames.push(generation).is_err() {
-                    continue;
-                }
-                state.generation = generation;
-                let old_owner = state.owner.take();
-                let old_quota = state.quota.take();
-                state.phase = Phase::Closed;
-                state.depth = 0;
-                state.retired = false;
-                control.signals.busy.store(false, Ordering::Release);
-                control
-                    .signals
-                    .loans
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .count = 0;
-                found = Some((
-                    SessionCheckout {
-                        state: control.state.clone(),
-                        signals: control.signals.clone(),
-                        identity: generation,
-                        quota: None,
-                    },
-                    old_owner,
-                    old_quota,
-                ));
-                break;
+        let slots = self.registry.slots.as_slice();
+        if slots.is_empty() {
+            return Err(MemoryError::NoSlot);
+        }
+        let start = self.registry.cursor.fetch_add(1, Ordering::Relaxed) % slots.len();
+        let (head, tail) = slots.split_at_checked(start).unwrap_or((&[], slots));
+        let mut found = None;
+        let mut exhausted = false;
+        let mut busy = false;
+        for slot in tail.iter().chain(head) {
+            let Some(mut control) = slot.try_lock() else {
+                busy = true;
+                continue;
+            };
+            let Some(unique) = Arc::get_mut(&mut control.state) else {
+                continue;
+            };
+            let state = unique.get_mut();
+            let FrameStorage::Prepared(frames) = &mut state.frames else {
+                continue;
+            };
+            if frames.capacity() == 0 {
+                continue;
             }
-            found.ok_or(if exhausted {
-                MemoryError::OwnerLimit
-            } else {
-                MemoryError::NoSlot
-            })?
-        };
+            let Some(generation) = state.generation.checked_add(1) else {
+                exhausted = true;
+                continue;
+            };
+            frames.clear();
+            if frames.push(generation).is_err() {
+                continue;
+            }
+            state.generation = generation;
+            let old_owner = state.owner.take();
+            let old_quota = state.quota.take();
+            state.phase = Phase::Closed;
+            state.depth = 0;
+            state.retired = false;
+            control.signals.busy.store(false, Ordering::Release);
+            control
+                .signals
+                .pending_savepoint
+                .store(false, Ordering::Release);
+            control.signals.loans.reset();
+            found = Some((
+                SessionCheckout {
+                    state: control.state.clone(),
+                    signals: control.signals.clone(),
+                    identity: generation,
+                    quota: None,
+                },
+                old_owner,
+                old_quota,
+            ));
+            break;
+        }
+        let (mut checkout, old_owner, old_quota) = found.ok_or(if exhausted {
+            MemoryError::OwnerLimit
+        } else if busy {
+            MemoryError::Busy
+        } else {
+            MemoryError::NoSlot
+        })?;
         // An abandoned former session may still have a native owner. Retire it
-        // after excluding old aliases and after releasing the registry gate.
+        // after excluding old aliases and after releasing the per-slot gate.
         let mut failures = effect::__private::CleanupUnwinds::new();
         failures.capture(|| drop(old_owner));
         failures.capture(|| drop(old_quota));
@@ -1545,15 +1799,12 @@ impl PreparedSqlSessionPool {
 #[derive(Clone)]
 #[must_use]
 pub struct NativeSession {
-    /// Locked state retained by in-flight native cursors.
-    state: Arc<Mutex<SessionState>>,
+    /// Locked state and cursor-busy rejection flag retained by the session and active cursors.
+    authority: SessionAuthority,
     /// Frame this handle is authorized to access.
     frame: usize,
     /// Session-local generation of the frame, invalidated when it settles.
     identity: u64,
-    /// Fail reentrant cursor callbacks before waiting for the guard they themselves retain.
-    /// Actual frame authority is still validated only after exclusive lock acquisition.
-    cursor_busy: CursorSignals,
     /// Optional prepared native row backing selected for this session.
     rows_pool: Option<NativeRows>,
     /// Optional prepared cleanup authority retained for session retirement.
@@ -1592,7 +1843,8 @@ impl NativeSession {
         }
         self.check_cursor()?;
         let mut state = self
-            .state
+            .authority
+            .state()
             .try_lock()
             .map_err(|_| SqlError::Memory(MemoryError::Busy))?;
         self.reserve_savepoint_locked(&mut state)
@@ -1610,7 +1862,7 @@ impl NativeSession {
             return Ok(None);
         }
         self.check_cursor()?;
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         self.reserve_savepoint_locked(&mut state)
     }
 
@@ -1659,27 +1911,29 @@ impl NativeSession {
         reason = "retains the owned SQL error representation without an extra heap allocation"
     )]
     fn check_cursor(&self) -> Result<(), SqlError> {
-        if self.cursor_busy.busy().load(Ordering::Acquire) {
+        if self.authority.busy().load(Ordering::Acquire) {
             Err(SqlError::InactiveSession)
         } else {
             Ok(())
         }
     }
-    /// Establish private state for a transferred/acquired owner with no active transaction.
+    /// Establish private state for a transferred/acquired owner with one coalesced `Arc` and inline root frame.
     fn new(owner: ConnectionOwner) -> Self {
         Self {
-            state: Arc::new(Mutex::new(SessionState {
-                owner: Some(owner),
-                quota: None,
-                phase: Phase::Active,
-                depth: 0,
-                frames: FrameStorage::Ordinary(vec![0]),
-                generation: 0,
-                retired: false,
+            authority: SessionAuthority::Ordinary(Arc::new(OrdinarySession {
+                state: Mutex::new(SessionState {
+                    owner: Some(owner),
+                    quota: None,
+                    phase: Phase::Active,
+                    depth: 0,
+                    frames: FrameStorage::Ordinary(OrdinaryFrames::new_root()),
+                    generation: 0,
+                    retired: false,
+                }),
+                busy: AtomicBool::new(false),
             })),
             frame: 0,
             identity: 0,
-            cursor_busy: CursorSignals::Ordinary(Arc::new(AtomicBool::new(false))),
             rows_pool: None,
             cleanup: None,
             prepared_panic_diagnostics: None,
@@ -1703,7 +1957,7 @@ impl NativeSession {
         F: for<'a> FnOnce(&'a mut TursoConnection) -> NativeFuture<'a, A> + Send,
     {
         self.check_cursor()?;
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         state.connection(self.frame, self.identity)?;
         self.check_pending()?;
         state
@@ -1739,7 +1993,7 @@ impl NativeSession {
     /// Returns a session state, pending operation, or native execution error.
     pub async fn execute(&self, statement: SqlStatement) -> Result<TursoQueryResult, SqlError> {
         self.check_cursor()?;
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         state.connection(self.frame, self.identity)?;
         self.check_pending()?;
         let (text, arguments, _statement_retention) = statement.into_retained_parts();
@@ -1782,7 +2036,7 @@ impl NativeSession {
         mut retain: impl FnMut(&mut B, TursoRow) -> Result<(), MemoryError> + Send,
     ) -> Result<B, SqlError> {
         self.check_cursor()?;
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         state.connection(self.frame, self.identity)?;
         self.check_pending()?;
         let (text, arguments, _statement_retention) = statement.into_retained_parts();
@@ -1821,7 +2075,7 @@ impl NativeSession {
     /// Returns a session state, pending operation, or native query error.
     pub async fn first(&self, statement: SqlStatement) -> Result<Option<TursoRow>, SqlError> {
         self.check_cursor()?;
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         state.connection(self.frame, self.identity)?;
         self.check_pending()?;
         let (text, arguments, _statement_retention) = statement.into_retained_parts();
@@ -1842,7 +2096,7 @@ impl NativeSession {
     pub async fn cursor(&self, statement: SqlStatement) -> Result<NativeCursor, SqlError> {
         self.check_cursor()?;
         let loan;
-        let mut state = self.state.clone().lock_owned().await;
+        let mut state = self.authority.lock_owned().await;
         state.connection(self.frame, self.identity)?;
         self.check_pending()?;
         loan = self.try_loan().map_err(SqlError::Memory)?;
@@ -1858,13 +2112,12 @@ impl NativeSession {
                 },
             )
             .await?;
-        self.cursor_busy.busy().store(true, Ordering::Release);
+        state.busy().store(true, Ordering::Release);
         Ok(NativeCursor {
             items: CursorItems::Ordinary(items),
             _row_lane: None,
             _statement_retention: statement_retention,
-            _state: state,
-            cursor_busy: self.cursor_busy.clone(),
+            state,
             _loan: loan,
         })
     }
@@ -1913,10 +2166,9 @@ impl NativeSession {
     /// Copy the session identity and shared policies while installing the supplied loan.
     fn with_loan(&self, loan: Option<SessionLoan>) -> Self {
         Self {
-            state: self.state.clone(),
+            authority: self.authority.clone(),
             frame: self.frame,
             identity: self.identity,
-            cursor_busy: self.cursor_busy.clone(),
             rows_pool: self.rows_pool.clone(),
             cleanup: self.cleanup.clone(),
             prepared_panic_diagnostics: self.prepared_panic_diagnostics.clone(),
@@ -1952,7 +2204,7 @@ impl NativeSession {
         if self.rows_pool.is_some() && reservation.is_none() {
             return Err(SqlError::Memory(MemoryError::UnsupportedRunContract));
         }
-        let mut state = self.state.clone().lock_owned().await;
+        let mut state = self.authority.lock_owned().await;
         state.connection(self.frame, self.identity)?;
         self.check_pending()?;
         let cursor = self
@@ -1973,7 +2225,7 @@ impl NativeSession {
         &self,
         statement: SqlStatement,
         reservation: Option<ReservedNativeRows>,
-        mut state: OwnedMutexGuard<SessionState>,
+        mut state: StateGuard,
         loan: Option<SessionLoan>,
     ) -> Result<NativeCursor, SqlError> {
         let (text, arguments, statement_retention) = statement.into_retained_parts();
@@ -1999,13 +2251,12 @@ impl NativeSession {
                 .await?;
             (CursorItems::Ordinary(items), None)
         };
-        self.cursor_busy.busy().store(true, Ordering::Release);
+        state.busy().store(true, Ordering::Release);
         Ok(NativeCursor {
             items,
             _row_lane: row_lane,
             _statement_retention: statement_retention,
-            _state: state,
-            cursor_busy: self.cursor_busy.clone(),
+            state,
             _loan: loan,
         })
     }
@@ -2027,7 +2278,7 @@ impl NativeSession {
     ) -> Result<NativeCursor, SqlError> {
         self.check_cursor()?;
         let loan;
-        let mut state = self.state.clone().lock_owned().await;
+        let mut state = self.authority.lock_owned().await;
         state.connection(self.frame, self.identity)?;
         self.check_pending()?;
         let reservation = self.reserve_optional_rows()?;
@@ -2066,7 +2317,7 @@ impl NativeSession {
     ) -> Result<Self, CloseFault> {
         self.check_cursor()?;
         let loan;
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         state.connection(self.frame, self.identity)?;
         self.check_pending()?;
         if self.frame != 0 {
@@ -2109,10 +2360,9 @@ impl NativeSession {
                 state.generation = next;
                 state.phase = Phase::Active;
                 Ok(Self {
-                    state: self.state.clone(),
+                    authority: self.authority.clone(),
                     frame: 1,
                     identity: next,
-                    cursor_busy: self.cursor_busy.clone(),
                     rows_pool: self.rows_pool.clone(),
                     cleanup: self.cleanup.clone(),
                     prepared_panic_diagnostics: self.prepared_panic_diagnostics.clone(),
@@ -2171,7 +2421,7 @@ impl NativeSession {
         self.check_cursor()?;
         // A failed native transition retires the reserved loan after the state guard.
         let reserved_loan;
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         state.connection(self.frame, self.identity)?;
         match &reservation {
             Some(reservation) if !reservation.matches(self, &state) => {
@@ -2213,10 +2463,9 @@ impl NativeSession {
                 state.generation = next;
                 state.phase = Phase::Active;
                 Ok(Self {
-                    state: self.state.clone(),
+                    authority: self.authority.clone(),
                     frame: self.frame + 1,
                     identity: next,
-                    cursor_busy: self.cursor_busy.clone(),
                     rows_pool: self.rows_pool.clone(),
                     cleanup: self.cleanup.clone(),
                     prepared_panic_diagnostics: self.prepared_panic_diagnostics.clone(),
@@ -2258,7 +2507,7 @@ impl NativeSession {
         diagnostic: &mut Option<effect::PreparedPanicReservation>,
     ) -> Result<(), CommitFault> {
         self.check_cursor()?;
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         state.connection(self.frame, self.identity)?;
         if self.frame == 0 {
             return Err(SqlError::InactiveSession.into());
@@ -2318,7 +2567,7 @@ impl NativeSession {
         diagnostic: &mut Option<effect::PreparedPanicReservation>,
     ) -> Result<(), CloseFault> {
         self.check_cursor()?;
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         if state.depth != self.frame
             || self.frame == 0
             || state.phase == Phase::Closed
@@ -2403,7 +2652,7 @@ impl NativeSession {
         settle_diagnostic: &mut Option<effect::PreparedPanicReservation>,
         close_diagnostic: &mut Option<effect::PreparedPanicReservation>,
     ) -> Result<CloseFailures, SqlError> {
-        let mut state = self.state.lock().await;
+        let mut state = self.authority.state().lock().await;
         if self.frame != 0 {
             return Err(SqlError::InactiveSession);
         }
@@ -2441,10 +2690,8 @@ pub struct NativeCursor {
     _row_lane: Option<RowLaneLease>,
     /// Prepared source retires after the native iterator and before the session guard.
     _statement_retention: crate::statement::StatementRetention,
-    /// Retained connection authority; borrowing prevents a pool reuse race.
-    _state: OwnedMutexGuard<SessionState>,
-    /// Shared rejection flag; no connection/frame authority is derived from it.
-    cursor_busy: CursorSignals,
+    /// Retained connection authority and cursor-busy flag; borrowing prevents a pool reuse race.
+    state: StateGuard,
     /// The guard above must retire before the final prepared loan.
     _loan: Option<SessionLoan>,
 }
@@ -2452,7 +2699,7 @@ impl Drop for NativeCursor {
     /// Clear busy rejection while the guard still prevents any native access.
     /// Field order then drops statement/rows before releasing the session guard.
     fn drop(&mut self) {
-        self.cursor_busy.busy().store(false, Ordering::Release);
+        self.state.busy().store(false, Ordering::Release);
     }
 }
 impl NativeCursor {

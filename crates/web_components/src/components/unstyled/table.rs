@@ -115,6 +115,9 @@ macro_rules! simple_props {
         }
 
         impl $name {
+            /// Fixed base CSS classes for this table section.
+            const BASE_CLASS: &'static str = $base;
+
             #[must_use]
             /// Sets `class` and returns the updated properties. Additional CSS classes merged into the rendered element's class list.
             pub fn with_class(mut self, value: impl Into<String>) -> Self {
@@ -136,7 +139,7 @@ macro_rules! simple_props {
             #[must_use]
             /// Computes classes from `class`.
             pub fn build_classes(&self) -> String {
-                shared::build_classes(&[$base, self.class.as_str()])
+                shared::build_classes(&[Self::BASE_CLASS, self.class.as_str()])
             }
         }
     };
@@ -533,20 +536,28 @@ impl TableCaptionProps {
     }
 }
 
-#[must_use]
-/// Renders a semantic table inside a horizontally scrollable wrapper, forwarding accessible labels, IDs, and test attributes. Children provide the table sections and cells.
-pub fn Table(props: &TableProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders `Table` with an optional prefix class before `props.class` without cloning props or attributes.
+pub(crate) fn render_table_with_prefix(
+    props: &TableProps,
+    prefix_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let class_parts = [
+        "w-full caption-bottom text-sm",
+        prefix_class,
+        props.class.as_str(),
+    ];
     html! {
         div class="relative w-full overflow-auto" {
             table
-                class=(props.build_classes())
-                role=[shared::attr_value(&attrs, "role")]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                class=(shared::render_classes(&class_parts))
+                role="table"
+                aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+                aria-describedby=[shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)]
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {
                 (children)
             }
@@ -554,42 +565,54 @@ pub fn Table(props: &TableProps, children: impl std::borrow::Borrow<Markup>) -> 
     }
 }
 
-/// Defines a table section renderer using its corresponding semantic HTML tag.
-macro_rules! section_component {
-    ($fn_name:ident, $tag:ident, $props_ty:ty) => {
-        #[must_use]
-        /// Renders the generated semantic table section with its configured classes and named attributes.
-        pub fn $fn_name(props: &$props_ty, children: Markup) -> Markup {
-            let attrs = props.attributes.clone();
-            html! {
-                $tag
-                    class=(props.build_classes())
-                    id=[shared::attr_value(&attrs, "id")]
-                    data-testid=[shared::attr_value(&attrs, "data-testid")]
-                {
-                    (children)
-                }
-            }
-        }
-    };
+#[must_use]
+/// Renders a semantic table inside a horizontally scrollable wrapper, forwarding accessible labels, IDs, and test attributes. Children provide the table sections and cells.
+pub fn Table(props: &TableProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_table_with_prefix(props, "", children)
 }
 
-section_component!(TableHeader, thead, TableHeaderProps);
-section_component!(TableBody, tbody, TableBodyProps);
-section_component!(TableFooter, tfoot, TableFooterProps);
-
-#[must_use]
-/// Renders table row markup.
-pub fn TableRow(props: &TableRowProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
-    let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+/// Renders a table header with an optional prefix class before `props.class` without cloning props.
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn render_table_header_with_prefix(
+    props: &TableHeaderProps,
+    prefix_class: &str,
+    children: Markup,
+) -> Markup {
+    let attrs = &props.attributes;
+    let class_parts = [
+        TableHeaderProps::BASE_CLASS,
+        prefix_class,
+        props.class.as_str(),
+    ];
     html! {
-        tr
-            class=(props.build_classes())
-            onclick=[shared::attr_value(&attrs, "onclick")]
-            tabindex=[shared::attr_value(&attrs, "tabindex")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+        thead
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+        {
+            (children)
+        }
+    }
+}
+
+/// Renders a table footer with an optional prefix class before `props.class` without cloning props.
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn render_table_footer_with_prefix(
+    props: &TableFooterProps,
+    prefix_class: &str,
+    children: Markup,
+) -> Markup {
+    let attrs = &props.attributes;
+    let class_parts = [
+        TableFooterProps::BASE_CLASS,
+        prefix_class,
+        props.class.as_str(),
+    ];
+    html! {
+        tfoot
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -597,18 +620,124 @@ pub fn TableRow(props: &TableRowProps, children: impl std::borrow::Borrow<Markup
 }
 
 #[must_use]
-/// Renders a header cell with alignment and optional sort indicators; sorting behavior is supplied by the application's event bindings.
-pub fn TableHead(props: &TableHeadProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders the table header section with its configured classes and named attributes.
+pub fn TableHeader(props: &TableHeaderProps, children: Markup) -> Markup {
+    render_table_header_with_prefix(props, "", children)
+}
+
+#[must_use]
+#[allow(clippy::needless_pass_by_value)]
+/// Renders the table body section with its configured classes and named attributes.
+pub fn TableBody(props: &TableBodyProps, children: Markup) -> Markup {
+    let attrs = &props.attributes;
+    let class_parts = [TableBodyProps::BASE_CLASS, props.class.as_str()];
+    html! {
+        tbody
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+        {
+            (children)
+        }
+    }
+}
+
+#[must_use]
+/// Renders the table footer section with its configured classes and named attributes.
+pub fn TableFooter(props: &TableFooterProps, children: Markup) -> Markup {
+    render_table_footer_with_prefix(props, "", children)
+}
+
+/// Renders `TableRow` with an optional prefix class before `props.class` without cloning props or attributes.
+pub(crate) fn render_table_row_with_prefix(
+    props: &TableRowProps,
+    prefix_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let class_parts = [
+        "border-b transition-colors duration-150",
+        if props.clickable {
+            "hover:bg-muted/50 cursor-pointer"
+        } else {
+            ""
+        },
+        if props.selected { "bg-muted" } else { "" },
+        prefix_class,
+        props.class.as_str(),
+    ];
+    html! {
+        tr
+            class=(shared::render_classes(&class_parts))
+            onclick=[shared::attr_or(attrs, "onclick", &props.on_click)]
+            tabindex=[shared::attr_or_default(attrs, "tabindex", props.clickable.then_some("0"))]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+        {
+            (children)
+        }
+    }
+}
+
+#[must_use]
+/// Renders table row markup.
+pub fn TableRow(props: &TableRowProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_table_row_with_prefix(props, "", children)
+}
+
+/// Renders `TableHead` with an optional prefix class before `props.class` without cloning props or attributes.
+pub(crate) fn render_table_head_with_prefix(
+    props: &TableHeadProps,
+    prefix_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
+    let attrs = &props.attributes;
+    let align = match props.align.as_str() {
+        "center" => "text-center",
+        "right" => "text-right",
+        _ => "text-left",
+    };
+    let sortable = if props.sortable {
+        "cursor-pointer select-none hover:text-foreground"
+    } else {
+        ""
+    };
+    let class_parts = [
+        "h-12 px-4 font-medium text-muted-foreground",
+        align,
+        sortable,
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let aria_sort = if props.sortable {
+        Some(match props.sort_dir.as_str() {
+            "asc" => "ascending",
+            "desc" => "descending",
+            _ => "none",
+        })
+    } else {
+        shared::attr_value(attrs, "aria-sort")
+    };
+    let data_sortable = if props.sortable {
+        Some("true")
+    } else {
+        shared::attr_value(attrs, "data-sortable")
+    };
+    let data_sort_dir = if props.sortable && !props.sort_dir.is_empty() {
+        Some(props.sort_dir.as_str())
+    } else {
+        shared::attr_value(attrs, "data-sort-dir")
+    };
     html! {
         th
-            class=(props.build_classes())
-            aria-sort=[shared::attr_value(&attrs, "aria-sort")]
-            data-sortable=[shared::attr_value(&attrs, "data-sortable")]
-            data-sort-dir=[shared::attr_value(&attrs, "data-sort-dir")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            aria-sort=[aria_sort]
+            data-sortable=[data_sortable]
+            data-sort-dir=[data_sort_dir]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if props.sortable {
                 div class="flex items-center gap-2" {
@@ -631,15 +760,27 @@ pub fn TableHead(props: &TableHeadProps, children: impl std::borrow::Borrow<Mark
 }
 
 #[must_use]
+/// Renders a header cell with alignment and optional sort indicators; sorting behavior is supplied by the application's event bindings.
+pub fn TableHead(props: &TableHeadProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_table_head_with_prefix(props, "", children)
+}
+
+#[must_use]
 /// Renders a semantic data cell containing the supplied markup.
 pub fn TableCell(props: &TableCellProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.attributes.clone();
+    let attrs = &props.attributes;
+    let align = match props.align.as_str() {
+        "center" => "text-center",
+        "right" => "text-right",
+        _ => "text-left",
+    };
+    let class_parts = ["p-4", align, props.class.as_str()];
     html! {
         td
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -653,12 +794,22 @@ pub fn TableCaption(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.attributes.clone();
+    let attrs = &props.attributes;
+    let position = if props.position == "top" {
+        "caption-top"
+    } else {
+        "caption-bottom"
+    };
+    let class_parts = [
+        "mt-4 text-sm text-muted-foreground",
+        position,
+        props.class.as_str(),
+    ];
     html! {
         caption
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -679,9 +830,9 @@ pub const fn withStripedProps(mut props: TableProps) -> TableProps {
 }
 
 #[must_use]
-/// Clones the properties, sets their stored `striped` flag, and delegates to `Table`.
+/// Delegates to `Table` for striped table markup.
 pub fn StripedTable(props: &TableProps, children: Markup) -> Markup {
-    Table(&withStripedProps(props.clone()), children)
+    Table(props, children)
 }
 
 #[must_use]

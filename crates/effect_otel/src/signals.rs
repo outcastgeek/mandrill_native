@@ -10,12 +10,13 @@ use effect::memory::{MemoryError, PreparedMemory, RegionId};
 use effect::{
     Annotations, Defect, Diagnostics, Effect, HasClock, HasTracer, LogLevel, Logger,
     PollInstrumentation, PollScope, PreparedDiagnostics, PreparedPollHook, PreparedTraceContext,
-    SpanFinish, SpanId, SpanOutcome, TraceContext, Tracer, effect, effect_try_sync, service,
+    SpanFinish, SpanId, SpanOutcome, TraceContext, Tracer, effect, service,
 };
 use effect_tracing::{NativePollScope, TracingBackend};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{KeyValue, Value};
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use tracing::event;
@@ -30,7 +31,10 @@ pub enum NativeError {
     /// No local span is active in this Effect execution.
     NoActiveSpan,
     /// The native SDK layer is absent or rejected parent attachment.
-    Parent(#[doc = "Shared owner retaining the selected native resource or ordered failure records."] Arc<str>),
+    Parent(
+        #[doc = "Shared owner retaining the selected native resource or ordered failure records."]
+        Arc<str>,
+    ),
     /// An owned provider is closing/closed and rejects new native access.
     ProviderClosed,
     /// A selected native operation failed or panicked.
@@ -136,15 +140,45 @@ impl Default for SpanOptions {
     }
 }
 
-/// Pending options travel in an explicit poll attachment for exactly one child span.
-#[derive(Clone)]
-struct PendingOptions {
-    /// Shared immutable metadata; sharing copies no application payload.
-    options: Arc<SpanOptions>,
+thread_local! {
+    /// Marks whether the current thread's native OpenTelemetry context came from this bridge.
+    static BRIDGE_ATTACHED: Cell<bool> = const { Cell::new(false) };
+    /// Pending span-start options staged for the next child span created on this thread.
+    static PENDING_OPTIONS: Cell<Option<Arc<SpanOptions>>> = const { Cell::new(None) };
 }
-/// Private marker distinguishes an explicit provider bridge attachment from ambient host data.
-#[derive(Clone)]
-struct BridgeAttachment;
+
+/// Check whether the current thread holds an explicit provider bridge attachment.
+fn is_bridge_attached() -> bool {
+    BRIDGE_ATTACHED.get()
+}
+
+/// Panic-safe RAII guard saving and restoring thread-local bridge state across nested polls.
+struct BridgeGuard {
+    /// Prior bridge-attachment state restored when this guard drops.
+    previous_attached: bool,
+    /// Prior pending span-start options restored when this guard drops.
+    previous_options: Option<Arc<SpanOptions>>,
+}
+
+impl BridgeGuard {
+    /// Mark the current thread as bridge-attached with the supplied pending options.
+    fn enter(pending_options: Option<Arc<SpanOptions>>) -> Self {
+        let previous_attached = BRIDGE_ATTACHED.replace(true);
+        let previous_options = PENDING_OPTIONS.replace(pending_options);
+        Self {
+            previous_attached,
+            previous_options,
+        }
+    }
+}
+
+impl Drop for BridgeGuard {
+    /// Restore enclosing thread-local bridge state on normal exit or unwind.
+    fn drop(&mut self) {
+        BRIDGE_ATTACHED.set(self.previous_attached);
+        PENDING_OPTIONS.set(self.previous_options.take());
+    }
+}
 
 /// One provider bridge over the existing native tracing span map.
 pub struct OtelBackend {
@@ -395,29 +429,51 @@ impl OtelBackend {
         parent: Option<&SpanId>,
         options: Option<&SpanOptions>,
     ) -> Result<(), Defect> {
-        let current = opentelemetry::Context::current();
-        let inherited = if current.get::<BridgeAttachment>().is_some() {
-            OtelContext::from_native(&current)
+        let parent = if let Some(explicit) = options.and_then(|options| options.parent.as_ref()) {
+            explicit.native().clone()
+        } else if is_bridge_attached() {
+            OtelContext::from_native(&opentelemetry::Context::current()).into_native()
         } else {
             OtelContext::from_native(
                 &self
                     .native_context_for(parent.map(SpanId::as_str))
                     .map_err(Defect::from)?,
             )
+            .into_native()
         };
-        // Pending options are cleared by the existing detached-context projection.
-        let parent = options
-            .and_then(|options| options.parent.as_ref())
-            .unwrap_or(&inherited)
-            .native()
-            .clone();
         span.set_parent(parent)
             .map_err(|error| Defect::new(error.to_string()))?;
         span.record("otel.name", name);
-        let kind = options.map_or(opentelemetry::trace::SpanKind::Internal, |options| {
-            options.kind.clone()
+        let kind = options.map_or(&opentelemetry::trace::SpanKind::Internal, |options| {
+            &options.kind
         });
-        span.record("otel.kind", kind_name(&kind));
+        span.record("otel.kind", kind_name(kind));
+        Ok(())
+    }
+
+    /// Check whether the selected tracing dispatch can accept events at `level`.
+    fn log_level_enabled(&self, level: LogLevel) -> bool {
+        self.tracing
+            .dispatch()
+            .enabled(otel_log_event_metadata(level))
+    }
+
+    /// Emit one redacted log directly without cloning the backend, trace context, or building a temporary `Logger`.
+    fn emit_log(
+        &self,
+        level: LogLevel,
+        message: &str,
+        trace: &TraceContext,
+    ) -> Result<(), NativeError> {
+        if !self.log_level_enabled(level) {
+            return Ok(());
+        }
+        let annotations = (self.redaction.annotations)(trace.annotations.as_ref())
+            .map_err(NativeError::Native)?;
+        let _permit = self.providers.admit()?;
+        let message = (self.redaction.message)(message).map_err(NativeError::Native)?;
+        let _guard = self.enter_event(trace).map_err(NativeError::Native)?;
+        emit_tracing_event(level, &message, &annotations);
         Ok(())
     }
 
@@ -436,26 +492,16 @@ impl OtelBackend {
             self.diagnostics.clone(),
             move |a| (redact.annotations)(a),
             move |event| {
+                if !backend.log_level_enabled(event.level) {
+                    return Ok(());
+                }
                 let _permit = backend
                     .providers
                     .admit()
                     .map_err(NativeError::into_defect)?;
                 let message = (backend.redaction.message)(&event.message)?;
                 let _guard = backend.enter_event(&event.context)?;
-                match event.level {
-                    LogLevel::Debug => {
-                        event!(target: "effect::log", tracing::Level::DEBUG, message = %message, annotations = ?event.context.annotations.as_ref());
-                    }
-                    LogLevel::Info => {
-                        event!(target: "effect::log", tracing::Level::INFO, message = %message, annotations = ?event.context.annotations.as_ref());
-                    }
-                    LogLevel::Warn => {
-                        event!(target: "effect::log", tracing::Level::WARN, message = %message, annotations = ?event.context.annotations.as_ref());
-                    }
-                    LogLevel::Error => {
-                        event!(target: "effect::log", tracing::Level::ERROR, message = %message, annotations = ?event.context.annotations.as_ref());
-                    }
-                }
+                emit_tracing_event(event.level, &message, event.context.annotations.as_ref());
                 Ok(())
             },
         )
@@ -497,7 +543,7 @@ impl OtelBackend {
         let id = trace.span.as_ref().ok_or(NativeError::NoActiveSpan)?;
         catch_unwind(AssertUnwindSafe(|| {
             self.tracing.with_native(id, |span| {
-                if !span.context().span().span_context().is_valid() {
+                if span.is_disabled() || !span.context().span().span_context().is_valid() {
                     return Err(NativeError::NoActiveSpan);
                 }
                 action(span)
@@ -508,6 +554,20 @@ impl OtelBackend {
         .ok_or(NativeError::NoActiveSpan)?
     }
 
+    /// Resolve detached propagation identity from the active poll bridge or local span map.
+    pub(crate) fn current_otel_context(&self, trace: &TraceContext) -> Result<OtelContext, Defect> {
+        catch_unwind(AssertUnwindSafe(|| {
+            if is_bridge_attached() {
+                Ok(OtelContext::from_native(&opentelemetry::Context::current()))
+            } else {
+                self.native_context(trace)
+                    .map(|native| OtelContext::from_native(&native))
+                    .map_err(Defect::from)
+            }
+        }))
+        .unwrap_or_else(|panic| Err(Defect::from_panic(panic)))
+    }
+
     /// Preserve current local identity when live, otherwise retain the explicit base.
     fn native_context(&self, trace: &TraceContext) -> Result<opentelemetry::Context, MemoryError> {
         self.native_context_for(trace.span.as_ref().map(SpanId::as_str))
@@ -516,10 +576,7 @@ impl OtelBackend {
     /// Resolve an optional Effect span identifier to the native context retained by the tracing backend.
     fn native_context_for(&self, id: Option<&str>) -> Result<opentelemetry::Context, MemoryError> {
         let native = id
-            .map(|id| {
-                self.tracing
-                    .with_native_text(id, OpenTelemetrySpanExt::context)
-            })
+            .map(|id| self.tracing.with_native_text(id, span_otel_context))
             .transpose()?
             .flatten()
             .unwrap_or_else(|| self.context.native().clone());
@@ -529,18 +586,18 @@ impl OtelBackend {
     /// Select the native context associated with the currently entered tracing poll scope.
     fn context_for_guard(&self, tracing: &NativePollScope) -> opentelemetry::Context {
         let native = tracing
-            .with_native(OpenTelemetrySpanExt::context)
+            .with_native(span_otel_context)
             .unwrap_or_else(|| self.context.native().clone());
         self.merge_baggage(native)
     }
 
     /// Merge the adapter’s retained baggage into the selected native tracing context.
     fn merge_baggage(&self, native: opentelemetry::Context) -> opentelemetry::Context {
-        let inherited = native.baggage();
         let selected = self.context.native().baggage();
-        if inherited.is_empty() && selected.is_empty() {
+        if selected.is_empty() {
             return native;
         }
+        let inherited = native.baggage();
         let inherited = inherited.iter().map(|(key, (value, metadata))| {
             opentelemetry::baggage::KeyValueMetadata::new(
                 key.clone(),
@@ -562,21 +619,31 @@ impl OtelBackend {
     /// A captured core log context with another local ID still uses its own native map entry.
     fn enter_event(&self, trace: &TraceContext) -> Result<OtelPollScope, Defect> {
         catch_unwind(AssertUnwindSafe(|| {
-            let current = opentelemetry::Context::current();
             let tracing = self.tracing.enter_poll_scope(trace).map_err(Defect::from)?;
-            let attached = current.get::<BridgeAttachment>().is_some();
-            let native = if attached && trace.span.is_none() {
-                current
-            } else {
-                let selected = self.context_for_guard(&tracing);
-                if attached && current.span().span_context() == selected.span().span_context() {
-                    current
-                } else {
-                    selected.with_value(BridgeAttachment)
-                }
-            };
+            let attached = is_bridge_attached();
+            if attached && trace.span.is_none() {
+                return Ok(OtelPollScope {
+                    bridge: None,
+                    context: None,
+                    tracing,
+                });
+            }
+            let selected = self.context_for_guard(&tracing);
+            if attached
+                && opentelemetry::Context::current().span().span_context()
+                    == selected.span().span_context()
+            {
+                return Ok(OtelPollScope {
+                    bridge: None,
+                    context: None,
+                    tracing,
+                });
+            }
+            let context = selected.attach();
+            let bridge = BridgeGuard::enter(None);
             Ok(OtelPollScope {
-                context: native.attach(),
+                bridge: Some(bridge),
+                context: Some(context),
                 tracing,
             })
         }))
@@ -587,18 +654,17 @@ impl OtelBackend {
     fn poll_scope(
         &self,
         trace: &TraceContext,
-        configure: impl FnOnce(opentelemetry::Context) -> opentelemetry::Context,
+        pending_options: Option<Arc<SpanOptions>>,
     ) -> Result<OtelPollScope, Defect> {
         catch_unwind(AssertUnwindSafe(|| {
             // Retain the same owner across SDK context extraction and attachment;
             // neither callback runs while the Effect registry lock is held.
             let tracing = self.tracing.enter_poll_scope(trace).map_err(Defect::from)?;
-            let native = configure(
-                self.context_for_guard(&tracing)
-                    .with_value(BridgeAttachment),
-            );
+            let context = self.context_for_guard(&tracing).attach();
+            let bridge = BridgeGuard::enter(pending_options);
             Ok(OtelPollScope {
-                context: native.attach(),
+                bridge: Some(bridge),
+                context: Some(context),
                 tracing,
             })
         }))
@@ -638,11 +704,113 @@ fn finish_span(span: &tracing::Span, info: &SpanFinish) {
     // Admitted spans finish while close waits on their retained permit.
 }
 
+/// Extract the native OpenTelemetry context without subscriber lookup on disabled spans.
+fn span_otel_context(span: &tracing::Span) -> opentelemetry::Context {
+    if span.is_disabled() {
+        opentelemetry::Context::new()
+    } else {
+        span.context()
+    }
+}
+
+/// Return static `effect::log` event metadata for early `Dispatch::enabled` filtering.
+fn otel_log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'static> {
+    use tracing::callsite::{Callsite, Identifier};
+    use tracing::field::FieldSet;
+    use tracing::metadata::Kind;
+    use tracing::subscriber::Interest;
+
+    /// Zero-cost static callsite anchor for `effect::log` enablement checks.
+    struct StaticLogCallsite(&'static tracing::Metadata<'static>);
+    impl Callsite for StaticLogCallsite {
+        /// Ignore interest notifications; callers query `Dispatch::enabled` directly.
+        fn set_interest(&self, _: Interest) {}
+        /// Borrow the static metadata descriptor for this log level.
+        fn metadata(&self) -> &tracing::Metadata<'_> {
+            self.0
+        }
+    }
+
+    const FIELDS: &[&str] = &["message", "annotations"];
+    static DEBUG_SITE: StaticLogCallsite = StaticLogCallsite(&DEBUG_META);
+    static DEBUG_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "effect_otel_log_debug",
+        "effect::log",
+        tracing::Level::DEBUG,
+        None,
+        None,
+        Some(module_path!()),
+        FieldSet::new(FIELDS, Identifier(&DEBUG_SITE)),
+        Kind::EVENT,
+    );
+    static INFO_SITE: StaticLogCallsite = StaticLogCallsite(&INFO_META);
+    static INFO_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "effect_otel_log_info",
+        "effect::log",
+        tracing::Level::INFO,
+        None,
+        None,
+        Some(module_path!()),
+        FieldSet::new(FIELDS, Identifier(&INFO_SITE)),
+        Kind::EVENT,
+    );
+    static WARN_SITE: StaticLogCallsite = StaticLogCallsite(&WARN_META);
+    static WARN_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "effect_otel_log_warn",
+        "effect::log",
+        tracing::Level::WARN,
+        None,
+        None,
+        Some(module_path!()),
+        FieldSet::new(FIELDS, Identifier(&WARN_SITE)),
+        Kind::EVENT,
+    );
+    static ERROR_SITE: StaticLogCallsite = StaticLogCallsite(&ERROR_META);
+    static ERROR_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "effect_otel_log_error",
+        "effect::log",
+        tracing::Level::ERROR,
+        None,
+        None,
+        Some(module_path!()),
+        FieldSet::new(FIELDS, Identifier(&ERROR_SITE)),
+        Kind::EVENT,
+    );
+
+    match level {
+        LogLevel::Debug => &DEBUG_META,
+        LogLevel::Info => &INFO_META,
+        LogLevel::Warn => &WARN_META,
+        LogLevel::Error => &ERROR_META,
+    }
+}
+
+/// Emit a redacted log message and annotations on the Effect log target.
+fn emit_tracing_event(level: LogLevel, message: &str, annotations: &Annotations) {
+    match level {
+        LogLevel::Debug => {
+            event!(target: "effect::log", tracing::Level::DEBUG, message = %message, annotations = ?annotations);
+        }
+        LogLevel::Info => {
+            event!(target: "effect::log", tracing::Level::INFO, message = %message, annotations = ?annotations);
+        }
+        LogLevel::Warn => {
+            event!(target: "effect::log", tracing::Level::WARN, message = %message, annotations = ?annotations);
+        }
+        LogLevel::Error => {
+            event!(target: "effect::log", tracing::Level::ERROR, message = %message, annotations = ?annotations);
+        }
+    }
+}
+
 /// Borrow the span-start options staged for the current synchronous native span construction.
 fn pending_options() -> Option<Arc<SpanOptions>> {
-    opentelemetry::Context::current()
-        .get::<PendingOptions>()
-        .map(|options| options.options.clone())
+    PENDING_OPTIONS.with(|cell| {
+        let current = cell.take();
+        let cloned = current.clone();
+        cell.set(current);
+        cloned
+    })
 }
 
 /// Convert the selected start options into native OpenTelemetry attributes.
@@ -652,10 +820,12 @@ fn option_attributes(
     options.map_or((&[], &[]), |options| (&options.attributes, &options.links))
 }
 
-/// Guards restore `OTel` first, then native span/dispatch before a poll returns.
+/// Guards restore thread-local bridge state, then `OTel`, then native span/dispatch before a poll returns.
 struct OtelPollScope {
+    /// Thread-local bridge attachment and pending options restored first.
+    bridge: Option<BridgeGuard>,
     /// The native context guard is thread-bound and never retained in a future.
-    context: opentelemetry::ContextGuard,
+    context: Option<opentelemetry::ContextGuard>,
     /// Existing tracing adapter's span and dispatcher guards.
     tracing: NativePollScope,
 }
@@ -686,7 +856,7 @@ fn selected_instrumentation<I: PollInstrumentation>(
 impl PollInstrumentation for OtelBackend {
     /// Enter this execution's native span and immutable distributed context.
     fn with_scope(&self, trace: &TraceContext, poll: &mut dyn FnMut()) -> Result<(), Defect> {
-        let _guard = self.poll_scope(trace, std::convert::identity)?;
+        let _guard = self.poll_scope(trace, None)?;
         poll();
         Ok(())
     }
@@ -695,6 +865,8 @@ impl PollInstrumentation for OtelBackend {
 /// A concrete stack guard for the prepared runtime's selected poll hook.
 #[doc(hidden)]
 pub struct PreparedOtelPollScope {
+    /// Thread-local bridge attachment guard restored before native context exit.
+    _bridge: Option<BridgeGuard>,
     /// Native context entry retained for the current poll.
     _context: Option<opentelemetry::ContextGuard>,
     /// Native tracing scope guard retained for this poll.
@@ -713,11 +885,11 @@ impl PreparedPollHook for OtelBackend {
     ) -> Result<Self::Guard<'a>, Defect> {
         catch_unwind(AssertUnwindSafe(|| {
             let tracing = PreparedPollHook::enter(&self.tracing, trace)?;
-            let native = self
-                .context_for_guard(&tracing)
-                .with_value(BridgeAttachment);
+            let context = self.context_for_guard(&tracing).attach();
+            let bridge = BridgeGuard::enter(None);
             Ok(PreparedOtelPollScope {
-                _context: Some(native.attach()),
+                _bridge: Some(bridge),
+                _context: Some(context),
                 _tracing: Some(tracing),
             })
         }))
@@ -726,9 +898,10 @@ impl PreparedPollHook for OtelBackend {
 
     /// Enter the ordinary Effect trace context and return the guard that restores its native scope.
     fn enter_ordinary<'a>(&'a self, trace: &'a TraceContext) -> Result<Self::Guard<'a>, Defect> {
-        let guard = self.poll_scope(trace, std::convert::identity)?;
+        let guard = self.poll_scope(trace, None)?;
         Ok(PreparedOtelPollScope {
-            _context: Some(guard.context),
+            _bridge: guard.bridge,
+            _context: guard.context,
             _tracing: Some(guard.tracing),
         })
     }
@@ -749,11 +922,9 @@ impl PollInstrumentation for SpanInstrumentation {
         if trace.span != self.parent {
             return self.backend.with_scope(trace, poll);
         }
-        let _guard = self.backend.poll_scope(trace, |native| {
-            native.with_value(PendingOptions {
-                options: Arc::clone(&self.options),
-            })
-        })?;
+        let _guard = self
+            .backend
+            .poll_scope(trace, Some(Arc::clone(&self.options)))?;
         poll();
         Ok(())
     }
@@ -831,21 +1002,7 @@ impl Otel {
         effect! {
             let trace = effect! { trace_context; }?;
             let result = service! {
-                env |env: &R| {
-                    let backend = env.otel();
-                    match catch_unwind(AssertUnwindSafe(|| {
-                        let current = opentelemetry::Context::current();
-                        if current.get::<BridgeAttachment>().is_some() {
-                            Ok(OtelContext::from_native(&current))
-                        } else {
-                            backend.native_context(&trace).map(|native| OtelContext::from_native(&native))
-                                .map_err(Defect::from)
-                        }
-                    })) {
-                        Ok(context) => context,
-                        Err(panic) => Err(Defect::from_panic(panic)),
-                    }
-                },
+                env |env: &R| { env.otel().current_otel_context(&trace) },
             }?;
             match result {
                 Ok(context) => context,
@@ -919,13 +1076,18 @@ impl Otel {
     {
         let action = Arc::new(action);
         effect! {
-            let action = Arc::clone(&action);
-            let trace = effect! { trace_context; }?;
-            let backend = service! { env |env: &R| { env.otel().try_clone().map_err(NativeError::Memory) }, }?;
-            let backend = effect::effect_from_result! { once; result: backend, }?;
-            effect_try_sync! {
-                body { backend.with_native(&trace, |span| action(span)) },
-            }?
+            bind;
+            program: effect! { trace_context; },
+            body: move |trace: TraceContext| {
+                let action = Arc::clone(&action);
+                effect! {
+                    bind;
+                    program: service! {
+                        env: move |env: &R| env.otel().with_native(&trace, |span| action(span)),
+                    },
+                    body: |result| effect::effect_from_result! { once; result: result, },
+                }
+            },
         }
     }
 
@@ -938,18 +1100,17 @@ impl Otel {
         A: Send + 'static,
         R: HasOtel + Send + Sync + 'static,
     {
-        let action = Arc::new(action);
         effect! {
-            let action = Arc::clone(&action);
-            let providers = service! { env |env: &R| { env.otel().providers.try_clone().map_err(NativeError::Memory) }, }?;
-            let providers = effect::effect_from_result! { once; result: providers, }?;
-            effect_try_sync! {
-                body {
+            bind;
+            program: service! {
+                env: move |env: &R| {
+                    let providers = &env.otel().providers;
                     let _permit = providers.admit()?;
-                    catch_unwind(AssertUnwindSafe(|| action(&providers)))
+                    catch_unwind(AssertUnwindSafe(|| action(providers)))
                         .map_err(|panic| NativeError::Native(Defect::from_panic(panic)))?
                 },
-            }?
+            },
+            body: |result| effect::effect_from_result! { once; result: result, },
         }
     }
 
@@ -1036,7 +1197,6 @@ impl Otel {
         R: HasOtel + Send + Sync + 'static,
     {
         let name = name.into();
-        let attributes = Arc::new(attributes);
         best_effort(move |backend, trace| {
             if let Some(prepared) = &backend.prepared {
                 let record = prepared.stage(&name, &attributes, &[])?;
@@ -1116,8 +1276,7 @@ impl Otel {
         E: Send + 'static,
         R: HasOtel + Send + Sync + 'static,
     {
-        let sample = Arc::new(sample);
-        best_effort(move |backend, _| {
+        best_effort_without_trace(move |backend| {
             use effect::MetricRecorder;
             backend
                 .metrics
@@ -1136,7 +1295,7 @@ impl Otel {
         R: HasOtel + Send + Sync + 'static,
     {
         let name = name.into();
-        best_effort(move |backend, _| {
+        best_effort_without_trace(move |backend| {
             use effect::MetricRecorder;
             let name = effect::MetricName::new(Arc::clone(&name))
                 .map_err(|error| NativeError::Native(Defect::new(error.to_string())))?;
@@ -1165,18 +1324,7 @@ impl Otel {
         R: HasOtel + Send + Sync + 'static,
     {
         let message = message.into();
-        best_effort(move |backend, trace| {
-            let context = trace.try_clone().map_err(NativeError::Memory)?;
-            backend
-                .logger(level)
-                .map_err(NativeError::Memory)?
-                .emit(effect::LogEvent {
-                    level,
-                    message: Arc::clone(&message),
-                    context,
-                });
-            Ok(())
-        })
+        best_effort(move |backend, trace| backend.emit_log(level, &message, trace))
     }
 }
 
@@ -1184,8 +1332,8 @@ impl Otel {
 /// bridge. Without this snapshot, a nested `otel!` would fall back to the original
 /// environment's base after replacing an enclosing `envelope` instrumentation.
 fn selected_backend<R: HasOtel>(env: &R) -> Result<OtelBackend, MemoryError> {
-    let current = opentelemetry::Context::current();
-    if current.get::<BridgeAttachment>().is_some() {
+    if is_bridge_attached() {
+        let current = opentelemetry::Context::current();
         env.otel().with_context(OtelContext::from_native(&current))
     } else {
         env.otel().try_clone()
@@ -1202,14 +1350,33 @@ where
 {
     let action = Arc::new(action);
     effect! {
-        let action = Arc::clone(&action);
-        let trace = effect! { trace_context; }?;
-        service! {
-            env |env: &R| {
-                let backend = env.otel();
-                backend.diagnose(|| action(backend, &trace));
-            },
-        }?
+        bind;
+        program: effect! { trace_context; },
+        body: move |trace: TraceContext| {
+            let action = Arc::clone(&action);
+            service! {
+                env: move |env: &R| {
+                    let backend = env.otel();
+                    backend.diagnose(|| action(backend, &trace));
+                },
+            }
+        },
+    }
+}
+
+/// Lift one best-effort signal lazily without reading or cloning execution trace context.
+fn best_effort_without_trace<E, R>(
+    action: impl Fn(&OtelBackend) -> Result<(), NativeError> + Send + Sync + 'static,
+) -> Effect<(), E, R>
+where
+    E: Send + 'static,
+    R: HasOtel + Send + Sync + 'static,
+{
+    service! {
+        env: move |env: &R| {
+            let backend = env.otel();
+            backend.diagnose(|| action(backend));
+        },
     }
 }
 

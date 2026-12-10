@@ -161,7 +161,10 @@ struct Lifecycle<D: ProviderWorkingSet> {
 
 /// A selected SDK owner with a canonical prepared close. Live admitted operations
 /// hold the same access owner that the dedicated shutdown command drains.
-pub struct PreparedOwnedProviders<D: ProviderWorkingSet>(#[doc = "Shared region frame retaining the initialized native resource."] SharedFrameValue<Lifecycle<D>>);
+pub struct PreparedOwnedProviders<D: ProviderWorkingSet>(
+    #[doc = "Shared region frame retaining the initialized native resource."]
+    SharedFrameValue<Lifecycle<D>>,
+);
 
 impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
     /// Retain the same lifecycle without allocating a new owner.

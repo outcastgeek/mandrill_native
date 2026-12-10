@@ -599,7 +599,7 @@ impl<E: Send + 'static> RuntimeSampler<E> {
                         Ok(state) => state,
                         Err((error, _)) => return Exit::Fail(DiagnosticsError::Memory(error)),
                     };
-                    let retained_reader = match storage.cursors.try_checkout() {
+                    let retained_reader = match storage.cursors.checkout() {
                         Ok(reader) => reader,
                         Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
                     };
@@ -900,7 +900,7 @@ fn prepared_changes<E: Send + 'static, F: Send + 'static, R: Send + Sync + 'stat
     let acquire = effect_try_sync! {
         body: move || {
             let root = root.as_ref().map_err(|error| *error)?;
-            let slot = storage.cursors.try_checkout()?;
+            let slot = storage.cursors.checkout()?;
             let receiver = root.with_receiver(|reader| reader.try_clone())?;
             let previous = slot.with(|slot| slot.replace(PreparedCursor { first: true, receiver }));
             drop(previous);

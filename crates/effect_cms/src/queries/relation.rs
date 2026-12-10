@@ -370,7 +370,7 @@ fn token_field_key(key: &str) -> String {
 /// Deserializes one optional key into a reusable slot.
 struct KeyTokenSeed<'a>(
     /// Key slot updated by non-null members in encounter order.
-    &'a mut RelationKeyToken
+    &'a mut RelationKeyToken,
 );
 impl<'de> serde::de::DeserializeSeed<'de> for KeyTokenSeed<'_> {
     /// Decoded members are written directly to the key slot.
@@ -433,7 +433,7 @@ impl<'de> serde::de::Visitor<'de> for KeyTokenSeed<'_> {
 /// Deserializes an optional key sequence into a target token.
 struct KeysTokenSeed<'a>(
     /// Target whose key slots and logical length are updated.
-    &'a mut RelationTargetToken
+    &'a mut RelationTargetToken,
 );
 impl<'de> serde::de::DeserializeSeed<'de> for KeysTokenSeed<'_> {
     /// Decoded keys are published into the existing target token.
@@ -489,7 +489,7 @@ impl<'de> serde::de::Visitor<'de> for KeysTokenSeed<'_> {
 /// Deserializes an optional target identity object in place.
 struct TargetTokenSeed<'a>(
     /// Target token updated as recognized members are encountered.
-    &'a mut RelationTargetToken
+    &'a mut RelationTargetToken,
 );
 impl<'de> serde::de::DeserializeSeed<'de> for TargetTokenSeed<'_> {
     /// Decoded values are written directly to the target token.
@@ -892,7 +892,7 @@ impl RelationLookupRecord {
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RelationLookupMode(
     /// Exact mode spelling supplied by the caller.
-    String
+    String,
 );
 
 impl RelationLookupMode {

@@ -16,7 +16,9 @@ use uuid::Uuid;
 
 /// Selected application protocol purpose, validated against its explicit key bound.
 /// A purpose string is a storage discriminator and never protocol validation proof.
-pub struct ChallengePurpose(#[doc = "Validated nonempty purpose discriminator within the selected byte bound."] String);
+pub struct ChallengePurpose(
+    #[doc = "Validated nonempty purpose discriminator within the selected byte bound."] String,
+);
 impl ChallengePurpose {
     /// Reject empty/oversize discriminators before persistence or allocation by SQL.
     #[expect(

@@ -155,7 +155,9 @@ impl Run {
         }
         // Finalize after the unwind-resuming close cursor, including on panic.
         /// Finalization guard publishing completion of the native reservation close sweep.
-        struct Finished<'a>(#[doc = "Run retained until the close sweep publishes final completion."] &'a Run);
+        struct Finished<'a>(
+            #[doc = "Run retained until the close sweep publishes final completion."] &'a Run,
+        );
         impl Drop for Finished<'_> {
             /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
             fn drop(&mut self) {
@@ -391,10 +393,14 @@ unsafe impl Domain for NativeReservation {
             let pointer = backing.pointer();
             unsafe {
                 *cell.leased.get() = true;
-                pointer.as_ptr().write_bytes(0, layout.size());
             }
             state.live += 1;
             drop(state);
+            // SAFETY: cell is now exclusively leased and counted in `state.live`,
+            // so `close()` cannot drop or reclaim `cell.backing` while we zero it.
+            unsafe {
+                pointer.as_ptr().write_bytes(0, layout.size());
+            }
             // SAFETY: exclusive cell, actual initialized/aligned parent backing,
             // stable live run lease; release is paired with this exact cell.
             return Ok(unsafe {

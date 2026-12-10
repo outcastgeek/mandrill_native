@@ -4,10 +4,11 @@
 //! remote sync settings are validated before reaching their respective builders.
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -326,7 +327,7 @@ struct TursoConnectOptionsInner {
     /// Explicit native builder feature flags.
     experimental_features: TursoExperimentalFeatures,
     /// Ordered connection-local PRAGMA overrides, with absent values skipped.
-    pragmas: Vec<(String, Option<String>)>,
+    pragmas: Cow<'static, [(String, Option<String>)]>,
     /// `SQLx` query logging and slow-statement thresholds.
     log_settings: LogSettings,
     /// Shared lazy native database state for this logical in-memory target.
@@ -436,18 +437,83 @@ impl TursoCacheMode {
 #[derive(Debug)]
 /// Shared lazy database initialization state for options that select shared in-memory storage.
 pub struct TursoMemoryState {
-    /// Mutex-protected lazy native database retained by shared memory options.
-    pub(crate) database: tokio::sync::Mutex<Option<turso::Database>>,
+    /// Once-initialized native database retained by shared memory options.
+    pub(crate) database: tokio::sync::OnceCell<turso::Database>,
 }
 
 impl TursoMemoryState {
     /// Create the shared in-memory state before any native database has been opened.
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            database: tokio::sync::Mutex::new(None),
+            database: tokio::sync::OnceCell::const_new(),
         }
     }
 }
+
+impl TursoConnectOptionsInner {
+    /// Construct default option state for a target and cache policy using shared default PRAGMAs.
+    fn new(
+        target: TursoDatabaseTarget,
+        cache_mode: TursoCacheMode,
+        memory_state: Option<Arc<TursoMemoryState>>,
+    ) -> Self {
+        Self {
+            target,
+            open_mode: TursoOpenMode::ReadWrite,
+            cache_mode,
+            immutable: false,
+            busy_timeout: DEFAULT_BUSY_TIMEOUT,
+            statement_cache_capacity: DEFAULT_STATEMENT_CACHE_CAPACITY,
+            vfs: None,
+            custom_io: None,
+            encryption: None,
+            sync: None,
+            experimental_features: TursoExperimentalFeatures::default(),
+            pragmas: Cow::Borrowed(DEFAULT_PRAGMAS.as_slice()),
+            log_settings: LogSettings::default(),
+            memory_state,
+            native_database: None,
+            #[cfg(feature = "sync")]
+            native_sync_database: None,
+        }
+    }
+}
+
+/// Shared default `SQLite`-compatible connection PRAGMAs allocated once per process.
+static DEFAULT_PRAGMAS: LazyLock<Vec<(String, Option<String>)>> = LazyLock::new(|| {
+    [
+        ("key", None),
+        ("cipher_plaintext_header_size", None),
+        ("cipher_salt", None),
+        ("kdf_iter", None),
+        ("cipher_kdf_algorithm", None),
+        ("cipher_use_hmac", None),
+        ("cipher_compatibility", None),
+        ("cipher_page_size", None),
+        ("cipher_hmac_algorithm", None),
+        ("page_size", None),
+        ("locking_mode", None),
+        ("auto_vacuum", None),
+        ("journal_mode", None),
+        ("foreign_keys", Some("ON")),
+        ("synchronous", None),
+        ("analysis_limit", None),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.map(str::to_owned)))
+    .collect()
+});
+
+/// Shared lightweight options reused by adopted native handles without per-wrapper allocations.
+static NATIVE_HANDLE_OPTIONS: LazyLock<TursoConnectOptions> = LazyLock::new(|| {
+    TursoConnectOptions(Arc::new(TursoConnectOptionsInner::new(
+        TursoDatabaseTarget::Memory {
+            name: Arc::from("sqlx-turso-native"),
+        },
+        TursoCacheMode::Private,
+        None,
+    )))
+});
 
 impl TursoConnectOptions {
     /// Creates options with `SQLx` `SQLite`-compatible defaults
@@ -456,13 +522,19 @@ impl TursoConnectOptions {
         Self::default()
     }
 
+    /// Return shared lightweight options for already-open native connections and transactions.
+    pub(crate) fn for_native_handle() -> Self {
+        NATIVE_HANDLE_OPTIONS.clone()
+    }
+
     /// Uses an already configured native Turso database as the source for all
     /// connections created from these options, including `SQLx` pool connections.
     #[must_use]
     pub fn from_native_database(database: turso::Database) -> Self {
-        let mut options = Self::default();
-        Arc::make_mut(&mut options.0).native_database = Some(TursoNativeDatabase(database));
-        options
+        let mut inner =
+            TursoConnectOptionsInner::new(new_memory_target(), TursoCacheMode::Shared, None);
+        inner.native_database = Some(TursoNativeDatabase(database));
+        Self(Arc::new(inner))
     }
 
     /// Uses an already configured native synced Turso database as the source
@@ -470,10 +542,10 @@ impl TursoConnectOptions {
     #[cfg(feature = "sync")]
     #[must_use]
     pub fn from_native_sync_database(database: turso::sync::Database) -> Self {
-        let mut options = Self::default();
-        Arc::make_mut(&mut options.0).native_sync_database =
-            Some(TursoNativeSyncDatabase(database));
-        options
+        let mut inner =
+            TursoConnectOptionsInner::new(new_memory_target(), TursoCacheMode::Shared, None);
+        inner.native_sync_database = Some(TursoNativeSyncDatabase(database));
+        Self(Arc::new(inner))
     }
 
     /// Returns the target database location
@@ -784,13 +856,14 @@ impl TursoConnectOptions {
         let key = key.into();
         let value = value.into();
         let inner = Arc::make_mut(&mut self.0);
+        let pragmas = inner.pragmas.to_mut();
 
-        if let Some((_, existing)) = inner.pragmas.iter_mut().find(|(name, _)| name == &key) {
+        if let Some((_, existing)) = pragmas.iter_mut().find(|(name, _)| name == &key) {
             *existing = value;
             return self;
         }
 
-        inner.pragmas.push((key, value));
+        pragmas.push((key, value));
         self
     }
 
@@ -824,25 +897,11 @@ impl TursoConnectOptions {
     fn for_target(target: TursoDatabaseTarget, cache_mode: TursoCacheMode) -> Self {
         let memory_state = matches!(&target, TursoDatabaseTarget::Memory { .. })
             .then(|| Arc::new(TursoMemoryState::new()));
-        Self(Arc::new(TursoConnectOptionsInner {
+        Self(Arc::new(TursoConnectOptionsInner::new(
             target,
-            open_mode: TursoOpenMode::ReadWrite,
             cache_mode,
-            immutable: false,
-            busy_timeout: DEFAULT_BUSY_TIMEOUT,
-            statement_cache_capacity: DEFAULT_STATEMENT_CACHE_CAPACITY,
-            vfs: None,
-            custom_io: None,
-            encryption: None,
-            sync: None,
-            experimental_features: TursoExperimentalFeatures::default(),
-            pragmas: default_pragmas(),
-            log_settings: LogSettings::default(),
             memory_state,
-            native_database: None,
-            #[cfg(feature = "sync")]
-            native_sync_database: None,
-        }))
+        )))
     }
 }
 
@@ -1417,31 +1476,6 @@ fn new_memory_target() -> TursoDatabaseTarget {
     TursoDatabaseTarget::Memory {
         name: Arc::from(format!("sqlx-turso-in-memory-{seqno}")),
     }
-}
-
-/// Build the adapter's `SQLite`-compatible default connection PRAGMA configuration.
-fn default_pragmas() -> Vec<(String, Option<String>)> {
-    [
-        ("key", None),
-        ("cipher_plaintext_header_size", None),
-        ("cipher_salt", None),
-        ("kdf_iter", None),
-        ("cipher_kdf_algorithm", None),
-        ("cipher_use_hmac", None),
-        ("cipher_compatibility", None),
-        ("cipher_page_size", None),
-        ("cipher_hmac_algorithm", None),
-        ("page_size", None),
-        ("locking_mode", None),
-        ("auto_vacuum", None),
-        ("journal_mode", None),
-        ("foreign_keys", Some("ON")),
-        ("synchronous", None),
-        ("analysis_limit", None),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_owned(), value.map(str::to_owned)))
-    .collect()
 }
 
 /// Wrap option validation text in the `SQLx` configuration error boundary.

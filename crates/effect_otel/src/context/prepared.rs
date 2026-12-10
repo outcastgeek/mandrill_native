@@ -73,7 +73,7 @@ impl PreparedPropagationCarriers {
     /// Admit one operation’s backing before constructing or publishing its payload.
     pub(super) fn reserve(&self) -> Result<CarrierLease, NativeError> {
         Ok(CarrierLease {
-            carrier: self.carriers.try_checkout().map_err(capacity_error)?,
+            carrier: self.carriers.checkout().map_err(capacity_error)?,
             refusal: None,
         })
     }

@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::learning as base;
 use maud::Markup;
 
@@ -30,18 +29,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &LoadingBarProps) -> LoadingBarProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `LoadingBar` using the base markup with this family's styling applied.
 pub fn LoadingBar(props: &LoadingBarProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::LoadingBar(&neo_props)
+    base::render_loading_bar_with_extra_class(props, "neomorph-flat")
 }
 
 #[cfg(test)]

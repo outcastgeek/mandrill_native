@@ -137,11 +137,11 @@ pub struct PreparedPayloadView<T: Send + Sync + 'static> {
     owner: Owner<T>,
 }
 
-/// A checked prefix whose owners all retain the same published cell and generation.
+/// A checked suffix whose owners all retain the same published cell and generation.
 pub struct PublishedLinks<'a, T: Send + Sync + 'static> {
-    /// Exclusively borrowed fanout links whose checked prefix is published.
+    /// Exclusively borrowed fanout links whose checked suffix is published.
     links: &'a mut FixedVector<'static, PreparedPayloadLink<T>>,
-    /// Number of published prefix owners still available to transfer.
+    /// Number of published suffix owners still available to transfer.
     remaining: usize,
 }
 impl<T: Send + Sync + 'static> Iterator for PublishedLinks<'_, T> {
@@ -153,9 +153,9 @@ impl<T: Send + Sync + 'static> Iterator for PublishedLinks<'_, T> {
         if self.remaining == 0 {
             return None;
         }
-        // The constructor checks this prefix and exclusively borrows its vector.
-        // Each removal reduces both lengths, preserving remaining <= links.len().
-        let link = self.links.remove_first()?;
+        // The constructor checks this suffix and exclusively borrows its vector.
+        // Each pop reduces both lengths, preserving remaining <= links.len().
+        let link = self.links.pop()?;
         self.remaining -= 1;
         Some(PreparedPayloadView { owner: link.owner })
     }
@@ -252,18 +252,22 @@ impl<T: Send + Sync + 'static> PreparedPayloadLink<T> {
 }
 impl<T: Send + Sync + 'static> PreparedPayloadView<T> {
     /// Verify every needed fanout owner before a trusted commit can run.
-    /// Exclusive prefix access prevents ownership or generation changes while draining.
+    /// Exclusive suffix access prevents ownership or generation changes while draining.
     pub(crate) fn validate_links<'a>(
         &self,
         links: &'a mut FixedVector<'static, PreparedPayloadLink<T>>,
         count: usize,
     ) -> Result<PublishedLinks<'a, T>, MemoryError> {
         let source: &PayloadSlot<T> = &self.owner.slot;
-        let prefix = links
-            .as_slice()
-            .get(..count)
+        let start = links
+            .len()
+            .checked_sub(count)
             .ok_or(MemoryError::UnsupportedRunContract)?;
-        if source.get().is_none() || !prefix.iter().all(|link| source.same_slot(&link.owner.slot)) {
+        let suffix = links
+            .as_slice()
+            .get(start..)
+            .ok_or(MemoryError::UnsupportedRunContract)?;
+        if source.get().is_none() || !suffix.iter().all(|link| source.same_slot(&link.owner.slot)) {
             return Err(MemoryError::UnsupportedRunContract);
         }
         Ok(PublishedLinks {

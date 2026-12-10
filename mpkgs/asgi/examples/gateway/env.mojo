@@ -85,7 +85,8 @@ struct GatewayEnv(
     HasTokioRuntime,
     UnsafeAuditedCapture,
 ):
-    """Universal composable `R` bag shared across `with_host`, Lifespan, HTTP, and WebSocket."""
+    """Universal composable `R` bag shared across `with_host`, Lifespan, HTTP, and WebSocket.
+    """
 
     comptime SharedServices = SharedSlot[GatewayServices]
 
@@ -109,12 +110,16 @@ struct GatewayEnv(
 
     def memory(ref self) -> ref[self] PreparedMemory:
         return Pointer[PreparedMemory, origin_of(self)](
-            unsafe_from_address=Int(Pointer(to=self.services.value().driver_mem))
+            unsafe_from_address=Int(
+                Pointer(to=self.services.value().driver_mem)
+            )
         )[]
 
     def asgi_driver_memory(ref self) -> ref[self] PreparedMemory:
         return Pointer[PreparedMemory, origin_of(self)](
-            unsafe_from_address=Int(Pointer(to=self.services.value().driver_mem))
+            unsafe_from_address=Int(
+                Pointer(to=self.services.value().driver_mem)
+            )
         )[]
 
     def asgi_cleanup_memory(ref self) -> ref[self] PreparedMemory:
@@ -126,7 +131,9 @@ struct GatewayEnv(
 
     def rust_server_allocator(ref self) -> ref[self] RegionAllocator:
         return Pointer[RegionAllocator, origin_of(self)](
-            unsafe_from_address=Int(Pointer(to=self.services.value().rust_alloc))
+            unsafe_from_address=Int(
+                Pointer(to=self.services.value().rust_alloc)
+            )
         )[]
 
     def asgi_payload_allocator(ref self) -> ref[self] RegionAllocator:

@@ -10,7 +10,10 @@ pub(super) enum Outcome {
     /// Worker context entered successfully; submission can proceed.
     Ready,
     /// Worker context entry unwound; retains its original panic payload.
-    ContextPanicked(/** Owned payload whose lifetime is retained by this variant or adapter. */ Box<dyn Any + Send>),
+    ContextPanicked(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */
+        Box<dyn Any + Send>,
+    ),
     /// Worker publisher disappeared without acknowledging startup.
     Lost,
 }

@@ -499,7 +499,9 @@ const OWNERS: &[(&str, &[&str])] = &[
     (
         "StatementBuilder",
         &[
+            "with_capacity",
             "text",
+            "text_str",
             "param",
             "identifier",
             "ident",
@@ -1206,8 +1208,10 @@ pub fn protected(krate: &str, owner: Option<&str>, name: &str, kind: DefKind, pa
                     path,
                     "effect::internal::runtime::prepared::graph::success"
                         | "effect::internal::runtime::prepared::graph::ready"
+                        | "effect::internal::runtime::prepared::graph::ready_checked"
                         | "effect::internal::runtime::prepared::graph::sync"
                         | "effect::internal::runtime::prepared::graph::try_sync"
+                        | "effect::internal::runtime::prepared::graph::tail"
                         | "effect::internal::runtime::prepared::graph::outcome::either"
                         | "effect::internal::runtime::prepared::graph::outcome::capture"
                         | "effect::internal::runtime::prepared::graph::outcome::map_error"

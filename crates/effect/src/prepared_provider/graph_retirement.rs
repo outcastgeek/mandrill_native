@@ -57,7 +57,10 @@ type Cell = Mutex<RetirementState>;
 
 /// A caller-provisioned reusable pool. Each checked-out slot is a separate
 /// generation. Abandonment cannot recycle a slot while a ticket still owns it.
-pub struct GraphRetirementPool(/** Owned payload whose lifetime is retained by this variant or adapter. */ SlotPool<'static, Cell>);
+pub struct GraphRetirementPool(
+    /** Owned payload whose lifetime is retained by this variant or adapter. */
+    SlotPool<'static, Cell>,
+);
 
 /// Observer that becomes ready only after both admitted provider retirement tickets arrive.
 pub struct GraphRetirement {
@@ -70,7 +73,10 @@ pub struct GraphRetirement {
 }
 
 /// Affine retirement ticket whose drop records one arrival for its own generation.
-pub struct RetirementPart(/** Owned payload whose lifetime is retained by this variant or adapter. */ Option<SharedSlot<'static, Cell>>);
+pub struct RetirementPart(
+    /** Owned payload whose lifetime is retained by this variant or adapter. */
+    Option<SharedSlot<'static, Cell>>,
+);
 
 /// One admitted retirement generation. Only the provider can split and
 /// install its two tickets, so arrivals cannot be paired across reservations.
@@ -140,7 +146,7 @@ impl GraphRetirementPool {
         notification_waker_backing: PreparedExecutionLease,
         diagnostic: PreparedDiagnosticLease,
     ) -> Result<GraphRetirementReservation, MemoryError> {
-        let slot = self.0.try_checkout()?.share();
+        let slot = self.0.checkout()?.share();
         let entry = slot.try_clone()?;
         let worker = slot.try_clone()?;
         {

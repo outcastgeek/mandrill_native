@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::list as base;
 use maud::Markup;
 
@@ -58,14 +57,6 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addListNeomorphClasses(props: &ListProps) -> ListProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat p-4 rounded-xl"]);
-    props
-}
-
-#[must_use]
 /// Computes set ordered for the component's markup or client-side bindings.
 pub fn setOrdered(props: &ListProps, ordered: bool) -> ListProps {
     let mut props = props.clone();
@@ -76,41 +67,28 @@ pub fn setOrdered(props: &ListProps, ordered: bool) -> ListProps {
 #[must_use]
 /// Renders `List` using the base markup with this family's styling applied.
 pub fn List(props: &ListProps, children: Markup) -> Markup {
-    let neo_props = addListNeomorphClasses(props);
-    base::List(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addItemNeomorphClasses(props: &ListItemProps) -> ListItemProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[
-        props.class.as_str(),
-        "neomorph-concave-sm p-2 my-2 rounded-lg",
-    ]);
-    props
+    base::render_list_with_extra_class(
+        props,
+        props.ordered,
+        "neomorph-flat p-4 rounded-xl",
+        children,
+    )
 }
 
 #[must_use]
 /// Renders `ListItem` using the base markup with this family's styling applied.
 pub fn ListItem(props: &ListItemProps, children: Markup) -> Markup {
-    let neo_props = addItemNeomorphClasses(props);
-    base::ListItem(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addDescriptionListNeomorphClasses(props: &DescriptionListProps) -> DescriptionListProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-card p-6"]);
-    props
+    base::render_list_item_with_extra_class(
+        props,
+        "neomorph-concave-sm p-2 my-2 rounded-lg",
+        children,
+    )
 }
 
 #[must_use]
 /// Renders `DescriptionList` using the base markup with this family's styling applied.
 pub fn DescriptionList(props: &DescriptionListProps, children: Markup) -> Markup {
-    let neo_props = addDescriptionListNeomorphClasses(props);
-    base::DescriptionList(&neo_props, children)
+    base::render_description_list_with_extra_class(props, "neomorph-card p-6", children)
 }
 
 #[cfg(test)]

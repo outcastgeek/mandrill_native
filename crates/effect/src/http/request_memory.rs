@@ -1,7 +1,7 @@
 //! Caller-provisioned immutable request payloads; no native owner fallback.
 use super::{HttpHeaders, HttpMethod, HttpRequest, RequestOptions};
 use crate::memory::{
-    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
+    Bytes, MemoryError, PreparedMemory, RegionAllocator, RegionId, SharedSlot, SlotPool,
 };
 
 /// Each payload quota is selected independently by the composition root.
@@ -21,7 +21,30 @@ pub struct HttpRequestMemoryCapacity {
     pub body_bytes: usize,
 }
 /// Fixed byte backing shared by the prepared request payload pools.
-type Cell = FixedVector<'static, u8>;
+struct Cell {
+    values: Vec<u8, RegionAllocator<'static>>,
+    limit: usize,
+}
+impl Cell {
+    fn prepare(allocator: RegionAllocator<'static>, limit: usize) -> Result<Self, MemoryError> {
+        Ok(Self {
+            values: allocator.vector(limit)?,
+            limit,
+        })
+    }
+    const fn capacity(&self) -> usize {
+        self.limit
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.values
+    }
+    fn clear(&mut self) {
+        self.values.clear();
+    }
+    fn extend_from_slice_reserved(&mut self, bytes: &[u8]) {
+        self.values.extend_from_slice(bytes);
+    }
+}
 /// Prepared pools for immutable request URLs, extension methods, and body payloads.
 pub struct HttpRequestMemory {
     /// Prepared storage for retained URL text.
@@ -61,13 +84,13 @@ impl HttpRequestMemory {
         let _ = Self::storage_bytes(capacity)?;
         Ok(Self {
             urls: memory.slots(region, capacity.urls, |_| {
-                FixedVector::prepare(memory.allocator(region)?, capacity.url_bytes)
+                Cell::prepare(memory.allocator(region)?, capacity.url_bytes)
             })?,
             methods: memory.slots(region, capacity.extension_methods, |_| {
-                FixedVector::prepare(memory.allocator(region)?, capacity.extension_method_bytes)
+                Cell::prepare(memory.allocator(region)?, capacity.extension_method_bytes)
             })?,
             bodies: memory.slots(region, capacity.bodies, |_| {
-                FixedVector::prepare(memory.allocator(region)?, capacity.body_bytes)
+                Cell::prepare(memory.allocator(region)?, capacity.body_bytes)
             })?,
         })
     }
@@ -98,7 +121,7 @@ impl HttpRequestMemory {
                 .checked_add(part.len())
                 .ok_or(MemoryError::ArithmeticOverflow)
         })?;
-        let mut cell = self.urls.try_checkout()?;
+        let mut cell = self.urls.checkout()?;
         if length > cell.capacity() {
             return Err(MemoryError::ValueTooLarge {
                 requested: Bytes::new(length),
@@ -107,9 +130,7 @@ impl HttpRequestMemory {
         }
         cell.clear();
         for part in parts {
-            for byte in part.as_bytes() {
-                cell.push_reserved(*byte);
-            }
+            cell.extend_from_slice_reserved(part.as_bytes());
         }
         Ok(HttpRequestText(Payload(Some(cell.share()))))
     }
@@ -151,7 +172,7 @@ impl HttpRequestMemory {
 struct Payload(Option<SharedSlot<'static, Cell>>);
 impl Payload {
     fn copy(pool: &SlotPool<'static, Cell>, value: &[u8]) -> Result<Self, MemoryError> {
-        let mut cell = pool.try_checkout()?;
+        let mut cell = pool.checkout()?;
         if value.len() > cell.capacity() {
             return Err(MemoryError::ValueTooLarge {
                 requested: Bytes::new(value.len()),
@@ -161,9 +182,7 @@ impl Payload {
         // Final-owner retirement clears every prior value; no aliases exist
         // while this unique lease copies the complete input.
         cell.clear();
-        for byte in value {
-            cell.push_reserved(*byte);
-        }
+        cell.extend_from_slice_reserved(value);
         Ok(Self(Some(cell.share())))
     }
     fn try_clone(&self) -> Result<Self, MemoryError> {

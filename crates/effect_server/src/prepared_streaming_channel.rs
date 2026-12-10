@@ -12,6 +12,7 @@ use effect::{
 use http_body::Frame;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -149,6 +150,8 @@ struct Record {
     cleanup: PreparedCleanupConfig<QueueError>,
     /// Lock serializing admission, shutdown progress, and failure publication.
     state: Mutex<State>,
+    /// Atomic mirror of `State::open` for lock-free closed fast-rejection in `Writer::begin`.
+    open: AtomicBool,
 }
 /// Counted channel handle retaining the startup record and its settlement latch.
 struct Control {
@@ -165,6 +168,8 @@ type Registry = Mutex<FixedVector<'static, Option<Arc<Control>>>>;
 pub struct BodyChannelPool {
     /// Physical registry used during channel admission and failure collection.
     registry: SharedSlot<'static, Registry>,
+    /// Rotating start index for amortized O(1) free-channel lookup.
+    cursor: AtomicUsize,
     /// Optional prepared backing for native data frames.
     bytes_pool: Option<crate::PreparedNativeBytesPool>,
     /// Optional writer pool used to provide prepared JSON output.
@@ -441,6 +446,7 @@ impl BodyChannelPool {
                     failures: [None, None, None],
                     next_failure: 0,
                 }),
+                open: AtomicBool::new(false),
             })
         })?;
         let mut controls = FixedVector::prepare(memory.allocator(region)?, capacity.channels)?;
@@ -459,6 +465,7 @@ impl BodyChannelPool {
         })?;
         Ok(Self {
             registry: registry.checkout()?.share(),
+            cursor: AtomicUsize::new(0),
             bytes_pool: None,
             json_writers: None,
         })
@@ -563,25 +570,40 @@ impl BodyChannelPool {
                 .registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slice = registry.as_mut_slice();
             let mut chosen = None;
-            for (index, entry) in registry.as_mut_slice().iter_mut().enumerate() {
-                if let Some(control) = entry.as_mut()
-                    && Arc::get_mut(control).is_some()
-                {
-                    let state = control
-                        .record
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let ready = state.failures.iter().all(Option::is_none)
-                        && !state.open
-                        && state.active == 0
-                        && !state.shutdown.executing
-                        && !state.receiver.live;
-                    drop(state);
-                    if ready {
-                        chosen = entry.take().map(|control| (index, control));
-                        break;
+            if !slice.is_empty() {
+                let len = slice.len();
+                let start = self.cursor.load(Ordering::Relaxed) % len;
+                if let Some((head, tail)) = slice.split_at_mut_checked(start) {
+                    let entries = tail
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(offset, entry)| (start + offset, entry))
+                        .chain(head.iter_mut().enumerate());
+                    for (index, entry) in entries {
+                        if let Some(control) = entry.as_mut()
+                            && Arc::get_mut(control).is_some()
+                        {
+                            let state = control
+                                .record
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let ready = state.failures.iter().all(Option::is_none)
+                                && !state.open
+                                && state.active == 0
+                                && !state.shutdown.executing
+                                && !state.receiver.live;
+                            drop(state);
+                            if ready {
+                                let next = index + 1;
+                                self.cursor
+                                    .store(if next == len { 0 } else { next }, Ordering::Relaxed);
+                                chosen = entry.take().map(|control| (index, control));
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -655,6 +677,7 @@ impl BodyChannelPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.first = false;
             state.open = true;
+            record.open.store(true, Ordering::Release);
             state.receiver.live = true;
             state.desired = None;
             state.shutdown.drain_done = false;
@@ -798,14 +821,7 @@ impl Writer {
     }
     /// Reserve acknowledgement and queue backing before constructing a frame.
     pub(crate) fn begin(&self) -> Result<WritePermit, MemoryError> {
-        if !self
-            .control
-            .record
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .open
-        {
+        if !self.control.record.open.load(Ordering::Acquire) {
             return Err(MemoryError::Closed);
         }
         let (accepted, wait) = self.control.record.acks.try_channel()?;
@@ -820,21 +836,21 @@ impl Writer {
         };
         let reservation = queue.reserve_native_offer()?;
         drop(queue);
-        let mut state = self
-            .control
-            .record
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.open {
-            drop(state);
-            return Err(MemoryError::Closed);
+        {
+            let mut state = self
+                .control
+                .record
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.open {
+                return Err(MemoryError::Closed);
+            }
+            state.active = state
+                .active
+                .checked_add(1)
+                .ok_or(MemoryError::ArithmeticOverflow)?;
         }
-        state.active = state
-            .active
-            .checked_add(1)
-            .ok_or(MemoryError::ArithmeticOverflow)?;
-        drop(state);
         Ok(WritePermit {
             reservation,
             accepted,
@@ -948,7 +964,7 @@ struct WriteGuard {
 impl Drop for WriteGuard {
     /// Retire the write and continue any shutdown enabled by the new count.
     fn drop(&mut self) {
-        {
+        let (mode, should_notify) = {
             let mut state = self
                 .control
                 .record
@@ -957,9 +973,18 @@ impl Drop for WriteGuard {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             debug_assert!(state.active > 0);
             state.active -= 1;
+            let mode = claim_close_locked(&mut state);
+            let should_notify = mode.is_none() && settled(&state);
+            drop(state);
+            (mode, should_notify)
+        };
+        if let Some(mode) = mode {
+            drive_close_claimed(&self.control, mode);
+            return;
         }
-        drive_close(&self.control);
-        notify_settled(&self.control);
+        if should_notify {
+            let _ = self.control.settlement.open_now();
+        }
     }
 }
 /// The pinned future is destroyed before the active write guard retires.
@@ -1182,15 +1207,21 @@ impl Drop for NativeReceiver {
         impl Drop for Retired<'_> {
             /// Clear the live receiver flag and notify settlement if it is now possible.
             fn drop(&mut self) {
-                let mut state = self
-                    .0
-                    .record
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.receiver.live = false;
-                drop(state);
-                notify_settled(self.0);
+                let ready = {
+                    let mut state = self
+                        .0
+                        .record
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.receiver.live = false;
+                    let ready = settled(&state);
+                    drop(state);
+                    ready
+                };
+                if ready {
+                    let _ = self.0.settlement.open_now();
+                }
             }
         }
         // Keep unused reservations through close and retirement notifications, as
@@ -1381,29 +1412,32 @@ const fn settled(state: &State) -> bool {
         && state.desired.is_none()
         && !state.receiver.failure_in_flight
 }
-/// Open the settlement latch once ownership retirement is complete.
-fn notify_settled(control: &Control) {
-    let ready = {
-        let state = control
-            .record
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        settled(&state)
-    };
-    if ready {
-        let _ = control.settlement.open_now();
+/// Claim the next eligible queue shutdown stage while holding the state lock.
+const fn claim_close_locked(state: &mut State) -> Option<QueueShutdown> {
+    if state.shutdown.executing {
+        return None;
     }
+    let Some(mode) = state.desired else {
+        return None;
+    };
+    match mode {
+        QueueShutdown::Drain if state.active != 0 => return None,
+        QueueShutdown::Drain | QueueShutdown::Discard => {}
+    }
+    state.desired = None;
+    state.shutdown.executing = true;
+    Some(mode)
 }
 /// Close new write admission and merge the requested queue shutdown stage.
 fn request_close(control: &Arc<Control>, mode: QueueShutdown) {
-    {
+    let claimed = {
         let mut state = control
             .record
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.open = false;
+        control.record.open.store(false, Ordering::Release);
         match mode {
             QueueShutdown::Drain
                 if !state.shutdown.drain_done
@@ -1417,8 +1451,13 @@ fn request_close(control: &Arc<Control>, mode: QueueShutdown) {
             }
             QueueShutdown::Drain | QueueShutdown::Discard => {}
         }
+        let claimed = claim_close_locked(&mut state);
+        drop(state);
+        claimed
+    };
+    if let Some(mode) = claimed {
+        drive_close_claimed(control, mode);
     }
-    drive_close(control);
 }
 /// Resumes an unfinished queue shutdown if its worker unwinds.
 struct CloseContinuation<'a> {
@@ -1433,7 +1472,7 @@ impl Drop for CloseContinuation<'_> {
     /// Restore unfinished shutdown work and release the execution claim before retrying.
     fn drop(&mut self) {
         if self.armed {
-            {
+            let (claimed, should_notify) = {
                 let mut state = self
                     .control
                     .record
@@ -1454,33 +1493,25 @@ impl Drop for CloseContinuation<'_> {
                     QueueShutdown::Drain | QueueShutdown::Discard => {}
                 }
                 state.shutdown.executing = false;
+                let claimed = claim_close_locked(&mut state);
+                let should_notify = claimed.is_none() && settled(&state);
+                drop(state);
+                (claimed, should_notify)
+            };
+            if let Some(mode) = claimed {
+                drive_close_claimed(self.control, mode);
+                return;
             }
-            drive_close(self.control);
+            if should_notify {
+                let _ = self.control.settlement.open_now();
+            }
         }
     }
 }
-/// Drive eligible queue shutdown work without holding the state lock during cleanup.
-fn drive_close(control: &Arc<Control>) {
+/// Drive an already claimed queue shutdown stage and any follow-up work
+/// without holding the state lock during cleanup or settlement notification.
+fn drive_close_claimed(control: &Arc<Control>, mut mode: QueueShutdown) {
     loop {
-        let mode = {
-            let mut state = control
-                .record
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.shutdown.executing {
-                return;
-            }
-            match state.desired {
-                Some(QueueShutdown::Drain) if state.active != 0 => return,
-                Some(mode) => {
-                    state.desired = None;
-                    state.shutdown.executing = true;
-                    mode
-                }
-                None => return,
-            }
-        };
         let mut continuation = CloseContinuation {
             control,
             mode,
@@ -1507,7 +1538,7 @@ fn drive_close(control: &Arc<Control>) {
                 result
             },
         );
-        {
+        let (next_mode, is_settled) = {
             let mut state = control
                 .record
                 .state
@@ -1532,8 +1563,19 @@ fn drive_close(control: &Arc<Control>) {
                 state.desired = None;
             }
             state.shutdown.executing = false;
-        }
+            let next_mode = claim_close_locked(&mut state);
+            let is_settled = next_mode.is_none() && settled(&state);
+            drop(state);
+            (next_mode, is_settled)
+        };
         continuation.armed = false;
-        notify_settled(control);
+        if let Some(next) = next_mode {
+            mode = next;
+            continue;
+        }
+        if is_settled {
+            let _ = control.settlement.open_now();
+        }
+        return;
     }
 }

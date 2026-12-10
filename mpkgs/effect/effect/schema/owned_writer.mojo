@@ -33,6 +33,29 @@ from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..memory.resource_admission import AdmissionBundle
 
 
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T],
+    memory: PreparedMemory,
+    required: Int,
+    minimum: Int = 4,
+) raises MemoryError:
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var grown = max(required, minimum)
+    if cap <= Int.max // 2:
+        grown = max(grown, cap * 2)
+    try:
+        values.reserve_capacity(memory, grown)
+    except error:
+        if grown > required:
+            values.reserve_capacity(memory, required)
+        else:
+            raise error^
+
+
 trait JsonWriterSink(Deinitable, Movable):
     def write(mut self, bytes: Span[mut=False, UInt8, _]) raises SchemaIssue:
         ...
@@ -342,13 +365,8 @@ struct JsonWriter(Movable, Sized, Writer):
                     if needed > self._state().output.capacity():
                         if self._prepared:
                             raise MemoryError(MemoryError.NoSlot)
-                        var grown = max(needed, 4)
-                        if self._state().output.capacity() <= Int.max // 2:
-                            grown = max(
-                                grown, self._state().output.capacity() * 2
-                            )
-                        self._state().output.reserve_capacity(
-                            self._memory, grown
+                        _reserve_geometric(
+                            self._state().output, self._memory, needed
                         )
                     for byte in bytes:
                         self._state().output._unsafe_append_reserved(byte)
@@ -398,8 +416,10 @@ struct JsonWriter(Movable, Sized, Writer):
             if count == self._state().containers.capacity():
                 if self._prepared:
                     raise MemoryError(MemoryError.NoSlot)
-                self._state().containers.reserve_capacity(
-                    self._memory, max(4, _checked_add(count, 1))
+                _reserve_geometric(
+                    self._state().containers,
+                    self._memory,
+                    _checked_add(count, 1),
                 )
             if self._state().serial == UInt64.max:
                 raise MemoryError(MemoryError.ArithmeticOverflow)
@@ -510,13 +530,14 @@ struct JsonWriter(Movable, Sized, Writer):
             if end > self._state().names.capacity():
                 if self._prepared:
                     raise MemoryError(MemoryError.NoSlot)
-                self._state().names.reserve_capacity(self._memory, max(4, end))
+                _reserve_geometric(self._state().names, self._memory, end)
             if len(self._state().index) == self._state().index.capacity():
                 if self._prepared:
                     raise MemoryError(MemoryError.NoSlot)
-                self._state().index.reserve_capacity(
+                _reserve_geometric(
+                    self._state().index,
                     self._memory,
-                    max(4, _checked_add(len(self._state().index), 1)),
+                    _checked_add(len(self._state().index), 1),
                 )
             if frame.count == Int.max:
                 raise MemoryError(MemoryError.ArithmeticOverflow)
@@ -717,14 +738,10 @@ struct JsonWriter(Movable, Sized, Writer):
                                     MemoryError(MemoryError.NoSlot)
                                 )
                             try:
-                                self._state().tree.reserve_capacity(
+                                _reserve_geometric(
+                                    self._state().tree,
                                     self._memory,
-                                    max(
-                                        4,
-                                        _checked_add(
-                                            len(self._state().tree), 1
-                                        ),
-                                    ),
+                                    _checked_add(len(self._state().tree), 1),
                                 )
                             except error:
                                 raise SchemaIssue.backing(error)

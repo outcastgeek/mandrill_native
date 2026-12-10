@@ -1243,8 +1243,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
             }
         }
         let mut controls = Some(controls);
-        let registry =
-            memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
+        let registry = memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
             controls: registry.checkout()?.share(),
             cursor: AtomicUsize::new(0),

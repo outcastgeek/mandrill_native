@@ -22,17 +22,17 @@ enum Field {
     /// Complete provider error decoded from the nested error object.
     Error(
         /// Provider diagnostic extracted from the envelope.
-        GeminiProviderError
+        GeminiProviderError,
     ),
     /// Non-negative numeric code before range checking.
     Number(
         /// Raw unsigned code prior to conversion to a status-sized value.
-        u64
+        u64,
     ),
     /// Owned status or message text.
     Text(
         /// Text copied from the provider response.
-        String
+        String,
     ),
     /// Ignored value or value with an unsuitable shape.
     Other,

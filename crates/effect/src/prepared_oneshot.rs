@@ -95,18 +95,13 @@ impl<T: Send + 'static> PreparedOneshotPool<T> {
     /// Returns a slot-checkout, listener-reservation, or owner-retention error
     /// if both endpoints cannot be admitted.
     pub fn try_channel(&self) -> Result<(PreparedSender<T>, PreparedReceiver<T>), MemoryError> {
-        let lease = self.states.checkout()?;
+        let mut lease = self.states.checkout()?;
         let listener = lease.changed.listen()?;
-        let previous = {
-            let mut state = lease.value.lock();
-            state.payload.take()
-        };
+        let previous = lease.value.get_mut().payload.take();
         drop(previous);
-        {
-            let mut state = lease.value.lock();
-            state.sender_alive = true;
-            state.receiver_alive = true;
-        }
+        let state = lease.value.get_mut();
+        state.sender_alive = true;
+        state.receiver_alive = true;
         let state = lease.share();
         let receiver = match state.try_clone() {
             Ok(receiver) => receiver,

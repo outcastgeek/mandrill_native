@@ -5,6 +5,7 @@ use crate::ClockTick;
 use crate::memory::{FixedVector, MemoryError, PreparedMemory, RegionId};
 use std::cell::UnsafeCell;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::task::Waker;
 
 /// Slot and generation identifying a live context record.
@@ -105,6 +106,8 @@ struct Batches {
 }
 /// Mutex-protected clock observations that can be drained outside the lock.
 struct ClockQueue {
+    /// Whether any clock tick may be queued in `values.active`.
+    has_ticks: AtomicBool,
     /// Values retained by this owner.
     values: Mutex<Batches>,
 }
@@ -116,6 +119,7 @@ impl ClockQueue {
         ticks: usize,
     ) -> Result<Self, MemoryError> {
         Ok(Self {
+            has_ticks: AtomicBool::new(false),
             values: Mutex::new(Batches {
                 active: FixedVector::prepare(memory.allocator(region)?, ticks)?,
                 spare: Some(FixedVector::prepare(memory.allocator(region)?, ticks)?),
@@ -125,6 +129,9 @@ impl ClockQueue {
     }
     /// Acknowledge the pending notification or batch.
     fn acknowledge(&self) {
+        if !self.has_ticks.load(Ordering::Acquire) {
+            return;
+        }
         let batch = {
             let mut values = self
                 .values
@@ -137,7 +144,9 @@ impl ClockQueue {
                 return;
             };
             std::mem::swap(&mut values.active, &mut spare);
+            self.has_ticks.store(false, Ordering::Release);
             values.pending_ack = false;
+            drop(values);
             spare
         };
         let mut returned = ReturnBatch {
@@ -170,6 +179,7 @@ impl ReturnBatch<'_> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if values.pending_ack {
+                self.queue.has_ticks.store(false, Ordering::Release);
                 values.pending_ack = false;
                 std::mem::swap(&mut values.active, batch);
             } else {
@@ -197,6 +207,8 @@ struct Node {
     remote: UnsafeCell<Option<Remote>>,
     /// Metadata retained with the corresponding record.
     meta: Mutex<Meta>,
+    /// Whether this live node delegates clock operations to a parent or remote node.
+    delegates_clock: AtomicBool,
     /// Clock authority or state used by this context.
     clock: ClockQueue,
 }
@@ -254,6 +266,12 @@ pub(super) struct Domain {
     listeners: FixedVector<'static, Listener>,
     /// Release callback or reserved release state for the acquired value.
     release: Mutex<ReleaseQueue>,
+    /// Count of currently leased listeners for lock-free empty checks in `notify`.
+    active_listeners: AtomicUsize,
+    /// Rotating start index for context-node allocation scans.
+    node_cursor: AtomicUsize,
+    /// Rotating start index for listener allocation scans.
+    listener_cursor: AtomicUsize,
 }
 impl Domain {
     /// Access or size the payload associated with this owner.
@@ -315,6 +333,7 @@ impl Domain {
                         clock_borrowed: false,
                     },
                 }),
+                delegates_clock: AtomicBool::new(false),
                 clock: ClockQueue::prepare(memory, region, ticks)?,
             });
         }
@@ -338,6 +357,9 @@ impl Domain {
                 pending: FixedVector::prepare(memory.allocator(region)?, contexts)?,
                 draining: false,
             }),
+            active_listeners: AtomicUsize::new(0),
+            node_cursor: AtomicUsize::new(0),
+            listener_cursor: AtomicUsize::new(0),
         })
     }
     /// Locate the node addressed by an identity minted by this context table.
@@ -374,13 +396,103 @@ impl Domain {
         drop(meta);
         Ok(())
     }
+    /// Claim a vacant node from the fixed table using a rotating scan and initialize its links.
+    fn claim_node(
+        &self,
+        kind: Kind,
+        fiber: bool,
+        clock_parent: Option<Id>,
+        cancel_parent: Option<Id>,
+        mut remote: Option<Remote>,
+    ) -> Option<Id> {
+        let nodes = self.nodes.as_slice();
+        let len = nodes.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.node_cursor.load(Ordering::Relaxed) % len;
+        let tail_len = len - start;
+        for offset in 0..len {
+            let index = if offset < tail_len {
+                start + offset
+            } else {
+                offset - tail_len
+            };
+            let Some(node) = nodes.get(index) else {
+                continue;
+            };
+            let mut meta = node
+                .meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if meta.references != 0 || meta.lifecycle.releasing || meta.lifecycle.retired {
+                continue;
+            }
+            let Some(generation) = meta.generation.checked_add(1) else {
+                meta.lifecycle.retired = true;
+                continue;
+            };
+            let id = Id { index, generation };
+            if let Some(remote) = &mut remote {
+                remote.attach(id);
+            }
+            let remote_present = remote.is_some();
+            let remote_clock = remote_present && matches!(kind, Kind::Protected);
+            // SAFETY: this node has zero references, no close loan and is not
+            // Releasing. No projection into the old/new remote can exist.
+            unsafe {
+                *node.remote.as_mut_unchecked() = remote.take();
+            }
+            node.delegates_clock
+                .store(clock_parent.is_some() || remote_clock, Ordering::Release);
+            *meta = Meta {
+                generation,
+                references: 1,
+                lifecycle: Lifecycle {
+                    releasing: false,
+                    retired: false,
+                    closed: false,
+                },
+                run: RunState {
+                    cancelled: false,
+                    protected: false,
+                    fiber,
+                    cancellation: match cancel_parent {
+                        _ if remote_present && matches!(kind, Kind::Parallel) => {
+                            CancellationLink::RemoteSelected
+                        }
+                        _ if remote_present && matches!(kind, Kind::Child) => {
+                            CancellationLink::RemoteInherit
+                        }
+                        Some(id) if matches!(kind, Kind::Parallel) => {
+                            CancellationLink::Selected(id)
+                        }
+                        Some(id) => CancellationLink::Inherit(id),
+                        None => CancellationLink::Fresh,
+                    },
+                },
+                clock: ClockLink {
+                    clock_parent,
+                    remote_clock,
+                    clock_borrowed: false,
+                },
+            };
+            drop(meta);
+            self.node_cursor.store(
+                if index + 1 == len { 0 } else { index + 1 },
+                Ordering::Relaxed,
+            );
+            return Some(Id { index, generation });
+        }
+        None
+    }
     /// Allocate a context identity within the fixed table and establish its links.
     pub(super) fn create(
         &self,
         kind: Kind,
         parent: Option<Id>,
         cancellation: Option<Id>,
-        mut remote: Option<Remote>,
+        remote: Option<Remote>,
     ) -> Result<Id, MemoryError> {
         let clock_parent = if matches!(kind, Kind::Protected) && remote.is_none() {
             parent.map(|id| {
@@ -414,61 +526,8 @@ impl Domain {
         }
         let fiber = matches!(kind, Kind::Child)
             || matches!(kind, Kind::Parallel) && parent.is_some_and(|id| self.flags(id).0);
-        for (index, node) in self.nodes.as_slice().iter().enumerate() {
-            let mut meta = node
-                .meta
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if meta.references != 0 || meta.lifecycle.releasing || meta.lifecycle.retired {
-                continue;
-            }
-            let Some(generation) = meta.generation.checked_add(1) else {
-                meta.lifecycle.retired = true;
-                continue;
-            };
-            let id = Id { index, generation };
-            if let Some(remote) = &mut remote {
-                remote.attach(id);
-            }
-            let remote_present = remote.is_some();
-            // SAFETY: this node has zero references, no close loan and is not
-            // Releasing. No projection into the old/new remote can exist.
-            unsafe {
-                *node.remote.as_mut_unchecked() = remote.take();
-            }
-            *meta = Meta {
-                generation,
-                references: 1,
-                lifecycle: Lifecycle {
-                    releasing: false,
-                    retired: false,
-                    closed: false,
-                },
-                run: RunState {
-                    cancelled: false,
-                    protected: false,
-                    fiber,
-                    cancellation: match cancel_parent {
-                        _ if remote_present && matches!(kind, Kind::Parallel) => {
-                            CancellationLink::RemoteSelected
-                        }
-                        _ if remote_present && matches!(kind, Kind::Child) => {
-                            CancellationLink::RemoteInherit
-                        }
-                        Some(id) if matches!(kind, Kind::Parallel) => {
-                            CancellationLink::Selected(id)
-                        }
-                        Some(id) => CancellationLink::Inherit(id),
-                        None => CancellationLink::Fresh,
-                    },
-                },
-                clock: ClockLink {
-                    clock_parent,
-                    remote_clock: remote_present && matches!(kind, Kind::Protected),
-                    clock_borrowed: false,
-                },
-            };
-            return Ok(Id { index, generation });
+        if let Some(id) = self.claim_node(kind, fiber, clock_parent, cancel_parent, remote) {
+            return Ok(id);
         }
         if let Some(id) = cancel_parent {
             self.release(id);
@@ -559,6 +618,7 @@ impl Domain {
                     .meta
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                node.delegates_clock.store(false, Ordering::Release);
                 (
                     std::mem::replace(&mut meta.run.cancellation, CancellationLink::Fresh).parent(),
                     meta.clock.clock_parent.take(),
@@ -609,6 +669,40 @@ impl Domain {
                     current = remote.view();
                 }
             }
+        }
+    }
+    /// Check cancellation (walking ancestors) and local closure while locking `id`'s metadata once.
+    fn observation(&self, id: Id) -> Option<PreparedCancellationObservation> {
+        let (closed, link) = {
+            let meta = self
+                .node(id)
+                .meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !Self::valid(&meta, id) || meta.run.cancelled {
+                return Some(PreparedCancellationObservation::Requested);
+            }
+            (meta.lifecycle.closed, meta.run.cancellation)
+        };
+        let parent_cancelled = match link {
+            CancellationLink::Fresh => false,
+            CancellationLink::Inherit(parent) | CancellationLink::Selected(parent) => {
+                self.cancelled(parent)
+            }
+            CancellationLink::RemoteInherit | CancellationLink::RemoteSelected => {
+                let Some(remote) = self.remote(id) else {
+                    return Some(PreparedCancellationObservation::Requested);
+                };
+                let view = remote.view();
+                view.domain.cancelled(view.id)
+            }
+        };
+        if parent_cancelled {
+            Some(PreparedCancellationObservation::Requested)
+        } else if closed {
+            Some(PreparedCancellationObservation::Closed)
+        } else {
+            None
         }
     }
     /// Check whether the context is closed or no longer identifies a live record.
@@ -711,6 +805,11 @@ impl Domain {
     }
     /// Acknowledge the pending notification or batch.
     pub(super) fn acknowledge(&self, id: Id) {
+        let node = self.node(id);
+        if !node.delegates_clock.load(Ordering::Acquire) {
+            node.clock.acknowledge();
+            return;
+        }
         let origin = self.clock_origin(id);
         origin.domain.node(origin.id).clock.acknowledge();
     }
@@ -724,24 +823,48 @@ impl Domain {
             return Err((MemoryError::Closed, tick));
         }
         let origin = self.clock_origin(id);
-        let mut values = origin
-            .domain
-            .node(origin.id)
-            .clock
+        let clock = &origin.domain.node(origin.id).clock;
+        let mut values = clock
             .values
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clock.has_ticks.store(true, Ordering::Release);
         if self.closed(id) || origin.domain.closed(origin.id) {
+            if values.active.is_empty() {
+                clock.has_ticks.store(false, Ordering::Release);
+            }
             return Err((MemoryError::Closed, tick));
         }
-        values
-            .active
-            .push(tick)
-            .map_err(|tick| (MemoryError::NoSlot, tick))
+        let result = match values.active.push(tick) {
+            Ok(()) => Ok(()),
+            Err(tick) => {
+                if values.active.is_empty() {
+                    clock.has_ticks.store(false, Ordering::Release);
+                }
+                Err((MemoryError::NoSlot, tick))
+            }
+        };
+        drop(values);
+        result
     }
     /// Reserve a listener slot linked to the supplied context identity.
     pub(super) fn listener(&self, id: Id) -> Result<ListenerId, MemoryError> {
-        for (index, slot) in self.listeners.as_slice().iter().enumerate() {
+        let listeners = self.listeners.as_slice();
+        let len = listeners.len();
+        if len == 0 {
+            return Err(MemoryError::NoSlot);
+        }
+        let start = self.listener_cursor.load(Ordering::Relaxed) % len;
+        let tail_len = len - start;
+        for offset in 0..len {
+            let index = if offset < tail_len {
+                start + offset
+            } else {
+                offset - tail_len
+            };
+            let Some(slot) = listeners.get(index) else {
+                continue;
+            };
             let mut state = slot
                 .state
                 .lock()
@@ -753,10 +876,16 @@ impl Domain {
                 state.retired = true;
                 continue;
             };
+            self.active_listeners.fetch_add(1, Ordering::Release);
             state.generation = generation;
             state.leased = true;
             state.node = Some(id);
             drop(state);
+            fence(Ordering::SeqCst);
+            self.listener_cursor.store(
+                if index + 1 == len { 0 } else { index + 1 },
+                Ordering::Relaxed,
+            );
             return Ok(ListenerId { index, generation });
         }
         Err(MemoryError::NoSlot)
@@ -782,24 +911,31 @@ impl Domain {
         listener: ListenerId,
         waker: &Waker,
     ) -> Option<PreparedCancellationObservation> {
-        // Clone/drop/wake are external executor callbacks: never under a gate.
-        let next = waker.clone();
-        let old = {
-            let mut state = self
+        let needs_install = {
+            let state = self
                 .listener_slot(listener)
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.waker.replace(next)
+            !state
+                .waker
+                .as_ref()
+                .is_some_and(|existing| existing.will_wake(waker))
         };
-        drop(old);
-        if self.cancelled(id) {
-            Some(PreparedCancellationObservation::Requested)
-        } else if self.closed(id) {
-            Some(PreparedCancellationObservation::Closed)
-        } else {
-            None
+        if needs_install {
+            // Clone/drop/wake are external executor callbacks: never under a gate.
+            let next = waker.clone();
+            let old = {
+                let mut state = self
+                    .listener_slot(listener)
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.waker.replace(next)
+            };
+            drop(old);
         }
+        self.observation(id)
     }
     /// Detach the entry from the owning list.
     pub(super) fn unlink(&self, id: ListenerId) {
@@ -814,6 +950,7 @@ impl Domain {
             }
             state.leased = false;
             state.node = None;
+            self.active_listeners.fetch_sub(1, Ordering::Release);
             (state.waker.take(), state.bridge.take())
         };
         let (waker, bridge) = old;
@@ -824,6 +961,10 @@ impl Domain {
     }
     /// Notify observers after the corresponding state changes.
     pub(super) fn notify(&self) {
+        fence(Ordering::SeqCst);
+        if self.active_listeners.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut failures = WakeFailures {
             first: None,
             propagate: !std::thread::panicking(),
@@ -839,14 +980,20 @@ impl Domain {
                 state.node.map_or_else(
                     || (None, None),
                     |id| {
-                        let cancelled = self.cancelled(id);
-                        let closed = self.closed(id);
-                        let waker = if cancelled || closed {
+                        let observation = self.observation(id);
+                        let waker = if observation.is_some() {
                             state.waker.take()
                         } else {
                             None
                         };
-                        let bridge = if cancelled { state.bridge.take() } else { None };
+                        let bridge = if matches!(
+                            observation,
+                            Some(PreparedCancellationObservation::Requested)
+                        ) {
+                            state.bridge.take()
+                        } else {
+                            None
+                        };
                         (waker, bridge)
                     },
                 )
@@ -898,6 +1045,7 @@ impl Domain {
             if meta.clock.clock_borrowed {
                 return Err(MemoryError::Busy);
             }
+            *node.delegates_clock.get_mut() = false;
             let clock = node
                 .clock
                 .values
@@ -910,6 +1058,7 @@ impl Domain {
                 return Err(MemoryError::Busy);
             }
             clock.pending_ack = false;
+            *node.clock.has_ticks.get_mut() = false;
         }
         for listener in self.listeners.as_mut_slice() {
             let state = listener
@@ -923,6 +1072,9 @@ impl Domain {
             drop(state.bridge.take());
             state.node = None;
         }
+        *self.active_listeners.get_mut() = 0;
+        *self.node_cursor.get_mut() = 0;
+        *self.listener_cursor.get_mut() = 0;
         Ok(())
     }
 }
@@ -964,6 +1116,11 @@ impl CloseClocks<'_> {
         while let Some(node) = self.domain.nodes.as_slice().get(self.next) {
             let index = self.next;
             self.next += 1;
+            if !node.delegates_clock.load(Ordering::Acquire)
+                && !node.clock.has_ticks.load(Ordering::Acquire)
+            {
+                continue;
+            }
             let borrowed = {
                 let mut meta = node
                     .meta

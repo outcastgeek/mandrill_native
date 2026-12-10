@@ -99,13 +99,14 @@ impl ResourceListQuery {
     #[must_use]
     pub fn filter_value(&self, key: &ResourceFilterKey) -> InputBytes {
         if let Some(value) = self.filters.get(key) {
-            let trimmed = value.trim();
+            let trimmed = crate::validation::trim_unicode_whitespace(value.as_bytes());
             if !trimmed.is_empty() {
-                return trimmed;
+                return InputBytes::from(trimmed);
             }
         }
-        self.values_for_filter(key)
-            .first()
+        self.filter_values
+            .get(key)
+            .and_then(|values| values.first())
             .cloned()
             .unwrap_or_default()
     }
@@ -118,33 +119,40 @@ impl ResourceListQuery {
     pub fn values_for_filter(&self, key: &ResourceFilterKey) -> Vec<InputBytes> {
         match self.filter_values.get(key) {
             Some(values) if !values.is_empty() => values.clone(),
-            _ => match self.filters.get(key) {
-                Some(value) if !value.trim().is_empty() => vec![value.trim()],
-                _ => Vec::new(),
-            },
+            _ => self.filters.get(key).map_or_else(Vec::new, |value| {
+                let trimmed = crate::validation::trim_unicode_whitespace(value.as_bytes());
+                if trimmed.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![InputBytes::from(trimmed)]
+                }
+            }),
         }
     }
 
     /// Whether the query carries a value for the key.
     #[must_use]
     pub fn has_filter(&self, key: &ResourceFilterKey) -> bool {
-        !self.values_for_filter(key).is_empty()
+        self.filter_values
+            .get(key)
+            .is_some_and(|values| !values.is_empty())
+            || self.filters.get(key).is_some_and(|value| !value.is_blank())
     }
 
     /// Whether the query deviates from the unfiltered first page.
     #[must_use]
     pub fn filtered(&self) -> bool {
-        if self.page > 1 || !self.search.trim().is_empty() || !self.sort.trim().is_empty() {
+        if self.page > 1 || !self.search.is_blank() || !self.sort.is_blank() {
             return true;
         }
         for value in self.filters.values() {
-            if !value.trim().is_empty() {
+            if !value.is_blank() {
                 return true;
             }
         }
         for values in self.filter_values.values() {
             for value in values {
-                if !value.trim().is_empty() {
+                if !value.is_blank() {
                     return true;
                 }
             }
@@ -295,11 +303,11 @@ impl ListService {
         let mut result = Ok(());
         let _ = self.resources.visit_definition(kind, &mut |definition| {
             result = (|| {
-                definition
-                    .filters
-                    .try_with(|filters| check_filters(filters, limits))
-                    .map_err(ServerError::Memory)??;
                 if let Some(parse) = &self.options.parse_named_page {
+                    definition
+                        .filters
+                        .try_with(|filters| check_filters(filters, limits))
+                        .map_err(ServerError::Memory)??;
                     query.page = parse(request, PAGE_QUERY_PARAM);
                 }
                 definition
@@ -633,25 +641,43 @@ pub fn normalize_filter_values<T: AsRef<[u8]>>(
     if values.is_empty() {
         return Vec::new();
     }
-    let mut seen: BTreeSet<InputBytes> = BTreeSet::new();
     let mut normalized: Vec<InputBytes> = Vec::with_capacity(values.len());
-    for value in values {
-        let mut value =
-            InputBytes::from(crate::validation::trim_unicode_whitespace(value.as_ref()));
-        if options.lowercase {
-            value = crate::byte_text::encoding_text(value.as_bytes())
-                .chars()
-                .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
-                .collect::<String>()
-                .into();
-        }
-        if value.is_empty() || !seen.insert(value.clone()) {
-            continue;
-        }
-        normalized.push(value);
-    }
     if options.sort {
+        for value in values {
+            let trimmed = crate::validation::trim_unicode_whitespace(value.as_ref());
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized_value = if options.lowercase {
+                crate::byte_text::lowercase(trimmed).into()
+            } else {
+                InputBytes::from(trimmed)
+            };
+            normalized.push(normalized_value);
+        }
         normalized.sort();
+        normalized.dedup();
+    } else if options.lowercase {
+        let mut seen: BTreeSet<InputBytes> = BTreeSet::new();
+        for value in values {
+            let trimmed = crate::validation::trim_unicode_whitespace(value.as_ref());
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized_value: InputBytes = crate::byte_text::lowercase(trimmed).into();
+            if seen.insert(normalized_value.clone()) {
+                normalized.push(normalized_value);
+            }
+        }
+    } else {
+        let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
+        for value in values {
+            let trimmed = crate::validation::trim_unicode_whitespace(value.as_ref());
+            if trimmed.is_empty() || !seen.insert(trimmed) {
+                continue;
+            }
+            normalized.push(InputBytes::from(trimmed));
+        }
     }
     if options.max_values > 0 {
         let cap = usize::try_from(options.max_values).unwrap_or(usize::MAX);
@@ -698,10 +724,14 @@ pub fn resource_filter_url(base_url: &str, key: &str, value: impl AsRef<[u8]>) -
     if base_url.is_empty() || key.is_empty() || value.is_empty() {
         return base_url.to_owned();
     }
-    let mut values: QueryValues = BTreeMap::new();
-    values.insert(key.into(), vec![value.into()]);
     let separator = if base_url.contains('?') { '&' } else { '?' };
-    format!("{base_url}{separator}{}", encode_values(&values))
+    let mut encoded = String::with_capacity(base_url.len() + 2 + key.len() + value.len());
+    encoded.push_str(base_url);
+    encoded.push(separator);
+    append_component(key.as_bytes(), &mut encoded);
+    encoded.push('=');
+    append_component(value, &mut encoded);
+    encoded
 }
 
 /// Parse a URL query with the owner's observable query rules.
@@ -729,22 +759,6 @@ fn parse_query(query: &str) -> QueryValues {
             )
         })
         .collect()
-}
-
-/// Encode a query map.
-fn encode_values(values: &QueryValues) -> String {
-    let mut encoded = String::new();
-    for (key, entries) in values {
-        for value in entries {
-            if !encoded.is_empty() {
-                encoded.push('&');
-            }
-            append_component(key.as_bytes(), &mut encoded);
-            encoded.push('=');
-            append_component(value.as_bytes(), &mut encoded);
-        }
-    }
-    encoded
 }
 
 /// Encode one query component.

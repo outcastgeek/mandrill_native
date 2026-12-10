@@ -199,9 +199,13 @@ pub enum SchemaShape {
     /// The representation cannot be exported as a structural schema.
     Opaque,
     /// The schema represents one primitive encoded value. Contains `PrimitiveShape`.
-    Primitive(/** Primitive encoded representation kind described by this schema. */ PrimitiveShape),
+    Primitive(
+        /** Primitive encoded representation kind described by this schema. */ PrimitiveShape,
+    ),
     /// The encoded value must equal a declared literal. Contains `Arc<JsonValue>`.
-    Literal(/** Exact native JSON literal required by the encoded representation. */ Arc<JsonValue>),
+    Literal(
+        /** Exact native JSON literal required by the encoded representation. */ Arc<JsonValue>,
+    ),
     /// The encoded value is an ordered sequence.
     Sequence {
         /// Schema applied to each sequence element. Type: `SchemaAst`.
@@ -266,7 +270,10 @@ pub enum SchemaShape {
         pattern: StringPattern,
     },
     /// The value is represented by already encoded data. Contains `SchemaAst`.
-    EncodedView(/** Encoded-side schema metadata that does not construct the typed application value. */ SchemaAst),
+    EncodedView(
+        /** Encoded-side schema metadata that does not construct the typed application value. */
+        SchemaAst,
+    ),
 }
 
 #[derive(Clone)]

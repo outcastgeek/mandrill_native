@@ -419,7 +419,10 @@ impl PreparedResolverCapacity {
 }
 
 /// Shared entry range whose final owner clears reusable batch storage.
-struct PreparedEntries<A: Send + 'static, E: Send + 'static>(/** Retained backing and the exact entry range selected by this owner. */ Option<EntryRange<A, E>>);
+struct PreparedEntries<A: Send + 'static, E: Send + 'static>(
+    /** Retained backing and the exact entry range selected by this owner. */
+    Option<EntryRange<A, E>>,
+);
 
 impl<A: Send + 'static, E: Send + 'static> Drop for PreparedEntries<A, E> {
     /// Clear the batch vector only when its last range owner retires.
@@ -494,7 +497,10 @@ enum BatchPayload<Q: Send + 'static, A: Send + 'static, E: Send + 'static> {
     /// Compatibility input carried in an owned vector.
     Ordinary(/** Request inputs in the order the callback receives them. */ Vec<Q>),
     /// Prepared writer and evaluator reservation.
-    Prepared(/** Admitted invocation that takes ownership of the prepared batch input. */ PreparedInvocation<Q, A, E>),
+    Prepared(
+        /** Admitted invocation that takes ownership of the prepared batch input. */
+        PreparedInvocation<Q, A, E>,
+    ),
 }
 
 #[allow(clippy::large_enum_variant)] // Keep the preheld group controls inline through dispatcher transfer.
@@ -558,7 +564,7 @@ fn prepare_batch_values<Q: Send + 'static, A: Send + 'static, E: Send + 'static>
         .as_ref()
         .ok_or(MemoryError::MissingRuntimeStorage)?;
     let mut values = std::mem::DropGuard::new(
-        pool.try_checkout()?,
+        pool.checkout()?,
         |mut values: SlotLease<'static, ValueTable<Q, A, E>>| {
             values
                 .get_mut()
@@ -760,7 +766,7 @@ impl<Q: Send + 'static, A: Send + 'static, E: Send + 'static> Work<Q, A, E> {
             .groups
             .as_mut_slice()
             .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let mut entries = storage.batches.try_checkout()?;
+        let mut entries = storage.batches.checkout()?;
         for (_, _, _, entry, publication) in work.0.groups.as_mut_slice().iter_mut().rev() {
             let batch_owner = entry.try_clone()?;
             let publishing_owner = entry.try_clone()?;
@@ -795,7 +801,7 @@ impl<Q: Send + 'static, A: Send + 'static, E: Send + 'static> Work<Q, A, E> {
                     PreparedInvocation::reserve(pool, values)
                 })
                 .transpose()?;
-            let finalizer = storage.fork_permits.try_checkout()?.share();
+            let finalizer = storage.fork_permits.checkout()?.share();
             let task = finalizer.try_clone()?;
             let task_layout = values
                 .as_ref()
@@ -933,9 +939,13 @@ impl<A: Send + 'static, E: Send + 'static> Drop for PreparedPendingEntries<A, E>
 /// Pending registry backing selected by the resolver's storage policy.
 enum PendingIndex<A: Send + 'static, E: Send + 'static> {
     /// Ordinary dynamic lookup by request key.
-    Ordinary(/** Ordinary map retaining each registered entry. */ HashMap<RequestKey, PendingRef<A, E>>),
+    Ordinary(
+        /** Ordinary map retaining each registered entry. */ HashMap<RequestKey, PendingRef<A, E>>,
+    ),
     /// Fixed prepared pending-entry vector.
-    Prepared(/** Exclusive backing for the prepared pending registry. */ PreparedPendingEntries<A, E>),
+    Prepared(
+        /** Exclusive backing for the prepared pending registry. */ PreparedPendingEntries<A, E>,
+    ),
 }
 impl<A: Send + 'static, E: Send + 'static> Default for PendingIndex<A, E> {
     /// Initialize an empty ordinary pending registry.
@@ -952,17 +962,25 @@ impl<A: Send + 'static, E: Send + 'static> PendingIndex<A, E> {
         }
     }
 
-    /// Withdraw an entry by key and transfer ownership to the caller.
-    fn remove(&mut self, key: &RequestKey) -> Option<PendingRef<A, E>> {
+    /// Withdraw the entry matching both key and owner identity in one lookup.
+    fn remove_if_same(&mut self, entry: &PendingRef<A, E>) -> Option<PendingRef<A, E>> {
         match self {
-            Self::Ordinary(entries) => entries.remove(key),
+            Self::Ordinary(entries) => {
+                if let std::collections::hash_map::Entry::Occupied(occupied) =
+                    entries.entry(entry.key.clone())
+                    && occupied.get().same(entry)
+                {
+                    return Some(occupied.remove());
+                }
+                None
+            }
             Self::Prepared(entries) => {
                 let position = entries
                     .0
                     .as_slice()
                     .iter()
-                    .position(|entry| entry.key == *key)?;
-                entries.0.remove_at(position)
+                    .position(|current| current.same(entry))?;
+                entries.0.swap_remove(position)
             }
         }
     }
@@ -1065,16 +1083,15 @@ fn validate_ordinary<Q: Send + 'static, A: Send + 'static, E: Send + 'static>(
             })?;
         }
         let previous = seen.insert(request.key(), request.group());
+        let active = pending.get(request.key());
         if previous.is_some_and(|group| group != request.group())
-            || pending
-                .get(request.key())
-                .is_some_and(|entry| entry.group != *request.group())
+            || active.is_some_and(|entry| entry.group != *request.group())
         {
             return Err(RequestResolverError::ConflictingGroup(
                 request.key().clone(),
             ));
         }
-        duplicates += usize::from(previous.is_some() || pending.get(request.key()).is_some());
+        duplicates += usize::from(previous.is_some() || active.is_some());
     }
     let fresh = requests
         .len()
@@ -1202,7 +1219,7 @@ fn prepare_invocation<Q: Send + 'static, A: Send + 'static, E: Send + 'static>(
     }
     let work = index
         .invocations
-        .try_checkout()
+        .checkout()
         .map_err(RequestResolverError::Memory)?;
     let registered = index
         .changes
@@ -1230,7 +1247,10 @@ enum PendingRef<A: Send + 'static, E: Send + 'static> {
     /// Ordinary shared pending record.
     Ordinary(/** Shared owner allocated for the ordinary pending record. */ Arc<Pending<A, E>>),
     /// Initialized record retained by a checked-out prepared slot.
-    Prepared(/** Regional owner that destroys the record before releasing its slot. */ InitializedSharedSlot<'static, Pending<A, E>>),
+    Prepared(
+        /** Regional owner that destroys the record before releasing its slot. */
+        InitializedSharedSlot<'static, Pending<A, E>>,
+    ),
 }
 
 impl<A: Send + 'static, E: Send + 'static> PendingRef<A, E> {
@@ -1251,7 +1271,7 @@ impl<A: Send + 'static, E: Send + 'static> PendingRef<A, E> {
         group: RequestGroup,
     ) -> Result<Self, MemoryError> {
         let changes = changes.try_clone()?;
-        let slot = records.try_checkout()?;
+        let slot = records.checkout()?;
         Ok(Self::Prepared(InitializedSharedSlot::new(
             slot,
             Pending::new(key, group, PendingEvent::Prepared(changes)),
@@ -1296,7 +1316,10 @@ enum PendingEvent {
     /// Ordinary notification allocated with the individual record.
     Ordinary(/** Event used to signal changes to this ordinary record. */ Event),
     /// Prepared signal shared with the indexed resolver.
-    Prepared(/** Retained notification handle used by prepared observers. */ prepared_notification::Event),
+    Prepared(
+        /** Retained notification handle used by prepared observers. */
+        prepared_notification::Event,
+    ),
 }
 
 impl PendingEvent {
@@ -1409,23 +1432,25 @@ impl<A: Send + 'static, E: Send + 'static> Pending<A, E> {
     /// # Returns
     /// Type: `()`.
     fn reject(&self, outcome: SharedResult<A, E>) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .admission_done = true;
-        self.complete(outcome);
-    }
-
-    ///
-    /// # Returns
-    /// Type: `bool`.
-    /// Returns whether the requested condition holds.
-    fn completed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .outcome
-            .is_some()
+        let (discarded, notify) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let newly_admitted = !std::mem::replace(&mut state.admission_done, true);
+            if state.outcome.is_none() {
+                state.outcome = Some(outcome);
+                drop(state);
+                (None, true)
+            } else {
+                drop(state);
+                (Some(outcome), newly_admitted)
+            }
+        };
+        drop(discarded);
+        if notify {
+            self.changed.notify_all();
+        }
     }
 
     ///
@@ -1439,8 +1464,8 @@ impl<A: Send + 'static, E: Send + 'static> Pending<A, E> {
     /// - `context` (`&Context`): Execution context carrying cancellation, scope, and trace state.
     ///
     /// # Returns
-    /// Type: `SharedResult<A, E>`.
-    /// Returns `SharedResult<A, E>`.
+    /// Type: `(SharedResult<A, E>, bool)`.
+    /// Returns the observed result and whether the pending entry is known to be completed.
     async fn observe<R: Send + Sync + 'static, C: Future<Output = ()> + Send>(
         &self,
         env: Arc<R>,
@@ -1448,18 +1473,18 @@ impl<A: Send + 'static, E: Send + 'static> Pending<A, E> {
         observer: Option<&prepared_notification::Registration>,
         mut diagnostics: Option<Diagnostics<E>>,
         mut prepared_cancellation: Option<Pin<&mut C>>,
-    ) -> SharedResult<A, E> {
+    ) -> (SharedResult<A, E>, bool) {
         let mut listener = None;
         loop {
             if let Some(observer) = observer {
                 observer.reset();
             }
             if context.cancelled() {
-                return Exit::Interrupted;
+                return (Exit::Interrupted, false);
             }
             let (outcome, fiber) = match self.observation_snapshot(&mut diagnostics) {
                 Ok(snapshot) => snapshot,
-                Err(error) => return Exit::Fail(RequestResolverError::Memory(error)),
+                Err(error) => return (Exit::Fail(RequestResolverError::Memory(error)), false),
             };
             if let Some(outcome) = outcome {
                 // A batch-level error is owned by its child until one observer
@@ -1468,46 +1493,47 @@ impl<A: Send + 'static, E: Send + 'static> Pending<A, E> {
                 if Self::needs_fiber(&outcome)
                     && let Some(fiber) = &fiber
                 {
-                    if let Some(observer) = observer {
-                        return Self::observe_prepared_failure(fiber, observer, outcome).await;
-                    }
-                    return Self::observe_batch_failure(fiber, env, context, outcome).await;
+                    let result = if let Some(observer) = observer {
+                        Self::observe_prepared_failure(fiber, observer, outcome).await
+                    } else {
+                        Self::observe_batch_failure(fiber, env, context, outcome).await
+                    };
+                    return (result, true);
                 }
-                return outcome;
+                return (outcome, true);
             }
             if let Some(fiber) = &fiber
                 && fiber.settled_status().is_some()
             {
-                let result = if observer.is_some() {
-                    match fiber
+                if observer.is_some() {
+                    let result = match fiber
                         .observe_ready(|outcome| clone_with_diagnostics(outcome, &mut diagnostics))
                     {
                         Ok(Some(outcome)) => Self::settled_result(outcome),
                         Ok(None) => continue,
                         Err(defect) => Exit::Die(defect),
-                    }
-                } else {
-                    let protected = match context.try_protected_context() {
-                        Ok(context) => context,
-                        Err(error) => return Exit::Fail(RequestResolverError::Memory(error)),
                     };
-                    let seen =
-                        runtime::evaluate_context(fiber.await_exit_shared::<R>(), env, &protected)
-                            .await;
-                    let result = match seen.into_failure() {
-                        Ok(shared) => match shared
-                            .with(|outcome| clone_with_diagnostics(outcome, &mut diagnostics))
-                        {
-                            Ok(outcome) => Self::settled_result(outcome),
-                            Err(defect) => Exit::Die(defect),
-                        },
-                        Err(failure) => failure,
-                    };
-                    let delivery = clone_shared_result(&result, &mut diagnostics);
-                    self.complete(result);
-                    delivery
+                    return (result, false);
+                }
+                let protected = match context.try_protected_context() {
+                    Ok(context) => context,
+                    Err(error) => return (Exit::Fail(RequestResolverError::Memory(error)), false),
                 };
-                return result;
+                let seen =
+                    runtime::evaluate_context(fiber.await_exit_shared::<R>(), env, &protected)
+                        .await;
+                let result = match seen.into_failure() {
+                    Ok(shared) => match shared
+                        .with(|outcome| clone_with_diagnostics(outcome, &mut diagnostics))
+                    {
+                        Ok(outcome) => Self::settled_result(outcome),
+                        Err(defect) => Exit::Die(defect),
+                    },
+                    Err(failure) => failure,
+                };
+                let delivery = clone_shared_result(&result, &mut diagnostics);
+                self.complete(result);
+                return (delivery, true);
             }
             let cancelled = match (&self.changed, observer, prepared_cancellation.as_mut()) {
                 (PendingEvent::Prepared(_), Some(observer), Some(cancelled)) => {
@@ -1526,7 +1552,7 @@ impl<A: Send + 'static, E: Send + 'static> Pending<A, E> {
                         match select(wake, cancelled).await {
                             Either::Right(_) => true,
                             Either::Left((Either::Right((Err(error), _)), _)) => {
-                                return Exit::Fail(error);
+                                return (Exit::Fail(error), false);
                             }
                             Either::Left(_) => false,
                         }
@@ -1535,13 +1561,12 @@ impl<A: Send + 'static, E: Send + 'static> Pending<A, E> {
                     }
                 }
                 (PendingEvent::Prepared(_), _, _) => {
-                    return Exit::Fail(RequestResolverError::Memory(
-                        MemoryError::MissingRuntimeStorage,
-                    ));
+                    let error = RequestResolverError::Memory(MemoryError::MissingRuntimeStorage);
+                    return (Exit::Fail(error), false);
                 }
             };
             if cancelled {
-                return Exit::Interrupted;
+                return (Exit::Interrupted, false);
             }
         }
     }
@@ -1684,7 +1709,7 @@ impl<
         }
         let pending = match &prepared {
             Some(prepared) => {
-                PendingIndex::Prepared(PreparedPendingEntries(prepared.0.entries.try_checkout()?))
+                PendingIndex::Prepared(PreparedPendingEntries(prepared.0.entries.checkout()?))
             }
             None => PendingIndex::default(),
         };
@@ -1747,17 +1772,25 @@ impl<
                 .registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if registry
-                .pending
-                .get(&entry.key)
-                .is_some_and(|current| current.same(entry))
-            {
-                registry.pending.remove(&entry.key)
-            } else {
-                None
-            }
+            registry.pending.remove_if_same(entry)
         };
         drop(removed);
+    }
+
+    /// Remove every matching entry from the pending index under one registry lock.
+    fn forget_batch(&self, entries: &[PendingRef<A, E>]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in entries {
+            // `entries` retains a live strong owner for each `entry`, so
+            // dropping the matching registry alias cannot run record teardown here.
+            drop(registry.pending.remove_if_same(entry));
+        }
     }
 
     /// # Type parameters
@@ -1821,7 +1854,7 @@ impl<
         let mut prepared_cancellation = pin!(prepared_cancellation);
         while let Some(entry) = work.next_selected() {
             let diagnostics = work.next_observation();
-            let result = entry
+            let (result, completed) = entry
                 .observe(
                     Arc::clone(&env),
                     &context,
@@ -1830,7 +1863,7 @@ impl<
                     prepared_cancellation.as_mut().as_pin_mut(),
                 )
                 .await;
-            if entry.completed() {
+            if completed {
                 self.forget(&entry);
             }
             results.push(result);
@@ -2219,8 +2252,8 @@ impl<
     fn withdraw(&self, entries: &[PendingRef<A, E>]) {
         for entry in entries {
             entry.reject(Exit::Interrupted);
-            self.forget(entry);
         }
+        self.forget_batch(entries);
     }
 
     /// Publish fork admission for every entry, transferring the canonical fiber to the last.
@@ -2232,25 +2265,43 @@ impl<
         match spawned.into_failure::<SharedValue<A>>() {
             Ok(fiber) => {
                 if let Some((last, prefix)) = entries.split_last() {
+                    let mut rejected = false;
                     for entry in prefix {
                         match fiber.try_clone() {
                             Ok(retained) => entry.assign_fiber(retained),
                             Err(error) => {
                                 entry.reject(Exit::Fail(self.capacity_error(error)));
-                                self.forget(entry);
+                                rejected = true;
                             }
                         }
                     }
                     // The final request takes the canonical owner, avoiding
                     // an unnecessary retain and preserving its real lifetime.
                     last.assign_fiber(fiber);
+                    if rejected {
+                        let mut registry = self
+                            .registry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for entry in prefix {
+                            if entry
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .outcome
+                                .is_some()
+                            {
+                                drop(registry.pending.remove_if_same(entry));
+                            }
+                        }
+                    }
                 }
             }
             Err(failure) => {
                 for entry in entries {
                     entry.reject(clone_shared_result(&failure, &mut None));
-                    self.forget(entry);
                 }
+                self.forget_batch(entries);
             }
         }
     }

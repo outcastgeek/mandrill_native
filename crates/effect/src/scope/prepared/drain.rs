@@ -186,11 +186,7 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> ConsumeWithFrame<(
     for Drain<A, E, V>
 {
     /// Dispatches the next LIFO finalizer while recycling this `Drain` slot into `Resume`.
-    fn consume_with_frame(
-        mut self,
-        drain_frame: FrameReservation<'static, Self>,
-        (): (),
-    ) -> Step {
+    fn consume_with_frame(mut self, drain_frame: FrameReservation<'static, Self>, (): ()) -> Step {
         match self.guard.work.pop() {
             Some(finalizer) => {
                 let drain = drain_frame.into_recycled();
@@ -219,8 +215,8 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> ConsumeWithFrame<(
         }
     }
 }
-impl<A: Send + 'static, E: Send + 'static, V: Send + 'static>
-    ConsumeWithFrame<Exit<(), E>, Step> for Resume<A, E, V>
+impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> ConsumeWithFrame<Exit<(), E>, Step>
+    for Resume<A, E, V>
 {
     /// Appends the completed cleanup outcome and recycles this `Resume` slot back into `Drain`.
     fn consume_with_frame(
@@ -451,8 +447,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn prepared_scope_close_reuses_o1_frames_across_many_lifo_finalizers()
-    -> Result<(), MemoryError> {
+    fn prepared_scope_close_reuses_o1_frames_across_many_lifo_finalizers() -> Result<(), MemoryError>
+    {
         let demand_zero = PreparedScopeClose::<(), MemoryError, ()>::demand(0)?;
         let demand_many = PreparedScopeClose::<(), MemoryError, ()>::demand(64)?;
         assert_eq!(demand_zero.frames, 7);
@@ -525,7 +521,8 @@ mod tests {
             execution: &execution,
             body: |_scope| crate::effect_sync! { body: || 7usize, },
         };
-        let exit = futures_executor::block_on(zero.run_with_frames(Arc::new(()), frames.try_clone()?));
+        let exit =
+            futures_executor::block_on(zero.run_with_frames(Arc::new(()), frames.try_clone()?));
         assert_eq!(exit, Exit::Success(7));
         assert_eq!(scopes.active(), 0);
         assert_eq!(frames.usage().cleanup.active, 0);
@@ -562,7 +559,8 @@ mod tests {
                 program
             },
         };
-        let exit = futures_executor::block_on(many.run_with_frames(Arc::new(()), frames.try_clone()?));
+        let exit =
+            futures_executor::block_on(many.run_with_frames(Arc::new(()), frames.try_clone()?));
         assert_eq!(
             exit,
             Exit::Success(16),
@@ -570,11 +568,15 @@ mod tests {
             frames.usage(),
             recipes.usage(),
             callbacks_diag.usage(),
-            order.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         );
         let expected: Vec<usize> = (0..16).rev().collect();
         assert_eq!(
-            *order.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            *order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             expected
         );
         assert_eq!(scopes.active(), 0);

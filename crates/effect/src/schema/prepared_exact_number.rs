@@ -187,8 +187,19 @@ fn prepare_predicates(
 }
 /// Removes insignificant leading zeros from the borrowed or scratch decimal digit sequence.
 fn trim(values: &mut crate::memory::FixedVector<'static, u8>) {
-    while values.len() > 1 && values.as_slice().first() == Some(&0) {
-        values.remove_first();
+    let slice = values.as_slice();
+    let max_drop = slice.len().saturating_sub(1);
+    let zeros = slice
+        .iter()
+        .take(max_drop)
+        .take_while(|digit| **digit == 0)
+        .count();
+    if zeros == 0 {
+        return;
+    }
+    values.as_mut_slice().copy_within(zeros.., 0);
+    for _ in 0..zeros {
+        values.pop();
     }
 }
 /// Performs exact decimal scratch division for multiple checking without floating-point remainder.

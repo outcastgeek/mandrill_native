@@ -2398,6 +2398,7 @@ where
     fn apply_fast_response_limits(
         &self,
         response: &mut http::Response<Body>,
+        known_finite_len: Option<usize>,
     ) -> Result<(), crate::OutputLimit> {
         let Some(limits) = self.response_limits else {
             return Ok(());
@@ -2409,6 +2410,12 @@ where
             crate::OutputLimit::HeadFields,
             crate::OutputLimit::HeadBytes,
         )?;
+        if let Some(len) = known_finite_len {
+            if len > limits.data_frame_bytes {
+                return Err(crate::OutputLimit::DataFrameBytes);
+            }
+            return Ok(());
+        }
         if limits.data_frame_bytes < usize::MAX || !response.body().is_end_stream() {
             let body = std::mem::replace(response.body_mut(), Body::empty());
             *response.body_mut() = Body::new(crate::body::LimitedBody {
@@ -2457,19 +2464,23 @@ where
             .extensions_mut()
             .remove::<FastEndpointHandled>()
             .is_some();
-        if !handled && self.apply_fast_response_limits(&mut response).is_err() {
+        if !handled
+            && self
+                .apply_fast_response_limits(&mut response, None)
+                .is_err()
+        {
             response = terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
         let origin = match origin_parts {
-            Some((retention, quota, queue_permit)) if !response.body().is_end_stream() => Some(
-                crate::prepared_transport_body::TransportOrigin::Fast(Arc::new(
-                    crate::prepared_transport_body::FastTransportOrigin {
+            Some((retention, quota, queue_permit)) if !response.body().is_end_stream() => {
+                Some(crate::prepared_transport_body::TransportOrigin::Fast(
+                    Arc::new(crate::prepared_transport_body::FastTransportOrigin {
                         _retention: retention,
                         _quota: quota,
                         _queue_permit: queue_permit,
-                    },
-                )),
-            ),
+                    }),
+                ))
+            }
             Some(_) | None => None,
         };
         (response, origin)
@@ -4034,7 +4045,7 @@ where
     #[allow(clippy::too_many_lines)]
     async fn dispatch_fast(
         self: Arc<Self>,
-        native: http::Request<Body>,
+        mut native: http::Request<Body>,
         fast: FastDispatchPayload,
         select: impl FnOnce(crate::Captures) -> (crate::Captures, Result<Endpoint<E, R>, ServerError>),
         metadata: crate::Registration,
@@ -4042,6 +4053,12 @@ where
         resources: EndpointDispatchResources,
     ) -> http::Response<Body> {
         let refuse = |error| admission_refusal(error, resources.on_capacity);
+        {
+            let extensions = native.extensions_mut();
+            extensions.insert(fast.response_headers.unwrap_or_default());
+            extensions.insert(RouteKind::Endpoint);
+            extensions.insert(metadata);
+        }
         let request = match (&self.request_storage, fast.request_storage) {
             (Some(_), Some(reservation)) => {
                 Request::from_reserved_native(native, fast.cancellation, reservation)
@@ -4061,7 +4078,6 @@ where
         if let Some(leases) = resources.bytes {
             request.install_endpoint_bytes(leases);
         }
-        request.insert_extension(fast.response_headers.unwrap_or_default());
         let mut disconnected = RequestDisconnect {
             request: match request.try_clone() {
                 Ok(request) => request,
@@ -4070,17 +4086,12 @@ where
             armed: true,
         };
         let (captures, selected) = select(captures);
-        classify_endpoint_request(&request, metadata, captures);
-        let (endpoint, pre_error) = match selected {
-            Ok(endpoint) => (Some(endpoint), None),
-            Err(error) => (None, Some((self.policy.native_error)(error))),
+        request.insert_extension(crate::route::NativeCaptures(captures));
+        let (direct_effect, endpoint_on_error, pre_error) = match selected {
+            Ok(endpoint) => (endpoint.direct_effect, endpoint.on_error, None),
+            Err(error) => (None, None, Some((self.policy.native_error)(error))),
         };
-        let on_error = endpoint
-            .as_ref()
-            .and_then(|endpoint| endpoint.on_error.clone())
-            .unwrap_or_else(|| self.policy.on_error.clone());
-        let mut selected_env = self.environment.clone();
-        let mut selected_request = false;
+        let mut selected_env = None;
         let mut failure = pre_error.map(Exit::Fail);
         if failure.is_none() {
             for hook in &self.hooks {
@@ -4115,8 +4126,7 @@ where
             .await
             {
                 Exit::Success(environment) => {
-                    selected_env = environment;
-                    selected_request = true;
+                    selected_env = Some(environment);
                 }
                 Exit::Fail(error) => failure = Some(Exit::Fail(error)),
                 Exit::Die(defect) => failure = Some(Exit::Die(defect)),
@@ -4126,45 +4136,46 @@ where
                 }
             }
         }
-        if failure.is_none() {
-            let accepts = request.with_extensions(|extensions| {
-                extensions
-                    .get::<crate::Registration>()
-                    .map_or_default(|meta| meta.accepts.clone())
-            });
-            if !accepts.is_empty() {
+        if failure.is_none()
+            && let Err(error) = request.with_extensions(|extensions| {
+                let Some(meta) = extensions.get::<crate::Registration>() else {
+                    return Ok(());
+                };
+                if meta.accepts.is_empty() {
+                    return Ok(());
+                }
                 match request.validated_content_type() {
                     Ok(Some(actual))
-                        if accepts
+                        if meta
+                            .accepts
                             .iter()
-                            .any(|expected| media_matches(expected, actual)) => {}
-                    Ok(_) => {
-                        failure = Some(Exit::Fail((self.policy.native_error)(
-                            ServerError::Invalid(
-                                "request content type not registered in accepts".into(),
-                            ),
-                        )));
+                            .any(|expected| media_matches(expected, actual)) =>
+                    {
+                        Ok(())
                     }
-                    Err(error) => {
-                        failure = Some(Exit::Fail((self.policy.native_error)(error)));
-                    }
+                    Ok(_) => Err(ServerError::Invalid(
+                        "request content type not registered in accepts".into(),
+                    )),
+                    Err(error) => Err(error),
                 }
-            }
+            })
+        {
+            failure = Some(Exit::Fail((self.policy.native_error)(error)));
         }
+        let selected_request = selected_env.is_some();
         let outcome: Exit<Reply<E, R>, E> = match failure {
             Some(Exit::Fail(error)) => Exit::Fail(error),
             Some(Exit::Die(defect)) => Exit::Die(defect),
             Some(Exit::Interrupted) => Exit::Interrupted,
             Some(Exit::FinalizationFailed(failed)) => Exit::FinalizationFailed(failed),
             Some(Exit::Success(())) | None => {
-                let Some(direct_effect) = endpoint.and_then(|endpoint| endpoint.direct_effect)
-                else {
+                let Some(direct_effect) = direct_effect else {
                     return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
                 };
                 self.run_fast_effect(
                     direct_effect,
                     &request,
-                    selected_env.clone(),
+                    selected_env.as_ref().unwrap_or(&self.environment),
                     selected_request,
                 )
                 .await
@@ -4172,10 +4183,12 @@ where
         };
         let outcome = match outcome {
             Exit::Fail(error) => {
+                let render = endpoint_on_error.as_ref().unwrap_or(&self.policy.on_error);
+                let effect = render(error);
                 self.run_fast_effect(
-                    on_error(error),
+                    effect,
                     &request,
-                    selected_env.clone(),
+                    selected_env.as_ref().unwrap_or(&self.environment),
                     selected_request,
                 )
                 .await
@@ -4189,16 +4202,32 @@ where
             return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
         };
         match reply.try_into_immediate_native() {
-            Ok(mut response) => {
-                if let Err(limit) =
-                    apply_request_response_headers(&request, response.headers_mut())
-                {
-                    let err = (self.policy.native_error)(ServerError::OutputLimit(limit));
+            Ok((mut response, mut known_finite_len)) => {
+                if let Err(server_err) = request.with_extensions(|extensions| {
+                    apply_response_headers_from_extensions(extensions, response.headers_mut())
+                        .map_err(ServerError::OutputLimit)?;
+                    if let Some(actual) = response.headers().get(http::header::CONTENT_TYPE)
+                        && let Some(meta) = extensions.get::<crate::Registration>()
+                        && !meta.produces.is_empty()
+                        && !meta
+                            .produces
+                            .iter()
+                            .any(|expected| media_matches(expected, actual))
+                    {
+                        return Err(ServerError::Invalid(
+                            "response content type not registered in produces".into(),
+                        ));
+                    }
+                    Ok(())
+                }) {
+                    let err = (self.policy.native_error)(server_err);
+                    let render = endpoint_on_error.as_ref().unwrap_or(&self.policy.on_error);
+                    let effect = render(err);
                     let recovered = self
                         .run_fast_effect(
-                            on_error(err),
+                            effect,
                             &request,
-                            selected_env.clone(),
+                            selected_env.as_ref().unwrap_or(&self.environment),
                             selected_request,
                         )
                         .await;
@@ -4206,8 +4235,11 @@ where
                         return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
                     };
                     return match reply.try_into_immediate_native() {
-                        Ok(mut recovered_resp) => {
-                            if self.apply_fast_response_limits(&mut recovered_resp).is_err() {
+                        Ok((mut recovered_resp, recovered_len)) => {
+                            if self
+                                .apply_fast_response_limits(&mut recovered_resp, recovered_len)
+                                .is_err()
+                            {
                                 return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
                             }
                             disconnected.armed = false;
@@ -4215,52 +4247,10 @@ where
                             recovered_resp
                         }
                         Err(reply) => {
-                            self.dispatch_fast_deferred_reply(
-                                reply,
-                                request,
-                                selected_env,
-                                on_error,
-                                &mut disconnected,
-                            )
-                            .await
-                        }
-                    };
-                }
-                let produces = request.with_extensions(|extensions| {
-                    extensions
-                        .get::<crate::Registration>()
-                        .map_or_default(|meta| meta.produces.clone())
-                });
-                if let Some(actual) = response.headers().get(http::header::CONTENT_TYPE)
-                    && !produces.is_empty()
-                    && !produces
-                        .iter()
-                        .any(|expected| media_matches(expected, actual))
-                {
-                    let err = (self.policy.native_error)(ServerError::Invalid(
-                        "response content type not registered in produces".into(),
-                    ));
-                    let recovered = self
-                        .run_fast_effect(
-                            on_error(err),
-                            &request,
-                            selected_env.clone(),
-                            selected_request,
-                        )
-                        .await;
-                    let Exit::Success(reply) = recovered else {
-                        return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
-                    };
-                    return match reply.try_into_immediate_native() {
-                        Ok(mut recovered_resp) => {
-                            if self.apply_fast_response_limits(&mut recovered_resp).is_err() {
-                                return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
-                            }
-                            disconnected.armed = false;
-                            recovered_resp.extensions_mut().insert(FastEndpointHandled);
-                            recovered_resp
-                        }
-                        Err(reply) => {
+                            let on_error = endpoint_on_error
+                                .unwrap_or_else(|| Arc::clone(&self.policy.on_error));
+                            let selected_env =
+                                selected_env.unwrap_or_else(|| Arc::clone(&self.environment));
                             self.dispatch_fast_deferred_reply(
                                 reply,
                                 request,
@@ -4277,21 +4267,28 @@ where
                         Ok(request) => request,
                         Err(error) => return refuse(error),
                     };
+                    let hook_env = Arc::clone(selected_env.as_ref().unwrap_or(&self.environment));
                     match effect::effect! {
                         run_in_context;
                         context: self.context,
                         program: hook(hook_request, response),
-                        environment: selected_env.clone(),
+                        environment: hook_env,
                     }
                     .await
                     {
-                        Exit::Success(next) => response = next,
+                        Exit::Success(next) => {
+                            response = next;
+                            known_finite_len = None;
+                        }
                         Exit::Fail(error) => {
+                            let render =
+                                endpoint_on_error.as_ref().unwrap_or(&self.policy.on_error);
+                            let effect = render(error);
                             let recovered = self
                                 .run_fast_effect(
-                                    on_error(error),
+                                    effect,
                                     &request,
-                                    selected_env.clone(),
+                                    selected_env.as_ref().unwrap_or(&self.environment),
                                     selected_request,
                                 )
                                 .await;
@@ -4299,9 +4296,12 @@ where
                                 return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
                             };
                             return match reply.try_into_immediate_native() {
-                                Ok(mut recovered_resp) => {
+                                Ok((mut recovered_resp, recovered_len)) => {
                                     if self
-                                        .apply_fast_response_limits(&mut recovered_resp)
+                                        .apply_fast_response_limits(
+                                            &mut recovered_resp,
+                                            recovered_len,
+                                        )
                                         .is_err()
                                     {
                                         return terminal_response(
@@ -4309,12 +4309,14 @@ where
                                         );
                                     }
                                     disconnected.armed = false;
-                                    recovered_resp
-                                        .extensions_mut()
-                                        .insert(FastEndpointHandled);
+                                    recovered_resp.extensions_mut().insert(FastEndpointHandled);
                                     recovered_resp
                                 }
                                 Err(reply) => {
+                                    let on_error = endpoint_on_error
+                                        .unwrap_or_else(|| Arc::clone(&self.policy.on_error));
+                                    let selected_env = selected_env
+                                        .unwrap_or_else(|| Arc::clone(&self.environment));
                                     self.dispatch_fast_deferred_reply(
                                         reply,
                                         request,
@@ -4331,7 +4333,10 @@ where
                         }
                     }
                 }
-                if self.apply_fast_response_limits(&mut response).is_err() {
+                if self
+                    .apply_fast_response_limits(&mut response, known_finite_len)
+                    .is_err()
+                {
                     return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
                 }
                 disconnected.armed = false;
@@ -4339,6 +4344,9 @@ where
                 response
             }
             Err(reply) => {
+                let on_error =
+                    endpoint_on_error.unwrap_or_else(|| Arc::clone(&self.policy.on_error));
+                let selected_env = selected_env.unwrap_or_else(|| Arc::clone(&self.environment));
                 self.dispatch_fast_deferred_reply(
                     reply,
                     request,
@@ -4355,28 +4363,22 @@ where
         &self,
         program: Effect<A, E, R>,
         request: &Request,
-        environment: Arc<R>,
+        environment: &Arc<R>,
         selected_request: bool,
     ) -> Exit<A, E> {
-        let selected_cancel = match environment.cancellation().try_clone() {
-            Ok(token) => token,
-            Err(error) => return Exit::Fail((self.policy.native_error)(ServerError::Memory(error))),
-        };
-        let request_cancel = match request.cancellation().try_clone() {
-            Ok(token) => token,
-            Err(error) => return Exit::Fail((self.policy.native_error)(ServerError::Memory(error))),
-        };
+        let request_cancel = request.cancellation();
         if selected_request && request_cancel.is_requested() {
-            let _ = selected_cancel.request();
+            let _ = environment.cancellation().request();
         }
         let reactor = environment.tokio().clone();
+        let run_env = Arc::clone(environment);
         let run = native_io(reactor, async {
             if selected_request {
                 effect::effect! {
                     run_cancellable_in_context;
                     context: self.context,
                     program: program,
-                    environment: environment,
+                    environment: run_env,
                 }
                 .await
             } else {
@@ -4384,7 +4386,7 @@ where
                     run_in_context;
                     context: self.context,
                     program: program,
-                    environment: environment,
+                    environment: run_env,
                 }
                 .await
             }
@@ -4395,7 +4397,7 @@ where
             exit = &mut run => exit,
             () = request_cancel.cancelled() => {
                 if selected_request {
-                    let _ = selected_cancel.request();
+                    let _ = environment.cancellation().request();
                 }
                 run.await
             }
@@ -4665,7 +4667,7 @@ where
                         replaced_producer,
                         &mut finish,
                     );
-                    if owner.apply_fast_response_limits(&mut response).is_err() {
+                    if owner.apply_fast_response_limits(&mut response, None).is_err() {
                         #[cfg(feature = "websocket")]
                         if publishes_upgrade && let Some(pending) = &*pending_upgrade {
                             pending.cancel_unstarted();
@@ -5409,25 +5411,30 @@ async fn native_error_reply<E: Send + 'static, R: Send + Sync + 'static>(
         Exit::FinalizationFailed(failed) => Exit::FinalizationFailed(failed),
     }
 }
+fn apply_response_headers_from_extensions(
+    extensions: &http::Extensions,
+    target: &mut http::HeaderMap,
+) -> Result<(), crate::OutputLimit> {
+    if let Some(headers) = extensions.get::<ResponseHeaders>() {
+        for (name, value) in headers
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            target
+                .try_insert(name.clone(), value.clone())
+                .map_err(|_| crate::OutputLimit::HeadFields)?;
+        }
+    }
+    Ok(())
+}
+
 fn apply_request_response_headers(
     request: &Request,
     target: &mut http::HeaderMap,
 ) -> Result<(), crate::OutputLimit> {
-    request.with_extensions(|extensions| {
-        if let Some(headers) = extensions.get::<ResponseHeaders>() {
-            for (name, value) in headers
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-            {
-                target
-                    .try_insert(name.clone(), value.clone())
-                    .map_err(|_| crate::OutputLimit::HeadFields)?;
-            }
-        }
-        Ok(())
-    })
+    request.with_extensions(|extensions| apply_response_headers_from_extensions(extensions, target))
 }
 
 fn record_native_delivery<E: Send + 'static, R: Send + Sync + 'static>(
@@ -8418,8 +8425,8 @@ where
             let admission = match queue_stop {
                 Err(error) => Some(Err(error)),
                 Ok(queue_stop) => match (&boundary.request_queue, queue_stop.as_ref()) {
-                    (Some(queue), Some(stop)) if !late => Some(queue.admit(stop).await.and_then(
-                        |permit| {
+                    (Some(queue), Some(stop)) if !late => {
+                        Some(queue.admit(stop).await.and_then(|permit| {
                             if fast_dispatch {
                                 FastRequestAdmission::reserve(&tracking, &boundary, Some(permit))
                                     .map(TrackedAdmission::Fast)
@@ -8431,8 +8438,8 @@ where
                                 )
                                 .map(TrackedAdmission::Full)
                             }
-                        },
-                    )),
+                        }))
+                    }
                     _ => immediate,
                 },
             };

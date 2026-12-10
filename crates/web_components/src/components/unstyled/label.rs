@@ -150,15 +150,19 @@ impl LabelProps {
 /// Renders label markup.
 pub fn Label(props: &LabelProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         label
-            for=[if props.for_id.is_empty() { None } else { Some(props.for_id.as_str()) }]
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
+            for=[shared::optional_attr(&props.for_id)]
+            class=(shared::render_classes(&[
+                "font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70",
+                props.size_classes(),
+                props.class.as_str(),
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            data-show=[shared::attr_value(attrs, "data-show")]
         {
             (children)
             @if props.required {

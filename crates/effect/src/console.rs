@@ -154,7 +154,7 @@ impl PreparedConsole {
     ) -> Result<(), PreparedConsoleError> {
         let mut text = self
             .messages
-            .try_checkout()
+            .checkout()
             .map_err(PreparedConsoleError::Memory)?;
         text.clear();
         text.try_write_fmt(arguments).map_err(|error| match error {

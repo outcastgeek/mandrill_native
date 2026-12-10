@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     /// Derive a process-scoped database filename from the `SQLx` test path.
-fn test_database_paths_are_scoped_to_the_current_process() {
+    fn test_database_paths_are_scoped_to_the_current_process() {
         let root = test_database_root();
         assert_eq!(
             root,

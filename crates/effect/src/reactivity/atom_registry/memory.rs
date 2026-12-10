@@ -161,7 +161,7 @@ impl AtomRegistryMemory {
     }
     pub(super) fn checkout(&self) -> Result<GraphOwner, MemoryError> {
         let owner = self.owners.reserve::<GraphLeaseOwner>()?;
-        let graph = self.graphs.try_checkout()?;
+        let graph = self.graphs.checkout()?;
         Ok(GraphOwner::Regional(
             owner.initialize_shared(GraphLeaseOwner { graph }),
         ))

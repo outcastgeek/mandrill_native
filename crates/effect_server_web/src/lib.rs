@@ -201,17 +201,5 @@ impl std::error::Error for WebError {}
 pub(crate) fn restore_exit<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
     exit: effect::Exit<A, E>,
 ) -> effect::Effect<A, E, R> {
-    let exit = std::sync::Mutex::new(Some(exit));
-    effect_future! {
-        exit_with_context; body: move |_, _| {
-        let exit = exit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        async move {
-            exit.unwrap_or_else(|| effect::Exit::Die(effect::Defect::new(
-                "materialized web outcome already consumed",
-            )))
-        }
-    }, }
+    effect::effect! { from_exit_once; exit: exit, }
 }

@@ -10,7 +10,9 @@ const PROGRAM_TOTAL: &str = "33554432";
 /// Valid sample JSON used by the command-line integration fixture.
 const INPUT: &[u8] = br#"{"samples":[10,20,-24]}"#;
 /// Temporary directory owner removed when the integration scenario ends.
-struct Directory(#[doc = "Temporary fixture path removed when its directory owner is dropped."] PathBuf);
+struct Directory(
+    #[doc = "Temporary fixture path removed when its directory owner is dropped."] PathBuf,
+);
 impl Directory {
     /// Construct the configured local fixture or adapter with its required retained resources.
     fn new() -> std::io::Result<Self> {

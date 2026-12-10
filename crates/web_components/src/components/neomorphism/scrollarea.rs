@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::scrollarea as base;
 use maud::Markup;
 
@@ -21,18 +20,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[ComponentInfo {
 }];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &ScrollAreaProps) -> ScrollAreaProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `ScrollArea` using the base markup with this family's styling applied.
 pub fn ScrollArea(props: &ScrollAreaProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::ScrollArea(&neo_props, children)
+    base::render_scroll_area_with_extra_class(props, children, "neomorph-flat")
 }
 
 #[cfg(test)]

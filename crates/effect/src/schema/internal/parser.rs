@@ -135,7 +135,10 @@ enum StringDecodeError {
     /// Quoted token or wire input violates the required JSON grammar.
     Syntax,
     /// Decoded text could not be accepted by the selected storage sink.
-    Sink(/** Original structured issue including its selected path and child ownership. */ SchemaIssue),
+    Sink(
+        /** Original structured issue including its selected path and child ownership. */
+        SchemaIssue,
+    ),
 }
 // Both ordinary and prepared backends use this decoder after the same complete
 // token scan, so syntax errors keep the scanner's end-of-token offset.
@@ -402,7 +405,10 @@ enum PathMode<'a> {
     /// Native ownership or allocation backend preserving ordinary behavior.
     Ordinary,
     /// Caller-provisioned counted backing whose capacity and lifetime remain explicit.
-    Prepared(/** Caller-provisioned counted backing whose capacity and lifetime remain explicit. */ Option<&'a super::super::PreparedIssueMemory>),
+    Prepared(
+        /** Caller-provisioned counted backing whose capacity and lifetime remain explicit. */
+        Option<&'a super::super::PreparedIssueMemory>,
+    ),
 }
 impl PathMode<'_> {
     /// Constructs a field path segment using the selected native or prepared text ownership.

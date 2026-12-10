@@ -132,7 +132,7 @@ impl PreparedSignals {
         attributes: &'a [KeyValue],
         links: &'a [opentelemetry::trace::Link],
     ) -> Result<SignalRecord, NativeError> {
-        let mut buffer = self.slots.try_checkout().map_err(fail)?;
+        let mut buffer = self.slots.checkout().map_err(fail)?;
         if name.len() > self.capacity.event_name_bytes.get() || links.len() > self.capacity.links {
             return Err(fail(MemoryError::CollectionReservationFailed));
         }
@@ -273,7 +273,9 @@ impl SignalRecord {
 }
 
 /// Cursor over length-prefixed attribute groups in a prepared signal record.
-pub(super) struct Groups<'a>(#[doc = "Remaining packed record bytes consumed by this decoding cursor."] &'a [u8]);
+pub(super) struct Groups<'a>(
+    #[doc = "Remaining packed record bytes consumed by this decoding cursor."] &'a [u8],
+);
 
 impl<'a> Groups<'a> {
     /// Take the next packed attribute group after validating its stored length.
@@ -286,7 +288,9 @@ impl<'a> Groups<'a> {
 }
 
 /// Cursor over one packed group of redacted native attributes.
-pub(super) struct Attributes<'a>(#[doc = "Remaining packed record bytes consumed by this decoding cursor."] &'a [u8]);
+pub(super) struct Attributes<'a>(
+    #[doc = "Remaining packed record bytes consumed by this decoding cursor."] &'a [u8],
+);
 
 impl Attributes<'_> {
     /// Decode each packed attribute and emit it through the supplied native callback.
@@ -312,7 +316,10 @@ impl Attributes<'_> {
 /// Borrowed annotation or native attribute value encoded without taking payload ownership.
 enum Borrowed<'a> {
     /// Retain the original native value without conversion to display text.
-    Native(#[doc = "Borrowed native attribute value encoded without cloning its source payload."] &'a Value),
+    Native(
+        #[doc = "Borrowed native attribute value encoded without cloning its source payload."]
+        &'a Value,
+    ),
     /// Borrow an annotation string for checked signal encoding.
     String(#[doc = "Borrowed annotation text encoded into the prepared signal record."] &'a str),
 }

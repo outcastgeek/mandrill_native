@@ -31,8 +31,12 @@ impl OtelContext {
     /// Baggage remains immutable; no ambient context is changed.
     #[must_use]
     pub fn from_native(context: &opentelemetry::Context) -> Self {
-        let detached = opentelemetry::Context::new()
-            .with_remote_span_context(context.span().span_context().clone());
+        let detached = if context.has_active_span() {
+            opentelemetry::Context::new()
+                .with_remote_span_context(context.span().span_context().clone())
+        } else {
+            opentelemetry::Context::new()
+        };
         let baggage = context.baggage();
         if baggage.is_empty() {
             return Self { native: detached };
@@ -53,6 +57,11 @@ impl OtelContext {
     #[must_use]
     pub const fn native(&self) -> &opentelemetry::Context {
         &self.native
+    }
+
+    /// Consume this detached context and return its underlying native context without cloning.
+    pub(crate) fn into_native(self) -> opentelemetry::Context {
+        self.native
     }
 
     /// Borrow distributed IDs; these are independent of `effect::SpanId`.
@@ -301,12 +310,11 @@ impl<T: HttpTransport + ?Sized> HttpTransport for PropagatingTransport<T> {
             headers: self.headers.copy(&request.options.headers)?,
             failure: None,
         };
-        let error_future = effect::PreparedTransportFuture::reserve(frames, std::future::ready)?;
         if let Err(error) = self
             .propagation
             .inject_with(&mut carrier, |native, carrier| {
-                let context = OtelContext::from_native(&opentelemetry::Context::current());
-                native.inject_context(context.native(), carrier);
+                let current = opentelemetry::Context::current();
+                native.inject_context(&current, carrier);
             })
         {
             return match error {
@@ -315,6 +323,8 @@ impl<T: HttpTransport + ?Sized> HttpTransport for PropagatingTransport<T> {
                 | NativeError::Parent(_)
                 | NativeError::ProviderClosed
                 | NativeError::Native(_)) => {
+                    let error_future =
+                        effect::PreparedTransportFuture::reserve(frames, std::future::ready)?;
                     Ok(error_future
                         .bind(Err(effect::HttpTransportError::Defect(error.into_defect()))))
                 }
@@ -325,7 +335,6 @@ impl<T: HttpTransport + ?Sized> HttpTransport for PropagatingTransport<T> {
         }
         let committed = carrier.headers.finish()?;
         request.options.headers = committed;
-        drop(error_future);
         self.transport
             .send(request, cancellation, response_storage, frames)
     }

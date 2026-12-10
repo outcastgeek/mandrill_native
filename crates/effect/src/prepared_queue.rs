@@ -15,8 +15,8 @@ use crate::internal::runtime::prepared_graph::{
 };
 use crate::internal::waiting::{Position, PreparedWaiting};
 use crate::memory::{
-    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool,
-    prepared_notification,
+    Bytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId, SharedSlot,
+    SlotLease, SlotPool, prepared_notification,
 };
 use crate::{
     Exit, PreparedCancellation, PreparedCancellationSignalWait, PreparedCleanupConfig,
@@ -226,12 +226,90 @@ struct Taker<T: Send + 'static> {
     /// Cancellation check used before matching a producer.
     probe: Probe,
 }
+/// Fixed-capacity regional FIFO ring buffer backed by optional slots.
+struct FixedRing<T> {
+    /// Pre-populated optional slots indexed circularly without shifting elements.
+    slots: FixedVector<'static, Option<T>>,
+    /// Index of the oldest occupied slot when `len > 0`.
+    head: usize,
+    /// Number of currently occupied items in FIFO order.
+    len: usize,
+}
+impl<T> FixedRing<T> {
+    /// Provision fixed regional storage for circular FIFO buffering.
+    fn prepare(allocator: RegionAllocator<'static>, capacity: usize) -> Result<Self, MemoryError> {
+        let mut slots = FixedVector::prepare(allocator, capacity)?;
+        for _ in 0..capacity {
+            slots.push_reserved(None);
+        }
+        Ok(Self {
+            slots,
+            head: 0,
+            len: 0,
+        })
+    }
+    /// Return the number of buffered items.
+    const fn len(&self) -> usize {
+        self.len
+    }
+    /// Report whether no items are currently buffered.
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// Append one item after capacity admission has proven a vacant slot exists.
+    fn push_reserved(&mut self, value: T) {
+        let capacity = self.slots.capacity();
+        debug_assert!(self.len < capacity);
+        if capacity == 0 || self.len == capacity {
+            return;
+        }
+        let tail = if self.head < capacity - self.len {
+            self.head + self.len
+        } else {
+            self.head - (capacity - self.len)
+        };
+        if let Some(slot) = self.slots.as_mut_slice().get_mut(tail) {
+            *slot = Some(value);
+            self.len += 1;
+        }
+    }
+    /// Remove and return the oldest buffered item in FIFO order.
+    fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let capacity = self.slots.capacity();
+        let value = self.slots.as_mut_slice().get_mut(self.head)?.take();
+        self.head += 1;
+        if self.head == capacity {
+            self.head = 0;
+        }
+        self.len -= 1;
+        value
+    }
+}
+impl<T> Drop for FixedRing<T> {
+    /// Retire buffered items in FIFO order while preserving the first unwind.
+    fn drop(&mut self) {
+        if !std::mem::needs_drop::<T>() {
+            self.head = 0;
+            self.len = 0;
+            self.slots.clear();
+            return;
+        }
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        while let Some(value) = self.pop_front() {
+            failures.capture(|| drop(value));
+        }
+        failures.finish();
+    }
+}
 /// Logical queue state protected by the queue gate.
 struct State<T: Send + 'static> {
     /// Buffering policy applied within the selected physical limits.
     capacity: QueueCapacity,
     /// Retained items in delivery order.
-    buffer: FixedVector<'static, PreparedQueueItem<T>>,
+    buffer: FixedRing<PreparedQueueItem<T>>,
     /// Admitted producer entries in FIFO order.
     offers: PreparedWaiting<Offer<T>>,
     /// Admitted consumer entries in FIFO order.
@@ -244,9 +322,15 @@ struct State<T: Send + 'static> {
 /// Deferred completion notification retaining the removed entry's cancellation owner.
 enum Notify<T: Send + 'static> {
     /// Wake work for a completed offer.
-    Offer(/** Control whose completion notification is pending. */ ControlOwner<()>, /** Probe retired after notification. */ Probe),
+    Offer(
+        /** Control whose completion notification is pending. */ ControlOwner<()>,
+        /** Probe retired after notification. */ Probe,
+    ),
     /// Wake work for a completed take.
-    Take(/** Control owning the completed take result. */ ControlOwner<PreparedQueueItem<T>>, /** Probe retired after notification. */ Probe),
+    Take(
+        /** Control owning the completed take result. */ ControlOwner<PreparedQueueItem<T>>,
+        /** Probe retired after notification. */ Probe,
+    ),
 }
 /// Bounded work admitted before queue mutation or cleanup.
 struct Scratch<T: Send + 'static> {
@@ -309,37 +393,45 @@ impl<T: Send + 'static> ScratchOwner<T> {
     }
     /// Clears completed-phase work while keeping panic backing reusable.
     fn clear_phase(&mut self, failures: &mut crate::defect::CleanupUnwinds) {
-        loop {
-            let slot = &mut *self.slot;
-            let next = slot
-                .notify
-                .remove_first()
-                .map(ScratchDrop::Notify)
-                .or_else(|| slot.discard.remove_first().map(ScratchDrop::Item))
-                .or_else(|| slot.defects.remove_first().map(ScratchDrop::Defect));
-            let Some(next) = next else { break };
-            retire_scratch_entry(next, failures);
+        let slot = &mut *self.slot;
+        slot.notify.as_mut_slice().reverse();
+        slot.discard.as_mut_slice().reverse();
+        slot.defects.as_mut_slice().reverse();
+        while let Some(entry) = slot.notify.pop() {
+            retire_scratch_entry(ScratchDrop::<T>::Notify(entry), failures);
         }
-        self.slot.diagnostics_exhausted = false;
+        while let Some(entry) = slot.discard.pop() {
+            retire_scratch_entry(ScratchDrop::<T>::Item(entry), failures);
+        }
+        while let Some(entry) = slot.defects.pop() {
+            retire_scratch_entry(ScratchDrop::<T>::Defect(entry), failures);
+        }
+        slot.diagnostics_exhausted = false;
     }
 }
 impl<T: Send + 'static> Drop for ScratchOwner<T> {
     /// Drains all retained work and returns scratch even if cleanup unwinds.
     fn drop(&mut self) {
         let mut failures = crate::defect::CleanupUnwinds::new();
-        loop {
+        {
             let slot = &mut *self.slot;
-            let next = slot
-                .notify
-                .remove_first()
-                .map(ScratchDrop::Notify)
-                .or_else(|| slot.discard.remove_first().map(ScratchDrop::Item))
-                .or_else(|| slot.panics.remove_first().map(ScratchDrop::Panic))
-                .or_else(|| slot.defects.remove_first().map(ScratchDrop::Defect));
-            let Some(next) = next else { break };
-            retire_scratch_entry(next, &mut failures);
+            slot.notify.as_mut_slice().reverse();
+            slot.discard.as_mut_slice().reverse();
+            slot.defects.as_mut_slice().reverse();
+            while let Some(entry) = slot.notify.pop() {
+                retire_scratch_entry(ScratchDrop::<T>::Notify(entry), &mut failures);
+            }
+            while let Some(entry) = slot.discard.pop() {
+                retire_scratch_entry(ScratchDrop::<T>::Item(entry), &mut failures);
+            }
+            while let Some(entry) = slot.panics.pop() {
+                retire_scratch_entry(ScratchDrop::<T>::Panic(entry), &mut failures);
+            }
+            while let Some(entry) = slot.defects.pop() {
+                retire_scratch_entry(ScratchDrop::<T>::Defect(entry), &mut failures);
+            }
+            slot.diagnostics_exhausted = false;
         }
-        self.slot.diagnostics_exhausted = false;
         // SAFETY: this destructor runs once, after draining all phases. The
         // mandatory lease is taken exactly once and its field cannot drop again.
         let slot = unsafe { ManuallyDrop::take(&mut self.slot) };
@@ -435,7 +527,7 @@ struct ChangeDrain<'a, T: Send + 'static> {
 impl<T: Send + 'static> ChangeDrain<'_, T> {
     /// Runs a cleanup action and captures its panic in the selected inventory.
     fn capture(&mut self, action: impl FnOnce()) {
-        let panic = self.scratch.panics.remove_first();
+        let panic = self.scratch.panics.pop();
         if panic.is_none() {
             self.scratch.diagnostics_exhausted = true;
         }
@@ -456,7 +548,8 @@ impl<T: Send + 'static> ChangeDrain<'_, T> {
     }
     /// Delivers notifications and retires their owners before discarding payloads.
     fn run(&mut self) {
-        while let Some(notification) = self.scratch.notify.remove_first() {
+        self.scratch.notify.as_mut_slice().reverse();
+        while let Some(notification) = self.scratch.notify.pop() {
             // Controls each provision one listener, so notification unwind
             // cannot wake a second listener. Keep both retirement owners
             // outside that wake closure and capture their drops separately.
@@ -473,7 +566,8 @@ impl<T: Send + 'static> ChangeDrain<'_, T> {
                 }
             }
         }
-        while let Some(item) = self.scratch.discard.remove_first() {
+        self.scratch.discard.as_mut_slice().reverse();
+        while let Some(item) = self.scratch.discard.pop() {
             self.capture(|| drop(item));
         }
         self.active = false;
@@ -492,7 +586,8 @@ fn append_change_defects<T: Send + 'static, B>(
     scratch: &mut Scratch<T>,
     accumulator: &mut crate::PreparedCleanupAccumulator<B, QueueError>,
 ) {
-    while let Some(defect) = scratch.defects.remove_first() {
+    scratch.defects.as_mut_slice().reverse();
+    while let Some(defect) = scratch.defects.pop() {
         accumulator.append_cleanup(Exit::Die(defect));
     }
     if std::mem::take(&mut scratch.diagnostics_exhausted) {
@@ -919,7 +1014,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
                 capacity.producers,
             )?)?
             .checked_add(PreparedWaiting::<Taker<T>>::payload_bytes(capacity.takers)?)?
-            .checked_add(array::<PreparedQueueItem<T>>(buffer_slots)?)?
+            .checked_add(array::<Option<PreparedQueueItem<T>>>(buffer_slots)?)?
             .checked_add(SlotPool::<Scratch<T>>::storage_bytes(scratch_count)?)?
             .checked_add(scratch_arrays)?;
         Ok(PreparedQueueDemand {
@@ -994,7 +1089,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
         })?;
         let state = State {
             capacity: logical,
-            buffer: FixedVector::prepare(memory.allocator(region)?, demand.buffer_slots)?,
+            buffer: FixedRing::prepare(memory.allocator(region)?, demand.buffer_slots)?,
             offers: PreparedWaiting::prepare(memory, region, capacity.producers)?,
             takers: PreparedWaiting::prepare(memory, region, capacity.takers)?,
             closed: false,
@@ -1470,7 +1565,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let outcome = if probe.is_requested() {
             Exit::Interrupted
-        } else if let Some(item) = state.buffer.remove_first() {
+        } else if let Some(item) = state.buffer.pop_front() {
             if !state.closed
                 && let Some(offer) = live_offer(&mut state, scratch)
             {
@@ -1608,7 +1703,7 @@ impl<T: Send + 'static, F: Send + 'static> std::future::Future for PreparedQueue
                 this.payload.take(),
                 this.entry.take(),
                 this.probe.take(),
-                this.resources.scratch.get_mut().panics.remove_first(),
+                this.resources.scratch.get_mut().panics.pop(),
             ) else {
                 this.done = true;
                 return std::task::Poll::Ready(
@@ -1992,7 +2087,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
         }
         state.closed = true;
         if matches!(mode, crate::QueueShutdown::Discard) {
-            while let Some(item) = state.buffer.remove_first() {
+            while let Some(item) = state.buffer.pop_front() {
                 resources.scratch.get_mut().discard.push_reserved(item);
             }
         }

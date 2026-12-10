@@ -483,7 +483,95 @@ pub const fn default_strings() -> ComponentStrings {
 #[must_use]
 /// Computes classes for the selected configuration.
 pub fn build_classes(parts: &[&str]) -> String {
-    class_list(parts).to_string()
+    let mut capacity = 0_usize;
+    let mut count = 0_usize;
+    for part in parts {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            capacity += trimmed.len();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return String::new();
+    }
+    let mut output = String::with_capacity(capacity + count - 1);
+    let mut first = true;
+    for part in parts {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            if !first {
+                output.push(' ');
+            }
+            output.push_str(trimmed);
+            first = false;
+        }
+    }
+    output
+}
+
+#[derive(Clone, Copy)]
+/// Renders trimmed, non-empty class fragments space-separated directly into Maud's buffer.
+pub(crate) struct RenderClasses<'a>(&'a [&'a str]);
+
+impl maud::Render for RenderClasses<'_> {
+    fn render_to(&self, output: &mut String) {
+        let mut first = true;
+        for part in self.0 {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                if !first {
+                    output.push(' ');
+                }
+                trimmed.render_to(output);
+                first = false;
+            }
+        }
+    }
+}
+
+#[must_use]
+/// Wraps class fragments for zero-allocation Maud rendering without intermediate `String`s.
+pub(crate) const fn render_classes<'a>(parts: &'a [&'a str]) -> RenderClasses<'a> {
+    RenderClasses(parts)
+}
+
+/// Renders a static prefix followed by a borrowed value directly into Maud's buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct Prefixed<'a>(&'static str, &'a str);
+
+impl maud::Render for Prefixed<'_> {
+    /// Writes the prefix and escaped value directly into `output` without intermediate allocation.
+    fn render_to(&self, output: &mut String) {
+        self.0.render_to(output);
+        self.1.render_to(output);
+    }
+}
+
+#[must_use]
+/// Wraps a static prefix and borrowed slice for zero-allocation Maud attribute rendering.
+pub(crate) const fn prefixed<'a>(prefix: &'static str, value: &'a str) -> Prefixed<'a> {
+    Prefixed(prefix, value)
+}
+
+/// Renders `${signal} = !${signal}` directly into Maud's buffer without allocation.
+#[derive(Clone, Copy)]
+pub(crate) struct ToggleSignal<'a>(&'a str);
+
+impl maud::Render for ToggleSignal<'_> {
+    /// Writes the toggle expression directly into `output` without intermediate allocation.
+    fn render_to(&self, output: &mut String) {
+        "$".render_to(output);
+        self.0.render_to(output);
+        " = !$".render_to(output);
+        self.0.render_to(output);
+    }
+}
+
+#[must_use]
+/// Wraps a Datastar signal name for zero-allocation toggle expression rendering.
+pub(crate) const fn toggle_signal(signal: &str) -> ToggleSignal<'_> {
+    ToggleSignal(signal)
 }
 
 /// Computes class list for the component's markup or client-side bindings.
@@ -511,6 +599,34 @@ pub fn attr_value<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option
         .get(name)
         .map(String::as_str)
         .filter(|value| !value.is_empty())
+}
+
+#[must_use]
+/// Returns `explicit` when non-empty, otherwise falls back to a non-empty entry in `attrs`.
+pub(crate) fn attr_or<'a>(
+    attrs: &'a BTreeMap<String, String>,
+    name: &str,
+    explicit: &'a str,
+) -> Option<&'a str> {
+    if explicit.is_empty() {
+        attr_value(attrs, name)
+    } else {
+        Some(explicit)
+    }
+}
+
+#[must_use]
+/// Returns the non-empty entry in `attrs` for `name`, preserving explicit empty entries and otherwise using `fallback`.
+pub(crate) fn attr_or_default<'a>(
+    attrs: &'a BTreeMap<String, String>,
+    name: &str,
+    fallback: Option<&'a str>,
+) -> Option<&'a str> {
+    match attrs.get(name) {
+        Some(value) if !value.is_empty() => Some(value.as_str()),
+        Some(_) => None,
+        None => fallback,
+    }
 }
 
 #[must_use]

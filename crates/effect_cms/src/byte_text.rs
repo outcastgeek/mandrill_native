@@ -77,7 +77,10 @@ pub fn visit_encoding<E>(
 
 /// Replace each malformed byte independently while retaining valid text.
 pub fn encoding_text(bytes: &[u8]) -> String {
-    let mut output = String::new();
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(bytes.len());
     let Ok(()) = visit_encoding(bytes, |text| {
         output.push_str(text);
         Ok::<_, std::convert::Infallible>(())
@@ -88,9 +91,21 @@ pub fn encoding_text(bytes: &[u8]) -> String {
 /// Lowercase one Unicode scalar at a time, matching the source string operation.
 /// Invalid input bytes become replacement scalars at this explicit text operation.
 pub fn lowercase(bytes: &[u8]) -> String {
-    let mut output = String::new();
+    let mut output = String::with_capacity(bytes.len());
     let Ok(()) = visit_encoding(bytes, |text| {
-        output.extend(text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)));
+        if text.is_ascii() {
+            for byte in text.bytes() {
+                output.push(char::from(byte.to_ascii_lowercase()));
+            }
+        } else {
+            for character in text.chars() {
+                if character.is_ascii() {
+                    output.push(character.to_ascii_lowercase());
+                } else {
+                    output.push(character.to_lowercase().next().unwrap_or(character));
+                }
+            }
+        }
         Ok::<_, std::convert::Infallible>(())
     });
     output

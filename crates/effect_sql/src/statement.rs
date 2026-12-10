@@ -24,43 +24,13 @@ impl Identifier {
     /// Returns an identifier error for NUL or empty path components, or a memory error if quoting cannot be reserved.
     pub fn new(value: impl AsRef<str>) -> Result<Self, SqlError> {
         let value = value.as_ref();
-        if value.contains('\0') || value.split('.').any(|part| part.trim().is_empty()) {
-            let mut invalid = String::new();
-            append_sql(&mut invalid, &[value])?;
-            return Err(SqlError::Identifier(invalid));
-        }
-        let mut quote_bytes = 2usize;
-        for byte in value.bytes() {
-            let extra = match byte {
-                b'.' => 2,
-                b'"' => 1,
-                _ => 0,
-            };
-            quote_bytes = quote_bytes
-                .checked_add(extra)
-                .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
-        }
-        let size = value
-            .len()
-            .checked_add(quote_bytes)
-            .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
+        validate_identifier(value)?;
+        let size = quoted_identifier_len(value)?;
         let mut quoted = String::new();
         quoted
             .try_reserve_exact(size)
             .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
-        for (index, part) in value.split('.').enumerate() {
-            if index != 0 {
-                quoted.push('.');
-            }
-            quoted.push('"');
-            for character in part.chars() {
-                if character == '"' {
-                    quoted.push('"');
-                }
-                quoted.push(character);
-            }
-            quoted.push('"');
-        }
+        write_quoted_identifier(&mut quoted, value);
         Ok(Self { quoted })
     }
     /// Borrow the quoted SQL representation for trusted syntax assembly.
@@ -217,30 +187,62 @@ pub struct StatementBuilder {
     charges: MaterializationCharges,
 }
 impl StatementBuilder {
+    /// Start an inert statement builder with fallibly pre-sized SQL text and parameter storage.
+    #[doc(hidden)]
+    pub fn with_capacity(sql_bytes: usize, params: usize) -> Self {
+        let mut text = String::new();
+        let mut arguments = TursoArguments::default();
+        let mut failure = None;
+        if sql_bytes != 0 && text.try_reserve_exact(sql_bytes).is_err() {
+            failure = Some(SqlError::Memory(MemoryError::CollectionReservationFailed));
+        } else if params != 0 && arguments.try_reserve_exact(params).is_err() {
+            text = String::new();
+            failure = Some(SqlError::Memory(MemoryError::CollectionReservationFailed));
+        }
+        Self {
+            text,
+            arguments,
+            failure,
+            charges: MaterializationCharges::default(),
+        }
+    }
+    /// Append explicitly trusted borrowed syntax without allocating an intermediate `String`.
+    #[doc(hidden)]
+    pub fn text_str(mut self, fragment: &str) -> Self {
+        if self.failure.is_none() {
+            let result = if fragment.contains('\0') {
+                Err(SqlError::Configuration("SQL text contains NUL".into()))
+            } else {
+                append_sql(&mut self.text, &[fragment])
+            };
+            if let Err(error) = result {
+                self.record(error);
+            }
+        }
+        self
+    }
     /// Append explicitly trusted syntax; no I/O occurs.
     pub fn text(mut self, text: impl Into<String>) -> Self {
-        let result = match TrustedSql::new(text) {
-            Ok(_) if self.failure.is_some() => Ok(()),
-            Ok(text) if self.text.is_empty() => {
-                self.text = text.0;
-                Ok(())
+        if self.failure.is_none() {
+            let result = match TrustedSql::new(text) {
+                Ok(text) if self.text.is_empty() && self.text.capacity() == 0 => {
+                    self.text = text.0;
+                    Ok(())
+                }
+                Ok(text) => append_sql(&mut self.text, &[&text.0]),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.record(error);
             }
-            Ok(text) => append_sql(&mut self.text, &[&text.0]),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            self.record(error);
         }
         self
     }
     /// Append a quoted identifier; values must use param instead.
     pub fn identifier(mut self, identifier: impl AsRef<str>) -> Self {
-        let result = match Identifier::new(identifier) {
-            Ok(_) if self.failure.is_some() => Ok(()),
-            Ok(identifier) => append_sql(&mut self.text, &[identifier.quoted()]),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
+        if self.failure.is_none()
+            && let Err(error) = append_quoted_identifier(&mut self.text, identifier.as_ref())
+        {
             self.record(error);
         }
         self
@@ -276,8 +278,9 @@ impl StatementBuilder {
                         .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
                 }
 
+                let has_fragment_arguments = fragment.arguments.len() != 0;
                 let empty_arguments = self.arguments.len() == 0;
-                if !empty_arguments {
+                if has_fragment_arguments && !empty_arguments {
                     self.arguments
                         .try_reserve_exact(fragment.arguments.len())
                         .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
@@ -290,11 +293,13 @@ impl StatementBuilder {
                 } else {
                     self.text.push_str(&fragment.text);
                 }
-                if empty_arguments {
-                    self.arguments = std::mem::take(&mut fragment.arguments);
-                } else {
-                    self.arguments
-                        .append(std::mem::take(&mut fragment.arguments));
+                if has_fragment_arguments {
+                    if empty_arguments {
+                        self.arguments = std::mem::take(&mut fragment.arguments);
+                    } else {
+                        self.arguments
+                            .append(std::mem::take(&mut fragment.arguments));
+                    }
                 }
                 Ok(())
             })();
@@ -306,7 +311,7 @@ impl StatementBuilder {
     }
     /// Append one typed WHERE predicate; guarded mutation uses its own exactly-one grammar.
     pub fn predicate(self, predicate: SqlPredicate) -> Self {
-        self.text(" WHERE ").fragment(predicate.0)
+        self.text_str(" WHERE ").fragment(predicate.0)
     }
     /// Return the checked owned statement, preserving the first configuration error.
     #[expect(
@@ -359,12 +364,23 @@ impl SqlPredicate {
     where
         T: Type<Turso> + for<'q> Encode<'q, Turso>,
     {
-        let column = Identifier::new(column)?;
+        let column = column.as_ref();
+        validate_identifier(column)?;
         let mut arguments = TursoArguments::default();
+        arguments
+            .try_reserve_exact(1)
+            .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
         arguments.add(value).map_err(SqlError::Binding)?;
         let null = arguments.values().first().is_some_and(Value::is_null);
-        let mut text = column.quoted;
-        append_sql(&mut text, &[if null { " IS NULL" } else { " = ?" }])?;
+        let suffix = if null { " IS NULL" } else { " = ?" };
+        let size = quoted_identifier_len(column)?
+            .checked_add(suffix.len())
+            .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
+        let mut text = String::new();
+        text.try_reserve_exact(size)
+            .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+        write_quoted_identifier(&mut text, column);
+        text.push_str(suffix);
         Ok(Self(SqlStatement {
             text,
             arguments: if null {
@@ -398,6 +414,9 @@ impl SqlPredicate {
     }
 }
 
+/// Column count threshold above which `MutationBuilder` promotes duplicate tracking to a `HashSet`.
+const INLINE_DEDUP_LIMIT: usize = 32;
+
 /// Checked insert/update collector used by macros; duplicate columns fail before I/O.
 #[must_use]
 pub struct MutationBuilder {
@@ -407,8 +426,8 @@ pub struct MutationBuilder {
     columns: Vec<Identifier>,
     /// Native binding payloads moved in declaration order.
     arguments: TursoArguments,
-    /// Native quoted identities already seen.
-    seen: HashSet<String>,
+    /// Optional lookup set allocated only when column count exceeds `INLINE_DEDUP_LIMIT`.
+    seen: Option<HashSet<String>>,
 }
 impl MutationBuilder {
     /// Start a nonexecuting mutation description for one table.
@@ -417,7 +436,7 @@ impl MutationBuilder {
             table: Identifier::new(table),
             columns: Vec::new(),
             arguments: TursoArguments::default(),
-            seen: HashSet::new(),
+            seen: None,
         }
     }
     /// Move one assignment into the description; native encoders retain original value types.
@@ -434,19 +453,49 @@ impl MutationBuilder {
         }
         let result = (|| {
             let column = Identifier::new(column)?;
-            if self.seen.contains(column.quoted()) {
-                return Err(SqlError::Configuration("duplicate mutation column".into()));
+            if let Some(seen) = &mut self.seen {
+                if seen.contains(column.quoted()) {
+                    return Err(SqlError::Configuration("duplicate mutation column".into()));
+                }
+                seen.try_reserve(1)
+                    .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+                self.columns
+                    .try_reserve(1)
+                    .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+                let key = copy_quoted_key(column.quoted())?;
+                self.arguments.add(value).map_err(SqlError::Binding)?;
+                seen.insert(key);
+            } else {
+                if self
+                    .columns
+                    .iter()
+                    .any(|existing| existing.quoted() == column.quoted())
+                {
+                    return Err(SqlError::Configuration("duplicate mutation column".into()));
+                }
+                self.columns
+                    .try_reserve(1)
+                    .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+                if self.columns.len() >= INLINE_DEDUP_LIMIT {
+                    let capacity = self
+                        .columns
+                        .len()
+                        .checked_add(1)
+                        .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
+                    let mut seen = HashSet::new();
+                    seen.try_reserve(capacity)
+                        .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+                    for existing in &self.columns {
+                        seen.insert(copy_quoted_key(existing.quoted())?);
+                    }
+                    let key = copy_quoted_key(column.quoted())?;
+                    self.arguments.add(value).map_err(SqlError::Binding)?;
+                    seen.insert(key);
+                    self.seen = Some(seen);
+                } else {
+                    self.arguments.add(value).map_err(SqlError::Binding)?;
+                }
             }
-            self.seen
-                .try_reserve(1)
-                .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
-            self.columns
-                .try_reserve(1)
-                .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
-            let mut key = String::new();
-            append_sql(&mut key, &[column.quoted()])?;
-            self.arguments.add(value).map_err(SqlError::Binding)?;
-            self.seen.insert(key);
             self.columns.push(column);
             Ok(())
         })();
@@ -454,7 +503,7 @@ impl MutationBuilder {
             self.table = Err(error);
             drop(std::mem::take(&mut self.arguments));
             drop(std::mem::take(&mut self.columns));
-            drop(std::mem::take(&mut self.seen));
+            drop(self.seen.take());
         }
         self
     }
@@ -471,19 +520,38 @@ impl MutationBuilder {
         if self.columns.is_empty() {
             return Err(SqlError::Configuration("insert requires values".into()));
         }
+        let cols = self.columns.len();
+        let sep_count = cols - 1;
+        let mut total = "INSERT INTO "
+            .len()
+            .checked_add(table.quoted().len())
+            .and_then(|len| len.checked_add(" (".len()))
+            .and_then(|len| len.checked_add(") VALUES (?".len()))
+            .and_then(|len| len.checked_add(")".len()))
+            .and_then(|len| len.checked_add(sep_count.checked_mul(", ".len() + ", ?".len())?))
+            .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
+        for column in &self.columns {
+            total = total
+                .checked_add(column.quoted().len())
+                .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
+        }
         let mut text = String::new();
-        append_sql(&mut text, &["INSERT INTO ", table.quoted(), " ("])?;
+        text.try_reserve_exact(total)
+            .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+        text.push_str("INSERT INTO ");
+        text.push_str(table.quoted());
+        text.push_str(" (");
         for (index, column) in self.columns.iter().enumerate() {
-            append_sql(
-                &mut text,
-                &[if index == 0 { "" } else { ", " }, column.quoted()],
-            )?;
+            if index != 0 {
+                text.push_str(", ");
+            }
+            text.push_str(column.quoted());
         }
-        append_sql(&mut text, &[") VALUES (?"])?;
-        for _ in 1..self.columns.len() {
-            append_sql(&mut text, &[", ?"])?;
+        text.push_str(") VALUES (?");
+        for _ in 1..cols {
+            text.push_str(", ?");
         }
-        append_sql(&mut text, &[")"])?;
+        text.push(')');
         Ok(SqlStatement {
             text,
             arguments: self.arguments,
@@ -505,15 +573,37 @@ impl MutationBuilder {
                 "update requires assignments".into(),
             ));
         }
-        let mut text = String::new();
-        append_sql(&mut text, &["UPDATE ", table.quoted(), " SET "])?;
-        for (index, column) in self.columns.iter().enumerate() {
-            append_sql(
-                &mut text,
-                &[if index == 0 { "" } else { ", " }, column.quoted(), " = ?"],
-            )?;
+        let cols = self.columns.len();
+        let sep_count = cols - 1;
+        let mut total = "UPDATE "
+            .len()
+            .checked_add(table.quoted().len())
+            .and_then(|len| len.checked_add(" SET ".len()))
+            .and_then(|len| len.checked_add(cols.checked_mul(" = ?".len())?))
+            .and_then(|len| len.checked_add(sep_count.checked_mul(", ".len())?))
+            .and_then(|len| len.checked_add(" WHERE ".len()))
+            .and_then(|len| len.checked_add(predicate.0.text.len()))
+            .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
+        for column in &self.columns {
+            total = total
+                .checked_add(column.quoted().len())
+                .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
         }
-        append_sql(&mut text, &[" WHERE ", &predicate.0.text])?;
+        let mut text = String::new();
+        text.try_reserve_exact(total)
+            .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+        text.push_str("UPDATE ");
+        text.push_str(table.quoted());
+        text.push_str(" SET ");
+        for (index, column) in self.columns.iter().enumerate() {
+            if index != 0 {
+                text.push_str(", ");
+            }
+            text.push_str(column.quoted());
+            text.push_str(" = ?");
+        }
+        text.push_str(" WHERE ");
+        text.push_str(&predicate.0.text);
         self.arguments
             .try_reserve_exact(predicate.0.arguments.len())
             .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
@@ -527,6 +617,82 @@ impl MutationBuilder {
             },
         })
     }
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "retains the original SQL error representation without heap allocation"
+)]
+fn validate_identifier(value: &str) -> Result<(), SqlError> {
+    if value.contains('\0') || value.split('.').any(|part| part.trim().is_empty()) {
+        let mut invalid = String::new();
+        append_sql(&mut invalid, &[value])?;
+        return Err(SqlError::Identifier(invalid));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "retains the original SQL error representation without heap allocation"
+)]
+fn quoted_identifier_len(value: &str) -> Result<usize, SqlError> {
+    let mut quote_bytes = 2usize;
+    for byte in value.bytes() {
+        let extra = match byte {
+            b'.' => 2,
+            b'"' => 1,
+            _ => 0,
+        };
+        quote_bytes = quote_bytes
+            .checked_add(extra)
+            .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
+    }
+    value
+        .len()
+        .checked_add(quote_bytes)
+        .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))
+}
+
+fn write_quoted_identifier(quoted: &mut String, value: &str) {
+    for (index, part) in value.split('.').enumerate() {
+        if index != 0 {
+            quoted.push('.');
+        }
+        quoted.push('"');
+        for character in part.chars() {
+            if character == '"' {
+                quoted.push('"');
+            }
+            quoted.push(character);
+        }
+        quoted.push('"');
+    }
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "retains the original SQL error representation without heap allocation"
+)]
+fn append_quoted_identifier(text: &mut String, value: &str) -> Result<(), SqlError> {
+    validate_identifier(value)?;
+    let size = quoted_identifier_len(value)?;
+    text.try_reserve(size)
+        .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+    write_quoted_identifier(text, value);
+    Ok(())
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "retains the original SQL error representation without heap allocation"
+)]
+fn copy_quoted_key(quoted: &str) -> Result<String, SqlError> {
+    let mut key = String::new();
+    key.try_reserve_exact(quoted.len())
+        .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+    key.push_str(quoted);
+    Ok(key)
 }
 
 #[expect(

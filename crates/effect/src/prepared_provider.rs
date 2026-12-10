@@ -469,6 +469,10 @@ struct Queue<F: 'static, T: 'static, D: 'static> {
     cells: FixedVector<'static, QueueCell<F, T, D>>,
     /// Index where the next round-robin search starts.
     next: usize,
+    /// Index where the next free-cell search starts.
+    free_cursor: usize,
+    /// Count of currently occupied queue cells.
+    occupied_count: usize,
     /// Whether the provider stopped accepting new reservations.
     stopped: bool,
     /// Outstanding accepted reservations that have yet to publish or roll back.
@@ -476,8 +480,16 @@ struct Queue<F: 'static, T: 'static, D: 'static> {
     /// Count of jobs currently taken from their queue cells for polling.
     running: usize,
 }
+impl<F, T, D> Queue<F, T, D> {
+    /// Report whether stop was requested and no preparing, running, or occupied work remains.
+    const fn is_drained(&self) -> bool {
+        self.stopped && self.preparing == 0 && self.running == 0 && self.occupied_count == 0
+    }
+}
 /// Shared queue control and condition variable for provider workers.
 struct Control<F: 'static, T: 'static, D: 'static> {
+    /// Atomic mirror of `queue.stopped` for fast lock-free rejection in `reserve`.
+    stopped: AtomicBool,
     /// Mutex serializing queue and shutdown state.
     queue: Mutex<Queue<F, T, D>>,
     /// Condition variable signaled after queue or shutdown transitions.
@@ -584,6 +596,7 @@ where
     ///
     /// # Errors
     /// Returns invalid-envelope or insufficient-worker refusal, actual regional preparation failure, or native worker startup failure.
+    #[allow(clippy::too_many_lines)]
     pub fn prepare_with_context<C: ProviderWorkerContext>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -609,9 +622,12 @@ where
         let mut cells = Some(cells);
         let controls = memory.slots(region, 1, |_| {
             Ok(Control {
+                stopped: AtomicBool::new(false),
                 queue: Mutex::new(Queue {
                     cells: cells.take().ok_or(MemoryError::NoSlot)?,
                     next: 0,
+                    free_cursor: 0,
+                    occupied_count: 0,
                     stopped: false,
                     preparing: 0,
                     running: 0,
@@ -728,7 +744,11 @@ impl<F, T, D> PreparedProvider<F, T, D> {
     }
     /// Close provider admission and wake workers so accepted work can drain.
     pub fn stop(&self) {
-        lock(&self.handle.control.queue).stopped = true;
+        {
+            let mut queue = lock(&self.handle.control.queue);
+            self.handle.control.stopped.store(true, Ordering::Release);
+            queue.stopped = true;
+        }
         self.handle.entries.close();
         self.handle.cancellations.close();
         self.handle.control.changed.notify_all();
@@ -777,8 +797,14 @@ impl<F, T, D> Drop for Preparation<F, T, D> {
     /// Return the outstanding preparation to the shutdown accounting and notify waiters.
     fn drop(&mut self) {
         if self.armed {
-            lock(&self.control.queue).preparing -= 1;
-            self.control.changed.notify_all();
+            let drained = {
+                let mut queue = lock(&self.control.queue);
+                queue.preparing -= 1;
+                queue.is_drained()
+            };
+            if drained {
+                self.control.changed.notify_all();
+            }
         }
     }
 }
@@ -842,13 +868,13 @@ impl<F, T, D> PreparedSubmitter<F, T, D> {
     /// Returns actual closed, busy, slot-capacity, or ownership refusal before native budget or factory callbacks run.
     pub fn reserve(&self) -> Result<PreparedSubmission<F, T, D>, ProviderRefusal> {
         let control = self.control.try_clone()?;
-        if lock(&control.queue).stopped {
+        if control.stopped.load(Ordering::Acquire) {
             return Err(ProviderRefusal::Closed);
         }
-        let entry = self.entries.try_checkout()?;
+        let entry = self.entries.checkout()?;
         let poll_wake = entry.signal.try_clone()?;
         let cancellation_wake = entry.signal.try_clone()?;
-        let cancellation = self.cancellations.try_checkout()?;
+        let cancellation = self.cancellations.checkout()?;
         cancellation.requested.store(false, Ordering::Release);
         cancellation.settled.store(false, Ordering::Release);
         *lock(&cancellation.worker) = None;
@@ -1031,11 +1057,19 @@ where
         let mut queue = lock(&preparation.control.queue);
         // Every pending/running/result operation owns a distinct entry; queue
         // capacity equals the entry pool. Thus an admitted entry has a cell.
-        let Some(cell) = queue
+        let len = queue.cells.len();
+        let start = queue.free_cursor;
+        let Some((index, cell)) = queue
             .cells
             .as_mut_slice()
-            .iter_mut()
-            .find(|cell| !cell.occupied)
+            .split_at_mut_checked(start)
+            .and_then(|(head, tail)| {
+                tail.iter_mut()
+                    .enumerate()
+                    .map(|(offset, cell)| (start + offset, cell))
+                    .chain(head.iter_mut().enumerate())
+                    .find(|(_, cell)| !cell.occupied)
+            })
         else {
             // No user drops while holding the provider queue mutex, even if an
             // internal capacity invariant is violated. Return a typed refusal.
@@ -1044,6 +1078,8 @@ where
         };
         cell.occupied = true;
         cell.work = Some(work);
+        queue.free_cursor = if index + 1 == len { 0 } else { index + 1 };
+        queue.occupied_count += 1;
         queue.preparing -= 1;
         preparation.armed = false;
         drop(queue);
@@ -1628,16 +1664,12 @@ where
                     .entry()
                     .signal
                     .ready()
-                    .store(false, Ordering::Release);
+                    .swap(false, Ordering::AcqRel);
                 queue.next = if index + 1 == len { 0 } else { index + 1 };
                 queue.running += 1;
                 return Some((index, work));
             }
-            if queue.stopped
-                && queue.preparing == 0
-                && queue.running == 0
-                && queue.cells.as_slice().iter().all(|cell| !cell.occupied)
-            {
+            if queue.is_drained() {
                 return None;
             }
             queue = wait(&control.changed, queue);
@@ -1659,14 +1691,24 @@ where
         let result = poll_prepared_work(&mut work);
         let result = match result {
             Ok(Poll::Pending) => {
-                let mut queue = lock(&control.queue);
-                // SAFETY: index came from this fixed vector's enumeration.
-                // Its length is immutable, control retains its backing, and no
-                // other producer can claim this occupied polling cell.
-                unsafe { queue.cells.as_mut_slice().get_unchecked_mut(index) }.work = Some(work);
-                queue.running -= 1;
-                drop(queue);
-                control.changed.notify_all();
+                let (ready, stopped) = {
+                    let mut queue = lock(&control.queue);
+                    let ready = work.entry.entry().signal.ready().load(Ordering::Acquire);
+                    // SAFETY: index came from this fixed vector's enumeration.
+                    // Its length is immutable, control retains its backing, and no
+                    // other producer can claim this occupied polling cell.
+                    unsafe { queue.cells.as_mut_slice().get_unchecked_mut(index) }.work =
+                        Some(work);
+                    queue.running -= 1;
+                    (ready, queue.stopped)
+                };
+                if ready {
+                    if stopped {
+                        control.changed.notify_all();
+                    } else {
+                        control.changed.notify_one();
+                    }
+                }
                 continue;
             }
             Ok(Poll::Ready(value)) => ProviderSettlement::Returned(value),
@@ -1696,13 +1738,15 @@ where
                 execution_retirement.report(ProviderDiagnosticSite::ExecutionRetirement, payload);
             }
         }
-        {
+        let drained = {
             let mut queue = lock(&control.queue);
             // SAFETY: same immutable-length, worker-owned cell proof as on
             // Pending; completion releases the exact cell selected above.
             unsafe { queue.cells.as_mut_slice().get_unchecked_mut(index) }.occupied = false;
+            queue.occupied_count -= 1;
             queue.running -= 1;
-        }
+            queue.is_drained()
+        };
         // Published results can precede native execution/queue retirement. Only
         // this final boundary enables once-only output transfer; consumer drop
         // or an earlier result notification cannot manufacture settlement.
@@ -1724,7 +1768,9 @@ where
             Err(payload) => retirement.report(ProviderDiagnosticSite::WorkerRetirement, payload),
         }
 
-        control.changed.notify_all();
+        if drained {
+            control.changed.notify_all();
+        }
         // Opt-in observers must wait for worker-side resources as well as
         // entry retirement. Ordinary result settlement above is unchanged.
         drop(cancellation);

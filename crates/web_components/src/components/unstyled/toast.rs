@@ -533,16 +533,65 @@ pub fn ToastContainer(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_container_attributes();
+    let class_parts = [
+        "fixed z-50 flex max-h-screen flex-col-reverse gap-2 p-4 pointer-events-none",
+        shared::toast_position_classes(props.position),
+        props.class.as_str(),
+    ];
+    let aria_label = if props.aria_label.is_empty() {
+        "Notifications"
+    } else {
+        props.aria_label.as_str()
+    };
     html! {
         div
-            class=(props.build_classes())
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-live=[shared::attr_value(&attrs, "aria-live")]
-            role=[shared::attr_value(&attrs, "role")]
-            data-toast-container=[shared::attr_value(&attrs, "data-toast-container")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            aria-label=(aria_label)
+            aria-live=[shared::attr_or(&props.attributes, "aria-live", &props.aria_live)]
+            role=[shared::attr_or(&props.attributes, "role", &props.role)]
+            data-toast-container=[shared::optional_attr(props.position)]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+        {
+            (children)
+        }
+    }
+}
+
+/// Renders toast markup with extra prefix classes inserted before `props.class` without cloning `props`.
+pub(crate) fn render_toast_with_prefix_classes(
+    props: &ToastProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
+    let class_parts = [
+        "pointer-events-auto relative flex w-full max-w-md items-center justify-between space-x-4 overflow-hidden rounded-lg border p-4 pr-8 shadow-lg transition-all duration-200",
+        shared::toast_slide_in_classes(props.position),
+        shared::toast_accent_classes(props.variant),
+        prefix_a,
+        prefix_b,
+        props.class.as_str(),
+    ];
+    let duration_attr = if props.duration > 0 {
+        Some(std::borrow::Cow::Owned(props.duration.to_string()))
+    } else {
+        shared::attr_value(&props.attributes, "data-toast-duration").map(std::borrow::Cow::Borrowed)
+    };
+    html! {
+        div
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_or(&props.attributes, "id", &props.id)]
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            aria-live=[shared::attr_or(&props.attributes, "aria-live", &props.aria_live)]
+            aria-describedby=[shared::attr_or(&props.attributes, "aria-describedby", &props.aria_described_by)]
+            role=[shared::attr_or(&props.attributes, "role", &props.role)]
+            data-toast="true"
+            data-toast-id=[shared::attr_or(&props.attributes, "data-toast-id", &props.id)]
+            data-toast-duration=[duration_attr.as_deref()]
+            data-dismissible=[if props.dismissible { Some("true") } else { shared::attr_value(&props.attributes, "data-dismissible") }]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             (children)
         }
@@ -552,34 +601,17 @@ pub fn ToastContainer(
 #[must_use]
 /// Renders toast markup.
 pub fn Toast(props: &ToastProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
-    let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
-    html! {
-        div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-live=[shared::attr_value(&attrs, "aria-live")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-            role=[shared::attr_value(&attrs, "role")]
-            data-toast=[shared::attr_value(&attrs, "data-toast")]
-            data-toast-id=[shared::attr_value(&attrs, "data-toast-id")]
-            data-toast-duration=[shared::attr_value(&attrs, "data-toast-duration")]
-            data-dismissible=[shared::attr_value(&attrs, "data-dismissible")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-        {
-            (children)
-        }
-    }
+    render_toast_with_prefix_classes(props, "", "", children)
 }
 
 #[must_use]
 /// Renders toast icon markup.
 pub fn ToastIcon(props: &ToastIconProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
+    let class_parts = ["h-5 w-5 flex-shrink-0", props.class.as_str()];
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             id=[shared::attr_value(&props.attributes, "id")]
             data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
@@ -592,9 +624,10 @@ pub fn ToastIcon(props: &ToastIconProps, children: impl std::borrow::Borrow<Mark
 /// Renders toast title markup.
 pub fn ToastTitle(props: &ToastTitleProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
+    let class_parts = ["text-sm font-semibold", props.class.as_str()];
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             id=[shared::attr_value(&props.attributes, "id")]
             data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
@@ -610,9 +643,10 @@ pub fn ToastDescription(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children: &Markup = children.borrow();
+    let class_parts = ["text-sm opacity-90", props.class.as_str()];
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             id=[shared::attr_value(&props.attributes, "id")]
             data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
@@ -624,16 +658,24 @@ pub fn ToastDescription(
 #[must_use]
 /// Renders toast close markup. Emits client-side event bindings for its controls.
 pub fn ToastClose(props: &ToastCloseProps) -> Markup {
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "absolute right-2 top-2 rounded-md p-1 opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+        props.class.as_str(),
+    ];
+    let aria_label = if props.aria_label.is_empty() {
+        "Close"
+    } else {
+        props.aria_label.as_str()
+    };
     html! {
         button
             type="button"
-            class=(props.build_classes())
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            data-toast-close=[shared::attr_value(&attrs, "data-toast-close")]
+            class=(shared::render_classes(&class_parts))
+            aria-label=(aria_label)
+            data-toast-close=[shared::attr_or(&props.attributes, "data-toast-close", &props.toast_id)]
             data-on:click="evt.currentTarget.closest('[role=status]').remove()"
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" {
                 path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" {}

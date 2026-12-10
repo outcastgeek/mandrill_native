@@ -713,12 +713,18 @@ pub fn analysisStatusIcon(status: &str) -> Markup {
     html! { span data-icon=(name) class=[optional(class)] { (glyph) } }
 }
 
-#[must_use]
-/// Renders dashboard header markup.
-pub fn DashboardHeader(props: &DashboardHeaderProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders dashboard header markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_dashboard_header_with_extra_class(
+    props: &DashboardHeaderProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "flex flex-col gap-4 pb-6 border-b border-border md:flex-row md:items-center md:justify-between",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
-        header class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        header class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             div {
                 @if !props.title.is_empty() { h1 class="text-2xl font-bold tracking-tight" { (&props.title) } }
                 @if !props.description.is_empty() { p class="text-muted-foreground mt-1" { (&props.description) } }
@@ -737,17 +743,33 @@ pub fn DashboardHeader(props: &DashboardHeaderProps) -> Markup {
 }
 
 #[must_use]
-/// Renders aianalysis panel markup.
-pub fn AIAnalysisPanel(props: &AIAnalysisPanelProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders dashboard header markup.
+pub fn DashboardHeader(props: &DashboardHeaderProps) -> Markup {
+    render_dashboard_header_with_extra_class(props, "")
+}
+
+/// Renders AI analysis panel markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_ai_analysis_panel_with_extra_class(
+    props: &AIAnalysisPanelProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "rounded-xl border border-border p-6",
+        props.class.as_str(),
+        extra_class,
+    ];
+    let status_classes = [
+        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium",
+        getStatusClasses(&props.status),
+    ];
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             div class="flex items-center justify-between mb-4" {
                 div class="flex items-center gap-2" {
                     span class="text-primary" data-icon="robot" { "robot" }
                     h3 class="font-semibold" { (aiAnalysisTitle(props)) }
                 }
-                span class=(shared::build_classes(&["inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium", getStatusClasses(&props.status)])) {
+                span class=(shared::render_classes(&status_classes)) {
                     (analysisStatusIcon(&props.status))
                     span class="capitalize" { (&props.status) }
                 }
@@ -765,7 +787,7 @@ pub fn AIAnalysisPanel(props: &AIAnalysisPanelProps) -> Markup {
                     @if props.confidence > 0 {
                         div class="flex items-center gap-2" {
                             span class="text-xs text-muted-foreground" { "Confidence" }
-                            div class="flex-1 h-2 bg-muted rounded-full overflow-hidden" { div class="h-full bg-success rounded-full" style=(format!("width: {}%", props.confidence.clamp(0, 100))) {} }
+                            div class="flex-1 h-2 bg-muted rounded-full overflow-hidden" { div class="h-full bg-success rounded-full" style=(maud::display(format_args!("width: {}%", props.confidence.clamp(0, 100)))) {} }
                             span class="text-xs font-medium" { (props.confidence.clamp(0, 100)) "%" }
                         }
                     }
@@ -789,16 +811,43 @@ pub fn AIAnalysisPanel(props: &AIAnalysisPanelProps) -> Markup {
 }
 
 #[must_use]
-/// Renders data table markup.
-pub fn DataTable(props: &DataTableProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders aianalysis panel markup.
+pub fn AIAnalysisPanel(props: &AIAnalysisPanelProps) -> Markup {
+    render_ai_analysis_panel_with_extra_class(props, "")
+}
+
+/// Renders data table markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_data_table_with_extra_class(
+    props: &DataTableProps,
+    extra_class: &str,
+) -> Markup {
+    let table_classes = [
+        "w-full text-sm",
+        if props.appearance.bordered {
+            "border border-border rounded-lg overflow-hidden"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         div class="overflow-x-auto" {
-            table class=(shared::build_classes(&["w-full text-sm", if props.appearance.bordered { "border border-border rounded-lg overflow-hidden" } else { "" }, props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+            table class=(shared::render_classes(&table_classes)) data-testid=[attr(&props.attributes, "data-testid")] {
                 thead class="bg-muted/50" {
                     tr {
                         @for col in &props.columns {
-                            th class=(getHeaderCellClasses(col)) style=[optional(&col.width).map(|width| format!("width: {width}"))] {
+                            th
+                                class=(shared::render_classes(&[
+                                    "px-4 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider",
+                                    match col.align.as_str() {
+                                        "center" => "text-center",
+                                        "right" => "text-right",
+                                        _ => "",
+                                    },
+                                ]))
+                                style=[optional(&col.width).map(|width| shared::prefixed("width: ", width))]
+                            {
                                 (&col.label)
                                 @if col.sortable || props.sortable {
                                     svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="inline-block ml-1 opacity-50" { path d="m7 15 5 5 5-5" {} path d="m7 9 5-5 5 5" {} }
@@ -809,9 +858,20 @@ pub fn DataTable(props: &DataTableProps) -> Markup {
                 }
                 tbody {
                     @for (idx, row) in props.rows.iter().enumerate() {
-                        tr class=(getRowClasses(props, idx)) {
+                        tr class=(shared::render_classes(&[
+                            if props.appearance.striped && idx % 2 == 1 { "bg-muted/30" } else { "" },
+                            if props.appearance.hoverable { "hover:bg-muted/50 transition-colors duration-150" } else { "" },
+                        ])) {
                             @for col in &props.columns {
-                                td class=(getCellClasses(col, props.appearance.bordered)) { (row.get(&col.key).map_or("", String::as_str)) }
+                                td class=(shared::render_classes(&[
+                                    "px-4 py-3",
+                                    if props.appearance.bordered { "border-t border-border" } else { "" },
+                                    match col.align.as_str() {
+                                        "center" => "text-center",
+                                        "right" => "text-right",
+                                        _ => "",
+                                    },
+                                ])) { (row.get(&col.key).map_or("", String::as_str)) }
                             }
                         }
                     }
@@ -819,6 +879,12 @@ pub fn DataTable(props: &DataTableProps) -> Markup {
             }
         }
     }
+}
+
+#[must_use]
+/// Renders data table markup.
+pub fn DataTable(props: &DataTableProps) -> Markup {
+    render_data_table_with_extra_class(props, "")
 }
 
 #[must_use]
@@ -833,25 +899,48 @@ pub fn historyItemContent(props: &HistoryItemProps) -> Markup {
     }
 }
 
-#[must_use]
-/// Renders history item markup.
-pub fn HistoryItem(props: &HistoryItemProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders history item markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_history_item_with_extra_class(
+    props: &HistoryItemProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "flex items-center gap-3 px-4 py-3 text-sm transition-colors duration-150",
+        if props.is_selected {
+            "bg-accent"
+        } else {
+            "hover:bg-muted"
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         @if props.href.is_empty() {
-            div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] { (historyItemContent(props)) }
+            div class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] { (historyItemContent(props)) }
         } @else {
-            a href=(&props.href) class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] { (historyItemContent(props)) }
+            a href=(&props.href) class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] { (historyItemContent(props)) }
         }
     }
 }
 
 #[must_use]
-/// Renders history panel markup.
-pub fn HistoryPanel(props: &HistoryPanelProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders history item markup.
+pub fn HistoryItem(props: &HistoryItemProps) -> Markup {
+    render_history_item_with_extra_class(props, "")
+}
+
+/// Renders history panel markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_history_panel_with_extra_class(
+    props: &HistoryPanelProps,
+    extra_class: &str,
+) -> Markup {
+    let class_parts = [
+        "flex flex-col rounded-xl border border-border",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             div class="flex items-center justify-between px-4 py-3 border-b border-border" {
                 h3 class="font-semibold" { (historyPanelTitle(props)) }
                 @if props.show_clear && !props.items.is_empty() { button type="button" class="text-xs text-muted-foreground hover:text-foreground transition-colors duration-150" { "Clear all" } }
@@ -868,6 +957,12 @@ pub fn HistoryPanel(props: &HistoryPanelProps) -> Markup {
             }
         }
     }
+}
+
+#[must_use]
+/// Renders history panel markup.
+pub fn HistoryPanel(props: &HistoryPanelProps) -> Markup {
+    render_history_panel_with_extra_class(props, "")
 }
 
 #[must_use]
@@ -913,9 +1008,9 @@ pub fn SimpleHistoryPanel(title: &str, items: &[&str], class: &str) -> Markup {
 #[must_use]
 /// Renders quick actions markup.
 pub fn QuickActions(props: &QuickActionsProps) -> Markup {
-    let attrs = props.build_attributes();
+    let class_parts = ["space-y-3", props.class.as_str()];
     html! {
-        div class=(shared::build_classes(&["space-y-3", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             @if !props.title.is_empty() { h2 class="text-sm font-semibold text-muted-foreground" { (&props.title) } }
             div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" {
                 @for action in &props.actions { (QuickActionCard(action)) }
@@ -957,9 +1052,12 @@ pub fn quickActionInner(action: &QuickActionItem) -> Markup {
 #[must_use]
 /// Renders plan summary card markup.
 pub fn PlanSummaryCard(props: &PlanSummaryCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "rounded-2xl border border-border bg-card",
+        props.class.as_str(),
+    ];
     html! {
-        div class=(shared::build_classes(&["rounded-2xl border border-border bg-card", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             div class="space-y-4 p-4 sm:p-5" {
                 div class="space-y-1" {
                     @if !props.title.is_empty() { h3 class="text-base font-semibold text-foreground" { (&props.title) } }
@@ -979,9 +1077,12 @@ pub fn PlanSummaryCard(props: &PlanSummaryCardProps) -> Markup {
 #[must_use]
 /// Renders checklist card markup.
 pub fn ChecklistCard(props: &ChecklistCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "rounded-xl border border-border bg-card",
+        props.class.as_str(),
+    ];
     html! {
-        div class=(shared::build_classes(&["rounded-xl border border-border bg-card", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             div class="space-y-4 p-4 sm:p-5" {
                 div class="flex items-center gap-2" {
                     span class="text-accent flex-shrink-0" data-icon=(&props.icon) { (&props.icon) }
@@ -1018,19 +1119,19 @@ pub fn dashboardActionButton(action: &DashboardAction, fallback: &'static str) -
         html! {}
     } else {
         let variant = dashboardActionVariant(action, fallback);
-        let class = shared::build_classes(&[
+        let class_parts = [
             "inline-flex h-9 items-center rounded-md px-3 text-sm font-medium",
             if variant == shared::VARIANT_PRIMARY {
                 "bg-primary text-primary-foreground"
             } else {
                 "border border-border text-foreground"
             },
-        ]);
+        ];
         html! {
             @if action.href.is_empty() {
-                button type="button" class=(class) data-on:click=[optional(&action.datastar_click)] { (&action.label) }
+                button type="button" class=(shared::render_classes(&class_parts)) data-on:click=[optional(&action.datastar_click)] { (&action.label) }
             } @else {
-                a href=(&action.href) class=(class) { (&action.label) }
+                a href=(&action.href) class=(shared::render_classes(&class_parts)) { (&action.label) }
             }
         }
     }
@@ -1039,9 +1140,12 @@ pub fn dashboardActionButton(action: &DashboardAction, fallback: &'static str) -
 #[must_use]
 /// Renders preview list card markup.
 pub fn PreviewListCard(props: &PreviewListCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "rounded-xl border border-border bg-card",
+        props.class.as_str(),
+    ];
     html! {
-        div class=(shared::build_classes(&["rounded-xl border border-border bg-card", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::render_classes(&class_parts)) data-testid=[attr(&props.attributes, "data-testid")] {
             div class="space-y-4 p-4 sm:p-5" {
                 div class="flex items-center gap-2" { span data-icon=(&props.icon) { (&props.icon) } h3 class="text-base font-semibold text-foreground" { (&props.title) } }
                 @if props.items.is_empty() {
@@ -1077,8 +1181,9 @@ pub fn previewListItem(item: &PreviewListItem) -> Markup {
 #[must_use]
 /// Computes preview list item card for the component's markup or client-side bindings.
 pub fn previewListItemCard(item: &PreviewListItem) -> Markup {
+    let class_parts = [previewListItemClasses(&item.status), "p-2.5"];
     html! {
-        div class=(shared::build_classes(&[previewListItemClasses(&item.status), "p-2.5"])) {
+        div class=(shared::render_classes(&class_parts)) {
             div class="flex items-start gap-2.5" {
                 div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-muted text-foreground" { (&item.icon) }
                 div class="min-w-0 flex-1" {

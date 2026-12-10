@@ -555,9 +555,13 @@ async fn dsl_factory_order_and_once_ownership() -> Result<(), Box<dyn std::error
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     /// This owned input intentionally does not implement Clone.
-    struct Receipt(#[doc = "Owned non-Clone workflow input retained until its single execution."] String);
+    struct Receipt(
+        #[doc = "Owned non-Clone workflow input retained until its single execution."] String,
+    );
     /// Drop-counted callback capture proving one-shot workflow ownership retirement.
-    struct OperationCapture(#[doc = "Shared drop counter proving callback capture retirement."] Arc<AtomicUsize>);
+    struct OperationCapture(
+        #[doc = "Shared drop counter proving callback capture retirement."] Arc<AtomicUsize>,
+    );
     impl Drop for OperationCapture {
         /// Record callback capture retirement without cloning its owned input.
         fn drop(&mut self) {
@@ -790,7 +794,10 @@ async fn defect_macro_retains_the_original_channel() {
 }
 
 /// A codec whose legacy methods refuse, so only the selected physical path can pass.
-struct PreparedTextCodec(#[doc = "Count of prepared encode calls for admission-order assertions."] std::sync::Arc<std::sync::atomic::AtomicUsize>);
+struct PreparedTextCodec(
+    #[doc = "Count of prepared encode calls for admission-order assertions."]
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+);
 impl RecordCodec<String> for PreparedTextCodec {
     /// Use the first private prepared fixture codec generation.
     fn version(&self) -> NonZeroU16 {

@@ -200,44 +200,94 @@ pub const fn columnsClass(cols: i32) -> &'static str {
     }
 }
 
-/// Computes skeleton div for the component's markup or client-side bindings.
-fn skeleton_div(props: &SkeletonProps, include_attrs: bool) -> Markup {
-    let attrs = props.build_attributes();
-    html! {
-        div
-            class=(props.build_classes())
-            style=(props.get_style())
-            role=[if include_attrs { shared::attr_value(&attrs, "role") } else { None }]
-            aria-label=[if include_attrs { shared::attr_value(&attrs, "aria-label") } else { None }]
-            aria-live=[if include_attrs { shared::attr_value(&attrs, "aria-live") } else { None }]
-            id=[if include_attrs { shared::attr_value(&attrs, "id") } else { None }]
-            title=[if include_attrs { shared::attr_value(&attrs, "title") } else { None }]
-        {}
+/// Formats inline skeleton dimensions directly without allocating.
+#[derive(Clone, Copy)]
+struct SkeletonStyle<'a> {
+    /// Skeleton shape variant (`"circle"`, `"text"`, `"rectangle"`).
+    variant: &'a str,
+    /// Configured CSS width.
+    width: &'a str,
+    /// Configured CSS height.
+    height: &'a str,
+}
+
+impl std::fmt::Display for SkeletonStyle<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.variant == "circle" {
+            if !self.width.is_empty() {
+                write!(f, "width: {0}; height: {0};", self.width)?;
+            } else if !self.height.is_empty() {
+                write!(f, "width: {0}; height: {0};", self.height)?;
+            }
+        } else {
+            if !self.width.is_empty() {
+                write!(f, "width: {}; ", self.width)?;
+            }
+            if !self.height.is_empty() {
+                write!(f, "height: {};", self.height)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[must_use]
+/// Renders skeleton markup with optional extra classes appended.
+pub(crate) fn render_skeleton_with_extra_class(props: &SkeletonProps, extra_class: &str) -> Markup {
+    let variant_class = match props.variant {
+        "text" => "rounded",
+        "circle" => "rounded-full",
+        "rectangle" => "rounded-md",
+        _ => "",
+    };
+    let class_parts = [
+        "bg-muted",
+        variant_class,
+        if props.animated { "animate-pulse" } else { "" },
+        props.class.as_str(),
+        extra_class,
+    ];
+    let classes = shared::render_classes(&class_parts);
+    let style = SkeletonStyle {
+        variant: props.variant,
+        width: props.width.as_str(),
+        height: props.height.as_str(),
+    };
+    let attrs = &props.attributes;
+    if props.variant == "text" && props.lines > 1 {
+        html! {
+            div
+                class="space-y-2"
+                role="status"
+                aria-label="Loading"
+                aria-live="polite"
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+            {
+                @for _ in 0..props.lines {
+                    div class=(classes) style=(maud::display(style)) {}
+                }
+            }
+        }
+    } else {
+        html! {
+            div
+                class=(classes)
+                style=(maud::display(style))
+                role="status"
+                aria-label="Loading"
+                aria-live="polite"
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+            {}
+        }
     }
 }
 
 #[must_use]
 /// Renders skeleton markup.
 pub fn Skeleton(props: &SkeletonProps) -> Markup {
-    if props.variant == "text" && props.lines > 1 {
-        let attrs = props.build_attributes();
-        html! {
-            div
-                class="space-y-2"
-                role=(shared::attr_value(&attrs, "role").unwrap_or("status"))
-                aria-label=(shared::attr_value(&attrs, "aria-label").unwrap_or("Loading"))
-                aria-live=(shared::attr_value(&attrs, "aria-live").unwrap_or("polite"))
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
-            {
-                @for _ in 0..props.lines {
-                    (skeleton_div(props, false))
-                }
-            }
-        }
-    } else {
-        skeleton_div(props, true)
-    }
+    render_skeleton_with_extra_class(props, "")
 }
 
 #[must_use]
@@ -291,7 +341,7 @@ pub fn SkeletonRectangle(
 pub fn SkeletonCard(animated: bool, class: impl Into<String>) -> Markup {
     let class = class.into();
     html! {
-        div class=(shared::build_classes(&["space-y-4", class.as_str()])) role="status" aria-label=(shared::default_strings().skeleton_loading_card) {
+        div class=(shared::render_classes(&["space-y-4", class.as_str()])) role="status" aria-label=(shared::default_strings().skeleton_loading_card) {
             div class="flex items-center space-x-4" {
                 (SkeletonCircle("3rem", animated, ""))
                 div class="flex-1 space-y-2" {
@@ -311,7 +361,7 @@ pub fn SkeletonCard(animated: bool, class: impl Into<String>) -> Markup {
 pub fn SkeletonTable(rows: i32, animated: bool, class: impl Into<String>) -> Markup {
     let class = class.into();
     html! {
-        div class=(shared::build_classes(&["space-y-2", class.as_str()])) role="status" aria-label=(shared::default_strings().skeleton_loading_table) {
+        div class=(shared::render_classes(&["space-y-2", class.as_str()])) role="status" aria-label=(shared::default_strings().skeleton_loading_table) {
             @for _ in 0..rows {
                 div class="flex space-x-4" {
                     (SkeletonRectangle("20%", "2.5rem", animated, ""))
@@ -329,7 +379,7 @@ pub fn SkeletonTable(rows: i32, animated: bool, class: impl Into<String>) -> Mar
 pub fn SkeletonList(items: i32, animated: bool, class: impl Into<String>) -> Markup {
     let class = class.into();
     html! {
-        div class=(shared::build_classes(&["space-y-3", class.as_str()])) role="status" aria-label=(shared::default_strings().skeleton_loading_list) {
+        div class=(shared::render_classes(&["space-y-3", class.as_str()])) role="status" aria-label=(shared::default_strings().skeleton_loading_list) {
             @for _ in 0..items {
                 div class="flex items-center space-x-3" {
                     (SkeletonCircle("2.5rem", animated, ""))
@@ -361,8 +411,14 @@ pub fn SkeletonLine(width: impl Into<String>, animated: bool, class: impl Into<S
 /// Renders skeleton stats markup.
 pub fn SkeletonStats(columns: i32, animated: bool, class: impl Into<String>) -> Markup {
     let class = class.into();
+    let grid_cols = match columns {
+        1 => "grid-cols-1",
+        2 => "grid-cols-2",
+        4 => "grid-cols-4",
+        _ => "grid-cols-3",
+    };
     html! {
-        div class=(shared::build_classes(&["grid gap-4", &format!("grid-cols-{}", columnsClass(columns)), class.as_str()])) role="status" aria-label=(shared::default_strings().skeleton_loading_stats) {
+        div class=(shared::render_classes(&["grid gap-4", grid_cols, class.as_str()])) role="status" aria-label=(shared::default_strings().skeleton_loading_stats) {
             @for _ in 0..columns {
                 div class="space-y-2 p-4 rounded-lg border" {
                     (SkeletonRectangle("40%", "0.875rem", animated, ""))

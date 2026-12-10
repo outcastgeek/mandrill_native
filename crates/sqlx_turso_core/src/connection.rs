@@ -43,6 +43,8 @@ pub struct TursoConnection {
     sync: Option<turso::sync::Database>,
     /// Connection-local bounded prepared statement cache.
     statements: StatementCache<TursoStatement>,
+    /// Reusable native statement for connection health pings without consuming statement-cache slots.
+    ping_statement: Option<turso::Statement>,
     /// Logical depth and deferred rollback bookkeeping coupled to this native connection.
     transaction_state: TransactionState,
     #[cfg(feature = "migrate")]
@@ -263,6 +265,7 @@ impl TursoConnection {
     ) -> Self {
         Self {
             statements: StatementCache::new(options.get_statement_cache_capacity()),
+            ping_statement: None,
             options,
             raw: connection.raw,
             #[cfg(feature = "sync")]
@@ -287,7 +290,7 @@ impl TursoConnection {
             TransactionState::with_native_outer_transaction()
         };
         Ok(Self::new_with_transaction_state(
-            TursoConnectOptions::new(),
+            TursoConnectOptions::for_native_handle(),
             TursoDriverConnection {
                 raw: connection,
                 #[cfg(feature = "sync")]
@@ -332,7 +335,7 @@ impl TursoConnection {
         transaction: &'transaction turso::transaction::Transaction<'_>,
     ) -> TursoNativeTransaction<'transaction> {
         let connection = Self::new_with_transaction_state(
-            TursoConnectOptions::new(),
+            TursoConnectOptions::for_native_handle(),
             TursoDriverConnection {
                 raw: turso::Connection::clone(transaction),
                 #[cfg(feature = "sync")]
@@ -626,9 +629,19 @@ impl TursoConnection {
         self.sync.as_ref()
     }
 
+    /// Borrow a reusable native prepared statement from the connection-local cache.
+    pub(crate) fn cached_statement_ref(&mut self, sql: &str) -> Option<&TursoStatement> {
+        self.statements.get_mut(sql).map(|statement| &*statement)
+    }
+
     /// Retrieve a reusable native prepared statement from the connection-local cache.
     pub(crate) fn cached_statement(&mut self, sql: &str) -> Option<TursoStatement> {
-        self.statements.get_mut(sql).cloned()
+        self.cached_statement_ref(sql).cloned()
+    }
+
+    /// Report whether connection-local statement caching is enabled.
+    pub(crate) fn statement_cache_enabled(&self) -> bool {
+        self.statements.is_enabled()
     }
 
     /// Retain statement metadata and its native handle within the configured cache bound.
@@ -636,6 +649,13 @@ impl TursoConnection {
         if self.statements.is_enabled() {
             self.statements
                 .insert(statement.sql().as_str(), statement.clone());
+        }
+    }
+
+    /// Store an already-constructed statement under its SQL key when caching is enabled.
+    pub(crate) fn insert_cached_statement(&mut self, sql: &str, statement: TursoStatement) {
+        if self.statements.is_enabled() {
+            self.statements.insert(sql, statement);
         }
     }
 }
@@ -710,11 +730,14 @@ impl Connection for TursoConnection {
 
     async fn ping(&mut self) -> Result<(), Error> {
         self.clear_pending_rollback().await?;
-        let mut statement = self
-            .raw()
-            .prepare("SELECT 1")
-            .await
-            .map_err(crate::executor::map_turso_error)?;
+        let mut statement = match self.ping_statement.take() {
+            Some(statement) if statement.reset().is_ok() => statement,
+            Some(_) | None => self
+                .raw
+                .prepare("SELECT 1")
+                .await
+                .map_err(crate::executor::map_turso_error)?,
+        };
         let mut rows = statement
             .query(())
             .await
@@ -723,6 +746,11 @@ impl Connection for TursoConnection {
             .next()
             .await
             .map_err(crate::executor::map_turso_error)?;
+        drop(rows);
+        statement
+            .reset()
+            .map_err(crate::executor::map_turso_error)?;
+        self.ping_statement = Some(statement);
         Ok(())
     }
 
@@ -755,6 +783,7 @@ impl Connection for TursoConnection {
         Self::Database: sqlx_core::database::HasStatementCache,
     {
         self.statements.clear();
+        self.ping_statement = None;
         future::ready(Ok(()))
     }
 }

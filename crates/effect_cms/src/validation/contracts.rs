@@ -245,7 +245,7 @@ pub fn builtin_contract(
     selector: &str,
     policy: ParsePolicy,
 ) -> Result<PureCodec<JsonValue, JsonValue>, BuiltinContractError> {
-    let contract = match selector {
+    let built = match selector {
         SELECTOR_COMMAND_INPUT => command::command_input(policy),
         SELECTOR_VALIDATION_RESULT => command::validation_result(policy),
         SELECTOR_MUTATION_RESULT => command::mutation_result(policy),
@@ -256,9 +256,9 @@ pub fn builtin_contract(
         SELECTOR_SEO => shared::seo(policy),
         SELECTOR_SITEMAP_DOCUMENT => sitemap::sitemap_document(policy),
         SELECTOR_SITEMAP_INDEX => sitemap::sitemap_index(policy),
-        other => return Err(BuiltinContractError::UnknownSelector(other.to_owned())),
+        _ => return Err(BuiltinContractError::UnknownSelector(selector.to_owned())),
     };
-    contract.map_err(|cause| BuiltinContractError::Unavailable {
+    built.map_err(|cause| BuiltinContractError::Unavailable {
         selector: selector.to_owned(),
         cause: Box::new(cause),
     })
@@ -586,37 +586,37 @@ enum IssueDetail<'a> {
     /// A required field was missing.
     Required(
         /// Name of the missing field.
-        &'a str
+        &'a str,
     ),
     /// A field was unexpected under the contract.
     Unknown(
         /// Name of the unexpected field.
-        &'a str
+        &'a str,
     ),
     /// A field was supplied more than once.
     Duplicate(
         /// Name of the duplicate field.
-        &'a str
+        &'a str,
     ),
     /// A value violated a schema condition.
     Invalid(
         /// Code naming the violated condition.
-        &'a str
+        &'a str,
     ),
     /// The serialized JSON could not be parsed.
     JsonSyntax(
         /// Parser diagnostic text.
-        &'a str
+        &'a str,
     ),
     /// The value could not be written as JSON.
     JsonEncoding(
         /// Encoder diagnostic text.
-        &'a str
+        &'a str,
     ),
     /// The contract could not support the requested representation.
     Representation(
         /// Name of the unsupported representation.
-        &'a str
+        &'a str,
     ),
 }
 

@@ -10,9 +10,15 @@ use std::{collections::BTreeSet, marker::PhantomData, sync::Arc};
 /// Existing child-array pool or a shared diagnostic service for record accumulation.
 pub enum PreparedRecordIssues {
     /// Independently supplied array pool.
-    Array(/** Selected prepared array pool used to retain structured child issues. */ Arc<PreparedJsonArrayPool<SchemaIssue>>),
+    Array(
+        /** Selected prepared array pool used to retain structured child issues. */
+        Arc<PreparedJsonArrayPool<SchemaIssue>>,
+    ),
     /// Child arrays shared with prepared diagnostics.
-    Memory(/** Selected prepared issue-memory owner used for paths, text, children, and records. */ Arc<super::PreparedIssueMemory>),
+    Memory(
+        /** Selected prepared issue-memory owner used for paths, text, children, and records. */
+        Arc<super::PreparedIssueMemory>,
+    ),
 }
 impl From<Arc<PreparedJsonArrayPool<SchemaIssue>>> for PreparedRecordIssues {
     /// Preserves the supplied structured issue in this adapter's corresponding error branch.

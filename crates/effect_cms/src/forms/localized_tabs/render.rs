@@ -27,7 +27,6 @@ use web_components::components::unstyled::tabs::{
 };
 
 use crate::localization::TranslateKeyFunc;
-use crate::queries::first_non_blank;
 use crate::routing::translate;
 use crate::validation::VALIDATION_SUMMARY_TITLE_KEY;
 
@@ -81,6 +80,12 @@ pub fn localized_tabs(
     } else {
         props.aria_label.clone()
     };
+    let panel_content_class = shared::build_classes(&[
+        "px-4 pb-0 pt-4 sm:px-6 sm:pt-5",
+        props.panel_content_class.as_str(),
+    ]);
+    let has_authoring = localized_tabs_has_authoring(props);
+    let has_helper_panels = has_authoring || localized_tabs_has_media_tools(props);
     html! {
         div
             data-localized-widget=[root_attributes.get("data-localized-widget").map(String::as_str)]
@@ -130,15 +135,12 @@ pub fn localized_tabs(
                         id=[panel_attributes.get("id").map(String::as_str)]
                         aria-labelledby=[panel_attributes.get("aria-labelledby").map(String::as_str)]
                     {
-                        div class=(shared::build_classes(&[
-                            "px-4 pb-0 pt-4 sm:px-6 sm:pt-5",
-                            props.panel_content_class.as_str(),
-                        ])) {
+                        div class=(panel_content_class) {
                             @if let Some(panel) = tab.panel.as_ref() {
                                 (panel)
                             }
                             (localized_tab_error_message(tab))
-                            @if localized_tabs_has_helper_panels(props) {
+                            @if has_helper_panels {
                                 (localized_editor_helper_panels(request, translate_key, props, tab))
                             }
                             @if let Some(after_helpers) = tab.after_helpers.as_ref() {
@@ -149,7 +151,7 @@ pub fn localized_tabs(
                 }
             }
         }
-        @if localized_tabs_has_authoring(props) {
+        @if has_authoring {
             (localized_translation_transport_form(props))
         }
         }
@@ -170,14 +172,13 @@ impl maud::Render for LocalizedTabTriggers<'_> {
             props,
         } = *self;
         let trigger_base_class = "group relative inline-flex items-center justify-center whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground ring-offset-background transition-all hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm data-[state=active]:ring-1 data-[state=active]:ring-border/50";
+        let trigger_class = shared::build_classes(&[trigger_base_class]);
+        let mut required_title: Option<String> = None;
+        let mut fallback_error_title: Option<String> = None;
         for tab in &props.tabs {
             let trigger_attributes = localized_tab_trigger_attributes(tab);
             output.push_str("<button type=\"button\" role=\"tab\"");
-            localized_tab_attribute(
-                output,
-                "class",
-                &shared::build_classes(&[trigger_base_class]),
-            );
+            localized_tab_attribute(output, "class", &trigger_class);
             localized_tab_attribute(output, "data-value", &tab.value);
             localized_tab_attribute(
                 output,
@@ -206,17 +207,23 @@ impl maud::Render for LocalizedTabTriggers<'_> {
                 localized_tab_attribute(output, "aria-controls", value);
             }
             output.push_str("><span class=\"flex items-center gap-1.5\">");
-            render_localized_tab_indicator(output, request, translate_key, props, tab);
+            render_localized_tab_indicator(
+                output,
+                request,
+                translate_key,
+                props,
+                tab,
+                &mut fallback_error_title,
+            );
             output.push_str("<span>");
             maud::Render::render_to(&tab.value.to_uppercase(), output);
             output.push_str("</span>");
             if tab.required {
+                let title = required_title.get_or_insert_with(|| {
+                    translate(translate_key, request, "localized_tabs.tab_required")
+                });
                 output.push_str("<span class=\"text-[10px] text-destructive/80 font-bold ml-0.5\"");
-                localized_tab_attribute(
-                    output,
-                    "title",
-                    &translate(translate_key, request, "localized_tabs.tab_required"),
-                );
+                localized_tab_attribute(output, "title", title);
                 output.push_str(">*</span>");
             }
             output.push_str("</span></button>");
@@ -230,10 +237,8 @@ fn render_localized_tab_indicator(
     translate_key: Option<&TranslateKeyFunc<Request>>,
     props: &LocalizedTabsProps,
     tab: &LocalizedTab,
+    fallback_error_title: &mut Option<String>,
 ) {
-    let indicator_class = localized_tab_indicator_class_expr(props, tab);
-    let indicator_title = localized_tab_indicator_title_expr(props, tab);
-    let indicator_state = localized_tab_indicator_state_expr(props, tab);
     if tab.error {
         output.push_str("<span class=\"h-1.5 w-1.5 rounded-full flex-shrink-0 bg-destructive shadow-sm\" data-localized-tab-indicator=\"true\"");
         localized_tab_attribute(output, "data-localized-lang", &tab.value);
@@ -243,15 +248,23 @@ fn render_localized_tab_indicator(
             &localized_tab_required_value(tab.required),
         );
         output.push_str(" data-localized-tab-state=\"error\"");
-        localized_tab_attribute(
-            output,
-            "title",
-            &first_non_blank(&[
-                tab.error_message.clone(),
-                translate(translate_key, request, VALIDATION_SUMMARY_TITLE_KEY),
-            ]),
-        );
+        let trimmed_error = tab.error_message.trim();
+        let title = if trimmed_error.is_empty() {
+            fallback_error_title
+                .get_or_insert_with(|| {
+                    translate(translate_key, request, VALIDATION_SUMMARY_TITLE_KEY)
+                        .trim()
+                        .to_owned()
+                })
+                .as_str()
+        } else {
+            trimmed_error
+        };
+        localized_tab_attribute(output, "title", &title);
     } else {
+        let indicator_class = localized_tab_indicator_class_expr(props, tab);
+        let indicator_title = localized_tab_indicator_title_expr(props, tab);
+        let indicator_state = localized_tab_indicator_state_expr(props, tab);
         output.push_str("<span class=\"h-1.5 w-1.5 rounded-full flex-shrink-0\" data-localized-tab-indicator=\"true\"");
         localized_tab_attribute(output, "data-localized-lang", &tab.value);
         localized_tab_attribute(
@@ -289,10 +302,6 @@ const fn initial_tab_state(tab: &LocalizedTab) -> &'static str {
     } else {
         "empty"
     }
-}
-
-fn localized_tabs_has_helper_panels(props: &LocalizedTabsProps) -> bool {
-    localized_tabs_has_authoring(props) || localized_tabs_has_media_tools(props)
 }
 
 fn localized_editor_helper_panels(
@@ -696,50 +705,52 @@ fn localized_translation_transport_form(props: &LocalizedTabsProps) -> Markup {
     };
     let signals =
         super::authoring::localized_authoring_signals_for_widget(authoring.widget_key.as_str());
+    let disabled_expr = localized_transport_disabled_expr_for(authoring.widget_key.as_str());
+    let inactive_expr = localized_transport_inactive_expr_for(authoring.widget_key.as_str());
     html! {
         div class="hidden" aria-hidden="true" data-localized-translation-transport="true" {
             input
                 type="hidden"
                 name=(localized_translation_scope_field_name())
                 value=(authoring.scope)
-                data-attr:disabled=(localized_transport_disabled_expr_for(authoring.widget_key.as_str()))
+                data-attr:disabled=(disabled_expr)
             {}
             input
                 type="hidden"
                 name=(crate::forms::localized_tabs::LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME)
                 value=(signals.widget_key)
-                data-attr:disabled=(localized_transport_disabled_expr_for(authoring.widget_key.as_str()))
+                data-attr:disabled=(disabled_expr)
             {}
             input
                 type="hidden"
                 name=(localized_translation_source_language_field_name())
                 data-bind=(signals.source_language)
-                data-attr:disabled=(localized_transport_disabled_expr_for(authoring.widget_key.as_str()))
+                data-attr:disabled=(disabled_expr)
             {}
             @for tab in &props.tabs {
-                @if !tab.field_key.trim().is_empty() {
+                @let field_key = tab.field_key.trim();
+                @if !field_key.is_empty() {
                     @let lang = super::authoring::localized_tabs_language(props, tab.value.as_str());
+                    @let quoted_lang = quoted_js(lang.as_str());
+                    @let target_disabled = format!(
+                        "{inactive_expr} || ${} === {quoted_lang} ? 'true' : null",
+                        signals.source_language
+                    );
+                    @let source_disabled = format!(
+                        "{inactive_expr} || ${} !== {quoted_lang} ? 'true' : null",
+                        signals.source_language
+                    );
                     input
                         type="hidden"
                         name=(localized_translation_target_language_field_name())
                         value=(lang)
-                        data-attr:disabled=(format!(
-                            "{} || ${} === {} ? 'true' : null",
-                            localized_transport_inactive_expr_for(authoring.widget_key.as_str()),
-                            signals.source_language,
-                            quoted_js(lang.as_str())
-                        ))
+                        data-attr:disabled=(target_disabled)
                     {}
                     input
                         type="hidden"
                         name=(localized_translation_field_name_field_name())
-                        value=(tab.field_key.trim())
-                        data-attr:disabled=(format!(
-                            "{} || ${} !== {} ? 'true' : null",
-                            localized_transport_inactive_expr_for(authoring.widget_key.as_str()),
-                            signals.source_language,
-                            quoted_js(lang.as_str())
-                        ))
+                        value=(field_key)
+                        data-attr:disabled=(source_disabled)
                     {}
                     input
                         type="hidden"
@@ -749,12 +760,7 @@ fn localized_translation_transport_form(props: &LocalizedTabsProps) -> Markup {
                             tab.field_key.as_str(),
                             props.normalize_language.as_deref()
                         ))
-                        data-attr:disabled=(format!(
-                            "{} || ${} !== {} ? 'true' : null",
-                            localized_transport_inactive_expr_for(authoring.widget_key.as_str()),
-                            signals.source_language,
-                            quoted_js(lang.as_str())
-                        ))
+                        data-attr:disabled=(source_disabled)
                     {}
                     input
                         type="hidden"
@@ -764,12 +770,7 @@ fn localized_translation_transport_form(props: &LocalizedTabsProps) -> Markup {
                             tab.field_key.as_str(),
                             props.normalize_language.as_deref()
                         ))
-                        data-attr:disabled=(format!(
-                            "{} || ${} !== {} ? 'true' : null",
-                            localized_transport_inactive_expr_for(authoring.widget_key.as_str()),
-                            signals.source_language,
-                            quoted_js(lang.as_str())
-                        ))
+                        data-attr:disabled=(source_disabled)
                     {}
                 }
             }

@@ -19,11 +19,20 @@ use syn::{parenthesized, parse_quote};
 /// One inert named field, ordered call or explicit inline callback.
 enum Entry {
     /// Named typed configuration expression, including extracted callback functions.
-    Field(#[doc = "Configuration field name carrying its original span."] Ident, #[doc = "Selected typed configuration expression."] Expr),
+    Field(
+        #[doc = "Configuration field name carrying its original span."] Ident,
+        #[doc = "Selected typed configuration expression."] Expr,
+    ),
     /// Ordered repeated call-shaped descriptor operation.
-    Call(#[doc = "Descriptor operation name carrying its original span."] Ident, #[doc = "Native operation arguments in written order."] Vec<Expr>),
+    Call(
+        #[doc = "Descriptor operation name carrying its original span."] Ident,
+        #[doc = "Native operation arguments in written order."] Vec<Expr>,
+    ),
     /// Domain callback syntax without a colon; only effectful labels lower Effects.
-    Inline(#[doc = "Domain callback name selecting the lowering role."] Ident, #[doc = "Inline closure retained for domain-aware lowering."] ExprClosure),
+    Inline(
+        #[doc = "Domain callback name selecting the lowering role."] Ident,
+        #[doc = "Inline closure retained for domain-aware lowering."] ExprClosure,
+    ),
 }
 /// Ordered syntax with original identifiers/spans preserved for diagnostics.
 struct Description(#[doc = "Descriptor entries in source evaluation order."] Vec<Entry>);

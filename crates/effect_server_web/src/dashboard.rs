@@ -15,7 +15,6 @@ use effect::memory::{
 use effect::{Effect, Exit, PreparedAdmissionError, PreparedProviderAdmission, effect};
 use effect_server::{
     HasRequest, HtmlContent, HttpMethodSet, Reply, Request, Router, ServerError, SsePolicy,
-    SseRecord,
 };
 use effect_server::{endpoint, registered, reply, router, server, stream};
 use std::num::NonZeroUsize;
@@ -383,7 +382,7 @@ where
                 }
             };
             if let Err(denial) = admitted {
-                let reserved = output.as_ref().map(|storage| storage.pages.try_checkout()).transpose()
+                let reserved = output.as_ref().map(|storage| storage.pages.checkout()).transpose()
                     .map_err(|error| Exit::Fail(errors(ServerError::Memory(error))))?;
                 let html = effect! { bind_in_context; context: context, program: (presentation.capacity)(denial), }.await?;
                 let reply =
@@ -451,7 +450,7 @@ fn dashboard_fragment_stream<S: Send + 'static, E: Send + 'static, R: Send + Syn
                             Ok(status) => status,
                             Err(error) => return Exit::Fail(errors(ServerError::Memory(error))),
                         };
-                        let reserved = match output.as_ref().map(|slots| slots.frames.try_checkout()).transpose() {
+                        let reserved = match output.as_ref().map(|slots| slots.frames.checkout()).transpose() {
                             Ok(reserved) => reserved,
                             Err(error) => return Exit::Fail(errors(ServerError::Memory(error))),
                         };
@@ -474,11 +473,8 @@ fn dashboard_fragment_stream<S: Send + 'static, E: Send + 'static, R: Send + Syn
                             Ok(finite) => finite,
                             Err(error) => return Exit::Fail(errors(error)),
                         };
-                        let Ok(html) = std::str::from_utf8(&finite.bytes) else {
-                            return Exit::Fail(errors(ServerError::Invalid("diagnostic HTML UTF-8".into())));
-                        };
                         if let Some(buffer) = reserved {
-                            let view = match prepared_fragment(buffer, html, policy.sse) {
+                            let view = match prepared_fragment(buffer, &finite.bytes, policy.sse) {
                                 Ok(view) => view,
                                 Err(error) => return Exit::Fail(errors(error)),
                             };
@@ -490,25 +486,15 @@ fn dashboard_fragment_stream<S: Send + 'static, E: Send + 'static, R: Send + Syn
                                 environment: env,
                             }.await
                         } else {
-                            let data = match dashboard_fragment_data(html) {
-                                Ok(data) => data,
-                                Err(error) => return Exit::Fail(errors(ServerError::Memory(error))),
+                            let frame = match ordinary_fragment(&finite.bytes, policy.sse) {
+                                Ok(frame) => frame,
+                                Err(error) => return Exit::Fail(errors(error)),
                             };
                             drop(finite);
                             effect::effect! {
                                 run_in_context;
                                 context: context,
-                                program: effect_server::stream! {
-                                    sse;
-                                    writer: writer,
-                                    record: SseRecord {
-                                event: Some("datastar-patch-elements".into()),
-                                id: None,
-                                retry: None,
-                                data,
-                            },
-                                    policy: policy.sse,
-                                },
+                                program: effect_server::stream! { write; writer: writer, bytes: frame, },
                                 environment: env,
                             }.await
                         }
@@ -520,27 +506,60 @@ fn dashboard_fragment_stream<S: Send + 'static, E: Send + 'static, R: Send + Syn
     }
 }
 
-fn dashboard_fragment_data(html: &str) -> Result<String, MemoryError> {
-    let len = html
-        .lines()
-        .enumerate()
-        .try_fold(0_usize, |size, (index, line)| {
-            size.checked_add(usize::from(index != 0))?
-                .checked_add("elements ".len())?
-                .checked_add(line.len())
-        })
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let mut data = String::new();
-    data.try_reserve_exact(len)
-        .map_err(|_| MemoryError::CollectionReservationFailed)?;
-    for (index, line) in html.lines().enumerate() {
-        if index != 0 {
-            data.push('\n');
-        }
-        data.push_str("elements ");
-        data.push_str(line);
+/// Emit Datastar SSE patch-elements frame fragments directly from UTF-8 HTML bytes.
+fn visit_fragment_frame(
+    mut remaining: &[u8],
+    mut push: impl FnMut(&[u8]) -> Result<(), ServerError>,
+) -> Result<(), ServerError> {
+    push(b"event: datastar-patch-elements\n")?;
+    if remaining.is_empty() {
+        return push(b"data: \n\n");
     }
-    Ok(data)
+    while !remaining.is_empty() {
+        let (html_line, rest) = remaining.iter().position(|&byte| byte == b'\n').map_or(
+            (remaining, [].as_slice()),
+            |pos| {
+                let line = remaining.get(..pos).unwrap_or_default();
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                let next = remaining.get(pos + 1..).unwrap_or_default();
+                (line, next)
+            },
+        );
+        remaining = rest;
+        for (index, part) in html_line.split(|&byte| byte == b'\r').enumerate() {
+            push(if index == 0 {
+                b"data: elements "
+            } else {
+                b"data: "
+            })?;
+            push(part)?;
+            push(b"\n")?;
+        }
+    }
+    push(b"\n")
+}
+
+/// Encode one SSE patch-elements frame into a single exact-sized owned byte buffer.
+fn ordinary_fragment(html: &[u8], policy: SsePolicy) -> Result<bytes::Bytes, ServerError> {
+    let mut len = 0_usize;
+    visit_fragment_frame(html, |bytes| {
+        len = len
+            .checked_add(bytes.len())
+            .ok_or(ServerError::Memory(MemoryError::ArithmeticOverflow))?;
+        if len > policy.frame_bytes.get() {
+            return Err(ServerError::Limit("SSE frame".into()));
+        }
+        Ok(())
+    })?;
+    let mut frame = Vec::new();
+    frame
+        .try_reserve_exact(len)
+        .map_err(|_| ServerError::Memory(MemoryError::CollectionReservationFailed))?;
+    visit_fragment_frame(html, |bytes| {
+        frame.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    Ok(bytes::Bytes::from(frame))
 }
 
 struct PageRouteSetup<'a, E: Send + 'static, R: Send + Sync + 'static, S: Send + 'static, I> {
@@ -608,7 +627,7 @@ where
             let sampler = effect::effect_from_result! { once; result: sampler, }?;
             let reserved = effect_try_sync! {
                 body: move || page_output.as_ref()
-                    .map(|storage| storage.pages.try_checkout())
+                    .map(|storage| storage.pages.checkout())
                     .transpose(),
                 on_error: move |error| reserve_error(ServerError::Memory(error)),
             }?;
@@ -666,11 +685,11 @@ fn finite_html<E: Send + 'static, R: Send + Sync + 'static>(
 
 fn prepared_fragment(
     mut buffer: BufferLease<'static>,
-    html: &str,
+    html: &[u8],
     policy: SsePolicy,
 ) -> Result<BufferView<'static>, ServerError> {
     buffer.clear();
-    let mut push = |bytes: &[u8]| {
+    visit_fragment_frame(html, |bytes| {
         let end = buffer
             .len()
             .checked_add(bytes.len())
@@ -679,22 +698,6 @@ fn prepared_fragment(
             return Err(ServerError::Limit("SSE frame".into()));
         }
         buffer.extend_from_slice(bytes).map_err(ServerError::Memory)
-    };
-    push(b"event: datastar-patch-elements\n")?;
-    if html.is_empty() {
-        push(b"data: \n")?;
-    } else {
-        for html_line in html.lines() {
-            for (index, line) in html_line.split('\r').enumerate() {
-                push(b"data: ")?;
-                if index == 0 {
-                    push(b"elements ")?;
-                }
-                push(line.as_bytes())?;
-                push(b"\n")?;
-            }
-        }
-    }
-    push(b"\n")?;
+    })?;
     Ok(BufferView::new(buffer.share()))
 }

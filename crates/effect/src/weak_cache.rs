@@ -579,7 +579,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
             let scope = crate::effect! { from_exit_once; exit: checked_scope, }?;
             let entries = match associations.zip(prepared_error.clone()) {
                 Some((pool, errors)) => effect_try_sync! {
-                    body: move || pool.try_checkout().map(|rows| {
+                    body: move || pool.checkout().map(|rows| {
                         Associations::Prepared(PreparedAssociations { rows, generation: 0 })
                     }),
                     on_error: move |error| errors(error),
@@ -956,7 +956,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> WeakCache<K
         let identity = Arc::downgrade(key);
         effect_uninterruptible! { program: { let __dsl_factory = move || {
             if let (Some(retirement), Some(map)) = (&cache.inner.retirement, &cache.inner.prepared_error) {
-                let selected = match retirement.try_checkout() {
+                let selected = match retirement.checkout() {
                     Ok(selected) => selected,
                     Err(error) => {
                         let error = map(error);

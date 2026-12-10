@@ -207,20 +207,82 @@ pub fn resolveBreadcrumbAriaLabel(props: &BreadcrumbProps) -> String {
     }
 }
 
-#[must_use]
-/// Renders breadcrumb markup.
-pub fn Breadcrumb(props: &BreadcrumbProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders `Breadcrumb` with an optional extra class appended without cloning props or attributes.
+pub(crate) fn render_breadcrumb_with_extra_class(
+    props: &BreadcrumbProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let class_parts = [
+        "flex items-center space-x-2 text-sm text-muted-foreground",
+        props.class.as_str(),
+        extra_class,
+    ];
+    let aria_label = if props.aria_label.is_empty() {
+        "Breadcrumb"
+    } else {
+        props.aria_label.as_str()
+    };
     html! {
         nav
-            class=(props.build_classes())
-            aria-label=(resolveBreadcrumbAriaLabel(props))
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            aria-label=(aria_label)
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             ol class="flex items-center space-x-2 list-none" {
                 (children)
+            }
+        }
+    }
+}
+
+#[must_use]
+/// Renders breadcrumb markup.
+pub fn Breadcrumb(props: &BreadcrumbProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_breadcrumb_with_extra_class(props, "", children)
+}
+
+/// Renders `BreadcrumbItem` with an optional prefix class before `props.class` without cloning props or attributes.
+pub(crate) fn render_breadcrumb_item_with_prefix(
+    props: &BreadcrumbItemProps,
+    prefix_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
+    let attrs = &props.attributes;
+    let class_parts = [
+        "hover:text-foreground transition-colors duration-150",
+        if props.current {
+            "text-foreground font-medium pointer-events-none"
+        } else {
+            ""
+        },
+        prefix_class,
+        props.class.as_str(),
+    ];
+    html! {
+        li class="flex items-center space-x-2" {
+            @if props.current {
+                span
+                    class=(shared::render_classes(&class_parts))
+                    aria-current="page"
+                    id=[shared::attr_value(attrs, "id")]
+                    data-testid=[shared::attr_value(attrs, "data-testid")]
+                {
+                    (children)
+                }
+            } @else {
+                a
+                    href=(&props.href)
+                    class=(shared::render_classes(&class_parts))
+                    id=[shared::attr_value(attrs, "id")]
+                    data-testid=[shared::attr_value(attrs, "data-testid")]
+                {
+                    (children)
+                }
             }
         }
     }
@@ -232,31 +294,7 @@ pub fn BreadcrumbItem(
     props: &BreadcrumbItemProps,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
-    let children = children.borrow();
-    let attrs = props.build_attributes();
-    html! {
-        li class="flex items-center space-x-2" {
-            @if props.current {
-                span
-                    class=(props.build_classes())
-                    aria-current=[shared::attr_value(&attrs, "aria-current")]
-                    id=[shared::attr_value(&attrs, "id")]
-                    data-testid=[shared::attr_value(&attrs, "data-testid")]
-                {
-                    (children)
-                }
-            } @else {
-                a
-                    href=(&props.href)
-                    class=(props.build_classes())
-                    id=[shared::attr_value(&attrs, "id")]
-                    data-testid=[shared::attr_value(&attrs, "data-testid")]
-                {
-                    (children)
-                }
-            }
-        }
-    }
+    render_breadcrumb_item_with_prefix(props, "", children)
 }
 
 #[must_use]

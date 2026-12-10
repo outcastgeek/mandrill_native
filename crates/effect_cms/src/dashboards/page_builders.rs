@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::{ResourceDashboardPageVM, ResourceDashboardSectionVM};
 use crate::definitions::{ResourceKind, SharedList};
-use effect::{Effect, effect, effect_sync};
+use effect::{Effect, effect};
 use effect_server::Request;
 
 #[derive(Clone, Debug, Default)]
@@ -30,12 +30,7 @@ fn detached_sections(
     state: ResourceDashboardPageState,
 ) -> Option<SharedList<ResourceDashboardSectionVM>> {
     state.sections.and_then(|sections| {
-        let values = sections.to_vec();
-        if values.is_empty() {
-            None
-        } else {
-            Some(SharedList::new(values))
-        }
+        sections.with(|values| (!values.is_empty()).then(|| SharedList::new(values.to_vec())))
     })
 }
 
@@ -81,8 +76,10 @@ pub fn build_resource_dashboard_page_with_state<
             },
             None => ResourceDashboardPageVM::default(),
         };
-        let state_page = page.clone();
-        let state = effect_sync! { body: move || build_state.as_ref().map_or_else(ResourceDashboardPageState::default, |build| build(state_page.clone())) }?;
+        let state = build_state.as_ref().map_or_else(
+            ResourceDashboardPageState::default,
+            |build| build(page.clone()),
+        );
         page.sections = detached_sections(state);
         page
     }

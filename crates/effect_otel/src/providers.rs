@@ -61,7 +61,10 @@ pub enum LifecyclePhase {
 #[derive(Clone, Debug)]
 pub enum LifecycleCause {
     /// Official SDK error shared without flattening to absence/success.
-    Sdk(#[doc = "Original typed cause retained for this failure."] Arc<opentelemetry_sdk::error::OTelSdkError>),
+    Sdk(
+        #[doc = "Original typed cause retained for this failure."]
+        Arc<opentelemetry_sdk::error::OTelSdkError>,
+    ),
     /// Checked native configuration callback failure or caught panic.
     Native(#[doc = "Original typed cause retained for this failure."] NativeError),
     /// Caller-supplied shutdown budget elapsed before this native operation.
@@ -83,9 +86,15 @@ pub struct LifecycleFailure {
 #[derive(Clone, Debug)]
 enum LifecycleFailures {
     /// Retain the ordered lifecycle failures through shared ownership.
-    Shared(#[doc = "Shared owner retaining the selected native resource or ordered failure records."] Arc<[LifecycleFailure]>),
+    Shared(
+        #[doc = "Shared owner retaining the selected native resource or ordered failure records."]
+        Arc<[LifecycleFailure]>,
+    ),
     /// Retain the single lifecycle failure directly in the report value.
-    Inline(#[doc = "Single lifecycle failure stored inline when shared report retention is unavailable."] [LifecycleFailure; 1]),
+    Inline(
+        #[doc = "Single lifecycle failure stored inline when shared report retention is unavailable."]
+         [LifecycleFailure; 1],
+    ),
 }
 impl std::ops::Deref for LifecycleFailures {
     /// Underlying resource exposed through this ownership wrapper.
@@ -188,9 +197,15 @@ impl ShutdownPolicy {
 /// Capability state controlling access to ordinary admission or prepared export storage.
 enum ProviderAccess {
     /// Use the ordinary shared ownership or admission route.
-    Ordinary(#[doc = "Selected admission authority retained while provider operations are accepted."] effect::ProviderAdmission),
+    Ordinary(
+        #[doc = "Selected admission authority retained while provider operations are accepted."]
+        effect::ProviderAdmission,
+    ),
     /// Use explicitly provisioned fixed storage and admission.
-    Prepared(#[doc = "Selected admission authority retained while provider operations are accepted."] PreparedProviderAdmission),
+    Prepared(
+        #[doc = "Selected admission authority retained while provider operations are accepted."]
+        PreparedProviderAdmission,
+    ),
 }
 
 /// The native trace, metric, and log providers acquired and closed as one lifecycle.

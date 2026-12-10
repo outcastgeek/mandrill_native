@@ -157,12 +157,12 @@ pub fn author_line(role: &str, company: &str) -> String {
 #[must_use]
 /// Renders testimonial card markup.
 pub fn TestimonialCard(props: &TestimonialCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&["p-6 flex flex-col gap-4", props.class.as_str()]))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if props.rating > 0.0 {
                 (StarRating(&StarRatingProps::default()
@@ -172,7 +172,7 @@ pub fn TestimonialCard(props: &TestimonialCardProps) -> Markup {
                     .with_color("yellow")))
             }
             blockquote class="text-lg leading-relaxed" {
-                (format!("\"{}\"", props.quote))
+                "\"" (&props.quote) "\""
             }
             div class="flex items-center gap-3 mt-auto" {
                 @if !props.avatar_url.is_empty() {
@@ -180,20 +180,25 @@ pub fn TestimonialCard(props: &TestimonialCardProps) -> Markup {
                 } @else if !props.name.is_empty() {
                     div class="w-12 h-12 rounded-full bg-muted flex items-center justify-center" {
                         span class="text-xl font-bold" {
-                            (author_initial(&props.name))
+                            @if let Some(ch) = props.name.chars().next() {
+                                (ch)
+                            }
                         }
                     }
                 }
                 div class="flex-1" {
                     div class="font-semibold" { (&props.name) }
                     div class="text-sm" {
-                        (author_line(&props.role, &props.company))
+                        (&props.role)
+                        @if !props.company.is_empty() {
+                            " at " (&props.company)
+                        }
                     }
                 }
                 @if !props.company_logo.is_empty() {
                     img
                         src=(&props.company_logo)
-                        alt=(format!("{} logo", props.company))
+                        alt=(maud::display(format_args!("{} logo", props.company)))
                         class="h-8 w-auto opacity-60";
                 }
             }

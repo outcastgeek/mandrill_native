@@ -28,23 +28,15 @@ struct ProgramAllocatorUsage(ImplicitlyCopyable, Writable):
     var process: ProgramAllocatorTraffic
 
 
+@inline(.always)
 def _increment(mut counter: Atomic[Int]):
-    while True:
-        var expected = counter.load[ordering=Ordering.relaxed]()
-        if expected == Int.max:
-            return
-        if counter.compare_exchange[
-            success_ordering=Ordering.relaxed,
-            failure_ordering=Ordering.relaxed,
-        ](expected, expected + 1):
-            return
+    _ = counter.fetch_add[ordering=Ordering.relaxed](1)
 
 
+@inline(.always)
 def _raise_high_water(mut counter: Atomic[Int], live: Int):
-    while True:
-        var expected = counter.load[ordering=Ordering.relaxed]()
-        if live <= expected:
-            return
+    var expected = counter.load[ordering=Ordering.relaxed]()
+    while live > expected:
         if counter.compare_exchange[
             success_ordering=Ordering.relaxed,
             failure_ordering=Ordering.relaxed,
@@ -62,6 +54,7 @@ struct _TrafficCounters(Movable):
         self.refusals = Atomic(0)
         self.live = Atomic(0)
 
+    @inline(.always)
     def snapshot(self) -> ProgramAllocatorTraffic:
         return ProgramAllocatorTraffic(
             self.calls.load[ordering=Ordering.relaxed](),
@@ -88,6 +81,7 @@ struct _ProgramCounters(Movable):
         self.bootstrap = _TrafficCounters()
         self.process = _TrafficCounters()
 
+    @inline(.always)
     def _unsafe_pointer(self) -> Pointer[Self, MutUntrackedOrigin]:
         # Only atomic fields are mutated through this invocation-local pointer.
         # Accounting operations never retain the pointer or its owner.
@@ -95,6 +89,7 @@ struct _ProgramCounters(Movable):
             unsafe_from_address=Int(Pointer(to=self))
         )
 
+    @inline(.always)
     def allocation_attempt(self, bootstrap: Bool):
         var counters = self._unsafe_pointer()
         _increment(counters[].calls)
@@ -103,6 +98,7 @@ struct _ProgramCounters(Movable):
         else:
             _increment(counters[].process.calls)
 
+    @inline(.always)
     def allocation_refused(self, bootstrap: Bool):
         var counters = self._unsafe_pointer()
         _increment(counters[].refusals)
@@ -111,6 +107,7 @@ struct _ProgramCounters(Movable):
         else:
             _increment(counters[].process.refusals)
 
+    @inline(.always)
     def allocation_succeeded(self, size: Int, bootstrap: Bool):
         # Matching live allocations fit within the disjoint selected backing.
         var counters = self._unsafe_pointer()
@@ -127,6 +124,7 @@ struct _ProgramCounters(Movable):
                 size
             )
 
+    @inline(.always)
     def deallocated(self, size: Int, bootstrap: Bool):
         # The caller supplies the original provenance and requested payload size.
         var counters = self._unsafe_pointer()
@@ -141,6 +139,7 @@ struct _ProgramCounters(Movable):
                 size
             )
 
+    @inline(.always)
     def snapshot(
         self, bootstrap_reserved: Int, process_reserved: Int
     ) -> ProgramAllocatorUsage:

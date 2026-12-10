@@ -72,6 +72,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &AlertProps) -> AlertProps {
@@ -87,8 +88,12 @@ fn addNeomorphClasses(props: &AlertProps) -> AlertProps {
 #[must_use]
 /// Renders `Alert` using the base markup with this family's styling applied.
 pub fn Alert(props: &AlertProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Alert(&neo_props, children)
+    base::render_alert_with_prefixes(
+        props,
+        "neomorph-flat",
+        shared::alert_variant_classes(props.variant),
+        children,
+    )
 }
 
 #[cfg(test)]

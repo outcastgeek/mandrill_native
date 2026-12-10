@@ -153,30 +153,49 @@ fn error_icon() -> Markup {
 }
 
 /// Computes error container for the component's markup or client-side bindings.
-fn error_container(props: &FormErrorProps, body: impl std::borrow::Borrow<Markup>) -> Markup {
+fn error_container(
+    props: &FormErrorProps,
+    extra_class: &str,
+    body: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let body = body.borrow();
-    let attrs = props.build_attributes();
+    let size_class = match props.size {
+        shared::SIZE_XS => "text-xs",
+        shared::SIZE_SM => "text-sm",
+        shared::SIZE_MD => "text-base",
+        shared::SIZE_LG => "text-lg",
+        _ => "",
+    };
+    let class_parts = [
+        "flex items-start gap-1.5 text-destructive font-medium",
+        size_class,
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         div
             id=[shared::optional_attr(&props.id)]
-            class=(props.build_classes())
-            role=(shared::attr_value(&attrs, "role").unwrap_or("alert"))
-            aria-live=[shared::attr_value(&attrs, "aria-live")]
-            title=[shared::attr_value(&attrs, "title")]
+            class=(shared::render_classes(&class_parts))
+            role="alert"
+            aria-live=[shared::attr_or(&props.attributes, "aria-live", props.aria_live)]
+            title=[shared::attr_value(&props.attributes, "title")]
         {
             (body)
         }
     }
 }
 
-#[must_use]
-/// Renders form error markup.
-pub fn FormError(props: &FormErrorProps) -> Markup {
+/// Renders form error markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_form_error_with_extra_class(
+    props: &FormErrorProps,
+    extra_class: &str,
+) -> Markup {
     if props.message.is_empty() {
         return html! {};
     }
     error_container(
         props,
+        extra_class,
         html! {
             @if props.show_icon {
                 (error_icon())
@@ -187,13 +206,23 @@ pub fn FormError(props: &FormErrorProps) -> Markup {
 }
 
 #[must_use]
-/// Renders form error with icon markup.
-pub fn FormErrorWithIcon(props: &FormErrorProps, icon: Option<Markup>) -> Markup {
+/// Renders form error markup.
+pub fn FormError(props: &FormErrorProps) -> Markup {
+    render_form_error_with_extra_class(props, "")
+}
+
+/// Renders form error with icon markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_form_error_with_icon_with_extra_class(
+    props: &FormErrorProps,
+    extra_class: &str,
+    icon: Option<Markup>,
+) -> Markup {
     if props.message.is_empty() {
         return html! {};
     }
     error_container(
         props,
+        extra_class,
         html! {
             @if let Some(icon) = icon {
                 div class="flex-shrink-0 mt-0.5" {
@@ -206,20 +235,30 @@ pub fn FormErrorWithIcon(props: &FormErrorProps, icon: Option<Markup>) -> Markup
 }
 
 #[must_use]
-/// Renders form error list markup.
-pub fn FormErrorList(errors: &[&str], props: &FormErrorProps) -> Markup {
+/// Renders form error with icon markup.
+pub fn FormErrorWithIcon(props: &FormErrorProps, icon: Option<Markup>) -> Markup {
+    render_form_error_with_icon_with_extra_class(props, "", icon)
+}
+
+/// Renders form error list markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_form_error_list_with_extra_class(
+    errors: &[&str],
+    props: &FormErrorProps,
+    extra_class: &str,
+) -> Markup {
     if errors.is_empty() {
         return html! {};
     }
     error_container(
         props,
+        extra_class,
         html! {
             @if props.show_icon {
                 (error_icon())
             }
             div class="flex-1" {
-                @if errors.len() == 1 {
-                    span { (errors[0]) }
+                @if let [single] = errors {
+                    span { (single) }
                 } @else {
                     ul class="list-disc list-inside space-y-1" {
                         @for err in errors {
@@ -230,6 +269,12 @@ pub fn FormErrorList(errors: &[&str], props: &FormErrorProps) -> Markup {
             }
         },
     )
+}
+
+#[must_use]
+/// Renders form error list markup.
+pub fn FormErrorList(errors: &[&str], props: &FormErrorProps) -> Markup {
+    render_form_error_list_with_extra_class(errors, props, "")
 }
 
 #[must_use]

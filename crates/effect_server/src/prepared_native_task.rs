@@ -147,6 +147,7 @@ use effect::prepared_provider::{
     ProviderSettlement, ProviderWorkingSet,
 };
 use effect::{Defect, PreparedPanicPool, PreparedPanicReservation};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Wake an observer whose pending receipt state has been updated.
@@ -226,6 +227,8 @@ pub struct PreparedNativeTaskPool<
 > {
     /// Fixed registry of reusable task receipt slots.
     records: FixedVector<'static, SharedSlot<'static, TaskRecord<E, R, D>>>,
+    /// Rotating start index for amortized O(1) free-slot lookup.
+    cursor: AtomicUsize,
     /// Selected provider that consumes admitted native futures.
     submitter: PreparedSubmitter<PreparedNativeTaskFuture, (), D>,
     /// Physical frames used to construct native tasks and post-retirement leases.
@@ -280,6 +283,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static, D: ProviderWorkingSet>
         }
         Ok(Self {
             records,
+            cursor: AtomicUsize::new(0),
             submitter,
             frames,
             panics,
@@ -296,26 +300,32 @@ impl<E: Send + 'static, R: Send + Sync + 'static, D: ProviderWorkingSet>
         connection: &ConnectionHandle<E, R>,
     ) -> Result<&TaskRecord<E, R, D>, ProviderRefusal> {
         let mut owner = Some(connection.try_clone().map_err(ProviderRefusal::Memory)?);
+        let slice = self.records.as_slice();
         let mut selected: Option<&TaskRecord<E, R, D>> = None;
-        for record in self.records.as_slice() {
-            let mut state = record
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*state, TaskState::Vacant) {
-                let Some(connection) = owner.take() else {
-                    break;
-                };
-                *state = TaskState::Busy {
-                    connection,
-                    cancel: false,
-                    notify: false,
-                    abandoned: false,
-                    waiter: None,
-                };
-                drop(state);
-                selected = Some(record);
-                break;
+        if !slice.is_empty() {
+            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
+            if let Some((head, tail)) = slice.split_at_checked(start) {
+                for record in tail.iter().chain(head.iter()) {
+                    let mut state = record
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if matches!(*state, TaskState::Vacant) {
+                        let Some(connection) = owner.take() else {
+                            break;
+                        };
+                        *state = TaskState::Busy {
+                            connection,
+                            cancel: false,
+                            notify: false,
+                            abandoned: false,
+                            waiter: None,
+                        };
+                        drop(state);
+                        selected = Some(record);
+                        break;
+                    }
+                }
             }
         }
         drop(owner);

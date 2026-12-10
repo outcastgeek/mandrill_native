@@ -90,7 +90,7 @@ impl<P: PreparedStreamPull> PreparedStream<P> {
         memory: &PreparedChunkPool<P::Item>,
         on_capacity: impl FnOnce(MemoryError) -> P::Error + Send,
     ) -> Exit<PreparedChunkValues<P::Item>, P::Error> {
-        let mut output = match memory.try_checkout() {
+        let mut output = match memory.checkout() {
             Ok(output) => output,
             Err(error) => return Exit::Fail(on_capacity(error)),
         };
@@ -125,7 +125,7 @@ impl<P: PreparedStreamPull> PreparedStream<P> {
         mut step: impl FnMut(&mut S, P::Item) -> Result<(), P::Error> + Send,
         on_capacity: impl FnOnce(MemoryError) -> P::Error + Send,
     ) -> Exit<PreparedFoldValue<S>, P::Error> {
-        let state = match memory.slots.try_checkout() {
+        let state = match memory.slots.checkout() {
             Ok(state) => state,
             Err(error) => return Exit::Fail(on_capacity(error)),
         };

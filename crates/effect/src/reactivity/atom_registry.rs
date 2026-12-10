@@ -81,7 +81,9 @@ pub enum AtomRegistryError {
     /// The ation failed validation. Carries `InvalidationError`.
     Invalidation(/** Failure from the registry's invalidation publisher. */ InvalidationError),
     /// The removal committed, but publishing its invalidation failed. Retains the `InvalidationError` detail.
-    RemovalCommittedWithoutInvalidation(/** Publication failure after graph removal was committed. */ InvalidationError),
+    RemovalCommittedWithoutInvalidation(
+        /** Publication failure after graph removal was committed. */ InvalidationError,
+    ),
     /// The  already exists or occurred twice. Carries `AtomId`.
     Duplicate(/** Identity already occupied by a registration. */ AtomId),
     /// No matching value exists. Carries `AtomId`.
@@ -128,7 +130,7 @@ impl Graph {
         match &self.sets {
             Some(pool) => {
                 let retained = pool.try_clone()?;
-                let values = pool.try_checkout()?;
+                let values = pool.checkout()?;
                 Ok(Set::Regional(LeasedSet {
                     values,
                     pool: retained,
@@ -954,7 +956,7 @@ fn reaches(graph: &Graph, from: &AtomId, target: &AtomId) -> Result<bool, AtomRe
     pending
         .insert(from.clone())
         .map_err(AtomRegistryError::Memory)?;
-    while let Some(current) = pending.pop_first() {
+    while let Some(current) = pending.pop_last() {
         if &current == target {
             return Ok(true);
         }
@@ -981,7 +983,7 @@ fn affected_atoms(graph: &Graph, id: &AtomId) -> Result<Set<AtomId>, AtomRegistr
     pending
         .insert(id.clone())
         .map_err(AtomRegistryError::Memory)?;
-    while let Some(current) = pending.pop_first() {
+    while let Some(current) = pending.pop_last() {
         if affected
             .insert(current.clone())
             .map_err(AtomRegistryError::Memory)?

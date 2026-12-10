@@ -126,6 +126,33 @@ def child(value: JsonValue, index: Int) raises BinaryError -> JsonValue:
         raise BinaryError.backing_issue(issue^)
 
 
+def _first_child_index(value: JsonValue) raises BinaryError -> Int:
+    try:
+        var first = value.view().first_child()
+        if first:
+            return first.value()._index
+        return -1
+    except issue:
+        raise BinaryError.backing_issue(issue^)
+
+
+def _next_node(
+    value: JsonValue, mut cursor: Int
+) raises BinaryError -> JsonValue:
+    if cursor < 0:
+        raise BinaryError.schema(
+            SchemaIssue(SchemaIssueKind.invalid_definition)
+        )
+    var current_index = cursor
+    try:
+        var view = value._view_at(current_index)
+        var following = view.next_sibling()
+        cursor = following.value()._index if following else -1
+        return value._materialize(view)
+    except issue:
+        raise BinaryError.backing_issue(issue^)
+
+
 def schema_child(value: SchemaAst, index: Int) raises BinaryError -> SchemaAst:
     try:
         return value.child(index)
@@ -304,8 +331,20 @@ def _primitive[
         var size = count(value)
         budget.collection(size)
         u64(output, UInt64(size), initial, budget.limits)
+        var view = value.view()
+        var cursor: Optional[type_of(view)]
+        try:
+            cursor = view.first_child()
+        except issue:
+            raise BinaryError.backing_issue(issue^)
         for index in range(size):
-            var item = child(value, index)
+            if not cursor:
+                raise BinaryError.schema(
+                    SchemaIssue(
+                        SchemaIssueKind.collection_limit, 0, size, index
+                    )
+                )
+            var item = cursor.take()
             var integer: UInt64
             try:
                 integer = item.as_u64()
@@ -326,6 +365,10 @@ def _primitive[
                     memory,
                 )
             byte(output, UInt8(integer), initial, budget.limits)
+            try:
+                cursor = item.next_sibling()
+            except issue:
+                raise BinaryError.backing_issue(issue^)
     else:
         raise BinaryError.schema(
             SchemaIssue(SchemaIssueKind.invalid_definition)
@@ -392,21 +435,56 @@ def _constraint(schema: SchemaAst, value: JsonValue) raises BinaryError:
                 raise BinaryError.schema(SchemaIssue(SchemaIssueKind.pattern))
 
 
-def _ordered_child(value: JsonValue, rank: Int) raises BinaryError -> JsonValue:
+def _ordered_next(
+    value: JsonValue, mut last_index: Int
+) raises BinaryError -> JsonValue:
     # Ordinary Rust JsonValue object maps have sorted keys; prepared documents
-    # preserve input order. Rank selection needs no extra allocation or key copy.
-    var size = count(value)
-    for index in range(size):
-        var candidate = child(value, index)
-        var name = member(candidate)
-        var preceding = 0
-        for other_index in range(size):
-            var other = child(value, other_index)
-            if _compare(member(other), name) < 0:
-                preceding += 1
-        if preceding == rank:
-            return candidate^
-    raise BinaryError.schema(SchemaIssue(SchemaIssueKind.invalid_definition))
+    # preserve input order. Tracking last_index selects each next key in O(N)
+    # without cloning or spinlocks during the scan.
+    var view = value.view()
+    var best_index = -1
+    try:
+        var cursor = view.first_child()
+        if last_index < 0:
+            while cursor:
+                var candidate = cursor.take()
+                var name = candidate.member_name()
+                if (
+                    best_index < 0
+                    or _compare(name, value._view_at(best_index).member_name())
+                    < 0
+                ):
+                    best_index = candidate._index
+                cursor = candidate.next_sibling()
+        else:
+            var prev_name = value._view_at(last_index).member_name()
+            while cursor:
+                var candidate = cursor.take()
+                var name = candidate.member_name()
+                var cmp = _compare(name, prev_name)
+                if cmp == 0 and candidate._index != last_index:
+                    raise SchemaIssue(SchemaIssueKind.invalid_definition)
+                if cmp > 0:
+                    if (
+                        best_index < 0
+                        or _compare(
+                            name, value._view_at(best_index).member_name()
+                        )
+                        < 0
+                    ):
+                        best_index = candidate._index
+                cursor = candidate.next_sibling()
+    except issue:
+        raise BinaryError.backing_issue(issue^)
+    if best_index < 0:
+        raise BinaryError.schema(
+            SchemaIssue(SchemaIssueKind.invalid_definition)
+        )
+    last_index = best_index
+    try:
+        return value._at_node(best_index)
+    except issue:
+        raise BinaryError.backing_issue(issue^)
 
 
 def _step[
@@ -445,6 +523,8 @@ def _step[
             frame.count = count(b)
             frame.mode = 9 if ak == ValueKind.array else 10
             if equal:
+                frame.node = _first_child_index(a)
+                frame.start = _first_child_index(b)
                 stack.push(frame^)
                 return
         if not equal:
@@ -453,10 +533,14 @@ def _step[
     if frame.mode == 9 or frame.mode == 10:
         if frame.next == frame.count:
             return
-        var b = child(frame.literal.value(), frame.next)
+        var b_cursor = frame.start
+        var b = _next_node(frame.literal.value(), b_cursor)
+        frame.start = b_cursor
         var a: JsonValue
         if frame.mode == 9:
-            a = child(frame.value.value(), frame.next)
+            var a_cursor = frame.node
+            a = _next_node(frame.value.value(), a_cursor)
+            frame.node = a_cursor
         else:
             var found = field(frame.value.value(), member(b))
             if not found:
@@ -500,11 +584,15 @@ def _step[
             next = found.take()
             schema = shape_retained(property.schema())
         else:
-            next = _ordered_child(
-                frame.value.value(), index
-            ) if frame.mode == 6 and frame.parent == 0 else child(
-                frame.value.value(), index
-            )
+            if frame.mode == 6 and frame.parent == 0:
+                var last = frame.start
+                next = _ordered_next(frame.value.value(), last)
+                frame.start = last
+            else:
+                var node_cursor = frame.node
+                frame.start = node_cursor
+                next = _next_node(frame.value.value(), node_cursor)
+                frame.node = node_cursor
             if frame.mode == 6:
                 string(output, member(next), initial, budget.limits)
             if frame.mode == 2:
@@ -546,6 +634,8 @@ def _step[
             frame.count = count(value)
             budget.collection(frame.count)
             frame.mode = 5 if actual == ValueKind.array else 6
+            frame.node = _first_child_index(value)
+            frame.start = -1
             byte(
                 output,
                 UInt8(7 if actual == ValueKind.array else 8),
@@ -631,10 +721,12 @@ def _step[
                 raise BinaryError.limited(BinaryResource.Width)
             frame.mode = 2
             frame.count = size
+            frame.node = _first_child_index(value)
             u64(output, UInt64(size), initial, budget.limits)
         elif sk == ShapeKind.tuple:
             frame.mode = 3
             frame.count = schema.child_count()
+            frame.node = _first_child_index(value)
             budget.collection(frame.count)
             if size != frame.count:
                 raise BinaryError.schema(
@@ -647,11 +739,20 @@ def _step[
             frame.count = schema.child_count()
             budget.collection(frame.count)
             if node.unknown_fields.rejects:
-                for index in range(size):
-                    var item = _ordered_child(
-                        value, index
-                    ) if frame.parent == 0 else child(value, index)
-                    var name = member(item)
+                var view = value.view()
+                var cursor: Optional[type_of(view)]
+                try:
+                    cursor = view.first_child()
+                except issue:
+                    raise BinaryError.backing_issue(issue^)
+                var unknown_index = -1
+                while cursor:
+                    var item = cursor.take()
+                    var name: type_of(item.member_name())
+                    try:
+                        name = item.member_name()
+                    except issue:
+                        raise BinaryError.schema(issue^)
                     var found = False
                     for property_index in range(frame.count):
                         ref property = node.children.value()._unsafe_at(
@@ -666,7 +767,32 @@ def _step[
                             found = True
                             break
                     if not found:
-                        raise sources.diagnostics.unknown(name, memory)
+                        if frame.parent != 0:
+                            raise sources.diagnostics.unknown(name, memory)
+                        if unknown_index < 0:
+                            unknown_index = item._index
+                        else:
+                            var prev_name: type_of(item.member_name())
+                            try:
+                                prev_name = value._view_at(
+                                    unknown_index
+                                ).member_name()
+                            except issue:
+                                raise BinaryError.schema(issue^)
+                            if _compare(name, prev_name) < 0:
+                                unknown_index = item._index
+                    try:
+                        cursor = item.next_sibling()
+                    except issue:
+                        raise BinaryError.backing_issue(issue^)
+                if unknown_index >= 0:
+                    var unknown_view = value._view_at(unknown_index)
+                    var unknown_name: type_of(unknown_view.member_name())
+                    try:
+                        unknown_name = unknown_view.member_name()
+                    except issue:
+                        raise BinaryError.schema(issue^)
+                    raise sources.diagnostics.unknown(unknown_name, memory)
         stack.push(frame^)
 
 
@@ -713,14 +839,15 @@ def encode_payload_with_sources[
                         except issue:
                             failure = BinaryError.schema(issue^)
                     elif frame.mode == 6:
-                        var item = _ordered_child(
-                            frame.value.value(), index
-                        ) if frame.parent == 0 else child(
-                            frame.value.value(), index
+                        var item_view = frame.value.value()._view_at(
+                            frame.start
                         )
-                        failure = sources.diagnostics.field(
-                            failure.take(), member(item), memory
-                        )
+                        try:
+                            failure = sources.diagnostics.field(
+                                failure.take(), item_view.member_name(), memory
+                            )
+                        except issue:
+                            failure = BinaryError.backing_issue(issue^)
                     else:
                         failure = sources.diagnostics.index(
                             failure.take(), index, memory

@@ -87,6 +87,11 @@ impl InputBytes {
         Self::from(crate::validation::trim_unicode_whitespace(self.as_bytes()))
     }
 
+    /// Whether the bytes contain no non-whitespace Unicode scalars or raw bytes.
+    pub(crate) fn is_blank(&self) -> bool {
+        crate::validation::trim_unicode_whitespace(self.as_bytes()).is_empty()
+    }
+
     /// Borrow the exact bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
@@ -206,9 +211,7 @@ impl PartialEq for MutationResult {
             && self.action == other.action
             && self.redirect_route == other.redirect_route
             && self.redirect_language == other.redirect_language
-            && self
-                .redirect_params
-                .with(|left| other.redirect_params.with(|right| left == right))
+            && self.redirect_params.eq_contents(&other.redirect_params)
     }
 }
 
@@ -469,6 +472,42 @@ where
         })
     }
 
+    /// Synchronously resolve the actions offered for an already-borrowed definition.
+    pub(crate) fn actions_for_definition(
+        &self,
+        request: &Request,
+        kind: &ResourceKind,
+        definition: &ResourceDefinition,
+    ) -> Vec<SubmitActionVM> {
+        resolve_available_actions(
+            definition,
+            request,
+            kind,
+            self.options.resolve_action_label.as_ref(),
+        )
+    }
+
+    /// Report whether this command service shares the supplied registry instance.
+    pub(crate) fn shares_registry(&self, resources: &Arc<dyn Registry + Send + Sync>) -> bool {
+        std::ptr::eq(
+            Arc::as_ptr(&self.resources).cast::<()>(),
+            Arc::as_ptr(resources).cast::<()>(),
+        )
+    }
+
+    /// Synchronously resolve the actions offered for a kind in declaration order.
+    pub(crate) fn actions_sync(
+        &self,
+        request: &Request,
+        kind: &ResourceKind,
+    ) -> Result<Vec<SubmitActionVM>, UnknownResourceKind> {
+        let mut actions = Vec::new();
+        self.resources.visit_definition(kind, &mut |definition| {
+            actions = self.actions_for_definition(request, kind, definition);
+        })?;
+        Ok(actions)
+    }
+
     /// Return the actions offered for a kind, in declaration order.
     ///
     /// A definition declaring widgets appends the translation action once. The
@@ -479,8 +518,7 @@ where
         request: &Request,
         kind: &ResourceKind,
     ) -> Effect<Vec<SubmitActionVM>, UnknownResourceKind, R> {
-        let resources = Arc::clone(&self.resources);
-        let label = self.options.resolve_action_label.clone();
+        let service = self.clone();
         let request = match request.try_clone() {
             Ok(request) => request,
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
@@ -488,11 +526,7 @@ where
         let kind = kind.clone();
         effect_try_sync! {
             body {
-                let mut actions = Vec::new();
-                resources.visit_definition(&kind, &mut |definition| {
-                    actions = resolve_available_actions(definition, &request, &kind, label.as_ref());
-                })?;
-                Ok(actions)
+                service.actions_sync(&request, &kind)
             },
         }
     }

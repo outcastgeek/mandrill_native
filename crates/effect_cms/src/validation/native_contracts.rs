@@ -330,27 +330,96 @@ pub fn validate_native_command_input(
     }
     Ok(())
 }
+fn input_bytes_json(value: &crate::commands::InputBytes) -> JsonValue {
+    JsonValue::String(crate::byte_text::encoding_text(value.as_bytes()))
+}
+
 /// Canonical command-input DTO fields; submitted bytes convert only at JSON encoding.
 #[must_use]
 pub fn native_command_input_document(value: &crate::commands::CommandInput) -> JsonValue {
     let list = &value.list_query;
     let detail = &value.detail_query;
-    let filters: BTreeMap<_, _> = list
-        .filters
-        .iter()
-        .map(|(key, value)| (key.as_str(), value))
-        .collect();
-    let filter_values: BTreeMap<_, _> = list
-        .filter_values
-        .iter()
-        .map(|(key, value)| (key.as_str(), value))
-        .collect();
-    serde_json::json!({"Kind":value.kind.as_str(),"Action":value.action.as_str(),"ListQuery":{"Page":list.page,"PageSize":list.page_size,"Search":list.search,"Sort":list.sort,"Filters":filters,"FilterValues":filter_values},"DetailQuery":{"ID":detail.id,"Slug":detail.slug,"Parent":detail.parent,"Locale":detail.locale},"FormValues":value.form_values})
+    let mut filters = serde_json::Map::new();
+    for (key, filter_value) in &list.filters {
+        filters.insert(key.as_str().to_owned(), input_bytes_json(filter_value));
+    }
+    let mut filter_values = serde_json::Map::new();
+    for (key, values) in &list.filter_values {
+        filter_values.insert(
+            key.as_str().to_owned(),
+            JsonValue::Array(values.iter().map(input_bytes_json).collect()),
+        );
+    }
+    let mut list_query = serde_json::Map::new();
+    list_query.insert("Page".to_owned(), JsonValue::Number(list.page.into()));
+    list_query.insert(
+        "PageSize".to_owned(),
+        JsonValue::Number(list.page_size.into()),
+    );
+    list_query.insert("Search".to_owned(), input_bytes_json(&list.search));
+    list_query.insert("Sort".to_owned(), input_bytes_json(&list.sort));
+    list_query.insert("Filters".to_owned(), JsonValue::Object(filters));
+    list_query.insert("FilterValues".to_owned(), JsonValue::Object(filter_values));
+
+    let mut detail_query = serde_json::Map::new();
+    detail_query.insert("ID".to_owned(), input_bytes_json(&detail.id));
+    detail_query.insert("Slug".to_owned(), input_bytes_json(&detail.slug));
+    detail_query.insert("Parent".to_owned(), input_bytes_json(&detail.parent));
+    detail_query.insert("Locale".to_owned(), input_bytes_json(&detail.locale));
+
+    let mut form_values = serde_json::Map::new();
+    for (key, form_value) in &value.form_values {
+        form_values.insert(
+            crate::byte_text::encoding_text(key.as_bytes()),
+            input_bytes_json(form_value),
+        );
+    }
+
+    let mut document = serde_json::Map::new();
+    document.insert(
+        "Kind".to_owned(),
+        JsonValue::String(value.kind.as_str().to_owned()),
+    );
+    document.insert(
+        "Action".to_owned(),
+        JsonValue::String(value.action.as_str().to_owned()),
+    );
+    document.insert("ListQuery".to_owned(), JsonValue::Object(list_query));
+    document.insert("DetailQuery".to_owned(), JsonValue::Object(detail_query));
+    document.insert("FormValues".to_owned(), JsonValue::Object(form_values));
+    JsonValue::Object(document)
 }
 /// Canonical mutation result document, reading the shared redirect map at invocation.
 #[must_use]
 pub fn native_mutation_result_document(value: &crate::commands::MutationResult) -> JsonValue {
-    value.redirect_params.with(|params| serde_json::json!({"Kind":value.kind.as_str(),"Action":value.action.as_str(),"RedirectRoute":value.redirect_route,"RedirectLanguage":value.redirect_language,"RedirectParams":params}))
+    value.redirect_params.with(|params| {
+        let mut redirect_params = serde_json::Map::new();
+        for (key, param_value) in params {
+            redirect_params.insert(key.clone(), JsonValue::String(param_value.clone()));
+        }
+        let mut document = serde_json::Map::new();
+        document.insert(
+            "Kind".to_owned(),
+            JsonValue::String(value.kind.as_str().to_owned()),
+        );
+        document.insert(
+            "Action".to_owned(),
+            JsonValue::String(value.action.as_str().to_owned()),
+        );
+        document.insert(
+            "RedirectRoute".to_owned(),
+            JsonValue::String(value.redirect_route.clone()),
+        );
+        document.insert(
+            "RedirectLanguage".to_owned(),
+            JsonValue::String(value.redirect_language.clone()),
+        );
+        document.insert(
+            "RedirectParams".to_owned(),
+            JsonValue::Object(redirect_params),
+        );
+        JsonValue::Object(document)
+    })
 }
 /// Canonical validation result document. Non-finite issue arguments are encoding errors.
 ///
@@ -361,25 +430,80 @@ pub fn native_validation_result_document(
 ) -> Result<JsonValue, SchemaIssue> {
     let mut issues = Vec::with_capacity(value.issues.len());
     for issue in &value.issues {
-        let mut args = BTreeMap::new();
-        for (key, value) in &issue.args {
-            let value = match value {
-                ValidationArgument::Integer(value) => serde_json::json!(value),
-                ValidationArgument::Text(value) => serde_json::json!(value),
-                ValidationArgument::Number(value) => {
-                    if !value.is_finite() {
-                        return Err(SchemaIssue::new(effect::SchemaIssueKind::JsonEncoding {
+        let mut args = serde_json::Map::new();
+        for (key, argument) in &issue.args {
+            let encoded = match argument {
+                ValidationArgument::Integer(number) => JsonValue::Number((*number).into()),
+                ValidationArgument::Text(text) => JsonValue::String(text.clone()),
+                ValidationArgument::Number(number) => serde_json::Number::from_f64(*number)
+                    .map(JsonValue::Number)
+                    .ok_or_else(|| {
+                        SchemaIssue::new(effect::SchemaIssueKind::JsonEncoding {
                             detail: "non-finite validation argument".into(),
-                        }));
-                    }
-                    serde_json::json!(value)
-                }
+                        })
+                    })?,
             };
-            args.insert(key, value);
+            args.insert(key.clone(), encoded);
         }
-        issues.push(serde_json::json!({"Code":issue.code.as_str(),"Source":issue.source.as_str(),"Scope":issue.scope.as_str(),"Path":issue.path,"Field":issue.field,"FieldID":issue.field_id,"FieldKey":issue.field_key,"SectionKey":issue.section_key,"MessageKey":issue.message_key,"Args":args,"Message":issue.message}));
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "Code".to_owned(),
+            JsonValue::String(issue.code.as_str().to_owned()),
+        );
+        entry.insert(
+            "Source".to_owned(),
+            JsonValue::String(issue.source.as_str().to_owned()),
+        );
+        entry.insert(
+            "Scope".to_owned(),
+            JsonValue::String(issue.scope.as_str().to_owned()),
+        );
+        entry.insert("Path".to_owned(), JsonValue::String(issue.path.clone()));
+        entry.insert("Field".to_owned(), JsonValue::String(issue.field.clone()));
+        entry.insert(
+            "FieldID".to_owned(),
+            JsonValue::String(issue.field_id.clone()),
+        );
+        entry.insert(
+            "FieldKey".to_owned(),
+            JsonValue::String(issue.field_key.clone()),
+        );
+        entry.insert(
+            "SectionKey".to_owned(),
+            JsonValue::String(issue.section_key.clone()),
+        );
+        entry.insert(
+            "MessageKey".to_owned(),
+            JsonValue::String(issue.message_key.clone()),
+        );
+        entry.insert("Args".to_owned(), JsonValue::Object(args));
+        entry.insert(
+            "Message".to_owned(),
+            JsonValue::String(issue.message.clone()),
+        );
+        issues.push(JsonValue::Object(entry));
     }
-    Ok(
-        serde_json::json!({"Action":value.action.as_str(),"Code":value.code.as_str(),"Message":value.message,"Issues":issues,"SubmitDisabled":value.submit_disabled,"RequiresRehydrate":value.requires_rehydrate}),
-    )
+    let mut document = serde_json::Map::new();
+    document.insert(
+        "Action".to_owned(),
+        JsonValue::String(value.action.as_str().to_owned()),
+    );
+    document.insert(
+        "Code".to_owned(),
+        JsonValue::String(value.code.as_str().to_owned()),
+    );
+    document.insert(
+        "Message".to_owned(),
+        JsonValue::String(value.message.clone()),
+    );
+    document.insert("Issues".to_owned(), JsonValue::Array(issues));
+    document.insert(
+        "SubmitDisabled".to_owned(),
+        JsonValue::Bool(value.submit_disabled),
+    );
+    document.insert(
+        "RequiresRehydrate".to_owned(),
+        JsonValue::Bool(value.requires_rehydrate),
+    );
+    Ok(JsonValue::Object(document))
 }

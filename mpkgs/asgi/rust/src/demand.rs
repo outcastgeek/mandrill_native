@@ -51,8 +51,8 @@ pub fn compute_rust_demand(
 
     let host_cap = prepared_host_capacity(cap);
     let conns = host_cap.connections;
-    let reqs =
-        usize::try_from(cap.max_concurrent_requests).map_err(|_| MemoryError::ArithmeticOverflow)?;
+    let reqs = usize::try_from(cap.max_concurrent_requests)
+        .map_err(|_| MemoryError::ArithmeticOverflow)?;
     let request_slots = host_cap
         .connections
         .checked_mul(host_cap.requests_per_connection)
@@ -64,8 +64,8 @@ pub fn compute_rust_demand(
         .map_err(|_| MemoryError::ArithmeticOverflow)?;
     let native_bufs =
         usize::try_from(cap.native_byte_buffers).map_err(|_| MemoryError::ArithmeticOverflow)?;
-    let native_bytes_per =
-        usize::try_from(cap.native_bytes_per_buffer).map_err(|_| MemoryError::ArithmeticOverflow)?;
+    let native_bytes_per = usize::try_from(cap.native_bytes_per_buffer)
+        .map_err(|_| MemoryError::ArithmeticOverflow)?;
     let ws_conns = if cap.enable_websockets != 0 {
         usize::try_from(cap.max_ws_connections).map_err(|_| MemoryError::ArithmeticOverflow)?
     } else {
@@ -179,10 +179,7 @@ pub fn compute_rust_demand(
     let callback_bytes = callback_slots.saturating_mul(4096 + 256);
     let cleanup_bytes = scopes_count.saturating_mul(8).max(512).saturating_mul(2048);
     let panic_bytes = scopes_count.saturating_mul(2).max(128).saturating_mul(512);
-    let cancel_bytes = scopes_count
-        .saturating_mul(8)
-        .max(512)
-        .saturating_mul(4096);
+    let cancel_bytes = scopes_count.saturating_mul(8).max(512).saturating_mul(4096);
     let scope_batch_bytes = scopes_count
         .saturating_mul(5)
         .saturating_mul(scopes_count.max(64))

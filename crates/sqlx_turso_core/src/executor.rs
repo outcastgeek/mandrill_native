@@ -95,7 +95,165 @@ fn prepared_open(
     }
 }
 
+/// Single-statement preparation result versus multi-statement batch commands.
+enum PreparedQuery {
+    /// Prepared single statement paired with its shared column snapshot.
+    Single(
+        /// Prepared native Turso statement.
+        turso::Statement,
+        /// Shared immutable column metadata for this statement.
+        ColumnStorage,
+    ),
+    /// Parsed multi-statement batch commands executed sequentially.
+    Batch(
+        /// Parsed SQL statements in execution order.
+        Vec<String>,
+    ),
+}
+
+/// Wrap an opened fetch state in an unboxed stream without double-boxing.
+pub fn fetch_many_stream(
+    state: FetchState,
+) -> impl futures_core::Stream<Item = Result<Either<TursoQueryResult, TursoRow>, Error>> + Send + 'static
+{
+    stream::try_unfold(state, |state| async move {
+        state.next(true, None, None).await.map_err(ordinary_error)
+    })
+}
+
+/// Bind optional positional arguments and start executing a prepared native statement.
+async fn query_statement(
+    statement: &mut turso::Statement,
+    arguments: Option<TursoArguments>,
+) -> Result<turso::Rows, Error> {
+    match arguments {
+        Some(arguments) => statement
+            .query(turso::params::Params::Positional(
+                arguments.into_turso_values(),
+            ))
+            .await
+            .map_err(map_turso_error),
+        None => statement.query(()).await.map_err(map_turso_error),
+    }
+}
+
+/// Decode every cell of a native row into ordinary adapter storage using shared columns.
+fn decode_ordinary_row(row: &turso::Row, columns: ColumnStorage) -> Result<TursoRow, Error> {
+    let mut values = Vec::with_capacity(columns.len());
+    for (index, column) in columns.iter().enumerate() {
+        values.push(
+            TursoValue::from_turso(row.get_value(index).map_err(map_turso_error)?)
+                .with_type_info(column.type_info().clone()),
+        );
+    }
+    Ok(TursoRow::with_shared_columns(columns, values))
+}
+
 impl TursoConnection {
+    /// Resolve a query from the statement cache, split multi-statement batches, or prepare and cache it.
+    async fn resolve_query(
+        &mut self,
+        sql: &SqlStr,
+        persistent: bool,
+    ) -> Result<PreparedQuery, Error> {
+        if persistent
+            && let Some((statement, columns)) = self
+                .cached_statement_ref(sql.as_str())
+                .and_then(TursoStatement::raw_and_columns)
+        {
+            return Ok(PreparedQuery::Single(statement, columns));
+        }
+
+        let commands = parse_batch_commands_if_needed(sql.as_str())?;
+        if commands.len() > 1 {
+            return Ok(PreparedQuery::Batch(commands));
+        }
+
+        let statement = self
+            .raw()
+            .prepare(sql.as_str())
+            .await
+            .map_err(map_turso_error)?;
+        let columns = ColumnStorage::ordinary(turso_columns(&statement.columns()));
+        if persistent && self.statement_cache_enabled() {
+            let entry = TursoStatement::with_raw(sql.clone(), columns.clone(), statement.clone());
+            self.insert_cached_statement(sql.as_str(), entry);
+        }
+
+        Ok(PreparedQuery::Single(statement, columns))
+    }
+
+    /// Clear deferred rollback and open an unboxed single-statement or batch fetch state.
+    pub(crate) async fn open_fetch_many_state(
+        &mut self,
+        sql: SqlStr,
+        persistent: bool,
+        arguments: Option<TursoArguments>,
+    ) -> Result<FetchState, Error> {
+        self.clear_pending_rollback().await?;
+
+        let logger = QueryLogger::new(sql.clone(), self.options().log_settings().clone());
+        let (mut statement, columns) = match self.resolve_query(&sql, persistent).await? {
+            PreparedQuery::Batch(commands) => {
+                if arguments.is_some() {
+                    return Err(unsupported_sqlx("Turso SQLx batch query arguments"));
+                }
+
+                let items = self.execute_batch_sql(commands, logger).await?;
+                return Ok(FetchState::Batch(items.into_iter()));
+            }
+            PreparedQuery::Single(statement, columns) => (statement, columns),
+        };
+
+        let rows = query_statement(&mut statement, arguments).await?;
+        let connection = self.raw().clone();
+
+        Ok(FetchState::Rows {
+            rows,
+            statement,
+            connection,
+            columns,
+            pending_row: None,
+            logger,
+        })
+    }
+
+    /// Clear deferred rollback and fetch at most one row without stream boxing or row lookahead.
+    pub(crate) async fn fetch_optional_sql(
+        &mut self,
+        sql: SqlStr,
+        persistent: bool,
+        arguments: Option<TursoArguments>,
+    ) -> Result<Option<TursoRow>, Error> {
+        self.clear_pending_rollback().await?;
+
+        let mut logger = QueryLogger::new(sql.clone(), self.options().log_settings().clone());
+        let (mut statement, columns) = match self.resolve_query(&sql, persistent).await? {
+            PreparedQuery::Batch(commands) => {
+                if arguments.is_some() {
+                    return Err(unsupported_sqlx("Turso SQLx batch query arguments"));
+                }
+
+                let items = self.execute_batch_sql(commands, logger).await?;
+                return Ok(items.into_iter().find_map(Either::right));
+            }
+            PreparedQuery::Single(statement, columns) => (statement, columns),
+        };
+
+        let mut rows = query_statement(&mut statement, arguments).await?;
+        let Some(row) = rows.next().await.map_err(map_turso_error)? else {
+            logger.increase_rows_affected(statement.n_change());
+            return Ok(None);
+        };
+        logger.increment_rows_returned();
+        let result_row = decode_ordinary_row(&row, columns)?;
+        drop(rows);
+        let _ = statement.reset();
+        drop(statement);
+        drop(logger);
+        Ok(Some(result_row))
+    }
+
     /// Clear deferred rollback and open an owned stream yielding all statement results and rows.
     pub(crate) async fn fetch_many_sql(
         &mut self,
@@ -103,44 +261,10 @@ impl TursoConnection {
         persistent: bool,
         arguments: Option<TursoArguments>,
     ) -> Result<BoxStream<'static, Result<Either<TursoQueryResult, TursoRow>, Error>>, Error> {
-        self.clear_pending_rollback().await?;
-
-        let logger = QueryLogger::new(sql.clone(), self.options().log_settings().clone());
-        let commands = parse_batch_commands(sql.as_str())?;
-        if commands.len() > 1 {
-            if arguments.is_some() {
-                return Err(unsupported_sqlx("Turso SQLx batch query arguments"));
-            }
-
-            let items = self.execute_batch_sql(commands, logger).await?;
-            return Ok(stream::iter(items.into_iter().map(Ok)).boxed());
-        }
-
-        let mut statement = self.prepare_query_statement(sql, persistent).await?;
-        let columns = ColumnStorage::ordinary(turso_columns(&statement.columns()));
-        let rows = match arguments {
-            Some(arguments) => statement
-                .query(turso::params::Params::Positional(
-                    arguments.into_turso_values(),
-                ))
-                .await
-                .map_err(map_turso_error)?,
-            None => statement.query(()).await.map_err(map_turso_error)?,
-        };
-        let connection = self.raw().clone();
-
-        Ok(stream::try_unfold(
-            FetchState::Rows {
-                rows,
-                statement,
-                connection,
-                columns,
-                pending_row: None,
-                logger,
-            },
-            |state| async move { state.next(true, None, None).await.map_err(ordinary_error) },
-        )
-        .boxed())
+        let state = self
+            .open_fetch_many_state(sql, persistent, arguments)
+            .await?;
+        Ok(fetch_many_stream(state).boxed())
     }
 
     /// Open the same owned cursor machinery without row lookahead or batch buffering.
@@ -201,7 +325,19 @@ impl TursoConnection {
         mut first: Option<crate::PreparedTursoRowReservation>,
     ) -> Result<IncrementalState, PreparedTursoCursorError> {
         self.clear_pending_rollback().await?;
-        let commands = parse_batch_commands(sql.as_str())?;
+        let cached = self.cached_statement_ref(sql.as_str()).and_then(|stmt| {
+            if pool.is_some() {
+                stmt.raw().map(|raw| (raw, None))
+            } else {
+                stmt.raw_and_columns()
+                    .map(|(raw, columns)| (raw, Some(columns)))
+            }
+        });
+        let commands = if cached.is_some() {
+            Vec::new()
+        } else {
+            parse_batch_commands_if_needed(sql.as_str())?
+        };
         if commands.len() > 1 && arguments.is_some() {
             return Err(unsupported_sqlx("Turso SQLx batch query arguments").into());
         }
@@ -216,16 +352,9 @@ impl TursoConnection {
                 }
                 None => turso::params::Params::None,
             };
-            let mut statement = self
-                .prepare_query_statement_checked(sql.clone(), true, pool.as_ref())
+            let (mut statement, columns) = self
+                .prepare_incremental_statement(&sql, cached, pool.as_ref(), first.as_mut())
                 .await?;
-            let native_columns = statement.columns();
-            let columns = match pool.as_ref() {
-                Some(pool) => pool
-                    .capture_columns(&native_columns, first.as_mut())
-                    .map_err(PreparedTursoCursorError::Memory)?,
-                None => ColumnStorage::ordinary(turso_columns(&native_columns)),
-            };
             let rows = statement.query(params).await.map_err(map_turso_error)?;
             (
                 Some(FetchState::Rows {
@@ -251,6 +380,56 @@ impl TursoConnection {
         })
     }
 
+    /// Reuse or prepare an incremental single statement while populating the cache for prepared rows too.
+    async fn prepare_incremental_statement(
+        &mut self,
+        sql: &SqlStr,
+        cached: Option<(turso::Statement, Option<ColumnStorage>)>,
+        pool: Option<&PreparedTursoRowsPool>,
+        first: Option<&mut crate::PreparedTursoRowReservation>,
+    ) -> Result<(turso::Statement, ColumnStorage), PreparedTursoCursorError> {
+        let (statement, cached_columns, from_cache) = match cached {
+            Some((statement, columns)) => (statement, columns, true),
+            None => (
+                self.raw()
+                    .prepare(sql.as_str())
+                    .await
+                    .map_err(map_turso_error)?,
+                None,
+                false,
+            ),
+        };
+
+        if let Some(pool) = pool {
+            pool.check_columns(statement.column_count())
+                .map_err(PreparedTursoCursorError::Memory)?;
+            let native_columns = statement.columns();
+            let columns = pool
+                .capture_columns(&native_columns, first)
+                .map_err(PreparedTursoCursorError::Memory)?;
+            if !from_cache && self.statement_cache_enabled() {
+                let entry = TursoStatement::with_raw(
+                    sql.clone(),
+                    ColumnStorage::ordinary(turso_columns(&native_columns)),
+                    statement.clone(),
+                );
+                self.insert_cached_statement(sql.as_str(), entry);
+            }
+            return Ok((statement, columns));
+        }
+
+        let columns = cached_columns.unwrap_or_else(|| {
+            let columns = ColumnStorage::ordinary(turso_columns(&statement.columns()));
+            if !from_cache && self.statement_cache_enabled() {
+                let entry =
+                    TursoStatement::with_raw(sql.clone(), columns.clone(), statement.clone());
+                self.insert_cached_statement(sql.as_str(), entry);
+            }
+            columns
+        });
+        Ok((statement, columns))
+    }
+
     /// Execute parsed statements in order while accumulating native completion metadata.
     async fn execute_batch_sql(
         &self,
@@ -267,17 +446,7 @@ impl TursoConnection {
             if !rows.is_empty() {
                 let columns = ColumnStorage::ordinary(turso_columns(result.columns()));
                 for row in rows {
-                    let mut values = Vec::with_capacity(columns.len());
-                    for (index, column) in columns.iter().enumerate() {
-                        values.push(
-                            TursoValue::from_turso(row.get_value(index).map_err(map_turso_error)?)
-                                .with_type_info(column.type_info().clone()),
-                        );
-                    }
-                    items.push(Either::Right(TursoRow::with_shared_columns(
-                        columns.clone(),
-                        values,
-                    )));
+                    items.push(Either::Right(decode_ordinary_row(row, columns.clone())?));
                     logger.increment_rows_returned();
                 }
             }
@@ -292,98 +461,26 @@ impl TursoConnection {
         Ok(items)
     }
 
-    /// Prepare or reuse a native statement and capture its parameter/column metadata.
+    /// Prepare or reuse a native statement and capture its result-column metadata.
     async fn prepare_sql(&mut self, sql: SqlStr) -> Result<TursoStatement, Error> {
-        self.prepare_sql_checked(sql, None)
-            .await
-            .map_err(ordinary_error)
-    }
-
-    /// Prepare SQL after applying the caller's persistence and backing policy.
-    async fn prepare_sql_checked(
-        &mut self,
-        sql: SqlStr,
-        pool: Option<&PreparedTursoRowsPool>,
-    ) -> Result<TursoStatement, PreparedTursoCursorError> {
         if let Some(statement) = self.cached_statement(sql.as_str()) {
-            if let Some(pool) = pool {
-                let columns = statement
-                    .raw()
-                    .map_or_else(|| statement.columns().len(), |raw| raw.column_count());
-                pool.check_columns(columns)
-                    .map_err(PreparedTursoCursorError::Memory)?;
-            }
             return Ok(statement);
         }
 
-        let statement = self
+        let raw = self
             .raw()
             .prepare(sql.as_str())
             .await
             .map_err(map_turso_error)?;
-        if let Some(pool) = pool {
-            pool.check_columns(statement.column_count())
-                .map_err(PreparedTursoCursorError::Memory)?;
-        }
-        let parameters = Some(parameter_count(sql.as_str())?);
-        let statement = TursoStatement::with_raw(
-            sql,
-            turso_columns(&statement.columns()),
-            parameters,
-            statement,
-        );
+        let columns = ColumnStorage::ordinary(turso_columns(&raw.columns()));
+        let statement = TursoStatement::with_raw(sql, columns, raw);
         self.cache_statement(&statement);
-        Ok(statement)
-    }
-
-    /// Prepare a query with argument ownership and the ordinary error boundary.
-    async fn prepare_query_statement(
-        &mut self,
-        sql: SqlStr,
-        persistent: bool,
-    ) -> Result<turso::Statement, Error> {
-        self.prepare_query_statement_checked(sql, persistent, None)
-            .await
-            .map_err(ordinary_error)
-    }
-
-    /// Prepare and bind a query while retaining prepared cursor memory failures separately.
-    async fn prepare_query_statement_checked(
-        &mut self,
-        sql: SqlStr,
-        persistent: bool,
-        pool: Option<&PreparedTursoRowsPool>,
-    ) -> Result<turso::Statement, PreparedTursoCursorError> {
-        if persistent {
-            if pool.is_none() {
-                if let Some(statement) = self.prepare_sql_checked(sql.clone(), None).await?.raw() {
-                    return Ok(statement);
-                }
-            } else if let Some(statement) = self
-                .cached_statement(sql.as_str())
-                .and_then(|statement| statement.raw())
-            {
-                pool.map(|pool| pool.check_columns(statement.column_count()))
-                    .transpose()
-                    .map_err(PreparedTursoCursorError::Memory)?;
-                return Ok(statement);
-            }
-        }
-        let statement = self
-            .raw()
-            .prepare(sql.as_str())
-            .await
-            .map_err(map_turso_error)?;
-        if let Some(pool) = pool {
-            pool.check_columns(statement.column_count())
-                .map_err(PreparedTursoCursorError::Memory)?;
-        }
         Ok(statement)
     }
 }
 
 /// Ordinary native fetch state traversing statements, rows, and completion metadata in order.
-enum FetchState {
+pub enum FetchState {
     /// Retain an executing native statement while it can still yield rows.
     Rows {
         /// The native row iterator for the active statement.
@@ -406,6 +503,11 @@ enum FetchState {
         /// Logger retired immediately before emitting the completion item.
         logger: QueryLogger,
     },
+    /// Emit already-executed multi-statement batch items without an inner boxed stream.
+    Batch(
+        /// Pre-executed batch results and rows yielded in statement order.
+        std::vec::IntoIter<Either<TursoQueryResult, TursoRow>>,
+    ),
     /// Mark the statement cursor as exhausted.
     Done,
 }
@@ -418,21 +520,23 @@ impl FetchState {
         pool: Option<&PreparedTursoRowsPool>,
         first: Option<crate::PreparedTursoRowReservation>,
     ) -> Result<Option<(Either<TursoQueryResult, TursoRow>, Self)>, PreparedTursoCursorError> {
-        if let Self::QueryResult { result, logger } = self {
-            drop(logger);
-            return Ok(Some((Either::Left(result), Self::Done)));
-        }
-
-        let Self::Rows {
-            mut rows,
-            statement,
-            connection,
-            columns,
-            pending_row,
-            mut logger,
-        } = self
-        else {
-            return Ok(None);
+        let (mut rows, statement, connection, columns, pending_row, mut logger) = match self {
+            Self::Done => return Ok(None),
+            Self::Batch(mut items) => {
+                return Ok(items.next().map(|item| (item, Self::Batch(items))));
+            }
+            Self::QueryResult { result, logger } => {
+                drop(logger);
+                return Ok(Some((Either::Left(result), Self::Done)));
+            }
+            Self::Rows {
+                rows,
+                statement,
+                connection,
+                columns,
+                pending_row,
+                logger,
+            } => (rows, statement, connection, columns, pending_row, logger),
         };
 
         let permit = if let Some(permit) = first {
@@ -473,14 +577,7 @@ impl FetchState {
                     }
                 })?
         } else {
-            let mut values = Vec::with_capacity(columns.len());
-            for (index, column) in columns.iter().enumerate() {
-                values.push(
-                    TursoValue::from_turso(row.get_value(index).map_err(map_turso_error)?)
-                        .with_type_info(column.type_info().clone()),
-                );
-            }
-            TursoRow::with_shared_columns(columns.clone(), values)
+            decode_ordinary_row(&row, columns.clone())?
         };
 
         if !lookahead {
@@ -502,8 +599,8 @@ impl FetchState {
             Self::Rows {
                 rows,
                 statement,
-                connection: connection.clone(),
-                columns: columns.clone(),
+                connection,
+                columns,
                 pending_row,
                 logger,
             }
@@ -602,31 +699,28 @@ impl<'c> Executor<'c> for &'c mut TursoConnection {
         let persistent = query.persistent();
         let sql = query.sql();
 
-        stream::once(async move { self.fetch_many_sql(sql, persistent, arguments?).await })
-            .try_flatten()
-            .boxed()
+        stream::once(async move {
+            self.open_fetch_many_state(sql, persistent, arguments?)
+                .await
+                .map(fetch_many_stream)
+        })
+        .try_flatten()
+        .boxed()
     }
 
     fn fetch_optional<'e, 'q: 'e, E>(
         self,
-        query: E,
+        mut query: E,
     ) -> BoxFuture<'e, Result<Option<TursoRow>, Error>>
     where
         'c: 'e,
         E: 'q + Execute<'q, Self::Database>,
     {
-        async move {
-            let mut stream = self.fetch_many(query);
+        let arguments = query.take_arguments().map_err(Error::Encode);
+        let persistent = query.persistent();
+        let sql = query.sql();
 
-            while let Some(result) = stream.try_next().await? {
-                if let Either::Right(row) = result {
-                    return Ok(Some(row));
-                }
-            }
-
-            Ok(None)
-        }
-        .boxed()
+        async move { self.fetch_optional_sql(sql, persistent, arguments?).await }.boxed()
     }
 
     fn prepare_with<'e>(
@@ -665,6 +759,14 @@ impl<'c> Executor<'c> for &'c mut TursoConnection {
     }
 }
 
+/// Skip batch parsing when SQL contains no semicolon byte; otherwise parse every command.
+fn parse_batch_commands_if_needed(sql: &str) -> Result<Vec<String>, Error> {
+    if !sql.as_bytes().contains(&b';') {
+        return Ok(Vec::new());
+    }
+    parse_batch_commands(sql)
+}
+
 /// Validates every command; zero or one command returns an empty batch marker.
 /// Parse native SQL commands without splitting semicolons embedded in literals.
 fn parse_batch_commands(sql: &str) -> Result<Vec<String>, Error> {
@@ -695,7 +797,7 @@ fn parse_batch_commands(sql: &str) -> Result<Vec<String>, Error> {
 }
 
 /// Compute native parameter slot demand from parsed SQL, preserving numbered and repeated slots.
-fn parameter_count(sql: &str) -> Result<usize, Error> {
+pub fn parameter_count(sql: &str) -> Result<usize, Error> {
     let mut last_id = 0_usize;
     let mut first_name = None;
     let mut additional_names = HashSet::new();

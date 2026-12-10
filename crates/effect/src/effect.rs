@@ -209,6 +209,99 @@ where
         }
     }
 }
+/// Startup or active state for a region-scoped native future, overlapping init with polling.
+#[allow(clippy::large_enum_variant)]
+enum RegionScopedState<P, R, E: Send + 'static> {
+    /// Startup inputs consumed on the first poll to construct `P`.
+    Init {
+        /// Environment transferred into the recipe factory on first poll.
+        environment: Arc<R>,
+        /// Execution context wrapped into `NativeContext` on first poll.
+        context: Context,
+        /// Admitted resource scope transferred into the recipe factory on first poll.
+        scope: crate::PreparedScope<E>,
+    },
+    /// Active scoped future pinned in place until settlement.
+    Pending(P),
+    /// Terminal state after completion or initialization panic.
+    Done,
+}
+
+/// Retains startup ownership and pins a region-scoped native future without a coroutine wrapper.
+struct RegionScopedFutureRun<P, R, F, E: Send + 'static> {
+    /// Startup state or pinned future; declared before `owner` so `P` drops before its recipe.
+    state: RegionScopedState<P, R, E>,
+    /// Ties erased recipe interpretation to its callback and error types.
+    marker: PhantomData<fn(F) -> E>,
+    /// Keeps the recipe alive until after the pending future is destroyed.
+    owner: SharedRuntimeFrame,
+}
+
+impl<A, E, R, F, P> Future for RegionScopedFutureRun<P, R, F, E>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    P: Future<Output = Exit<A, E>> + Send + 'static,
+    F: Fn(Arc<R>, crate::NativeContext, crate::PreparedScope<E>) -> P + Send + Sync + 'static,
+{
+    /// Complete exit returned by the scoped native future.
+    type Output = Exit<A, E>;
+
+    /// Lazily initializes and polls the pinned scoped future, retiring it in place on completion.
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: only `Pending(P)` is structurally pinned; `Init` is consumed before
+        // `Pending(P)` is placed at its final address and pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        if matches!(this.state, RegionScopedState::Init { .. }) {
+            let RegionScopedState::Init {
+                environment,
+                context: body_context,
+                scope,
+            } = std::mem::replace(&mut this.state, RegionScopedState::Done)
+            else {
+                return std::task::Poll::Ready(Exit::Die(
+                    LibraryDefect::MissingEffectRecipe.into(),
+                ));
+            };
+            // SAFETY: the constructor pairs this exact immutable callback
+            // record; its owner is destroyed after `state`.
+            let recipe = unsafe {
+                this.owner
+                    .pointer()
+                    .cast::<RegionScopedFutureRecipe<F, E>>()
+                    .as_ref()
+            };
+            this.state = RegionScopedState::Pending((recipe.factory)(
+                environment,
+                crate::NativeContext::from_context(body_context),
+                scope,
+            ));
+        }
+        match &mut this.state {
+            RegionScopedState::Pending(pending) => {
+                // SAFETY: the initialized scoped future remains pinned until its
+                // in-place destruction via `Pin::set(Done)`, before `owner` release.
+                match unsafe { std::pin::Pin::new_unchecked(pending) }.poll(context) {
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                    std::task::Poll::Ready(outcome) => {
+                        // SAFETY: `Pin::set` drops `P` in place before changing its discriminant.
+                        unsafe { std::pin::Pin::new_unchecked(&mut this.state) }
+                            .set(RegionScopedState::Done);
+                        std::task::Poll::Ready(outcome)
+                    }
+                }
+            }
+            RegionScopedState::Init { .. } | RegionScopedState::Done => {
+                std::task::Poll::Ready(Exit::Die(LibraryDefect::MissingEffectRecipe.into()))
+            }
+        }
+    }
+}
+
 /// Retains a fallible native future and the recipe used to translate its result.
 struct RegionFutureRun<P, R, F, M, E> {
     // Rust drops fields in declaration order. The native future is destroyed
@@ -614,7 +707,10 @@ where
 /// Work to run after admitting a synchronous operation's continuations.
 enum ReservedSyncAction<A, E, R> {
     /// Invokes the callback stored in the retained recipe frame.
-    Invoke(/** Shared frame owning the installed callback. */ SharedRuntimeFrame, /** Thunk matched to the installed callback type. */ ReservedInvoke<A, E, R>),
+    Invoke(
+        /** Shared frame owning the installed callback. */ SharedRuntimeFrame,
+        /** Thunk matched to the installed callback type. */ ReservedInvoke<A, E, R>,
+    ),
 }
 
 /// Stores a synchronous result until the reserved completion step executes.
@@ -747,7 +843,10 @@ struct PreparedGraphThen<D, R, E, F> {
 
 // Only the unsafe literal retiring constructor seals these inputs.
 /// Seals the prepared blocking bind used with retiring worker authority.
-struct RetiringBlockingBind<D, R, E, F>(/** Sealed regional predecessor and retiring callback inputs. */ PreparedGraphSyncBind<D, R, E, F>);
+struct RetiringBlockingBind<D, R, E, F>(
+    /** Sealed regional predecessor and retiring callback inputs. */
+    PreparedGraphSyncBind<D, R, E, F>,
+);
 
 /// One native read operation on a resource-scoped reader state.
 struct PreparedReadStep<S: Send + 'static, E> {
@@ -1465,21 +1564,14 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Effect<A, E
         });
         match crate::internal::runtime_storage::prepare_composed_future(
             pool,
-            move || async move {
-                // SAFETY: owner is moved into this async state and retained through
-                // the factory future's awaited destruction. P cannot borrow F.
-                let recipe = unsafe {
-                    owner
-                        .pointer()
-                        .cast::<RegionScopedFutureRecipe<F, E>>()
-                        .as_ref()
-                };
-                (recipe.factory)(
+            move || RegionScopedFutureRun::<P, R, F, E> {
+                state: RegionScopedState::Init {
                     environment,
-                    crate::NativeContext::from_context(body_context),
+                    context: body_context,
                     scope,
-                )
-                .await
+                },
+                marker: PhantomData,
+                owner,
             },
             finish,
         ) {

@@ -86,17 +86,47 @@ impl AspectRatioProps {
     }
 }
 
+/// Formats aspect-ratio container classes directly without allocating.
+struct AspectRatioClasses<'a> {
+    /// Configured ratio string.
+    ratio: &'a str,
+    /// Additional caller class string.
+    class: &'a str,
+}
+
+impl std::fmt::Display for AspectRatioClasses<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("relative w-full ")?;
+        match self.ratio {
+            shared::ASPECT_RATIO_16X9 => f.write_str("aspect-video")?,
+            shared::ASPECT_RATIO_4X3 => f.write_str("aspect-[4/3]")?,
+            shared::ASPECT_RATIO_1X1 => f.write_str("aspect-square")?,
+            shared::ASPECT_RATIO_9X16 => f.write_str("aspect-[9/16]")?,
+            custom => write!(f, "aspect-[{custom}]")?,
+        }
+        let extra = self.class.trim();
+        if !extra.is_empty() {
+            f.write_str(" ")?;
+            f.write_str(extra)?;
+        }
+        Ok(())
+    }
+}
+
 #[must_use]
 /// Renders aspect ratio markup.
 pub fn AspectRatio(props: &AspectRatioProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
+            class=(maud::display(AspectRatioClasses {
+                ratio: props.ratio.as_str(),
+                class: props.class.as_str(),
+            }))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-show=[shared::attr_value(attrs, "data-show")]
         {
             (children)
         }

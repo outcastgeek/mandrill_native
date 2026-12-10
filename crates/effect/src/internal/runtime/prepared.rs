@@ -1307,7 +1307,7 @@ where
         let recipes = memory.slots(region, 1, |_| factory.take().ok_or(MemoryError::NoSlot))?;
         Ok(PreparedRun {
             rows,
-            recipe: recipes.try_checkout()?.share(),
+            recipe: recipes.checkout()?.share(),
             frames,
             policy: memory.policy(),
             prepared_trace: self.prepared_trace,
@@ -1361,7 +1361,7 @@ where
         trace: Option<&PreparedTraceContext>,
     ) -> Result<PreparedInvocation<A, E>, MemoryError> {
         let recipe = self.recipe.try_clone()?;
-        let mut row = self.rows.try_checkout()?;
+        let mut row = self.rows.checkout()?;
         // Unique physical row, no context/cancel/output/pending owner from an old
         // generation remains. Complete invocation-local state is reset here.
         row.closed.store(true, Ordering::Release);

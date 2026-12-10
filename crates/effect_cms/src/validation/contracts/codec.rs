@@ -399,7 +399,7 @@ fn required_presence(
         issues.push(missing);
     }
     match issues.len() {
-        0 => Ok(value.clone()),
+        0 => Ok(JsonValue::Object(serde_json::Map::new())),
         1 => Err(issues.remove(0)),
         _ => Err(SchemaIssue::new(SchemaIssueKind::Multiple).with_children(issues)),
     }

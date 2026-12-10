@@ -9,7 +9,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -73,9 +73,9 @@ impl<T: Send + 'static> SqlPreparedSlot<T> {
     ) -> Result<Self, MemoryError> {
         match admission {
             Some(admission) => Ok(Self::Backed(
-                admission.reserve_backed([1], [0], || pool.try_checkout())?,
+                admission.reserve_backed([1], [0], || pool.checkout())?,
             )),
-            None => Ok(Self::Standalone(pool.try_checkout()?)),
+            None => Ok(Self::Standalone(pool.checkout()?)),
         }
     }
 }
@@ -241,10 +241,6 @@ impl<A: Send + 'static> PreparedSqlRows<A> {
     pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut A> {
         self.vector.as_mut_slice().get_mut(index)
     }
-    /// Remove the earliest retained item while preserving the order of the remainder.
-    pub(crate) fn take_first(&mut self) -> Option<A> {
-        self.vector.remove_first()
-    }
     /// Borrow rows in their insertion order.
     #[must_use]
     pub fn as_slice(&self) -> &[A] {
@@ -338,6 +334,8 @@ struct RowLane {
 pub struct PreparedSqlRowLanes {
     /// Immutable fixed lane registry retained by all checked-out lane leases.
     lanes: FixedVector<'static, RowLane>,
+    /// Rotating start index spreading concurrent checkouts across lanes.
+    cursor: AtomicUsize,
 }
 
 /// Startup backing for exclusive native row lanes.
@@ -402,7 +400,10 @@ impl PreparedSqlRowLanes {
                 .push(lane)
                 .map_err(|_| region_error(MemoryError::NoSlot))?;
         }
-        Ok(Self { lanes: prepared })
+        Ok(Self {
+            lanes: prepared,
+            cursor: AtomicUsize::new(0),
+        })
     }
 
     #[expect(
@@ -411,8 +412,17 @@ impl PreparedSqlRowLanes {
     )]
     /// Claim an idle lane and reserve its driver cursor, preserving typed admission failures.
     fn reserve(self: &Arc<Self>) -> Result<ReservedNativeRows, crate::SqlError> {
+        let lanes = self.lanes.as_slice();
+        if lanes.is_empty() {
+            return Err(crate::SqlError::Memory(MemoryError::NoSlot));
+        }
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % lanes.len();
+        let (head, tail) = lanes.split_at_checked(start).unwrap_or((&[], lanes));
         let mut backing_exhausted = false;
-        for lane in self.lanes.as_slice() {
+        for lane in tail.iter().chain(head) {
+            if lane.in_use.load(Ordering::Relaxed) {
+                continue;
+            }
             if lane
                 .in_use
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)

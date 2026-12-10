@@ -665,6 +665,7 @@ struct _RunFrame[R: HasMemory](Movable, UnsafeAuditedCapture):
             var ErasedLease, MemoryError, mut Self.R
         ) thin -> Outcome[ErasedLease, MemoryError]
     ]
+    var needs_prepare: Bool
 
     @staticmethod
     def audit_capture():
@@ -793,17 +794,20 @@ struct _Node[R: HasMemory](Movable, UnsafeAuditedCapture):
 struct _RecipeRoot[R: HasMemory](Movable, UnsafeAuditedCapture):
     var _unsafe_head: Optional[ErasedLease]
     var _unsafe_tail: Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]]
+    var _needs_prepare: Bool
 
     def __init__(
         out self,
         *,
         var unsafe_head: ErasedLease,
         unsafe_tail: Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]],
+        needs_prepare: Bool = True,
     ):
         """Unsafe: head/tail must describe one constructor-verified Node chain.
         """
         self._unsafe_head = unsafe_head^
         self._unsafe_tail = unsafe_tail
+        self._needs_prepare = needs_prepare
 
     def __deinit__(deinit self):
         _unsafe_retire_nodes[Self.R](self._unsafe_head^)
@@ -1157,6 +1161,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             Pointer[UInt8, MutUntrackedOrigin], mut Self.R
         ) thin -> Outcome[Self.A, Self.E]
     ]
+    var _needs_prepare: Bool
 
     def __init__(
         out self, on_memory: Optional[def(MemoryError) thin -> Self.E] = None
@@ -1171,6 +1176,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         self._unsafe_prepared_identity = ""
         self._unsafe_reserved_node = None
         self._unsafe_reserved_invoke = None
+        self._needs_prepare = False
 
     def __init__(out self, on_memory: def(MemoryError) thin -> Self.E):
         self = Self(Optional[def(MemoryError) thin -> Self.E](on_memory))
@@ -1204,6 +1210,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         self._unsafe_cleanup_bound = 0
         self._unsafe_reserved_node = None
         self._unsafe_reserved_invoke = None
+        self._needs_prepare = False
         self._refusal = error^
 
     def __deinit__(deinit self):
@@ -1234,6 +1241,17 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
                 return head._unsafe_data().unsafe_bitcast[_Node[Self.R]]()
         return None
 
+    def _has_prepare(self) -> Bool:
+        if self._needs_prepare:
+            return True
+        if case .some(tail) = self._unsafe_tail:
+            if tail[].validate_output or tail[].prepare:
+                return True
+        if case .some(ref retained) = self._unsafe_retained:
+            if retained.value()._needs_prepare:
+                return True
+        return False
+
     @staticmethod
     def _validate_output_layout(memory: PreparedMemory) raises MemoryError:
         memory._validate_slot_layout[Exit[Self.A, Self.E]]()
@@ -1260,22 +1278,27 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             prepared._unsafe_cleanup_bound = -1
             return prepared^
         if not self._unsafe_retained and self._unsafe_head:
+            var needs_prepare = self._has_prepare()
             var slot = storage.reserve[_RecipeRoot[Self.R]]()
             var head = self._unsafe_head.take()
             var root = (
                 slot
                 ^.initialize(
                     _RecipeRoot[Self.R](
-                        unsafe_head=head^, unsafe_tail=self._unsafe_tail
+                        unsafe_head=head^,
+                        unsafe_tail=self._unsafe_tail,
+                        needs_prepare=needs_prepare,
                     )
                 ).share()
             )
             self._unsafe_tail = None
             self._unsafe_retained = root^
+            self._needs_prepare = needs_prepare
         var result = Self(self._on_memory)
         result._unsafe_cleanup_bound = self._unsafe_cleanup_bound
         result._unsafe_reserved_node = self._unsafe_reserved_node
         result._unsafe_reserved_invoke = self._unsafe_reserved_invoke
+        result._needs_prepare = self._has_prepare()
         if self._refusal:
             result._refusal = self._refusal.value().copy()
             return result^
@@ -1298,6 +1321,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         result._unsafe_cleanup_bound = self._unsafe_cleanup_bound
         result._unsafe_reserved_node = self._unsafe_reserved_node
         result._unsafe_reserved_invoke = self._unsafe_reserved_invoke
+        result._needs_prepare = self._has_prepare()
         if self._refusal:
             result._refusal = self._refusal.value().copy()
             return result^
@@ -1329,6 +1353,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
                 SharedSlot[_RecipeRoot[Self.R]]
             ]()
             var root = self._unsafe_retained.take()
+            var root_needs_prepare = root.value()._needs_prepare
             var held = capture_slot^.initialize(root^)._unsafe_erase()
             var owner = (
                 slot
@@ -1342,6 +1367,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
                 _Node[Self.R]
             ]()
             self._unsafe_head = owner^
+            self._needs_prepare = root_needs_prepare
         except error:
             self._set_refusal(error^)
 
@@ -1381,6 +1407,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             ]()
             self._unsafe_head = owner^
             self._unsafe_cleanup_bound = 0
+            self._needs_prepare = False
         except error:
             # No continuation was admitted. Keep the source failure rather
             # than replacing it with this attempt's storage failure.
@@ -1437,7 +1464,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         var frame = (
             control
             ^.initialize(
-                _RunFrame[Self.R](None, entry, None, None, None)
+                _RunFrame[Self.R](None, entry, None, None, None, False)
             )._unsafe_erase()
         )
         return _Transition(None, frame^, None, None)
@@ -3932,12 +3959,18 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             return _typed_transition[Self.A, Self.E](
                 None, None, MemoryError(MemoryError.InvalidLayout), None
             )
+        var child_needs_prepare = graph._has_prepare()
         var held = graph_slot^.initialize(graph^)._unsafe_erase()
         var frame = (
             control
             ^.initialize(
                 _RunFrame[Self.R](
-                    held^, entry, None, None, Self._deliver_preflight_refusal
+                    held^,
+                    entry,
+                    None,
+                    None,
+                    Self._deliver_preflight_refusal,
+                    child_needs_prepare,
                 )
             )._unsafe_erase()
         )
@@ -5250,6 +5283,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             else:
                 result._unsafe_head = owner^
             result._unsafe_tail = tail
+            result._needs_prepare = True
         except error:
             if source_refusal:
                 result._set_refusal(source_refusal.take())
@@ -5349,6 +5383,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             else:
                 result._unsafe_head = owner^
             result._unsafe_tail = tail
+            result._needs_prepare = True
         except error:
             if source_refusal:
                 result._set_refusal(source_refusal.take())
@@ -5452,6 +5487,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             return _typed_transition[B, Self.E](
                 None, None, MemoryError(MemoryError.InvalidLayout), None
             )
+        var child_needs_prepare = graph._has_prepare()
         var held = graph_slot^.initialize(graph^)._unsafe_erase()
         var frame = (
             control
@@ -5462,6 +5498,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
                     None,
                     None,
                     Effect[B, Self.E, Self.R]._deliver_preflight_refusal,
+                    child_needs_prepare,
                 )
             )._unsafe_erase()
         )
@@ -5519,6 +5556,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             else:
                 result._unsafe_head = owner^
             result._unsafe_tail = tail
+            result._needs_prepare = True
         except error:
             if source_refusal:
                 result._set_refusal(source_refusal.take())
@@ -5632,6 +5670,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             else:
                 graph._unsafe_head = combine^
             graph._unsafe_tail = tail
+            graph._needs_prepare = True
             var entry = graph._unsafe_entry().value()
             var held = graph_slot^.initialize(graph^)._unsafe_erase()
             var frame = (
@@ -5643,6 +5682,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
                         None,
                         None,
                         Effect[Pair, Self.E, Self.R]._deliver_preflight_refusal,
+                        True,
                     )
                 )._unsafe_erase()
             )
@@ -6074,6 +6114,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             else:
                 result._unsafe_head = owner^
             result._unsafe_tail = tail
+            result._needs_prepare = True
         except error:
             if source_refusal:
                 result._set_refusal(source_refusal.take())
@@ -6168,6 +6209,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             else:
                 result._unsafe_head = owner^
             result._unsafe_tail = tail
+            result._needs_prepare = True
         except error:
             if source_refusal:
                 result._set_refusal(source_refusal.take())
@@ -6502,6 +6544,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             else:
                 result._unsafe_head = owner^
             result._unsafe_tail = tail
+            result._needs_prepare = True
         except error:
             if source_refusal:
                 result._set_refusal(source_refusal.take())
@@ -6732,6 +6775,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             else:
                 result._unsafe_head = owner^
             result._unsafe_tail = tail
+            result._needs_prepare = True
         except error:
             if source_refusal:
                 result._set_refusal(source_refusal.take())
@@ -6815,11 +6859,13 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         require_owned_capture[C]()
         var source_refusal = self._refusal.copy()
         self._materialize(storage)
+        var source_needs_prepare = self._has_prepare()
         var result = Self(on_memory)
         result._unsafe_head = self._unsafe_head^
         result._unsafe_tail = self._unsafe_tail^
         result._refusal = self._refusal^
         result._unsafe_cleanup_bound = -1
+        result._needs_prepare = source_needs_prepare
         if result._refusal:
             return result^
         try:
@@ -6959,6 +7005,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             else:
                 result._unsafe_head = owner^
             result._unsafe_tail = tail
+            result._needs_prepare = True
         except error:
             if source_refusal:
                 result._set_refusal(source_refusal.take())
@@ -7054,6 +7101,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             )
             self._unsafe_head = start^
             self._unsafe_tail = tail
+            self._needs_prepare = True
         except error:
             if source_refusal:
                 self._set_refusal(source_refusal.take())
@@ -7281,6 +7329,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             result._unsafe_cleanup_bound = self._unsafe_cleanup_bound
             result._unsafe_head = retained^._take_recipe_head()
             result._unsafe_tail = tail
+            result._needs_prepare = True
             return result^
         except error:
             raise CompositionRefusal[Self](error^, self^)
@@ -7336,6 +7385,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             result._unsafe_cleanup_bound = -1
             result._unsafe_head = retained^._take_recipe_head()
             result._unsafe_tail = tail
+            result._needs_prepare = True
             return result^
         except error:
             raise CompositionRefusal[Self](error^, self^)
@@ -7783,13 +7833,33 @@ struct _GraphState[
             if case .some(ref pending) = self._unsafe_pending:
                 pending.interrupt(pending.frame._unsafe_data())
 
+    def _work_memory(self) -> ref[self] PreparedMemory:
+        if self._selected_memory:
+            ref selected = self._selected_memory.value()
+            return Pointer[PreparedMemory, origin_of(self)](
+                unsafe_from_address=Int(Pointer(to=selected))
+            )[]
+        ref fallback = self._environment_memory.value()
+        return Pointer[PreparedMemory, origin_of(self)](
+            unsafe_from_address=Int(Pointer(to=fallback))
+        )[]
+
+    def _work_memory_option(self) -> ref[self] Optional[PreparedMemory]:
+        if self._selected_memory:
+            return Pointer[Optional[PreparedMemory], origin_of(self)](
+                unsafe_from_address=Int(Pointer(to=self._selected_memory))
+            )[]
+        return Pointer[Optional[PreparedMemory], origin_of(self)](
+            unsafe_from_address=Int(Pointer(to=self._environment_memory))
+        )[]
+
     def _prepare_graph(
         mut self,
         entry: Pointer[_Node[Self.R], MutUntrackedOrigin],
         mut env: Self.R,
         context: RunContext,
     ) raises MemoryError:
-        var cleanup = context.cleanup_memory(self._selected_memory.value())
+        var cleanup: Optional[PreparedMemory] = None
         var old: Optional[ErasedLease] = None
         if self._unsafe_admissions:
             old = self._unsafe_admissions.take()
@@ -7800,18 +7870,18 @@ struct _GraphState[
         try:
             while True:
                 if case .some(validate) = cursor[].validate_output:
-                    validate(self._selected_memory.value())
+                    validate(self._work_memory())
                 if case .some(prepare) = cursor[].prepare:
+                    if not cleanup:
+                        cleanup = context.cleanup_memory(self._work_memory())
                     var capture: Optional[
                         Pointer[UInt8, MutUntrackedOrigin]
                     ] = None
                     if case .some(ref owner) = cursor[].capture:
                         capture = owner._unsafe_data()
-                    var control = self._selected_memory.value().reserve[
-                        _Admission
-                    ]()
+                    var control = self._work_memory().reserve[_Admission]()
                     var value = prepare(
-                        capture, env, self._selected_memory.value(), cleanup
+                        capture, env, self._work_memory(), cleanup.value()
                     ).take()
                     var held = (
                         control
@@ -7832,35 +7902,38 @@ struct _GraphState[
                         ._unsafe_data()
                         .unsafe_bitcast[SharedSlot[_RecipeRoot[Self.R]]]()
                     )
-                    var slot = self._selected_memory.value().reserve[
-                        _RunFrame[Self.R]
-                    ]()
-                    var resume: Optional[
-                        Pointer[_Node[Self.R], MutUntrackedOrigin]
-                    ] = None
-                    if cursor[].next:
-                        resume = (
-                            cursor[]
-                            .next.value()
+                    if root[].value()._needs_prepare:
+                        var slot = self._work_memory().reserve[
+                            _RunFrame[Self.R]
+                        ]()
+                        var resume: Optional[
+                            Pointer[_Node[Self.R], MutUntrackedOrigin]
+                        ] = None
+                        if cursor[].next:
+                            resume = (
+                                cursor[]
+                                .next.value()
+                                ._unsafe_data()
+                                .unsafe_bitcast[_Node[Self.R]]()
+                            )
+                        var next = (
+                            root[]
+                            .value()
+                            ._unsafe_head.value()
                             ._unsafe_data()
                             .unsafe_bitcast[_Node[Self.R]]()
                         )
-                    var next = (
-                        root[]
-                        .value()
-                        ._unsafe_head.value()
-                        ._unsafe_data()
-                        .unsafe_bitcast[_Node[Self.R]]()
-                    )
-                    var held = (
-                        slot
-                        ^.initialize(
-                            _RunFrame[Self.R](None, next, resume, stack^, None)
-                        )._unsafe_erase()
-                    )
-                    stack = held^
-                    cursor = next
-                    continue
+                        var held = (
+                            slot
+                            ^.initialize(
+                                _RunFrame[Self.R](
+                                    None, next, resume, stack^, None, False
+                                )
+                            )._unsafe_erase()
+                        )
+                        stack = held^
+                        cursor = next
+                        continue
                 if cursor[].next:
                     cursor = (
                         cursor[]
@@ -8130,8 +8203,16 @@ struct _GraphState[
                         MemoryError(MemoryError.InvalidLayout)
                     )
                 if not self._selected_memory:
-                    self._selected_memory = context.work_memory(env.memory())
-                self._prepare_graph(entry, env, context)
+                    if context._work_frames:
+                        self._selected_memory = context.work_memory(
+                            env.memory()
+                        )
+                    elif not self._environment_memory.value().same_backing(
+                        env.memory()
+                    ):
+                        self._selected_memory = env.memory().try_clone()
+                if recipe._has_prepare():
+                    self._prepare_graph(entry, env, context)
             except error:
                 self._unsafe_complete = True
                 return _capacity_exit[Self.A, Self.E](recipe._on_memory, error)
@@ -8228,7 +8309,7 @@ struct _GraphState[
                     admission^,
                     env,
                     context,
-                    self._selected_memory,
+                    self._work_memory_option(),
                 )
             else:
                 # Error propagation and retirement still have the original
@@ -8243,7 +8324,7 @@ struct _GraphState[
                     admission^,
                     env,
                     closing,
-                    self._selected_memory,
+                    self._work_memory_option(),
                 )
             # A pending adapter owns its accepted work and must settle its
             # typed exit. Synchronous transitions own only admitted records.
@@ -8281,7 +8362,7 @@ struct _GraphState[
                 var frame = frame_owner._unsafe_data().unsafe_bitcast[
                     _RunFrame[Self.R]
                 ]()
-                if not cursor[].imported:
+                if not cursor[].imported and frame[].needs_prepare:
                     try:
                         self._prepare_graph(frame[].entry, env, context)
                     except error:

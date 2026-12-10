@@ -55,7 +55,7 @@ impl PreparedCommandWork {
             .path_and_query()
             .map_or(0, |target| target.as_str().len());
         check_size(raw, self.limits.metadata.get())?;
-        self.slots.try_checkout()
+        self.slots.checkout()
     }
 
     pub(super) fn check_identity(

@@ -207,7 +207,7 @@ where
             capacity: self.capacity,
         });
         let recipes = memory.slots(metadata, 1, |_| recipe.take().ok_or(MemoryError::NoSlot))?;
-        let recipe = recipes.try_checkout()?.share();
+        let recipe = recipes.checkout()?.share();
         Ok(PreparedResourceBinding { recipe, values })
     }
 }
@@ -339,7 +339,7 @@ where
         let recipe = self.recipe.try_clone()?;
         let acquisition = self.recipe.try_clone()?;
         let output = PreparedResourceValue {
-            cell: self.values.try_checkout()?.share(),
+            cell: self.values.checkout()?.share(),
         };
         // All fallible owner acquisition precedes native acquisition. None of
         // these are payload Clone and the caller output is never published early.

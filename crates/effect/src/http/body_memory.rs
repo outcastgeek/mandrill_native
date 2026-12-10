@@ -93,7 +93,7 @@ impl HttpBodyMemory {
     /// Admit a cleared body token and authority identifying the exact selected cell.
     pub(crate) fn reserve_read(&self) -> Result<(HttpBodyStorage, ReadAuthority), MemoryError> {
         let pool = self.cells.try_clone()?;
-        let mut cell = self.cells.try_checkout()?;
+        let mut cell = self.cells.checkout()?;
         cell.clear()?;
         let id = cell.id();
         Ok((

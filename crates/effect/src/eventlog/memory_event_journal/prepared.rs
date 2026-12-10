@@ -267,7 +267,7 @@ pub enum PreparedAppendDecision {
     /// The expected append cursor differs from the authoritative stream cursor.
     StaleCursor {
         /// Authoritative stream cursor observed at the append decision.
-        actual: JournalCursor
+        actual: JournalCursor,
     },
 }
 
@@ -327,12 +327,12 @@ pub enum PreparedJournalReadOutcome {
     /// The requested history precedes the first retained journal position.
     HistoryTruncated {
         /// First position still available for replay after compaction.
-        first_available: JournalCursor
+        first_available: JournalCursor,
     },
     /// The requested cursor lies beyond the authoritative journal head.
     CursorAhead {
         /// Authoritative journal head preceding the requested cursor.
-        head: JournalCursor
+        head: JournalCursor,
     },
 }
 
@@ -484,7 +484,7 @@ impl PreparedMemoryEventJournal {
     }
 
     fn checkout_bytes(&self) -> Result<BytesLease, MemoryError> {
-        let mut bytes = self.payloads.try_checkout()?;
+        let mut bytes = self.payloads.checkout()?;
         bytes.clear();
         Ok(bytes)
     }
@@ -559,7 +559,7 @@ impl PreparedMemoryEventJournal {
                 if state.streams.len() == state.streams.capacity() {
                     return Err(MemoryJournalError::StreamCapacity.into());
                 }
-                let mut stream = self.streams.try_checkout()?;
+                let mut stream = self.streams.checkout()?;
                 let decision = append_existing(
                     &mut stream,
                     header,

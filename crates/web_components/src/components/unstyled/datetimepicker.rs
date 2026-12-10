@@ -10,8 +10,9 @@ use crate::components::{ComponentInfo, shared};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use maud::{Markup, html};
 use serde::Serialize;
-use serde::ser::{SerializeStruct, Serializer};
+use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// Ordered map of named HTML attributes available to component renderers.
 type Attrs = BTreeMap<String, String>;
@@ -575,7 +576,18 @@ pub fn timeZoneChipLabel(value: &str) -> String {
 #[must_use]
 /// Computes iso date string for the component's markup or client-side bindings.
 pub fn isoDateString(date: NaiveDateTime) -> String {
-    date.format(ISO_DATE_TIME_FORMAT).to_string()
+    let year = date.year();
+    if (0..=9999).contains(&year) {
+        format!(
+            "{year:04}-{:02}-{:02}T{:02}:{:02}",
+            date.month(),
+            date.day(),
+            date.hour(),
+            date.minute()
+        )
+    } else {
+        date.format(ISO_DATE_TIME_FORMAT).to_string()
+    }
 }
 
 #[must_use]
@@ -719,62 +731,93 @@ pub fn timePartsForValue(value: &str, fallback: NaiveDateTime, timeZone: &str) -
     )
 }
 
+/// Formats a parsed date-time value using the resolved display pattern without repeated `.replace()`.
+fn format_display_value_parsed(
+    date_value: NaiveDateTime,
+    use24Hour: bool,
+    timeZone: &str,
+) -> String {
+    let month = month_name(date_value.month());
+    let day = date_value.day();
+    let year = date_value.year();
+    let hour = date_value.hour();
+    let minute = date_value.minute();
+    let has_zone = !timeZone.trim().is_empty();
+    if has_zone {
+        let zone = displayTimeZone(timeZone);
+        if use24Hour {
+            format!("{month} {day}, {year} {hour:02}:{minute:02} {zone}")
+        } else {
+            let ampm = if hour < 12 { "AM" } else { "PM" };
+            format!(
+                "{month} {day}, {year} {}:{minute:02} {ampm} {zone}",
+                hour24To12(hour)
+            )
+        }
+    } else if use24Hour {
+        format!("{month} {day}, {year} {hour:02}:{minute:02}")
+    } else {
+        let ampm = if hour < 12 { "AM" } else { "PM" };
+        format!(
+            "{month} {day}, {year} {}:{minute:02} {ampm}",
+            hour24To12(hour)
+        )
+    }
+}
+
 #[must_use]
 /// Format display value for the component's rendered output.
 pub fn formatDisplayValue(value: &str, use24Hour: bool, timeZone: &str) -> String {
     let Some(date_value) = parseValueForDisplay(value, timeZone) else {
         return String::new();
     };
-    let pattern = if timeZone.trim().is_empty() {
-        resolveDisplayPattern(use24Hour)
-    } else {
-        resolveDisplayPatternWithZone(use24Hour)
-    };
-    let hour = date_value.hour();
-    let mut tokens = vec![
-        ("month", month_name(date_value.month()).to_string()),
-        ("day", date_value.day().to_string()),
-        ("year", date_value.year().to_string()),
-        ("minute", format!("{:02}", date_value.minute())),
-        ("timezone", displayTimeZone(timeZone)),
-    ];
-    if use24Hour {
-        tokens.push(("hour", format!("{hour:02}")));
-    } else {
-        tokens.push(("hour12", hour24To12(hour).to_string()));
-        tokens.push(("ampm", if hour < 12 { "AM" } else { "PM" }.to_string()));
-    }
-    applyPattern(pattern, &tokens)
+    format_display_value_parsed(date_value, use24Hour, timeZone)
 }
 
 #[must_use]
 /// Format month year value for the component's rendered output.
 pub fn formatMonthYearValue(year: i32, month: u32) -> String {
-    applyPattern(
-        resolveMonthYearPattern(),
-        &[
-            ("month", month_name(month).to_string()),
-            ("year", year.to_string()),
-        ],
-    )
+    format!("{} {year}", month_name(month))
 }
 
 #[must_use]
 /// Format full date value for the component's rendered output.
 pub fn formatFullDateValue(date: NaiveDate) -> String {
-    applyPattern(
-        resolveFullDatePattern(),
-        &[
-            ("month", month_name(date.month()).to_string()),
-            ("day", date.day().to_string()),
-            ("year", date.year().to_string()),
-        ],
+    format!(
+        "{} {}, {}",
+        month_name(date.month()),
+        date.day(),
+        date.year()
     )
 }
 
 /// Computes first of month for the component's markup or client-side bindings.
 fn first_of_month(year: i32, month: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, month.clamp(1, 12), 1).unwrap_or(NaiveDate::MIN)
+}
+
+/// Computes the initial calendar view date from pre-parsed bounds without re-parsing ISO strings.
+fn view_date_from_parsed(
+    selected: Option<NaiveDateTime>,
+    min_date: Option<NaiveDateTime>,
+    max_date: Option<NaiveDateTime>,
+    today: NaiveDateTime,
+) -> NaiveDate {
+    if let Some(selected) = selected {
+        return selected.date();
+    }
+    let mut view_date = normalizeDate(today.date());
+    if let Some(min_bound) = min_date
+        && view_date < min_bound.date()
+    {
+        view_date = min_bound.date();
+    }
+    if let Some(max_bound) = max_date
+        && view_date > max_bound.date()
+    {
+        view_date = max_bound.date();
+    }
+    view_date
 }
 
 #[must_use]
@@ -785,27 +828,22 @@ pub fn viewDateForValue(
     max_value: &str,
     today: NaiveDateTime,
 ) -> NaiveDate {
-    if let Some(selected) = parseISODate(value) {
-        return selected.date();
-    }
-
-    let mut view_date = normalizeDate(today.date());
-    if let Some(min_date) = parseISODate(min_value)
-        && view_date < min_date.date()
-    {
-        view_date = min_date.date();
-    }
-    if let Some(max_date) = parseISODate(max_value)
-        && view_date > max_date.date()
-    {
-        view_date = max_date.date();
-    }
-    view_date
+    view_date_from_parsed(
+        parseISODate(value),
+        parseISODate(min_value),
+        parseISODate(max_value),
+        today,
+    )
 }
 
-#[must_use]
-/// Computes can shift month for the component's markup or client-side bindings.
-pub fn canShiftMonth(year: i32, month: u32, delta: i32, min_value: &str, max_value: &str) -> bool {
+/// Checks whether shifting by `delta` months remains within pre-parsed bounds.
+fn can_shift_month_parsed(
+    year: i32,
+    month: u32,
+    delta: i32,
+    min_date: Option<NaiveDateTime>,
+    max_date: Option<NaiveDateTime>,
+) -> bool {
     let month_zero = i64::from(month.saturating_sub(1).cast_signed());
     let shifted = month_zero + i64::from(delta);
     let Ok(target_year) = i32::try_from(i64::from(year) + shifted.div_euclid(12)) else {
@@ -824,13 +862,13 @@ pub fn canShiftMonth(year: i32, month: u32, delta: i32, min_value: &str, max_val
         return false;
     };
 
-    if let Some(min_date) = parseISODate(min_value)
-        && target_last < min_date.date()
+    if let Some(min_bound) = min_date
+        && target_last < min_bound.date()
     {
         return false;
     }
-    if let Some(max_date) = parseISODate(max_value)
-        && target_first > max_date.date()
+    if let Some(max_bound) = max_date
+        && target_first > max_bound.date()
     {
         return false;
     }
@@ -838,11 +876,22 @@ pub fn canShiftMonth(year: i32, month: u32, delta: i32, min_value: &str, max_val
 }
 
 #[must_use]
-/// Computes build month options for the component's markup or client-side bindings.
-pub fn buildMonthOptions(
+/// Computes can shift month for the component's markup or client-side bindings.
+pub fn canShiftMonth(year: i32, month: u32, delta: i32, min_value: &str, max_value: &str) -> bool {
+    can_shift_month_parsed(
+        year,
+        month,
+        delta,
+        parseISODate(min_value),
+        parseISODate(max_value),
+    )
+}
+
+/// Builds month selector options using pre-parsed min and max bounds.
+fn build_month_options_parsed(
     year: i32,
-    min_value: &str,
-    max_value: &str,
+    min_date: Option<NaiveDateTime>,
+    max_date: Option<NaiveDateTime>,
     names: &[&str],
 ) -> Vec<CalendarMonthOption> {
     names
@@ -860,8 +909,8 @@ pub fn buildMonthOptions(
                     Some((first, last))
                 });
             let disabled = bounds.is_none_or(|(first, last)| {
-                parseISODate(min_value).is_some_and(|min_date| last < min_date.date())
-                    || parseISODate(max_value).is_some_and(|max_date| first > max_date.date())
+                min_date.is_some_and(|min_bound| last < min_bound.date())
+                    || max_date.is_some_and(|max_bound| first > max_bound.date())
             });
             CalendarMonthOption {
                 value: u32::try_from(idx).unwrap_or(0),
@@ -873,11 +922,30 @@ pub fn buildMonthOptions(
 }
 
 #[must_use]
+/// Computes build month options for the component's markup or client-side bindings.
+pub fn buildMonthOptions(
+    year: i32,
+    min_value: &str,
+    max_value: &str,
+    names: &[&str],
+) -> Vec<CalendarMonthOption> {
+    build_month_options_parsed(
+        year,
+        parseISODate(min_value),
+        parseISODate(max_value),
+        names,
+    )
+}
+
+/// Borrows the date portion before `T` without allocating.
+fn date_part_str(value: &str) -> &str {
+    value.split_once('T').map_or(value, |(date, _)| date)
+}
+
+#[must_use]
 /// Computes date part only for the component's markup or client-side bindings.
 pub fn datePartOnly(value: &str) -> String {
-    value
-        .split_once('T')
-        .map_or_else(|| value.to_string(), |(date, _)| date.to_string())
+    date_part_str(value).to_string()
 }
 
 #[must_use]
@@ -895,61 +963,72 @@ pub fn buildCalendarCells(
         let offset = (first.weekday().num_days_from_sunday() as usize + 7 - week_start.min(6)) % 7;
         Some((first, i64::try_from(offset).ok()?))
     });
-    let selected_date = datePartOnly(selected_value);
-    let today_date = datePartOnly(today_value);
-    let min_date = datePartOnly(min_value);
-    let max_date = datePartOnly(max_value);
+    let selected_date = date_part_str(selected_value);
+    let today_date = date_part_str(today_value);
+    let min_date = date_part_str(min_value);
+    let max_date = date_part_str(max_value);
 
-    (0..42)
-        .map(|idx| {
-            let Some(day) = first_and_offset.and_then(|(first, offset)| {
-                first.checked_add_signed(Duration::days(i64::from(idx) - offset))
-            }) else {
-                return DateTimeCalendarCell {
-                    label: String::new(),
-                    value: String::new(),
-                    aria_label: String::new(),
-                    state: CalendarCellState {
-                        current: false,
-                        today: false,
-                        selected: false,
-                    },
-                    disabled: true,
-                };
-            };
-            let date_part = day.format("%Y-%m-%d").to_string();
-            let value = format!("{date_part}T12:00");
-            let disabled = (!min_date.is_empty() && date_part.as_str() < min_date.as_str())
-                || (!max_date.is_empty() && date_part.as_str() > max_date.as_str());
-            DateTimeCalendarCell {
-                label: day.day().to_string(),
-                value,
-                aria_label: formatFullDateValue(day),
+    let mut cells = Vec::with_capacity(42);
+    for idx in 0..42 {
+        let Some(day) = first_and_offset.and_then(|(first, offset)| {
+            first.checked_add_signed(Duration::days(i64::from(idx) - offset))
+        }) else {
+            cells.push(DateTimeCalendarCell {
+                label: String::new(),
+                value: String::new(),
+                aria_label: String::new(),
                 state: CalendarCellState {
-                    current: day.month() == month,
-                    today: date_part == today_date,
-                    selected: date_part == selected_date,
+                    current: false,
+                    today: false,
+                    selected: false,
                 },
-                disabled,
-            }
-        })
-        .collect()
+                disabled: true,
+            });
+            continue;
+        };
+        let day_year = day.year();
+        let value = if (0..=9999).contains(&day_year) {
+            format!("{day_year:04}-{:02}-{:02}T12:00", day.month(), day.day())
+        } else {
+            format!("{}T12:00", day.format("%Y-%m-%d"))
+        };
+        let date_part = value.strip_suffix("T12:00").unwrap_or(&value);
+        let disabled = (!min_date.is_empty() && date_part < min_date)
+            || (!max_date.is_empty() && date_part > max_date);
+        let is_today = date_part == today_date;
+        let is_selected = date_part == selected_date;
+        cells.push(DateTimeCalendarCell {
+            label: day.day().to_string(),
+            value,
+            aria_label: formatFullDateValue(day),
+            state: CalendarCellState {
+                current: day.month() == month,
+                today: is_today,
+                selected: is_selected,
+            },
+            disabled,
+        });
+    }
+    cells
 }
 
-#[must_use]
-/// Computes year bounds for the component's markup or client-side bindings.
-pub fn yearBounds(props: &DateTimePickerProps, today: NaiveDateTime) -> (i32, i32) {
-    let view_date = viewDateForValue(&props.value, &props.min, &props.max, today);
+/// Computes year bounds using pre-parsed view date and min/max bounds.
+fn year_bounds_from_parsed(
+    props: &DateTimePickerProps,
+    view_date: NaiveDate,
+    min_date: Option<NaiveDateTime>,
+    max_date: Option<NaiveDateTime>,
+) -> (i32, i32) {
     let mut start_year = view_date.year() - 10;
     let mut end_year = view_date.year() + 10;
 
-    if let Some(min_date) = parseISODate(&props.min) {
-        start_year = min_date.year();
+    if let Some(min_bound) = min_date {
+        start_year = min_bound.year();
     }
-    if let Some(max_date) = parseISODate(&props.max) {
-        end_year = max_date.year();
+    if let Some(max_bound) = max_date {
+        end_year = max_bound.year();
         if props.min.is_empty() {
-            start_year = max_date.year() - 120;
+            start_year = max_bound.year() - 120;
         }
     }
     if !props.min.is_empty() && props.max.is_empty() && start_year > end_year {
@@ -960,6 +1039,15 @@ pub fn yearBounds(props: &DateTimePickerProps, today: NaiveDateTime) -> (i32, i3
     } else {
         (start_year, end_year)
     }
+}
+
+#[must_use]
+/// Computes year bounds for the component's markup or client-side bindings.
+pub fn yearBounds(props: &DateTimePickerProps, today: NaiveDateTime) -> (i32, i32) {
+    let min_date = parseISODate(&props.min);
+    let max_date = parseISODate(&props.max);
+    let view_date = view_date_from_parsed(parseISODate(&props.value), min_date, max_date, today);
+    year_bounds_from_parsed(props, view_date, min_date, max_date)
 }
 
 #[must_use]
@@ -1155,161 +1243,354 @@ pub const fn effectiveUse24Hour(props: &DateTimePickerProps) -> bool {
     props.use_24_hour
 }
 
+/// Static 24-hour labels for the hour `<select>` without per-option formatting allocations.
+const HOURS_24: [&str; 24] = [
+    "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15",
+    "16", "17", "18", "19", "20", "21", "22", "23",
+];
+/// Static 12-hour `(value, label)` pairs for the 12-hour `<select>`.
+const HOURS_12: [(&str, u32); 12] = [
+    ("01", 1),
+    ("02", 2),
+    ("03", 3),
+    ("04", 4),
+    ("05", 5),
+    ("06", 6),
+    ("07", 7),
+    ("08", 8),
+    ("09", 9),
+    ("10", 10),
+    ("11", 11),
+    ("12", 12),
+];
+/// Static 5-minute increment labels for the minute `<select>`.
+const MINUTES_5: [&str; 12] = [
+    "00", "05", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55",
+];
+
+/// Serializes a `DateTimeCalendarCell` with keys sorted alphabetically to match `serde_json::Map`.
+struct SortedDateTimeCell<'a>(&'a DateTimeCalendarCell);
+
+impl Serialize for SortedDateTimeCell<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut output = serializer.serialize_struct("DateTimeCalendarCell", 7)?;
+        output.serialize_field("ariaLabel", &self.0.aria_label)?;
+        output.serialize_field("current", &self.0.state.current)?;
+        output.serialize_field("disabled", &self.0.disabled)?;
+        output.serialize_field("label", &self.0.label)?;
+        output.serialize_field("selected", &self.0.state.selected)?;
+        output.serialize_field("today", &self.0.state.today)?;
+        output.serialize_field("value", &self.0.value)?;
+        output.end()
+    }
+}
+
+/// Serializes a slice of `DateTimeCalendarCell` values with sorted keys.
+struct SortedDateTimeCells<'a>(&'a [DateTimeCalendarCell]);
+
+impl Serialize for SortedDateTimeCells<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for cell in self.0 {
+            seq.serialize_element(&SortedDateTimeCell(cell))?;
+        }
+        seq.end()
+    }
+}
+
+/// Serializes a `CalendarMonthOption` with keys sorted alphabetically to match `serde_json::Map`.
+struct SortedMonthOption<'a>(&'a CalendarMonthOption);
+
+impl Serialize for SortedMonthOption<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut output = serializer.serialize_struct("CalendarMonthOption", 3)?;
+        output.serialize_field("disabled", &self.0.disabled)?;
+        output.serialize_field("label", &self.0.label)?;
+        output.serialize_field("value", &self.0.value)?;
+        output.end()
+    }
+}
+
+/// Serializes a slice of `CalendarMonthOption` values with sorted keys.
+struct SortedMonthOptions<'a>(&'a [CalendarMonthOption]);
+
+impl Serialize for SortedMonthOptions<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for option in self.0 {
+            seq.serialize_element(&SortedMonthOption(option))?;
+        }
+        seq.end()
+    }
+}
+
+/// Direct-serialization payload for `DateTimePicker` signals in alphabetical key order.
+struct DateTimeSignalsPayload<'a> {
+    base: &'a str,
+    ampm: &'static str,
+    can_next: bool,
+    can_prev: bool,
+    cells: &'a [DateTimeCalendarCell],
+    display: &'a str,
+    use24: bool,
+    hour: &'a str,
+    hour12: &'a str,
+    max: &'a str,
+    min: &'a str,
+    minute: &'a str,
+    month: u32,
+    month_label: &'a str,
+    month_names: [&'static str; 12],
+    month_options: &'a [CalendarMonthOption],
+    timezone: &'a str,
+    timezone_offset: &'static str,
+    today: &'a str,
+    value: &'a str,
+    week_start: usize,
+    year: i32,
+}
+
+/// Writes one `{base}_{suffix}` entry reusing `key` buffer without per-key heap allocation.
+fn write_signal_entry<M: SerializeMap, V: Serialize + ?Sized>(
+    map: &mut M,
+    key: &mut String,
+    prefix: usize,
+    suffix: &str,
+    value: &V,
+) -> Result<(), M::Error> {
+    key.truncate(prefix);
+    key.push_str(suffix);
+    map.serialize_entry(key.as_str(), value)
+}
+
+impl DateTimeSignalsPayload<'_> {
+    /// Serializes the first half of sorted signal keys (`am_label`..`month_year_pattern`).
+    fn serialize_first_half<M: SerializeMap>(
+        &self,
+        map: &mut M,
+        key: &mut String,
+        prefix: usize,
+    ) -> Result<(), M::Error> {
+        write_signal_entry(map, key, prefix, "am_label", "AM")?;
+        write_signal_entry(map, key, prefix, "ampm", self.ampm)?;
+        write_signal_entry(map, key, prefix, "can_next", &self.can_next)?;
+        write_signal_entry(map, key, prefix, "can_prev", &self.can_prev)?;
+        write_signal_entry(map, key, prefix, "cells", &SortedDateTimeCells(self.cells))?;
+        write_signal_entry(map, key, prefix, "display", self.display)?;
+        write_signal_entry(
+            map,
+            key,
+            prefix,
+            "display_pattern",
+            resolveDisplayPattern(self.use24),
+        )?;
+        write_signal_entry(
+            map,
+            key,
+            prefix,
+            "display_pattern_with_zone",
+            resolveDisplayPatternWithZone(self.use24),
+        )?;
+        write_signal_entry(
+            map,
+            key,
+            prefix,
+            "full_date_pattern",
+            resolveFullDatePattern(),
+        )?;
+        write_signal_entry(map, key, prefix, "hour", self.hour)?;
+        write_signal_entry(map, key, prefix, "hour12", self.hour12)?;
+        write_signal_entry(map, key, prefix, "max", self.max)?;
+        write_signal_entry(map, key, prefix, "min", self.min)?;
+        write_signal_entry(map, key, prefix, "minute", self.minute)?;
+        write_signal_entry(map, key, prefix, "month", &self.month)?;
+        write_signal_entry(map, key, prefix, "month_label", self.month_label)?;
+        write_signal_entry(map, key, prefix, "month_names", &self.month_names)?;
+        write_signal_entry(
+            map,
+            key,
+            prefix,
+            "month_options",
+            &SortedMonthOptions(self.month_options),
+        )?;
+        write_signal_entry(
+            map,
+            key,
+            prefix,
+            "month_year_pattern",
+            resolveMonthYearPattern(),
+        )
+    }
+
+    /// Serializes the second half of sorted signal keys (`open`..`year`).
+    fn serialize_second_half<M: SerializeMap>(
+        &self,
+        map: &mut M,
+        key: &mut String,
+        prefix: usize,
+    ) -> Result<(), M::Error> {
+        let empty_results: &[(); 0] = &[];
+        write_signal_entry(map, key, prefix, "open", &false)?;
+        write_signal_entry(map, key, prefix, "pm_label", "PM")?;
+        write_signal_entry(map, key, prefix, "popover_left", &0_i32)?;
+        write_signal_entry(map, key, prefix, "popover_top", &0_i32)?;
+        write_signal_entry(map, key, prefix, "timezone", self.timezone)?;
+        write_signal_entry(map, key, prefix, "timezone_active_index", &0_i32)?;
+        write_signal_entry(map, key, prefix, "timezone_offset", self.timezone_offset)?;
+        write_signal_entry(map, key, prefix, "timezone_open", &false)?;
+        write_signal_entry(map, key, prefix, "timezone_query", self.timezone)?;
+        write_signal_entry(map, key, prefix, "timezone_results", empty_results)?;
+        write_signal_entry(map, key, prefix, "today", self.today)?;
+        write_signal_entry(map, key, prefix, "value", self.value)?;
+        write_signal_entry(map, key, prefix, "week_start", &self.week_start)?;
+        write_signal_entry(map, key, prefix, "year", &self.year)
+    }
+}
+
+impl Serialize for DateTimeSignalsPayload<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(33))?;
+        let mut key = String::with_capacity(self.base.len() + 32);
+        key.push_str(self.base);
+        key.push('_');
+        let prefix = key.len();
+        self.serialize_first_half(&mut map, &mut key, prefix)?;
+        self.serialize_second_half(&mut map, &mut key, prefix)?;
+        map.end()
+    }
+}
+
+/// Pre-computed date-time context hoisted once per render to avoid repeated clock and parse calls.
+struct DateTimePickerContext<'a> {
+    control_id: String,
+    base: String,
+    now: NaiveDateTime,
+    selected_value: &'a str,
+    min_date: Option<NaiveDateTime>,
+    max_date: Option<NaiveDateTime>,
+    view_date: NaiveDate,
+    display_value: String,
+    hour: u32,
+    minute: u32,
+    year_bounds: (i32, i32),
+}
+
+impl<'a> DateTimePickerContext<'a> {
+    /// Builds the hoisted render context with one `Utc::now()` call and one parse per field.
+    fn build(props: &'a DateTimePickerProps) -> Self {
+        let control_id = props.control_id();
+        let base = sanitizeSignalBase(&control_id);
+        let now = pickerNow(&props.time_zone_value);
+        let selected_value = props.value.trim();
+        let selected_dt = parseISODate(selected_value);
+        let min_date = parseISODate(&props.min);
+        let max_date = parseISODate(&props.max);
+        let view_date = view_date_from_parsed(selected_dt, min_date, max_date, now);
+        let use24 = effectiveUse24Hour(props);
+        let display_value = selected_dt.map_or_else(String::new, |dt| {
+            format_display_value_parsed(dt, use24, &props.time_zone_value)
+        });
+        let (hour, minute) = if hasExplicitTime(selected_value)
+            && let Some(parsed) = selected_dt
+        {
+            (
+                parsed.hour(),
+                floor_unsigned_minute_to_step(parsed.minute()),
+            )
+        } else {
+            (now.hour(), floor_unsigned_minute_to_step(now.minute()))
+        };
+        let year_bounds = year_bounds_from_parsed(props, view_date, min_date, max_date);
+        Self {
+            control_id,
+            base,
+            now,
+            selected_value,
+            min_date,
+            max_date,
+            view_date,
+            display_value,
+            hour,
+            minute,
+            year_bounds,
+        }
+    }
+}
+
+/// Serializes `DateTimePicker` signals directly from hoisted context without a `serde_json::Map`.
+fn build_signals_from_context(
+    props: &DateTimePickerProps,
+    ctx: &DateTimePickerContext<'_>,
+) -> String {
+    let today_value = isoDateString(ctx.now);
+    let names = monthNames();
+    let use24 = effectiveUse24Hour(props);
+    let month_label = formatMonthYearValue(ctx.view_date.year(), ctx.view_date.month());
+    let month_options =
+        build_month_options_parsed(ctx.view_date.year(), ctx.min_date, ctx.max_date, &names);
+    let week_start = resolveWeekStartsOn(props);
+    let cells = buildCalendarCells(
+        ctx.view_date.year(),
+        ctx.view_date.month(),
+        ctx.selected_value,
+        &today_value,
+        &props.min,
+        &props.max,
+        week_start,
+    );
+    let hour_str = format!("{:02}", ctx.hour);
+    let minute_str = format!("{:02}", ctx.minute);
+    let hour12_str = format!("{:02}", hour24To12(ctx.hour));
+    let tz_trimmed = props.time_zone_value.trim();
+    let payload = DateTimeSignalsPayload {
+        base: &ctx.base,
+        ampm: if ctx.hour < 12 { "0" } else { "1" },
+        can_next: can_shift_month_parsed(
+            ctx.view_date.year(),
+            ctx.view_date.month(),
+            1,
+            ctx.min_date,
+            ctx.max_date,
+        ),
+        can_prev: can_shift_month_parsed(
+            ctx.view_date.year(),
+            ctx.view_date.month(),
+            -1,
+            ctx.min_date,
+            ctx.max_date,
+        ),
+        cells: &cells,
+        display: &ctx.display_value,
+        use24,
+        hour: &hour_str,
+        hour12: &hour12_str,
+        max: &props.max,
+        min: &props.min,
+        minute: &minute_str,
+        month: ctx.view_date.month0(),
+        month_label: &month_label,
+        month_names: names,
+        month_options: &month_options,
+        timezone: tz_trimmed,
+        timezone_offset: if tz_trimmed.is_empty() { "" } else { "UTC" },
+        today: &today_value,
+        value: ctx.selected_value,
+        week_start,
+        year: ctx.view_date.year(),
+    };
+    let mut buf = Vec::with_capacity(8192);
+    if serde_json::to_writer(&mut buf, &payload).is_ok() {
+        String::from_utf8(buf).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 #[must_use]
 /// Computes build signals for the component's markup or client-side bindings.
 pub fn buildSignals(props: &DateTimePickerProps) -> String {
-    let base = props.signal_base();
-    let now = pickerNow(&props.time_zone_value);
-    let today_value = isoDateString(now);
-    let selected_value = props.value.trim();
-    let view_date = viewDateForValue(selected_value, &props.min, &props.max, now);
-    let (hour, minute) = timePartsForValue(selected_value, now, &props.time_zone_value);
-    let names = monthNames();
-    let use24 = effectiveUse24Hour(props);
-    let mut state = serde_json::Map::new();
-    state.insert(props.open_signal(), serde_json::json!(false));
-    state.insert(props.value_signal(), serde_json::json!(selected_value));
-    state.insert(
-        props.display_signal(),
-        serde_json::json!(formatDisplayValue(
-            selected_value,
-            use24,
-            &props.time_zone_value
-        )),
-    );
-    insert_time_zone_signals(&mut state, props);
-    insert_calendar_signals(
-        &mut state,
-        props,
-        &base,
-        view_date,
-        selected_value,
-        &today_value,
-        &names,
-    );
-    state.insert(props.hour_signal(), serde_json::json!(format!("{hour:02}")));
-    state.insert(
-        props.minute_signal(),
-        serde_json::json!(format!("{minute:02}")),
-    );
-    state.insert(
-        format!("{base}_hour12"),
-        serde_json::json!(format!("{:02}", hour24To12(hour))),
-    );
-    state.insert(
-        props.ampm_signal(),
-        serde_json::json!(if hour < 12 { "0" } else { "1" }),
-    );
-    state.insert(props.today_signal(), serde_json::json!(today_value));
-    state.insert(format!("{base}_min"), serde_json::json!(props.min));
-    state.insert(format!("{base}_max"), serde_json::json!(props.max));
-    state.insert(
-        format!("{base}_week_start"),
-        serde_json::json!(resolveWeekStartsOn(props)),
-    );
-    state.insert(format!("{base}_month_names"), serde_json::json!(names));
-    state.insert(
-        format!("{base}_display_pattern"),
-        serde_json::json!(resolveDisplayPattern(use24)),
-    );
-    state.insert(
-        format!("{base}_display_pattern_with_zone"),
-        serde_json::json!(resolveDisplayPatternWithZone(use24)),
-    );
-    state.insert(
-        format!("{base}_month_year_pattern"),
-        serde_json::json!(resolveMonthYearPattern()),
-    );
-    state.insert(
-        format!("{base}_full_date_pattern"),
-        serde_json::json!(resolveFullDatePattern()),
-    );
-    state.insert(props.popover_top_signal(), serde_json::json!(0));
-    state.insert(props.popover_left_signal(), serde_json::json!(0));
-    state.insert(format!("{base}_am_label"), serde_json::json!("AM"));
-    state.insert(format!("{base}_pm_label"), serde_json::json!("PM"));
-    serde_json::to_string(&state).unwrap_or_default()
-}
-
-/// Computes insert calendar signals for the component's markup or client-side bindings.
-fn insert_calendar_signals(
-    state: &mut serde_json::Map<String, serde_json::Value>,
-    props: &DateTimePickerProps,
-    base: &str,
-    view_date: NaiveDate,
-    selected_value: &str,
-    today_value: &str,
-    names: &[&str; 12],
-) {
-    state.insert(props.year_signal(), serde_json::json!(view_date.year()));
-    state.insert(props.month_signal(), serde_json::json!(view_date.month0()));
-    state.insert(
-        format!("{base}_month_label"),
-        serde_json::json!(formatMonthYearValue(view_date.year(), view_date.month())),
-    );
-    state.insert(
-        format!("{base}_month_options"),
-        serde_json::json!(buildMonthOptions(
-            view_date.year(),
-            &props.min,
-            &props.max,
-            names
-        )),
-    );
-    state.insert(
-        props.cells_signal(),
-        serde_json::json!(buildCalendarCells(
-            view_date.year(),
-            view_date.month(),
-            selected_value,
-            today_value,
-            &props.min,
-            &props.max,
-            resolveWeekStartsOn(props),
-        )),
-    );
-    state.insert(
-        format!("{base}_can_prev"),
-        serde_json::json!(canShiftMonth(
-            view_date.year(),
-            view_date.month(),
-            -1,
-            &props.min,
-            &props.max
-        )),
-    );
-    state.insert(
-        format!("{base}_can_next"),
-        serde_json::json!(canShiftMonth(
-            view_date.year(),
-            view_date.month(),
-            1,
-            &props.min,
-            &props.max
-        )),
-    );
-}
-
-/// Computes insert time zone signals for the component's markup or client-side bindings.
-fn insert_time_zone_signals(
-    state: &mut serde_json::Map<String, serde_json::Value>,
-    props: &DateTimePickerProps,
-) {
-    state.insert(
-        props.time_zone_signal(),
-        serde_json::json!(props.time_zone_value.trim()),
-    );
-    state.insert(
-        props.time_zone_query_signal(),
-        serde_json::json!(props.time_zone_value.trim()),
-    );
-    state.insert(props.time_zone_open_signal(), serde_json::json!(false));
-    state.insert(props.time_zone_results_signal(), serde_json::json!([]));
-    state.insert(props.time_zone_active_index_signal(), serde_json::json!(0));
-    state.insert(
-        props.time_zone_offset_signal(),
-        serde_json::json!(timeZoneOffsetValue(&props.time_zone_value)),
-    );
+    let ctx = DateTimePickerContext::build(props);
+    build_signals_from_context(props, &ctx)
 }
 
 #[must_use]
@@ -1410,9 +1691,12 @@ const fn time_zone_quick_picks() -> [&'static str; 5] {
     timeZoneQuickPickZones()
 }
 
-#[must_use]
-/// Renders build control attributes markup. Emits client-side event bindings for its controls.
-pub fn BuildControlAttributes(props: &DateTimePickerProps) -> Attrs {
+/// Builds control attributes reusing precomputed `control_id` and signal `base`.
+fn build_control_attributes_with(
+    props: &DateTimePickerProps,
+    control_id: &str,
+    base: &str,
+) -> Attrs {
     let reserved = [
         "id",
         "name",
@@ -1433,16 +1717,13 @@ pub fn BuildControlAttributes(props: &DateTimePickerProps) -> Attrs {
         .filter(|(key, _)| !reserved.contains(&key.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let described = if props.aria_described_by.is_empty() && props.feedback.error {
-        props.error_id()
-    } else {
-        props.aria_described_by.clone()
-    };
     if !props.aria_label.is_empty() {
         attrs.insert("aria-label".into(), props.aria_label.clone());
     }
-    if !described.is_empty() {
-        attrs.insert("aria-describedby".into(), described);
+    if !props.aria_described_by.is_empty() {
+        attrs.insert("aria-describedby".into(), props.aria_described_by.clone());
+    } else if props.feedback.error {
+        attrs.insert("aria-describedby".into(), format!("{control_id}-error"));
     }
     if props.feedback.error || props.aria_invalid {
         attrs.insert("aria-invalid".into(), "true".into());
@@ -1452,23 +1733,19 @@ pub fn BuildControlAttributes(props: &DateTimePickerProps) -> Attrs {
         ("inputmode", "none".into()),
         ("spellcheck", "false".into()),
         ("aria-haspopup", "dialog".into()),
-        ("aria-controls", props.popover_id()),
+        ("aria-controls", format!("{control_id}-calendar")),
         ("aria-expanded", "false".into()),
         ("aria-readonly", "true".into()),
         ("placeholder", resolvePlaceholder(props)),
-        ("data-bind", props.display_signal()),
-        (
-            "data-attr:aria-expanded",
-            format!("String(${})", props.open_signal()),
-        ),
+        ("data-bind", format!("{base}_display")),
+        ("data-attr:aria-expanded", format!("String(${base}_open)")),
         ("data-on:paste", "evt.preventDefault()".into()),
         ("data-on:drop", "evt.preventDefault()".into()),
-        ("data-on:click", format!("${} = true", props.open_signal())),
+        ("data-on:click", format!("${base}_open = true")),
         (
             "data-on:keydown",
             format!(
-                "if (evt.key === 'Enter' || evt.key === 'ArrowDown') {{ evt.preventDefault(); ${} = true }}",
-                props.open_signal()
+                "if (evt.key === 'Enter' || evt.key === 'ArrowDown') {{ evt.preventDefault(); ${base}_open = true }}"
             ),
         ),
     ] {
@@ -1477,59 +1754,59 @@ pub fn BuildControlAttributes(props: &DateTimePickerProps) -> Attrs {
     attrs
 }
 
+#[must_use]
+/// Renders build control attributes markup. Emits client-side event bindings for its controls.
+pub fn BuildControlAttributes(props: &DateTimePickerProps) -> Attrs {
+    let control_id = props.control_id();
+    let base = sanitizeSignalBase(&control_id);
+    build_control_attributes_with(props, &control_id, &base)
+}
+
 /// Value describing calendar grid in component rendering.
-struct CalendarGrid<'a>(/** Borrowed properties rendered by this adapter. */ &'a DateTimePickerProps);
+struct CalendarGrid<'a> {
+    props: &'a DateTimePickerProps,
+    base: &'a str,
+    view_date: NaiveDate,
+}
 
 impl maud::Render for CalendarGrid<'_> {
     /// Appends the component's HTML representation to the supplied output buffer.
     fn render_to(&self, output: &mut String) {
-        let props = self.0;
+        let props = self.props;
+        let base = self.base;
         output.push_str("<div class=\"mt-3 grid grid-cols-7 gap-1\">");
         for weekday in weekdayNames(props.week_starts_on) {
             output
                 .push_str("<div class=\"text-center text-xs font-medium text-muted-foreground\">");
-            maud::Render::render_to(&weekday, output);
+            output.push_str(weekday);
             output.push_str("</div>");
         }
         output.push_str("</div><div class=\"mt-2 grid grid-cols-7 gap-1\">");
-        for idx in 0..42 {
+        let first = first_of_month(self.view_date.year(), self.view_date.month());
+        let offset = (first.weekday().num_days_from_sunday() as usize + 7
+            - resolveWeekStartsOn(props).min(6))
+            % 7;
+        let offset_i64 = i64::try_from(offset).ok();
+        for idx in 0_i64..42 {
+            let day =
+                offset_i64.and_then(|off| first.checked_add_signed(Duration::days(idx - off)));
             output.push_str("<button type=\"button\" class=\"inline-flex h-9 w-9 items-center justify-center rounded-md text-sm hover:bg-muted disabled:opacity-40\" aria-label=\"");
-            maud::Render::render_to(&(dayCellAriaLabel(props, idx)), output);
-            output.push_str("\" data-on:click=\"");
-            maud::Render::render_to(
-                &(format!(
-                    "if ((${}[{}] || {{}}).value) {{ ${} = (${}[{}] || {{}}).value }}",
-                    props.cells_signal(),
-                    idx,
-                    props.value_signal(),
-                    props.cells_signal(),
-                    idx
-                )),
+            if let Some(date) = day {
+                let _ = write!(
+                    output,
+                    "{} {}, {}",
+                    month_name(date.month()),
+                    date.day(),
+                    date.year()
+                );
+            }
+            let _ = write!(
                 output,
+                "\" data-on:click=\"if ((${base}_cells[{idx}] || {{}}).value) {{ ${base}_value = (${base}_cells[{idx}] || {{}}).value }}\" data-attr:disabled=\"(${base}_cells[{idx}] || {{}}).disabled\" data-attr:aria-label=\"(${base}_cells[{idx}] || {{}}).ariaLabel\" data-attr:aria-pressed=\"String(Boolean((${base}_cells[{idx}] || {{}}).selected))\"><span data-text=\"((${base}_cells[{idx}] || {{}}).label || '')\">"
             );
-            output.push_str("\" data-attr:disabled=\"");
-            maud::Render::render_to(
-                &(format!("(${}[{}] || {{}}).disabled", props.cells_signal(), idx)),
-                output,
-            );
-            output.push_str("\" data-attr:aria-label=\"");
-            maud::Render::render_to(
-                &(format!("(${}[{}] || {{}}).ariaLabel", props.cells_signal(), idx)),
-                output,
-            );
-            output.push_str("\" data-attr:aria-pressed=\"");
-            maud::Render::render_to(
-                &(format!(
-                    "String(Boolean((${}[{}] || {{}}).selected))",
-                    props.cells_signal(),
-                    idx
-                )),
-                output,
-            );
-            output.push_str("\"><span data-text=\"");
-            maud::Render::render_to(&(dayLabelExpr(props, idx)), output);
-            output.push_str("\">");
-            maud::Render::render_to(&(dayCellLabel(props, idx)), output);
+            if let Some(date) = day {
+                let _ = write!(output, "{}", date.day());
+            }
             output.push_str("</span></button>");
         }
         output.push_str("</div>");
@@ -1537,214 +1814,227 @@ impl maud::Render for CalendarGrid<'_> {
 }
 
 /// Value describing calendar header in component rendering.
-struct CalendarHeader<'a>(/** Borrowed properties rendered by this adapter. */ &'a DateTimePickerProps);
+struct CalendarHeader<'a> {
+    control_id: &'a str,
+    base: &'a str,
+    year_bounds: (i32, i32),
+}
 
 impl maud::Render for CalendarHeader<'_> {
     /// Appends the component's HTML representation to the supplied output buffer.
     fn render_to(&self, output: &mut String) {
-        let props = self.0;
-        output.push_str("<div class=\"flex items-center justify-between gap-2\"><button type=\"button\" class=\"inline-flex h-9 w-9 items-center justify-center rounded-md border border-border hover:bg-muted\" aria-label=\"Previous month\" data-on:click=\"");
-        maud::Render::render_to(
-            &(format!("${} = ${} - 1", props.month_signal(), props.month_signal())),
+        let base = self.base;
+        let _ = write!(
             output,
+            "<div class=\"flex items-center justify-between gap-2\"><button type=\"button\" class=\"inline-flex h-9 w-9 items-center justify-center rounded-md border border-border hover:bg-muted\" aria-label=\"Previous month\" data-on:click=\"${base}_month = ${base}_month - 1\">‹</button><div class=\"flex min-w-0 flex-1 items-center gap-2\"><div class=\"relative min-w-0 flex-1\"><select id=\""
         );
-        output.push_str("\">‹</button><div class=\"flex min-w-0 flex-1 items-center gap-2\"><div class=\"relative min-w-0 flex-1\"><select id=\"");
-        maud::Render::render_to(&(props.month_select_id()), output);
-        output.push_str("\" class=\"peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed\" aria-label=\"Month\" data-bind=\"");
-        maud::Render::render_to(&(props.month_signal()), output);
-        output.push_str("\" data-on:change=\"");
-        maud::Render::render_to(
-            &(format!("${} = Number(evt.target.value)", props.month_signal())),
+        maud::Render::render_to(&self.control_id, output);
+        let _ = write!(
             output,
+            "-month\" class=\"peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed\" aria-label=\"Month\" data-bind=\"{base}_month\" data-on:change=\"${base}_month = Number(evt.target.value)\">"
         );
-        output.push_str("\">");
-        for option in monthSelectOptions() {
-            output.push_str("<option value=\"");
-            maud::Render::render_to(&option.value, output);
-            output.push_str("\">");
-            maud::Render::render_to(&option.label, output);
-            output.push_str("</option>");
+        for (idx, label) in monthNames().iter().enumerate() {
+            let _ = write!(output, "<option value=\"{idx}\">{label}</option>");
         }
-        output.push_str("</select><div class=\"pointer-events-none flex h-9 items-center rounded-md border border-input bg-background px-3 pr-9 text-left text-sm font-medium text-foreground shadow-sm\"><span class=\"truncate\" data-text=\"");
-        maud::Render::render_to(&(monthTriggerTextExpr(props)), output);
-        output.push_str(
-            "\">Month</span></div></div><div class=\"relative w-28 shrink-0\"><select id=\"",
-        );
-        maud::Render::render_to(&(props.year_select_id()), output);
-        output.push_str("\" class=\"peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed\" aria-label=\"Year\" data-bind=\"");
-        maud::Render::render_to(&(props.year_signal()), output);
-        output.push_str("\" data-on:change=\"");
-        maud::Render::render_to(
-            &(format!("${} = Number(evt.target.value)", props.year_signal())),
+        let _ = write!(
             output,
+            "</select><div class=\"pointer-events-none flex h-9 items-center rounded-md border border-input bg-background px-3 pr-9 text-left text-sm font-medium text-foreground shadow-sm\"><span class=\"truncate\" data-text=\"(((${base}_month_options || [])[${base}_month] || {{}}).label || 'Month')\">Month</span></div></div><div class=\"relative w-28 shrink-0\"><select id=\""
         );
-        output.push_str("\">");
-        for option in yearSelectOptions(props) {
-            output.push_str("<option value=\"");
-            maud::Render::render_to(&option.value, output);
-            output.push_str("\">");
-            maud::Render::render_to(&option.label, output);
-            output.push_str("</option>");
+        maud::Render::render_to(&self.control_id, output);
+        let _ = write!(
+            output,
+            "-year\" class=\"peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed\" aria-label=\"Year\" data-bind=\"{base}_year\" data-on:change=\"${base}_year = Number(evt.target.value)\">"
+        );
+        for year in self.year_bounds.0..=self.year_bounds.1 {
+            let _ = write!(output, "<option value=\"{year}\">{year}</option>");
         }
-        output.push_str("</select><div class=\"pointer-events-none flex h-9 items-center rounded-md border border-input bg-background px-3 pr-9 text-left text-sm font-medium text-foreground shadow-sm\"><span data-text=\"");
-        maud::Render::render_to(&(yearTriggerTextExpr(props)), output);
-        output.push_str("\">2026</span></div></div></div><button type=\"button\" class=\"inline-flex h-9 w-9 items-center justify-center rounded-md border border-border hover:bg-muted\" aria-label=\"Next month\" data-on:click=\"");
-        maud::Render::render_to(
-            &(format!("${} = ${} + 1", props.month_signal(), props.month_signal())),
+        let _ = write!(
             output,
+            "</select><div class=\"pointer-events-none flex h-9 items-center rounded-md border border-input bg-background px-3 pr-9 text-left text-sm font-medium text-foreground shadow-sm\"><span data-text=\"String(${base}_year)\">2026</span></div></div></div><button type=\"button\" class=\"inline-flex h-9 w-9 items-center justify-center rounded-md border border-border hover:bg-muted\" aria-label=\"Next month\" data-on:click=\"${base}_month = ${base}_month + 1\">›</button></div>"
         );
-        output.push_str("\">›</button></div>");
     }
 }
 
 /// Value describing time zone results in component rendering.
-struct TimeZoneResults<'a>(/** Borrowed properties rendered by this adapter. */ &'a DateTimePickerProps);
+struct TimeZoneResults<'a> {
+    control_id: &'a str,
+    base: &'a str,
+}
 
 impl maud::Render for TimeZoneResults<'_> {
     /// Appends the component's HTML representation to the supplied output buffer.
     fn render_to(&self, output: &mut String) {
-        let props = self.0;
+        let base = self.base;
         output.push_str("<div id=\"");
-        maud::Render::render_to(&(props.time_zone_listbox_id()), output);
-        output.push_str("\" role=\"listbox\" aria-label=\"Time zone\" class=\"hidden rounded-md border border-border bg-popover p-1\" data-show=\"");
-        maud::Render::render_to(&(format!("${}", props.time_zone_open_signal())), output);
-        output.push_str("\">");
+        maud::Render::render_to(&self.control_id, output);
+        let _ = write!(
+            output,
+            "-timezone-listbox\" role=\"listbox\" aria-label=\"Time zone\" class=\"hidden rounded-md border border-border bg-popover p-1\" data-show=\"${base}_timezone_open\">"
+        );
         for idx in 0..5 {
-            output.push_str("<button type=\"button\" role=\"option\" class=\"flex w-full items-center justify-between rounded px-2 py-1 text-left text-sm hover:bg-muted\" data-on:click=\"");
-            maud::Render::render_to(
-                &(format!(
-                    "const row = ${}[{}] || {{}}; if (row.value) {{ ${} = row.value; ${} = row.label || row.value; ${} = false }}",
-                    props.time_zone_results_signal(),
-                    idx,
-                    props.time_zone_signal(),
-                    props.time_zone_query_signal(),
-                    props.time_zone_open_signal()
-                )),
+            let _ = write!(
                 output,
+                "<button type=\"button\" role=\"option\" class=\"flex w-full items-center justify-between rounded px-2 py-1 text-left text-sm hover:bg-muted\" data-on:click=\"const row = ${base}_timezone_results[{idx}] || {{}}; if (row.value) {{ ${base}_timezone = row.value; ${base}_timezone_query = row.label || row.value; ${base}_timezone_open = false }}\" data-attr:style=\"${base}_timezone_results.length &lt;= {idx} ? 'display:none' : ''\"><span data-text=\"((${base}_timezone_results[{idx}] || {{}}).label || '')\">Zone</span><span class=\"text-xs text-muted-foreground\" data-text=\"((${base}_timezone_results[{idx}] || {{}}).offset || '')\">+00:00</span></button>"
             );
-            output.push_str("\" data-attr:style=\"");
-            maud::Render::render_to(
-                &(format!(
-                    "${}.length <= {} ? 'display:none' : ''",
-                    props.time_zone_results_signal(),
-                    idx
-                )),
-                output,
-            );
-            output.push_str("\"><span data-text=\"");
-            maud::Render::render_to(&(timeZoneResultLabelExpr(props, idx)), output);
-            output.push_str(
-                "\">Zone</span><span class=\"text-xs text-muted-foreground\" data-text=\"",
-            );
-            maud::Render::render_to(&(timeZoneResultOffsetExpr(props, idx)), output);
-            output.push_str("\">+00:00</span></button>");
         }
         output.push_str("</div>");
+    }
+}
+
+/// Renders the optional time-zone selector panel reusing the hoisted context.
+fn render_time_zone_section(
+    props: &DateTimePickerProps,
+    ctx: &DateTimePickerContext<'_>,
+) -> Markup {
+    let control_id = ctx.control_id.as_str();
+    let base = ctx.base.as_str();
+    let tz_placeholder = if props.time_zone_placeholder.is_empty() {
+        "Search time zone"
+    } else {
+        props.time_zone_placeholder.as_str()
+    };
+    html! {
+        div class=(maud::display(shared::class_list(&["mt-4 space-y-3", props.time_zone_class.as_str()]))) {
+            div class="flex items-center justify-between gap-2" {
+                label for=(maud::display(format_args!("{control_id}-timezone"))) class="text-xs font-medium uppercase tracking-[0.08em] text-muted-foreground" { "Time zone" }
+                button type="button" class="inline-flex min-h-7 items-center rounded-full border border-border px-2 text-[11px]" data-on:click=(maud::display(format_args!("const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; ${base}_timezone = zone; ${base}_timezone_query = zone; ${base}_timezone_open = false"))) { "Use local" }
+            }
+            input type="hidden" id=(maud::display(format_args!("{control_id}-timezone-value"))) name=(&props.time_zone_name) value=[optional(&props.time_zone_value)] disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(maud::display(format_args!("{base}_timezone")));
+            div class="flex flex-wrap items-center gap-2" {
+                @for zone in time_zone_quick_picks() {
+                    button type="button" class="inline-flex min-h-8 items-center rounded-full border border-border px-3 text-xs" aria-label=(zone) data-on:click=(maud::display(format_args!("${base}_timezone = '{zone}'; ${base}_timezone_query = '{zone}'; ${base}_timezone_open = false"))) { (zone) }
+                }
+            }
+            div class="relative" {
+                input
+                    type="text"
+                    id=(maud::display(format_args!("{control_id}-timezone")))
+                    value=[optional(&props.time_zone_value)]
+                    placeholder=[optional(tz_placeholder)]
+                    class="h-10 w-full rounded-md border border-input bg-background px-3 pr-20 text-sm"
+                    role="combobox"
+                    aria-controls=(maud::display(format_args!("{control_id}-timezone-listbox")))
+                    aria-expanded=(maud::display(format_args!("${base}_timezone_open")))
+                    data-bind=(maud::display(format_args!("{base}_timezone_query")))
+                    data-on:input=(maud::display(format_args!("${base}_timezone_open = true")))
+                    data-on:keydown=(maud::display(format_args!("if (evt.key === 'ArrowDown') {{ ${base}_timezone_active_index = Math.min(${base}_timezone_results.length - 1, ${base}_timezone_active_index + 1) }} if (evt.key === 'Enter') {{ evt.preventDefault(); const row = ${base}_timezone_results[${base}_timezone_active_index] || {{}}; if (row.value) {{ ${base}_timezone = row.value; ${base}_timezone_query = row.label || row.value; ${base}_timezone_open = false }} }} if (evt.key === 'Escape') {{ ${base}_timezone_open = false }}")));
+                span class="pointer-events-none absolute inset-y-0 right-3 flex items-center rounded-full bg-muted px-2 text-xs text-muted-foreground" data-text=(maud::display(format_args!("${base}_timezone_offset"))) { "UTC" }
+            }
+            (TimeZoneResults { control_id, base })
+        }
+    }
+}
+
+/// Renders the calendar, time-select, optional time-zone, and footer popover for `DateTimePicker`.
+fn render_datetime_popover(props: &DateTimePickerProps, ctx: &DateTimePickerContext<'_>) -> Markup {
+    let control_id = ctx.control_id.as_str();
+    let base = ctx.base.as_str();
+    let select_classes = shared::build_classes(&[
+        "h-9 rounded-md border border-input bg-background px-2 text-sm",
+        props.select_class.as_str(),
+        "min-w-0 px-2.5 text-center",
+    ]);
+    html! {
+        div id=(maud::display(format_args!("{control_id}-calendar"))) role="dialog" aria-label="Date and time calendar" class=(props.build_popover_classes()) style="display:none" data-attr:style=(maud::display(format_args!("'top:' + ${base}_popover_top + 'px;left:' + ${base}_popover_left + 'px;display:' + (${base}_open ? 'block' : 'none')"))) data-on:keydown=(maud::display(format_args!("if (evt.key === 'Escape') {{ evt.preventDefault(); ${base}_open = false }}"))) {
+            (CalendarHeader { control_id, base, year_bounds: ctx.year_bounds })
+            (CalendarGrid { props, base, view_date: ctx.view_date })
+            div class="mt-4 border-t border-border pt-4" {
+                div class="rounded-lg border border-border bg-muted/20 p-2.5" {
+                    div class=[if props.use_24_hour { Some("grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1.5") } else { Some("grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_minmax(0,1.1fr)] items-center gap-1.5") }] {
+                        @if props.use_24_hour {
+                            select class=(&select_classes) aria-label="Hour" data-bind=(maud::display(format_args!("{base}_hour"))) {
+                                @for hour in HOURS_24 { option value=(hour) { (hour) } }
+                            }
+                        } @else {
+                            select class=(&select_classes) aria-label="Hour" data-bind=(maud::display(format_args!("{base}_hour"))) {
+                                @for (value, label) in HOURS_12 { option value=(value) { (label) } }
+                            }
+                        }
+                        span class="shrink-0 text-center text-sm font-semibold text-muted-foreground" { ":" }
+                        select class=(&select_classes) aria-label="Minute" data-bind=(maud::display(format_args!("{base}_minute"))) {
+                            @for minute in MINUTES_5 { option value=(minute) { (minute) } }
+                        }
+                        @if !props.use_24_hour {
+                            select class=(&select_classes) aria-label="AM or PM" data-bind=(maud::display(format_args!("{base}_ampm"))) {
+                                option value="0" { "AM" }
+                                option value="1" { "PM" }
+                            }
+                        }
+                    }
+                }
+                @if !props.time_zone_name.is_empty() {
+                    (render_time_zone_section(props, ctx))
+                }
+            }
+            @if !props.footer.hide_today || !props.footer.hide_clear {
+                div class="mt-3 flex items-center justify-between gap-2 border-t border-border pt-3" {
+                    @if !props.footer.hide_today { button type="button" class="inline-flex h-8 items-center rounded-md px-3 text-xs font-medium text-primary hover:bg-primary/10" data-on:click=(maud::display(format_args!("${base}_value = ${base}_today"))) { "Today" } }
+                    @if !props.footer.hide_clear { button type="button" class="inline-flex h-8 items-center rounded-md px-3 text-xs font-medium text-primary hover:bg-primary/10" data-on:click=(maud::display(format_args!("${base}_value = ''; ${base}_display = ''"))) { "Clear" } }
+                    button type="button" class="inline-flex h-8 items-center rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground" data-on:click=(maud::display(format_args!("${base}_open = false; ${base}_timezone_open = false"))) { "Apply" }
+                }
+            }
+        }
+    }
+}
+
+/// Renders `DateTimePicker` with an optional extra wrapper class appended without cloning props.
+pub(crate) fn render_with_extra_class(props: &DateTimePickerProps, extra_class: &str) -> Markup {
+    let localized: std::borrow::Cow<'_, DateTimePickerProps> =
+        if props.locale_preferences.locale_aware_use_24_hour
+            || props.locale_preferences.locale_aware_week_starts_on
+        {
+            std::borrow::Cow::Owned(props.clone().with_locale_preferences(true, 0))
+        } else {
+            std::borrow::Cow::Borrowed(props)
+        };
+    let props = localized.as_ref();
+    let ctx = DateTimePickerContext::build(props);
+    let control_id = ctx.control_id.as_str();
+    let base = ctx.base.as_str();
+    let control_attrs = build_control_attributes_with(props, control_id, base);
+    let signals = build_signals_from_context(props, &ctx);
+    crate::html! {
+        div
+            class=(maud::display(shared::class_list(&[
+                "relative",
+                if props.full_width { "w-full" } else { "" },
+                props.class.as_str(),
+                extra_class,
+            ])))
+            data-signals=(signals)
+            data-on:click__outside=(maud::display(format_args!("${base}_open = false; ${base}_timezone_open = false")))
+            data-on:resize__window=(maud::display(format_args!("if (${base}_open) {{ /* reposition */ }}")))
+            data-on:scroll__window=(maud::display(format_args!("if (${base}_open) {{ /* reposition */ }}")))
+        {
+            input type="hidden" id=(maud::display(format_args!("{control_id}-value"))) name=[optional(&props.name)] value=[optional(&props.value)] disabled[props.interaction.disabled] data-on:change=(maud::display(format_args!("${base}_value = evt.target.value")));
+            div class="relative" {
+                input
+                    type="text"
+                    readonly
+                    id=(control_id)
+                    value=[optional(&ctx.display_value)]
+                    class=(props.build_display_classes())
+                    required[props.interaction.required]
+                    disabled[props.interaction.disabled]
+                    ..(&control_attrs);
+                button type="button" aria-label="Open date and time picker" disabled[props.interaction.disabled || props.interaction.read_only] class="absolute inset-y-0 right-0 flex items-center pr-3" data-on:click=(maud::display(format_args!("evt.preventDefault(); ${base}_open = !${base}_open"))) {
+                    svg class=(maud::display(shared::class_list(&["h-4 w-4", props.icon_class.as_str()]))) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
+                        path stroke-linecap="round" stroke-linejoin="round" d="M8 2v3m8-3v3M3.75 9.75h16.5M5.25 5.25h13.5A1.5 1.5 0 0 1 20.25 6.75v12A1.5 1.5 0 0 1 18.75 20.25H5.25a1.5 1.5 0 0 1-1.5-1.5v-12A1.5 1.5 0 0 1 5.25 5.25Z" {}
+                    }
+                }
+            }
+            (render_datetime_popover(props, &ctx))
+            @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
+                p id=(maud::display(format_args!("{control_id}-error"))) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
+            }
+        }
     }
 }
 
 #[must_use]
 /// Renders date time picker markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
 pub fn DateTimePicker(props: &DateTimePickerProps) -> Markup {
-    let localized = props.clone().with_locale_preferences(true, 0);
-    let props = &localized;
-    let control_attrs = BuildControlAttributes(props);
-    crate::html! {
-        div
-            class=(props.build_wrapper_classes())
-            data-signals=(buildSignals(props))
-            data-on:click__outside=(closeExpr(props, true))
-            data-on:resize__window=(format!("if (${}) {{ /* reposition */ }}", props.open_signal()))
-            data-on:scroll__window=(format!("if (${}) {{ /* reposition */ }}", props.open_signal()))
-        {
-            input type="hidden" id=(props.hidden_input_id()) name=[optional(&props.name)] value=[optional(&props.value)] disabled[props.interaction.disabled] data-on:change=(format!("${} = evt.target.value", props.value_signal()));
-            div class="relative" {
-                input
-                    type="text"
-                    readonly
-                    id=(props.control_id())
-                    value=[optional(&initialDisplayValue(props))]
-                    class=(props.build_display_classes())
-                    required[props.interaction.required]
-                    disabled[props.interaction.disabled]
-                    ..(&control_attrs);
-                button type="button" aria-label="Open date and time picker" disabled[props.interaction.disabled || props.interaction.read_only] class="absolute inset-y-0 right-0 flex items-center pr-3" data-on:click=(format!("evt.preventDefault(); ${} = !${}", props.open_signal(), props.open_signal())) {
-                    svg class=(shared::build_classes(&["h-4 w-4", props.icon_class.as_str()])) xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" {
-                        path stroke-linecap="round" stroke-linejoin="round" d="M8 2v3m8-3v3M3.75 9.75h16.5M5.25 5.25h13.5A1.5 1.5 0 0 1 20.25 6.75v12A1.5 1.5 0 0 1 18.75 20.25H5.25a1.5 1.5 0 0 1-1.5-1.5v-12A1.5 1.5 0 0 1 5.25 5.25Z" {}
-                    }
-                }
-            }
-            div id=(props.popover_id()) role="dialog" aria-label="Date and time calendar" class=(props.build_popover_classes()) style="display:none" data-attr:style=(popoverStyleExpr(props)) data-on:keydown=(format!("if (evt.key === 'Escape') {{ evt.preventDefault(); {} }}", closeExpr(props, false))) {
-                (CalendarHeader(props))
-                (CalendarGrid(props))
-                div class="mt-4 border-t border-border pt-4" {
-                    div class="rounded-lg border border-border bg-muted/20 p-2.5" {
-                        div class=[if props.use_24_hour { Some("grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1.5") } else { Some("grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_minmax(0,1.1fr)] items-center gap-1.5") }] {
-                            @if props.use_24_hour {
-                                select class=(shared::build_classes(&[props.build_select_classes().as_str(), "min-w-0 px-2.5 text-center"])) aria-label="Hour" data-bind=(props.hour_signal()) {
-                                    @for hour in 0..24 { option value=(format!("{hour:02}")) { (format!("{hour:02}")) } }
-                                }
-                            } @else {
-                                select class=(shared::build_classes(&[props.build_select_classes().as_str(), "min-w-0 px-2.5 text-center"])) aria-label="Hour" data-bind=(props.hour_signal()) {
-                                    @for hour in 1..=12 { option value=(format!("{hour:02}")) { (hour) } }
-                                }
-                            }
-                            span class="shrink-0 text-center text-sm font-semibold text-muted-foreground" { ":" }
-                            select class=(shared::build_classes(&[props.build_select_classes().as_str(), "min-w-0 px-2.5 text-center"])) aria-label="Minute" data-bind=(props.minute_signal()) {
-                                @for minute in (0..60).step_by(5) { option value=(format!("{minute:02}")) { (format!("{minute:02}")) } }
-                            }
-                            @if !props.use_24_hour {
-                                select class=(shared::build_classes(&[props.build_select_classes().as_str(), "min-w-0 px-2.5 text-center"])) aria-label="AM or PM" data-bind=(props.ampm_signal()) {
-                                    option value="0" { "AM" }
-                                    option value="1" { "PM" }
-                                }
-                            }
-                        }
-                    }
-                    @if !props.time_zone_name.is_empty() {
-                        div class=(shared::build_classes(&["mt-4 space-y-3", props.time_zone_class.as_str()])) {
-                            div class="flex items-center justify-between gap-2" {
-                                label for=(props.time_zone_input_id()) class="text-xs font-medium uppercase tracking-[0.08em] text-muted-foreground" { "Time zone" }
-                                button type="button" class="inline-flex min-h-7 items-center rounded-full border border-border px-2 text-[11px]" data-on:click=(useLocalTimeZoneExpr(props)) { "Use local" }
-                            }
-                            input type="hidden" id=(props.time_zone_hidden_input_id()) name=(&props.time_zone_name) value=[optional(&props.time_zone_value)] disabled[props.interaction.disabled || props.interaction.read_only] data-bind=(props.time_zone_signal());
-                            div class="flex flex-wrap items-center gap-2" {
-                                @for zone in time_zone_quick_picks() {
-                                    button type="button" class="inline-flex min-h-8 items-center rounded-full border border-border px-3 text-xs" aria-label=(zone) data-on:click=(format!("${0} = '{1}'; ${2} = '{1}'; ${3} = false", props.time_zone_signal(), zone, props.time_zone_query_signal(), props.time_zone_open_signal())) { (zone) }
-                                }
-                            }
-                            div class="relative" {
-                                input
-                                    type="text"
-                                    id=(props.time_zone_input_id())
-                                    value=[optional(&props.time_zone_value)]
-                                    placeholder=[optional(&resolveTimeZonePlaceholder(props))]
-                                    class="h-10 w-full rounded-md border border-input bg-background px-3 pr-20 text-sm"
-                                    role="combobox"
-                                    aria-controls=(props.time_zone_listbox_id())
-                                    aria-expanded=(format!("${}", props.time_zone_open_signal()))
-                                    data-bind=(props.time_zone_query_signal())
-                                    data-on:input=(format!("${} = true", props.time_zone_open_signal()))
-                                    data-on:keydown=(format!("if (evt.key === 'ArrowDown') {{ ${0} = Math.min(${1}.length - 1, ${0} + 1) }} if (evt.key === 'Enter') {{ evt.preventDefault(); const row = ${1}[${0}] || {{}}; if (row.value) {{ ${2} = row.value; ${3} = row.label || row.value; ${4} = false }} }} if (evt.key === 'Escape') {{ ${4} = false }}", props.time_zone_active_index_signal(), props.time_zone_results_signal(), props.time_zone_signal(), props.time_zone_query_signal(), props.time_zone_open_signal()));
-                                span class="pointer-events-none absolute inset-y-0 right-3 flex items-center rounded-full bg-muted px-2 text-xs text-muted-foreground" data-text=(format!("${}", props.time_zone_offset_signal())) { "UTC" }
-                            }
-                (TimeZoneResults(props))
-                        }
-                    }
-                }
-                @if !props.footer.hide_today || !props.footer.hide_clear {
-                    div class="mt-3 flex items-center justify-between gap-2 border-t border-border pt-3" {
-                        @if !props.footer.hide_today { button type="button" class="inline-flex h-8 items-center rounded-md px-3 text-xs font-medium text-primary hover:bg-primary/10" data-on:click=(format!("${} = ${}", props.value_signal(), props.today_signal())) { "Today" } }
-                        @if !props.footer.hide_clear { button type="button" class="inline-flex h-8 items-center rounded-md px-3 text-xs font-medium text-primary hover:bg-primary/10" data-on:click=(format!("${} = ''; ${} = ''", props.value_signal(), props.display_signal())) { "Clear" } }
-                        button type="button" class="inline-flex h-8 items-center rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground" data-on:click=(closeExpr(props, true)) { "Apply" }
-                    }
-                }
-            }
-            @if props.feedback.error && props.feedback.show_error && !props.error_message.is_empty() {
-                p id=(props.error_id()) class="mt-1.5 text-xs text-destructive" role="alert" { (&props.error_message) }
-            }
-        }
-    }
+    render_with_extra_class(props, "")
 }
 
 #[must_use]

@@ -69,6 +69,16 @@ impl AuthoringValues for AuthoringForm {
             .chain(prepared.into_iter().flatten())
     }
 }
+impl AuthoringValues for ByteFormData {
+    /// Borrow matching repeated field values in the snapshot's established order.
+    fn values<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+        self.values
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(Vec::as_slice)
+    }
+}
 impl AuthoringValues for PreparedMergedForm {
     /// Borrow matching repeated field values in the snapshot's established order.
     fn values<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
@@ -113,19 +123,24 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
+    if let Some(form) = form {
+        return effect_sync! {
+            body: move || AuthoringForm::Ordinary {
+                values: ByteFormData {
+                    values: form.values.clone(),
+                },
+                error: None,
+            }
+        };
+    }
     effect_future! {
         exit_with_context; body: move |_, _| {
             let request = request.try_clone();
-            let form = form.clone();
             async move {
                 let request = match request { Ok(request) => request, Err(error) => return effect::Exit::Die(effect::Defect::from(error)) };
-                let form = if let Some(form) = form {
-                    AuthoringForm::Ordinary { values: ByteFormData { values: form.values.clone() }, error: None }
-                } else {
-                    match initialize_merged_form_inner(&request, policy, mode).await {
-                        Ok((values, error)) => AuthoringForm::Ordinary { values, error },
-                        Err(error) => AuthoringForm::Ordinary { values: ByteFormData { values: std::collections::BTreeMap::default() }, error: Some(error) },
-                    }
+                let form = match initialize_merged_form_inner(&request, policy, mode).await {
+                    Ok((values, error)) => AuthoringForm::Ordinary { values, error },
+                    Err(error) => AuthoringForm::Ordinary { values: ByteFormData { values: std::collections::BTreeMap::default() }, error: Some(error) },
                 };
                 effect::Exit::Success(form)
             }
@@ -236,9 +251,14 @@ where
     R: Send + Sync + 'static,
 {
     let name = widget_key_field_name.to_owned();
+    if let Some(form) = form {
+        return effect_sync! {
+            body: move || project(form.as_ref(), &name)
+        };
+    }
     effect! {
         bind;
-        program:read_authoring_form(match request.try_clone() { Ok(request) => request, Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), } },policy,form,InitializeForm::ParseForm),
+        program:read_authoring_form(match request.try_clone() { Ok(request) => request, Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), } },policy,None,InitializeForm::ParseForm),
         body:move |mut form: AuthoringForm| form.take_diagnostic().map_or_else(
             || { let parsed=parse_authoring_translation_request(&form,&name);effect_sync! {once;body:move || parsed} },
             |error| effect_try_sync! { once; body: move || Err::<AuthoringTranslationRequest,_>(AuthoringTranslationRequestError::Form(error)), },

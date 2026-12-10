@@ -129,7 +129,10 @@ pub enum RecordError {
     /// Codec rejected the private representation with a safe application reason.
     Codec(#[doc = "Safe application-selected private-codec rejection reason."] String),
     /// Native SQL primary/cleanup/commit uncertainty tree; do not blindly retry.
-    Sql(#[doc = "Complete original SQL outcome including cleanup and acknowledgment uncertainty."] SqlError),
+    Sql(
+        #[doc = "Complete original SQL outcome including cleanup and acknowledgment uncertainty."]
+        SqlError,
+    ),
 }
 impl std::fmt::Display for RecordError {
     /// Safe category display excludes record bytes, keys and SQL diagnostics.
@@ -348,21 +351,21 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
         id: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<Record<A>>, RecordError> {
-        let mut buffer = self.reserve_buffer()?;
-        self.find_reserved(owner, id, now, buffer.as_mut()).await
+        let buffer = self.reserve_buffer()?;
+        self.find_reserved(owner, id, now, buffer.as_ref()).await
     }
     #[expect(
         clippy::result_large_err,
         reason = "preserves the established typed record ABI"
     )]
-    /// Read one current owner-scoped record using the caller's admitted decode staging.
+    /// Read one current owner-scoped record using the caller's admitted decode reservation.
     /// Expired rows are absent; SQL and decoding failures retain their error channels.
     pub(super) async fn find_reserved(
         &self,
         owner: &str,
         id: Uuid,
         now: OffsetDateTime,
-        buffer: Option<&mut RecordBuffer>,
+        buffer: Option<&RecordBuffer>,
     ) -> Result<Option<Record<A>>, RecordError> {
         /// Finite borrowed native read executed under the shared connection owner.
         struct Find<'a, A, C> {
@@ -374,8 +377,8 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             id: Uuid,
             /// Caller-selected UTC value for expiry.
             now: OffsetDateTime,
-            /// Optional preadmitted private record staging retained through this operation.
-            buffer: Option<&'a mut RecordBuffer>,
+            /// Optional preadmitted private record lease retained through this operation.
+            buffer: Option<&'a RecordBuffer>,
         }
         impl<A: Send + 'static, C: RecordCodec<A>> NativeOperation<Option<Record<A>>> for Find<'_, A, C> {
             /// Decode owned native cells under the kernel lease, retaining typed failures.
@@ -390,9 +393,11 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             where
                 Self: 'a,
             {
+                let mut id_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let id_text: &str = self.id.hyphenated().encode_lower(&mut id_buf);
                 let row=sqlx::query(AssertSqlSafe("SELECT record_id,revision,codec_version,expires_at,CASE WHEN length(payload)<=? THEN payload ELSE NULL END AS payload FROM effect_identity_records WHERE category=? AND owner=? AND record_id=? AND (expires_at IS NULL OR expires_at>?)"))
-                    .bind(max_bytes_sql(self.adapter.policy)?).bind(self.adapter.category.key()).bind(self.owner).bind(self.id.to_string()).bind(utc_nanos(self.now).map_err(|error|SqlError::Binding(Box::new(error)))?).fetch_optional(connection).await?;
-                row.map(|row| self.adapter.decode(row, self.buffer))
+                    .bind(max_bytes_sql(self.adapter.policy)?).bind(self.adapter.category.key()).bind(self.owner).bind(id_text).bind(utc_nanos(self.now).map_err(|error|SqlError::Binding(Box::new(error)))?).fetch_optional(connection).await?;
+                row.map(|row| self.adapter.decode(&row, self.buffer))
                     .transpose()
                     .map_err(|error| SqlError::Binding(Box::new(error)))
             }
@@ -564,17 +569,23 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
                 Self: 'a,
             {
                 let revision = Uuid::new_v4();
+                let mut id_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let id_text: &str = self.id.hyphenated().encode_lower(&mut id_buf);
+                let mut revision_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let revision_text: &str = revision.hyphenated().encode_lower(&mut revision_buf);
+                let mut expected_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
                 let result = if let Some(expected) = self.expected {
+                    let expected_text: &str = expected.hyphenated().encode_lower(&mut expected_buf);
                     self.payload.bind(sqlx::query(AssertSqlSafe("UPDATE effect_identity_records SET revision=?,codec_version=?,expires_at=?,payload=? WHERE category=? AND owner=? AND record_id=? AND revision=?"))
-                            .bind(revision.to_string()).bind(i64::from(self.version)).bind(self.expires_at)).bind(self.category).bind(self.owner).bind(self.id.to_string()).bind(expected.to_string()).execute(connection).await?
+                            .bind(revision_text).bind(i64::from(self.version)).bind(self.expires_at)).bind(self.category).bind(self.owner).bind(id_text).bind(expected_text).execute(connection).await?
                 } else if let Some((capacity, now)) = self.capacity {
                     sqlx::query(AssertSqlSafe("DELETE FROM effect_identity_records WHERE category=? AND owner=? AND expires_at<=?"))
                             .bind(self.category).bind(self.owner).bind(now).execute(&mut *connection).await?;
                     self.payload.bind(sqlx::query(AssertSqlSafe("INSERT INTO effect_identity_records(category,owner,record_id,revision,codec_version,expires_at,payload) SELECT ?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM effect_identity_records WHERE category=? AND owner=?)<?"))
-                            .bind(self.category).bind(self.owner).bind(self.id.to_string()).bind(revision.to_string()).bind(i64::from(self.version)).bind(self.expires_at)).bind(self.category).bind(self.owner).bind(capacity).execute(connection).await?
+                            .bind(self.category).bind(self.owner).bind(id_text).bind(revision_text).bind(i64::from(self.version)).bind(self.expires_at)).bind(self.category).bind(self.owner).bind(capacity).execute(connection).await?
                 } else {
                     self.payload.bind(sqlx::query(AssertSqlSafe("INSERT INTO effect_identity_records(category,owner,record_id,revision,codec_version,expires_at,payload) VALUES(?,?,?,?,?,?,?)"))
-                            .bind(self.category).bind(self.owner).bind(self.id.to_string()).bind(revision.to_string()).bind(i64::from(self.version)).bind(self.expires_at)).execute(connection).await?
+                            .bind(self.category).bind(self.owner).bind(id_text).bind(revision_text).bind(i64::from(self.version)).bind(self.expires_at)).execute(connection).await?
                 };
                 if result.rows_affected() != 1 {
                     return Err(SqlError::Binding(Box::new(RecordError::Conflict)));
@@ -662,8 +673,8 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             now: OffsetDateTime,
             /// Protocol consumption requires a persisted finite expiry.
             require_expiry: bool,
-            /// Optional preadmitted private record staging retained through this operation.
-            buffer: Option<&'a mut RecordBuffer>,
+            /// Optional preadmitted private record lease retained through this operation.
+            buffer: Option<&'a RecordBuffer>,
         }
         impl<A: Send + 'static, C: RecordCodec<A>> NativeOperation<Option<Record<A>>> for Take<'_, A, C> {
             /// Decode before deleting so corrupt state fails closed and rolls back.
@@ -674,25 +685,30 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             where
                 Self: 'a,
             {
+                let mut id_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let id_text: &str = self.id.hyphenated().encode_lower(&mut id_buf);
+                let mut expected_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let expected_text: &str =
+                    self.expected.hyphenated().encode_lower(&mut expected_buf);
                 let row=sqlx::query(AssertSqlSafe("SELECT record_id,revision,codec_version,expires_at,CASE WHEN length(payload)<=? THEN payload ELSE NULL END AS payload FROM effect_identity_records WHERE category=? AND owner=? AND record_id=? AND revision=? AND (expires_at IS NULL OR expires_at>?)"))
-                        .bind(max_bytes_sql(self.adapter.policy)?).bind(self.adapter.category.key()).bind(self.owner).bind(self.id.to_string()).bind(self.expected.to_string()).bind(utc_nanos(self.now).map_err(|error|SqlError::Binding(Box::new(error)))?).fetch_optional(&mut *connection).await?;
+                        .bind(max_bytes_sql(self.adapter.policy)?).bind(self.adapter.category.key()).bind(self.owner).bind(id_text).bind(expected_text).bind(utc_nanos(self.now).map_err(|error|SqlError::Binding(Box::new(error)))?).fetch_optional(&mut *connection).await?;
                 let Some(row) = row else { return Ok(None) };
                 let record = self
                     .adapter
-                    .decode(row, self.buffer)
+                    .decode(&row, self.buffer)
                     .map_err(|error| SqlError::Binding(Box::new(error)))?;
                 if self.require_expiry && record.expires_at.is_none() {
                     return Err(SqlError::Binding(Box::new(RecordError::Corrupt)));
                 }
                 let changed=sqlx::query(AssertSqlSafe("DELETE FROM effect_identity_records WHERE category=? AND owner=? AND record_id=? AND revision=?"))
-                        .bind(self.adapter.category.key()).bind(self.owner).bind(self.id.to_string()).bind(self.expected.to_string()).execute(connection).await?;
+                        .bind(self.adapter.category.key()).bind(self.owner).bind(id_text).bind(expected_text).execute(connection).await?;
                 if changed.rows_affected() != 1 {
                     return Err(SqlError::Binding(Box::new(RecordError::Conflict)));
                 }
                 Ok(Some(record))
             }
         }
-        let mut buffer = self.reserve_buffer()?;
+        let buffer = self.reserve_buffer()?;
         sql! {
             transaction_operation; kernel: self.backend.kernel, operation: Take {
                 adapter: self,
@@ -701,7 +717,7 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
                 expected,
                 now,
                 require_expiry,
-                buffer: buffer.as_mut(),
+                buffer: buffer.as_ref(),
             },
         }
         .await
@@ -731,8 +747,13 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             where
                 Self: 'a,
             {
+                let mut id_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let id_text: &str = self.id.hyphenated().encode_lower(&mut id_buf);
+                let mut expected_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let expected_text: &str =
+                    self.expected.hyphenated().encode_lower(&mut expected_buf);
                 let result=sqlx::query(AssertSqlSafe("DELETE FROM effect_identity_records WHERE category=? AND owner=? AND record_id=? AND revision=?"))
-                    .bind(self.category).bind(self.owner).bind(self.id.to_string()).bind(self.expected.to_string()).execute(c).await?;
+                    .bind(self.category).bind(self.owner).bind(id_text).bind(expected_text).execute(c).await?;
                 Ok(result.rows_affected() == 1)
             }
         }
@@ -774,8 +795,8 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             limit: NonZeroU16,
             /// Explicit native UTC instant for expiry filtering.
             now: OffsetDateTime,
-            /// Optional preadmitted private record staging retained through this operation.
-            buffer: Option<&'a mut RecordBuffer>,
+            /// Optional preadmitted private record lease retained through this operation.
+            buffer: Option<&'a RecordBuffer>,
         }
         impl<A: Send + 'static, C: RecordCodec<A>> NativeOperation<RecordPage<A>> for Page<'_, A, C> {
             /// Decode only one finite native page and release the lease before returning it.
@@ -790,12 +811,16 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
             where
                 Self: 'a,
             {
+                let mut after_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let after_text: &str = match self.after {
+                    Some(value) => value.hyphenated().encode_lower(&mut after_buf),
+                    None => "",
+                };
                 let rows=sqlx::query(AssertSqlSafe("SELECT record_id,revision,codec_version,expires_at,CASE WHEN length(payload)<=? THEN payload ELSE NULL END AS payload FROM effect_identity_records WHERE category=? AND owner=? AND record_id>? AND (expires_at IS NULL OR expires_at>?) ORDER BY record_id LIMIT ?"))
-                    .bind(max_bytes_sql(self.adapter.policy)?).bind(self.adapter.category.key()).bind(self.owner).bind(self.after.map_or_else(String::new,|v|v.to_string())).bind(utc_nanos(self.now).map_err(|error|SqlError::Binding(Box::new(error)))?).bind(i64::from(self.limit.get())+1).fetch_all(c).await?;
-                let mut buffer = self.buffer;
+                    .bind(max_bytes_sql(self.adapter.policy)?).bind(self.adapter.category.key()).bind(self.owner).bind(after_text).bind(utc_nanos(self.now).map_err(|error|SqlError::Binding(Box::new(error)))?).bind(i64::from(self.limit.get())+1).fetch_all(c).await?;
                 let mut records = rows
-                    .into_iter()
-                    .map(|row| self.adapter.decode(row, buffer.as_deref_mut()))
+                    .iter()
+                    .map(|row| self.adapter.decode(row, self.buffer))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|error| SqlError::Binding(Box::new(error)))?;
                 let next = if records.len() > usize::from(self.limit.get()) {
@@ -807,7 +832,7 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
                 Ok(RecordPage { records, next })
             }
         }
-        let mut buffer = self.reserve_buffer()?;
+        let buffer = self.reserve_buffer()?;
         sql! {
             connection_operation; kernel: self.backend.kernel, operation: Page {
                 adapter: self,
@@ -815,7 +840,7 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
                 after,
                 limit,
                 now,
-                buffer: buffer.as_mut(),
+                buffer: buffer.as_ref(),
             },
         }
         .await
@@ -828,18 +853,14 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlRecordAdapter<A, C> {
     )]
     fn decode(
         &self,
-        row: sqlx::TursoRow,
-        buffer: Option<&mut RecordBuffer>,
+        row: &sqlx::TursoRow,
+        buffer: Option<&RecordBuffer>,
     ) -> Result<Record<A>, RecordError> {
-        let id: &str = row.try_get("record_id").map_err(|_| RecordError::Corrupt)?;
-        let revision: &str = row.try_get("revision").map_err(|_| RecordError::Corrupt)?;
-        let version: i64 = row
-            .try_get("codec_version")
-            .map_err(|_| RecordError::Corrupt)?;
-        let expires_at: Option<i64> = row
-            .try_get("expires_at")
-            .map_err(|_| RecordError::Corrupt)?;
-        let payload: &[u8] = row.try_get("payload").map_err(|_| RecordError::Corrupt)?;
+        let id: &str = row.try_get(0usize).map_err(|_| RecordError::Corrupt)?;
+        let revision: &str = row.try_get(1usize).map_err(|_| RecordError::Corrupt)?;
+        let version: i64 = row.try_get(2usize).map_err(|_| RecordError::Corrupt)?;
+        let expires_at: Option<i64> = row.try_get(3usize).map_err(|_| RecordError::Corrupt)?;
+        let payload: &[u8] = row.try_get(4usize).map_err(|_| RecordError::Corrupt)?;
         let version = u16::try_from(version)
             .ok()
             .and_then(NonZeroU16::new)
@@ -1057,9 +1078,11 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlAuditAdapter<A, C> {
             where
                 Self: 'a,
             {
+                let mut event_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let event_text: &str = self.event_id.hyphenated().encode_lower(&mut event_buf);
                 let row=self.payload.bind(sqlx::query(AssertSqlSafe("INSERT INTO effect_identity_audit(owner,event_id,codec_version,payload) VALUES(?,?,?,?) RETURNING sequence"))
-                    .bind(self.owner).bind(self.event_id.to_string()).bind(i64::from(self.version))).fetch_one(c).await?;
-                row.try_get("sequence").map_err(Into::into)
+                    .bind(self.owner).bind(event_text).bind(i64::from(self.version))).fetch_one(c).await?;
+                row.try_get(0usize).map_err(Into::into)
             }
         }
         let operation = Append {
@@ -1105,8 +1128,8 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlAuditAdapter<A, C> {
             after: i64,
             /// Explicit finite query limit with one continuation lookahead.
             limit: u16,
-            /// Optional preadmitted private record staging retained through this operation.
-            buffer: Option<&'a mut RecordBuffer>,
+            /// Optional preadmitted private record lease retained through this operation.
+            buffer: Option<&'a RecordBuffer>,
         }
         impl<A: Send + 'static, C: RecordCodec<A>> NativeOperation<AuditPage<A>> for Read<'_, A, C> {
             /// Consume native cells under the lease; no native row escapes into Effect.
@@ -1123,21 +1146,20 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlAuditAdapter<A, C> {
             {
                 let rows=sqlx::query(AssertSqlSafe("SELECT sequence,event_id,codec_version,CASE WHEN length(payload)<=? THEN payload ELSE NULL END AS payload FROM effect_identity_audit WHERE owner=? AND sequence>? ORDER BY sequence LIMIT ?"))
                     .bind(max_bytes_sql(self.adapter.policy)?).bind(self.owner).bind(self.after).bind(i64::from(self.limit)+1).fetch_all(c).await?;
-                let mut buffer = self.buffer;
                 let mut entries = Vec::with_capacity(rows.len());
                 for row in rows {
-                    let sequence: i64 = row.try_get("sequence")?;
-                    let event_id: String = row.try_get("event_id")?;
-                    let version: i64 = row.try_get("codec_version")?;
-                    let payload: &[u8] = row.try_get("payload")?;
-                    let mut decode = || -> Result<AuditEntry<A>, RecordError> {
+                    let sequence: i64 = row.try_get(0usize)?;
+                    let event_id: &str = row.try_get(1usize)?;
+                    let version: i64 = row.try_get(2usize)?;
+                    let payload: &[u8] = row.try_get(3usize)?;
+                    let decode = || -> Result<AuditEntry<A>, RecordError> {
                         let version = u16::try_from(version)
                             .ok()
                             .and_then(NonZeroU16::new)
                             .ok_or(RecordError::Corrupt)?;
                         Ok(AuditEntry {
                             sequence,
-                            event_id: Uuid::parse_str(&event_id)
+                            event_id: Uuid::parse_str(event_id)
                                 .map_err(|_| RecordError::Corrupt)?,
                             value: prepared::decode(
                                 &*self.adapter.codec,
@@ -1145,7 +1167,7 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlAuditAdapter<A, C> {
                                 self.adapter.policy,
                                 version,
                                 payload,
-                                buffer.as_deref_mut(),
+                                self.buffer,
                             )?,
                         })
                     };
@@ -1160,14 +1182,14 @@ impl<A: Send + 'static, C: RecordCodec<A>> SqlAuditAdapter<A, C> {
                 Ok(AuditPage { entries, next })
             }
         }
-        let mut buffer = self.reserve_buffer()?;
+        let buffer = self.reserve_buffer()?;
         sql! {
             connection_operation; kernel: self.backend.kernel, operation: Read {
                 adapter: self,
                 owner,
                 after: after.unwrap_or(0),
                 limit: limit.get(),
-                buffer: buffer.as_mut(),
+                buffer: buffer.as_ref(),
             },
         }
         .await

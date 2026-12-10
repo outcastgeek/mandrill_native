@@ -76,19 +76,25 @@ impl TimeAgoProps {
 }
 
 #[must_use]
-/// Renders time ago markup.
-pub fn TimeAgo(props: &TimeAgoProps) -> Markup {
+/// Renders time ago markup with optional extra classes appended.
+pub(crate) fn render_time_ago_with_extra_class(props: &TimeAgoProps, extra_class: &str) -> Markup {
     if props.display.is_empty() {
         return html! {};
     }
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let class_parts = [
+        "text-xs text-muted-foreground",
+        props.class.as_str(),
+        extra_class,
+    ];
+    let classes = shared::render_classes(&class_parts);
     if props.datetime.is_empty() {
         html! {
             span
-                class=(props.build_classes())
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
-                title=[shared::attr_value(&attrs, "title")]
+                class=(classes)
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
+                title=[shared::attr_value(attrs, "title")]
             {
                 (&props.display)
             }
@@ -98,15 +104,21 @@ pub fn TimeAgo(props: &TimeAgoProps) -> Markup {
             time
                 datetime=(&props.datetime)
                 data-timeago=""
-                class=(props.build_classes())
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
-                title=[shared::attr_value(&attrs, "title")]
+                class=(classes)
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
+                title=[shared::attr_value(attrs, "title")]
             {
                 (&props.display)
             }
         }
     }
+}
+
+#[must_use]
+/// Renders time ago markup.
+pub fn TimeAgo(props: &TimeAgoProps) -> Markup {
+    render_time_ago_with_extra_class(props, "")
 }
 
 #[must_use]

@@ -26,7 +26,7 @@ mod prepared;
 mod storage_tests;
 pub use prepared::{PreparedSpanAnnotations, PreparedSpanStart, PreparedTracingCapacity};
 use prepared::{PreparedSpans, SpanOwner, capacity_defect};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use tracing::{event, span};
 /// Adapter that emits Effect telemetry through the `tracing` subscriber.
@@ -47,9 +47,15 @@ pub struct TracingBackend {
 /// Selected ordinary or prepared storage for the backend’s live native span index.
 enum Spans {
     /// Use the ordinary shared ownership or admission route.
-    Ordinary(#[doc = "Native span record retained while this owner or poll loan remains live."] PreparedSpans),
+    Ordinary(
+        #[doc = "Native span record retained while this owner or poll loan remains live."]
+        PreparedSpans,
+    ),
     /// Use explicitly provisioned fixed storage and admission.
-    Prepared(#[doc = "Native span record retained while this owner or poll loan remains live."] PreparedSpans),
+    Prepared(
+        #[doc = "Native span record retained while this owner or poll loan remains live."]
+        PreparedSpans,
+    ),
 }
 
 /// Startup-owned regional span bank, independent of native subscriber construction.
@@ -121,9 +127,15 @@ impl TracingStorage {
 /// Provider admission retained through the tracked native span's destruction.
 pub enum SpanAdmission {
     /// Admission from an ordinary provider.
-    Ordinary(#[doc = "Admission permit retained until the corresponding native owner retires."] AdmissionPermit),
+    Ordinary(
+        #[doc = "Admission permit retained until the corresponding native owner retires."]
+        AdmissionPermit,
+    ),
     /// Admission using startup-prepared provider controls.
-    Prepared(#[doc = "Admission permit retained until the corresponding native owner retires."] PreparedAdmissionPermit),
+    Prepared(
+        #[doc = "Admission permit retained until the corresponding native owner retires."]
+        PreparedAdmissionPermit,
+    ),
 }
 
 /// Native tracing span paired with the admission permit retained until retirement.
@@ -147,9 +159,15 @@ struct StartData<T> {
 /// Retained ordinary or prepared native span borrowed for the duration of a poll.
 enum SpanLoan {
     /// Use the ordinary shared ownership or admission route.
-    Ordinary(#[doc = "Native span record retained while this owner or poll loan remains live."] SpanOwner),
+    Ordinary(
+        #[doc = "Native span record retained while this owner or poll loan remains live."]
+        SpanOwner,
+    ),
     /// Use explicitly provisioned fixed storage and admission.
-    Prepared(#[doc = "Native span record retained while this owner or poll loan remains live."] SpanOwner),
+    Prepared(
+        #[doc = "Native span record retained while this owner or poll loan remains live."]
+        SpanOwner,
+    ),
 }
 
 impl SpanLoan {
@@ -263,7 +281,48 @@ impl TracingBackend {
         &self,
         redact: impl Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static,
     ) -> Result<Tracer, MemoryError> {
-        self.tracer_with_hooks(redact, |_, _| Ok(()), |_, _| Ok(()))
+        let start = self.try_clone()?;
+        let finish = self.try_clone()?;
+        let tracer = match self.spans.value() {
+            Spans::Ordinary(_) => Tracer::new_with_storage(
+                &self.controls,
+                self.diagnostics.clone(),
+                redact,
+                move |info| start.start(info, &|| Ok(None), &|_, _| Ok(())),
+                move |info| {
+                    finish.finish_without_hook(info);
+                    Ok(())
+                },
+            ),
+            Spans::Prepared(_) => Tracer::new_with_start_with_storage(
+                &self.controls,
+                self.diagnostics.clone(),
+                move |info| {
+                    start.start_prepared(
+                        info,
+                        |annotations, output| {
+                            let redacted = redact(annotations)?;
+                            for (key, value) in &redacted {
+                                output.push(key, value).map_err(capacity_defect)?;
+                            }
+                            Ok(())
+                        },
+                        |_, ()| {
+                            Ok(StartData {
+                                value: (),
+                                retirement: None,
+                            })
+                        },
+                        |_, _, ()| Ok(()),
+                    )
+                },
+                move |info| {
+                    finish.finish_without_hook(info);
+                    Ok(())
+                },
+            ),
+        }?;
+        Ok(self.tracer_diagnostics(tracer))
     }
 
     /// Decorate the same native spans used by ordinary `span!`.
@@ -555,6 +614,9 @@ impl TracingBackend {
             self.diagnostics.clone(),
             redact,
             move |event| {
+                if !backend.dispatch.enabled(log_event_metadata(event.level)) {
+                    return Ok(());
+                }
                 let parent = event
                     .context
                     .span
@@ -563,19 +625,22 @@ impl TracingBackend {
                     .transpose()
                     .map_err(capacity_defect)?
                     .flatten();
-                let span = parent.as_ref().and_then(SpanLoan::native);
+                let parent_id = parent
+                    .as_ref()
+                    .and_then(SpanLoan::native)
+                    .and_then(tracing::Span::id);
                 tracing::dispatcher::with_default(&backend.dispatch, || match event.level {
                     LogLevel::Debug => {
-                        event!(parent: span.and_then(tracing::Span::id), tracing::Level::DEBUG, message = %event.message, annotations = ?event.context.annotations);
+                        event!(parent: parent_id, tracing::Level::DEBUG, message = %event.message, annotations = ?event.context.annotations);
                     }
                     LogLevel::Info => {
-                        event!(parent: span.and_then(tracing::Span::id), tracing::Level::INFO, message = %event.message, annotations = ?event.context.annotations);
+                        event!(parent: parent_id, tracing::Level::INFO, message = %event.message, annotations = ?event.context.annotations);
                     }
                     LogLevel::Warn => {
-                        event!(parent: span.and_then(tracing::Span::id), tracing::Level::WARN, message = %event.message, annotations = ?event.context.annotations);
+                        event!(parent: parent_id, tracing::Level::WARN, message = %event.message, annotations = ?event.context.annotations);
                     }
                     LogLevel::Error => {
-                        event!(parent: span.and_then(tracing::Span::id), tracing::Level::ERROR, message = %event.message, annotations = ?event.context.annotations);
+                        event!(parent: parent_id, tracing::Level::ERROR, message = %event.message, annotations = ?event.context.annotations);
                     }
                 });
                 Ok(())
@@ -610,15 +675,20 @@ impl TracingBackend {
             .transpose()
             .map_err(capacity_defect)?
             .flatten();
-        let native = self.make_span(parent.as_ref(), &info.name, &info.annotations, info.time);
-        tracing::dispatcher::with_default(&self.dispatch, || decorate(&native, info))?;
-        let Some(id) = native.id().map(|id| SpanId::from_u64(id.into_u64())) else {
+        let native = tracing::dispatcher::with_default(&self.dispatch, || {
+            let native =
+                make_span_in_default(parent.as_ref(), &info.name, &info.annotations, info.time);
+            decorate(&native, info)?;
+            Ok::<_, Defect>(native)
+        })?;
+        let Some(native_id) = native.id().and_then(|id| NonZeroU64::new(id.into_u64())) else {
             return Ok(None);
         };
+        let id = SpanId::from_u64(native_id.get());
         spans.insert(
-            &id,
+            native_id,
             vacancy.publish(
-                id.clone(),
+                native_id,
                 LiveSpan {
                     native,
                     _retirement: retirement,
@@ -649,15 +719,19 @@ impl TracingBackend {
             .transpose()
             .map_err(capacity_defect)?
             .flatten();
-        let native = self.make_span(parent.as_ref(), info.name, &info, info.time);
-        tracing::dispatcher::with_default(&self.dispatch, || decorate(&native, &info, value))?;
-        let Some(id) = native.id().map(|id| SpanId::from_u64(id.into_u64())) else {
+        let native = tracing::dispatcher::with_default(&self.dispatch, || {
+            let native = make_span_in_default(parent.as_ref(), info.name, &info, info.time);
+            decorate(&native, &info, value)?;
+            Ok::<_, Defect>(native)
+        })?;
+        let Some(native_id) = native.id().and_then(|id| NonZeroU64::new(id.into_u64())) else {
             return Ok(None);
         };
+        let id = SpanId::from_u64(native_id.get());
         spans.insert(
-            &id,
+            native_id,
             vacancy.publish(
-                id.clone(),
+                native_id,
                 LiveSpan {
                     native,
                     _retirement: retirement,
@@ -667,21 +741,15 @@ impl TracingBackend {
         Ok(Some(id))
     }
 
-    /// Construct the native tracing span with its selected dispatch, parent, and redacted metadata.
-    fn make_span(
-        &self,
-        parent: Option<&SpanLoan>,
-        name: &str,
-        annotations: &dyn std::fmt::Debug,
-        time: std::time::Duration,
-    ) -> tracing::Span {
-        let parent = parent
-            .and_then(SpanLoan::native)
-            .and_then(tracing::Span::id);
-        tracing::dispatcher::with_default(
-            &self.dispatch,
-            || span!(parent: parent, tracing::Level::INFO, stringify!(EffectSpan), name = %name, annotations = ?annotations, started = ?time, outcome = tracing::field::Empty, cleanup_failed = tracing::field::Empty, finished = tracing::field::Empty, otel.name = tracing::field::Empty, otel.kind = tracing::field::Empty),
-        )
+    /// Remove and record a finished native span without invoking a native finish hook.
+    fn finish_without_hook(&self, info: &SpanFinish) {
+        let owner = match self.spans.value() {
+            Spans::Ordinary(spans) => spans.remove(&info.id).map(SpanLoan::Ordinary),
+            Spans::Prepared(spans) => spans.remove(&info.id).map(SpanLoan::Prepared),
+        };
+        if let Some(span) = owner.as_ref().and_then(SpanLoan::native) {
+            record_finish(span, info);
+        }
     }
 
     ///
@@ -700,13 +768,115 @@ impl TracingBackend {
             Spans::Prepared(spans) => spans.remove(&info.id).map(SpanLoan::Prepared),
         };
         if let Some(span) = owner.as_ref().and_then(SpanLoan::native) {
-            span.record(stringify!(outcome), tracing::field::debug(info.outcome));
-            span.record(stringify!(cleanup_failed), info.cleanup_failed);
-            span.record(stringify!(finished), tracing::field::debug(info.time));
+            record_finish(span, info);
             tracing::dispatcher::with_default(&self.dispatch, || decorate(span, info))?;
         }
         Ok(())
     }
+}
+
+/// Return static event metadata for early `Dispatch::enabled` filtering before span lookup.
+fn log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'static> {
+    use tracing::callsite::{Callsite, Identifier};
+    use tracing::field::FieldSet;
+    use tracing::metadata::Kind;
+    use tracing::subscriber::Interest;
+
+    /// Zero-cost static callsite anchor for log-level enablement checks.
+    struct StaticLogCallsite(&'static tracing::Metadata<'static>);
+    impl Callsite for StaticLogCallsite {
+        /// Ignore interest notifications; callers query `Dispatch::enabled` directly.
+        fn set_interest(&self, _: Interest) {}
+        /// Borrow the static metadata descriptor for this log level.
+        fn metadata(&self) -> &tracing::Metadata<'_> {
+            self.0
+        }
+    }
+
+    const FIELDS: &[&str] = &["message", "annotations"];
+    static DEBUG_SITE: StaticLogCallsite = StaticLogCallsite(&DEBUG_META);
+    static DEBUG_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "effect_log_debug",
+        module_path!(),
+        tracing::Level::DEBUG,
+        None,
+        None,
+        Some(module_path!()),
+        FieldSet::new(FIELDS, Identifier(&DEBUG_SITE)),
+        Kind::EVENT,
+    );
+    static INFO_SITE: StaticLogCallsite = StaticLogCallsite(&INFO_META);
+    static INFO_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "effect_log_info",
+        module_path!(),
+        tracing::Level::INFO,
+        None,
+        None,
+        Some(module_path!()),
+        FieldSet::new(FIELDS, Identifier(&INFO_SITE)),
+        Kind::EVENT,
+    );
+    static WARN_SITE: StaticLogCallsite = StaticLogCallsite(&WARN_META);
+    static WARN_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "effect_log_warn",
+        module_path!(),
+        tracing::Level::WARN,
+        None,
+        None,
+        Some(module_path!()),
+        FieldSet::new(FIELDS, Identifier(&WARN_SITE)),
+        Kind::EVENT,
+    );
+    static ERROR_SITE: StaticLogCallsite = StaticLogCallsite(&ERROR_META);
+    static ERROR_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "effect_log_error",
+        module_path!(),
+        tracing::Level::ERROR,
+        None,
+        None,
+        Some(module_path!()),
+        FieldSet::new(FIELDS, Identifier(&ERROR_SITE)),
+        Kind::EVENT,
+    );
+
+    match level {
+        LogLevel::Debug => &DEBUG_META,
+        LogLevel::Info => &INFO_META,
+        LogLevel::Warn => &WARN_META,
+        LogLevel::Error => &ERROR_META,
+    }
+}
+
+/// Construct the native tracing span under the currently active default dispatch.
+fn make_span_in_default(
+    parent: Option<&SpanLoan>,
+    name: &str,
+    annotations: &dyn std::fmt::Debug,
+    time: std::time::Duration,
+) -> tracing::Span {
+    let parent = parent
+        .and_then(SpanLoan::native)
+        .and_then(tracing::Span::id);
+    span!(
+        parent: parent,
+        tracing::Level::INFO,
+        stringify!(EffectSpan),
+        name = %name,
+        annotations = ?annotations,
+        started = ?time,
+        outcome = tracing::field::Empty,
+        cleanup_failed = tracing::field::Empty,
+        finished = tracing::field::Empty,
+        otel.name = tracing::field::Empty,
+        otel.kind = tracing::field::Empty
+    )
+}
+
+/// Record standard Effect span completion fields on the retained native span.
+fn record_finish(span: &tracing::Span, info: &SpanFinish) {
+    span.record(stringify!(outcome), tracing::field::debug(info.outcome));
+    span.record(stringify!(cleanup_failed), info.cleanup_failed);
+    span.record(stringify!(finished), tracing::field::debug(info.time));
 }
 
 /// Run a typed program inside a named span and its selected native poll instrumentation.
@@ -735,12 +905,24 @@ where
 #[doc(hidden)]
 pub struct NativePollScope {
     // Leave the span before releasing its real owner or restoring the dispatcher.
-    /// Entered native span guard restored before its retained owner is released.
-    _span: Option<tracing::span::EnteredSpan>,
+    /// Whether this guard entered the retained native span and must exit it on drop.
+    entered: bool,
     /// Retained owner keeping the native resource alive through current use.
     owner: Option<SpanLoan>,
     /// Selected tracing dispatch retained while native telemetry is emitted.
     _dispatch: tracing::dispatcher::DefaultGuard,
+}
+
+impl Drop for NativePollScope {
+    /// Exit any entered native span before releasing its retained owner and restoring dispatch.
+    fn drop(&mut self) {
+        if self.entered {
+            self.entered = false;
+            if let Some(span) = self.owner.as_ref().and_then(SpanLoan::native) {
+                let _ = span.with_subscriber(|(id, dispatch)| dispatch.exit(id));
+            }
+        }
+    }
 }
 
 impl effect::PollScope for NativePollScope {}
@@ -769,9 +951,15 @@ impl TracingBackend {
         // Lookup completes and releases the registry lock before subscriber entry.
         let owner = id.map(|id| self.find(id)).transpose()?.flatten();
         let dispatch = tracing::dispatcher::set_default(&self.dispatch);
-        let span = owner.as_ref().and_then(SpanLoan::native).cloned();
+        let entered = owner
+            .as_ref()
+            .and_then(SpanLoan::native)
+            .is_some_and(|span| {
+                span.with_subscriber(|(id, dispatch)| dispatch.enter(id))
+                    .is_some()
+            });
         Ok(NativePollScope {
-            _span: span.map(tracing::Span::entered),
+            entered,
             owner,
             _dispatch: dispatch,
         })

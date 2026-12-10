@@ -122,38 +122,42 @@ pub fn authoring_translation_signals_from_localized(
 ///
 /// Line endings are normalized to LF and every payload line receives the
 /// `data: signals ` prefix, matching the source event formatter.
-fn datastar_signal_patch_event(signals: &str) -> String {
-    let normalized = signals.replace("\r\n", "\n").replace('\r', "\n");
-    let mut event = String::from("event: datastar-patch-signals\n");
-    for line in normalized.split('\n') {
+fn datastar_signal_patch_event(mut signals: &str) -> String {
+    let mut event = String::with_capacity(48 + signals.len());
+    event.push_str("event: datastar-patch-signals\n");
+    loop {
+        let end = signals.find(['\r', '\n']).unwrap_or(signals.len());
+        let (line, separator) = signals.split_at(end);
         event.push_str("data: signals ");
         event.push_str(line);
         event.push('\n');
+        if separator.is_empty() {
+            break;
+        }
+        signals = separator
+            .strip_prefix("\r\n")
+            .or_else(|| separator.strip_prefix(['\r', '\n']))
+            .unwrap_or_default();
     }
     event.push('\n');
     event
 }
 
-/// Encode the payload as the event's signal JSON, using the supplied fallback text
-/// when encoding fails.
-fn encoded_signals(payload: &AuthoringTranslationPatch, fallback_signals_json: &str) -> String {
-    serde_json::to_string(payload).unwrap_or_else(|_| fallback_signals_json.to_owned())
+/// Encode the payload as the event's signal JSON, invoking the fallback only on encoding failure.
+fn encoded_signals(
+    payload: &AuthoringTranslationPatch,
+    fallback_signals_json: impl FnOnce() -> String,
+) -> String {
+    serde_json::to_string(payload).unwrap_or_else(|_| fallback_signals_json())
 }
 
-/// Write one signal patch as a completed SSE reply.
-///
-/// The source's marshal-failure fallback keeps the supplied signal JSON; its write
-/// failure is retained by native reply delivery rather than reported from here.
-#[must_use]
-pub fn write_signal_patch<E, R>(
-    payload: &AuthoringTranslationPatch,
-    fallback_signals_json: &str,
-) -> Reply<E, R>
+/// Build an SSE reply from an already-encoded signal JSON payload.
+fn signal_patch_reply<E, R>(signals_json: &str) -> Reply<E, R>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let event = datastar_signal_patch_event(&encoded_signals(payload, fallback_signals_json));
+    let event = datastar_signal_patch_event(signals_json);
     reply! {
         header(
             header::CONTENT_TYPE,
@@ -172,14 +176,67 @@ where
     }
 }
 
+/// Write one signal patch as a completed SSE reply.
+///
+/// The source's marshal-failure fallback keeps the supplied signal JSON; its write
+/// failure is retained by native reply delivery rather than reported from here.
+#[must_use]
+pub fn write_signal_patch<E, R>(
+    payload: &AuthoringTranslationPatch,
+    fallback_signals_json: &str,
+) -> Reply<E, R>
+where
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    let json = encoded_signals(payload, || fallback_signals_json.to_owned());
+    signal_patch_reply(&json)
+}
+
+/// Direct sorted-key JSON serializer matching `authoring_translation_status_patch`.
+struct StatusPatchJson<'a> {
+    translating_key: &'a str,
+    status_text_key: &'a str,
+    status_text: &'a str,
+}
+
+impl Serialize for StatusPatchJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self.translating_key.cmp(self.status_text_key) {
+            std::cmp::Ordering::Equal => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(self.status_text_key, self.status_text)?;
+                map.end()
+            }
+            std::cmp::Ordering::Less => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry(self.translating_key, &false)?;
+                map.serialize_entry(self.status_text_key, self.status_text)?;
+                map.end()
+            }
+            std::cmp::Ordering::Greater => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry(self.status_text_key, self.status_text)?;
+                map.serialize_entry(self.translating_key, &false)?;
+                map.end()
+            }
+        }
+    }
+}
+
 /// The fallback signals JSON for the status patch.
 #[must_use]
 pub fn authoring_translation_fallback_signals_json(
     signals: &AuthoringTranslationSignals,
     status_text: &str,
 ) -> String {
-    serde_json::to_string(&authoring_translation_status_patch(signals, status_text))
-        .unwrap_or_else(|_| "{}".to_owned())
+    serde_json::to_string(&StatusPatchJson {
+        translating_key: signals.translating.as_str(),
+        status_text_key: signals.status_text.as_str(),
+        status_text,
+    })
+    .unwrap_or_else(|_| "{}".to_owned())
 }
 
 /// Write one authoring translation signal patch as a completed SSE reply.
@@ -193,8 +250,8 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    write_signal_patch(
-        payload,
-        authoring_translation_fallback_signals_json(signals, fallback_status_text).as_str(),
-    )
+    let json = encoded_signals(payload, || {
+        authoring_translation_fallback_signals_json(signals, fallback_status_text)
+    });
+    signal_patch_reply(&json)
 }

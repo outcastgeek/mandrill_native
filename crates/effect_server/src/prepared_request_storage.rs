@@ -46,8 +46,8 @@ pub struct Loan<T: Send + Sync + 'static> {
 impl<T: Send + Sync + 'static> Pool<T> {
     /// Compute payload, registry and complete regional-control backing with checked arithmetic.
     pub(crate) fn storage_bytes(count: usize) -> Result<Bytes, MemoryError> {
-        let vector = std::alloc::Layout::array::<Cell<T>>(count)
-            .map_err(|_| MemoryError::InvalidLayout)?;
+        let vector =
+            std::alloc::Layout::array::<Cell<T>>(count).map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<Payload<T>>::storage_bytes(count)?
             .checked_add(SlotPool::<Registry<T>>::storage_bytes(1)?)?
             .checked_add(Bytes::new(vector.size()))?
@@ -83,8 +83,7 @@ impl<T: Send + Sync + 'static> Pool<T> {
             }
         }
         let mut controls = Some(controls);
-        let registry =
-            memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
+        let registry = memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
             registry: registry.checkout()?.share(),
             cursor: AtomicUsize::new(0),

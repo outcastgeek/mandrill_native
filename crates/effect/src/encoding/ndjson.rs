@@ -96,9 +96,15 @@ pub struct NdjsonDecodeFailure {
 /// A JSON encoding or line-framing failure while writing NDJSON.
 pub enum NdjsonEncodeError {
     /// JSON parsing or encoding failed. Retains the `serde_json::Error` detail.
-    Json(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] serde_json::Error),
+    Json(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        serde_json::Error,
+    ),
     /// The input does not satisfy the selected framing rules. Retains the `NdjsonError` detail.
-    Framing(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] NdjsonError),
+    Framing(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        NdjsonError,
+    ),
 }
 
 impl std::fmt::Display for NdjsonEncodeError {
@@ -215,9 +221,15 @@ impl Write for BoundedJsonWriter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedNdjsonError {
     /// Original NDJSON framing rejection.
-    Framing(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] NdjsonError),
+    Framing(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        NdjsonError,
+    ),
     /// Actual prepared storage refusal.
-    Memory(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] crate::memory::MemoryError),
+    Memory(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        crate::memory::MemoryError,
+    ),
 }
 impl std::fmt::Display for PreparedNdjsonError {
     /// Format the retained encoding or physical-memory failure through its typed representation.
@@ -605,11 +617,20 @@ impl PreparedNdjsonDecoder {
 #[derive(Debug)]
 pub enum PreparedNdjsonEncodeError {
     /// Line-length or arithmetic rejection.
-    Framing(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] NdjsonError),
+    Framing(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        NdjsonError,
+    ),
     /// Actual prepared-memory refusal.
-    Memory(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] crate::memory::MemoryError),
+    Memory(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        crate::memory::MemoryError,
+    ),
     /// Other prepared writer or representation failure.
-    Schema(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] crate::SchemaIssue),
+    Schema(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        crate::SchemaIssue,
+    ),
 }
 impl std::fmt::Display for PreparedNdjsonEncodeError {
     /// Format the retained encoding or physical-memory failure through its typed representation.

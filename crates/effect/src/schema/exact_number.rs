@@ -203,13 +203,21 @@ impl Eq for JsonExactNumber {}
 #[derive(Clone, Debug)]
 pub enum NumericConstraint {
     /// Inclusive lower bound, compared without floating-point conversion.
-    Minimum(/** Inclusive lower bound, retained in its exact decimal representation. */ JsonExactNumber),
+    Minimum(
+        /** Inclusive lower bound, retained in its exact decimal representation. */ JsonExactNumber,
+    ),
     /// Inclusive upper bound.
-    Maximum(/** Inclusive upper bound, retained in its exact decimal representation. */ JsonExactNumber),
+    Maximum(
+        /** Inclusive upper bound, retained in its exact decimal representation. */ JsonExactNumber,
+    ),
     /// Strict lower bound.
-    ExclusiveMinimum(/** Strict lower bound, retained in its exact decimal representation. */ JsonExactNumber),
+    ExclusiveMinimum(
+        /** Strict lower bound, retained in its exact decimal representation. */ JsonExactNumber,
+    ),
     /// Strict upper bound.
-    ExclusiveMaximum(/** Strict upper bound, retained in its exact decimal representation. */ JsonExactNumber),
+    ExclusiveMaximum(
+        /** Strict upper bound, retained in its exact decimal representation. */ JsonExactNumber,
+    ),
     /// Exact divisibility by a strictly positive decimal value.
     MultipleOf(/** Exact nonzero decimal divisor used to check multiples. */ JsonExactNumber),
     /// Require an exact integral value, independent of its token spelling.

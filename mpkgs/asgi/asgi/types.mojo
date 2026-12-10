@@ -4,7 +4,7 @@ from std.collections import Array
 from std.ffi import c_size_t
 from effect import MemoryError, PreparedMemory, SharedSlot
 from effect.core.capture import UnsafeAuditedCapture
-from .bytes import AsgiBytes
+from .bytes import AsgiBytes, _bytes_equal_ptr
 from .errors import AsgiError
 from .ffi import (
     ASGI_EVENT_HTTP_DISCONNECT,
@@ -36,38 +36,36 @@ from .ffi import (
 )
 
 
+@inline(.always)
 def _slice_equals_static(slice: CAsgiSlice, expected: StaticString) -> Bool:
     var raw = expected.as_bytes()
-    if Int(slice.len) != len(raw):
+    var n = len(raw)
+    if Int(slice.len) != n:
         return False
-    if len(raw) == 0:
+    if n == 0:
         return True
     if slice.data == c_size_t(0):
         return False
     var ptr = Pointer[UInt8, ImmUntrackedOrigin](
         unsafe_from_address=Int(slice.data)
     )
-    for i in range(len(raw)):
-        if ptr[unsafe_offset=i] != raw[i]:
-            return False
-    return True
+    return _bytes_equal_ptr(ptr, raw.unsafe_ptr(), n)
 
 
+@inline(.always)
 def _slice_starts_with_static(slice: CAsgiSlice, prefix: StaticString) -> Bool:
     var raw = prefix.as_bytes()
-    if Int(slice.len) < len(raw):
+    var n = len(raw)
+    if Int(slice.len) < n:
         return False
-    if len(raw) == 0:
+    if n == 0:
         return True
     if slice.data == c_size_t(0):
         return False
     var ptr = Pointer[UInt8, ImmUntrackedOrigin](
         unsafe_from_address=Int(slice.data)
     )
-    for i in range(len(raw)):
-        if ptr[unsafe_offset=i] != raw[i]:
-            return False
-    return True
+    return _bytes_equal_ptr(ptr, raw.unsafe_ptr(), n)
 
 
 def _slice_to_string(slice: CAsgiSlice) -> String:
@@ -123,8 +121,48 @@ def _subprotocol_token_bounds(
             if count == target_idx:
                 out_start = seg_start
                 out_end = seg_end
+                if target_idx >= 0:
+                    return count + 1
             count += 1
     return count
+
+
+def _subprotocol_slice_contains(
+    slice: CAsgiSlice, expected: StaticString
+) -> Bool:
+    """Single-pass O(K) scan for `expected` among comma-separated RFC 6455 tokens.
+    """
+    var raw = expected.as_bytes()
+    var exp_len = len(raw)
+    if exp_len == 0:
+        return False
+    var n = Int(slice.len)
+    if n < exp_len or slice.data == c_size_t(0):
+        return False
+    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        unsafe_from_address=Int(slice.data)
+    )
+    var raw_ptr = raw.unsafe_ptr()
+    var pos = 0
+    while pos < n:
+        var seg_start = pos
+        while pos < n and ptr[unsafe_offset=pos] != UInt8(ord(",")):
+            pos += 1
+        var seg_end = pos
+        if pos < n and ptr[unsafe_offset=pos] == UInt8(ord(",")):
+            pos += 1
+        while seg_start < seg_end and _is_ws_token_space(
+            ptr[unsafe_offset=seg_start]
+        ):
+            seg_start += 1
+        while seg_end > seg_start and _is_ws_token_space(
+            ptr[unsafe_offset=seg_end - 1]
+        ):
+            seg_end -= 1
+        if seg_end - seg_start == exp_len:
+            if _bytes_equal_ptr(ptr.unsafe_offset(seg_start), raw_ptr, exp_len):
+                return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -431,27 +469,15 @@ struct AsgiScope(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     def has_subprotocol(self, expected: StaticString) -> Bool:
         """Return `True` if `expected` appears among requested `sec-websocket-protocol` tokens.
         """
+        if len(expected.as_bytes()) == 0:
+            return False
         var n = self.header_count()
         for i in range(n):
             var maybe = self.header_at(i)
             if case .some(hdr) = maybe:
                 if hdr.name_equals("sec-websocket-protocol"):
-                    var dummy_s = 0
-                    var dummy_e = 0
-                    var c = _subprotocol_token_bounds(
-                        hdr.value, -1, dummy_s, dummy_e
-                    )
-                    for j in range(c):
-                        var s = -1
-                        var e = -1
-                        _ = _subprotocol_token_bounds(hdr.value, j, s, e)
-                        if s >= 0 and e > s:
-                            var tok = CAsgiSlice(
-                                c_size_t(Int(hdr.value.data) + s),
-                                c_size_t(e - s),
-                            )
-                            if _slice_equals_static(tok, expected):
-                                return True
+                    if _subprotocol_slice_contains(hdr.value, expected):
+                        return True
         return False
 
     def find_extension(
@@ -598,10 +624,15 @@ struct AsgiBoundAddress(Copyable, Movable, UnsafeAuditedCapture):
         return self._port
 
     def ip_string(self) -> String:
-        var out = String()
-        for i in range(self._ip_len):
-            out += chr(Int(self._ip[i]))
-        return out^
+        if self._ip_len <= 0:
+            return String("")
+        var clamped = min(self._ip_len, 64)
+        var full = Span(self._ip)
+        var span = Span(
+            unsafe_ptr=full.unsafe_ptr(),
+            length=clamped,
+        )
+        return String(StringSpan(unsafe_from_utf8=span))
 
     def address_string(self) -> String:
         return self.ip_string() + ":" + String(Int(self._port))

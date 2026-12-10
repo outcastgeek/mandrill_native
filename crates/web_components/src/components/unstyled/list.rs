@@ -354,19 +354,45 @@ impl DescriptionDetailsProps {
     }
 }
 
-#[must_use]
-/// Renders list markup.
-pub fn List(props: &ListProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders `List` with explicit `ordered` flag and optional extra class without cloning props or attributes.
+pub(crate) fn render_list_with_extra_class(
+    props: &ListProps,
+    ordered: bool,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
-    if props.ordered {
+    let attrs = &props.attributes;
+    let list_style = if ordered { "list-decimal" } else { "list-disc" };
+    let spacing = match props.spacing {
+        "none" => "space-y-0",
+        "sm" => "space-y-1",
+        "lg" => "space-y-4",
+        _ => "space-y-2",
+    };
+    let size = match props.size {
+        shared::SIZE_SM => "text-sm",
+        shared::SIZE_LG => "text-lg",
+        shared::SIZE_XL => "text-xl",
+        _ => "text-base",
+    };
+    let class_parts = [
+        "pl-8",
+        list_style,
+        spacing,
+        size,
+        props.class.as_str(),
+        extra_class,
+    ];
+    let classes = shared::render_classes(&class_parts);
+    if ordered {
         html! {
             ol
-                class=(props.build_classes())
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                class=(classes)
+                aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+                aria-describedby=[shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)]
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {
                 (children)
             }
@@ -374,11 +400,11 @@ pub fn List(props: &ListProps, children: impl std::borrow::Borrow<Markup>) -> Ma
     } else {
         html! {
             ul
-                class=(props.build_classes())
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-                id=[shared::attr_value(&attrs, "id")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                class=(classes)
+                aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+                aria-describedby=[shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)]
+                id=[shared::attr_value(attrs, "id")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {
                 (children)
             }
@@ -387,19 +413,37 @@ pub fn List(props: &ListProps, children: impl std::borrow::Borrow<Markup>) -> Ma
 }
 
 #[must_use]
-/// Renders list item markup.
-pub fn ListItem(props: &ListItemProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders list markup.
+pub fn List(props: &ListProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_list_with_extra_class(props, props.ordered, "", children)
+}
+
+/// Renders `ListItem` with an optional extra class appended without cloning props or attributes.
+pub(crate) fn render_list_item_with_extra_class(
+    props: &ListItemProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.attributes.clone();
+    let attrs = &props.attributes;
+    let class_parts = [
+        if props.icon.is_some() {
+            "flex items-start gap-2"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         li
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if let Some(icon) = &props.icon {
                 span class="flex-shrink-0 mt-0.5" aria-hidden="true" {
-                    (icon.clone())
+                    (icon)
                 }
                 span class="flex-1" {
                     (children)
@@ -412,22 +456,48 @@ pub fn ListItem(props: &ListItemProps, children: impl std::borrow::Borrow<Markup
 }
 
 #[must_use]
+/// Renders list item markup.
+pub fn ListItem(props: &ListItemProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_list_item_with_extra_class(props, "", children)
+}
+
+/// Renders `DescriptionList` with an optional extra class appended without cloning props or attributes.
+pub(crate) fn render_description_list_with_extra_class(
+    props: &DescriptionListProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
+    let attrs = &props.attributes;
+    let layout = if props.horizontal {
+        "grid grid-cols-[auto_1fr] gap-x-4 gap-y-2"
+    } else {
+        "space-y-4"
+    };
+    let size = match props.size {
+        shared::SIZE_SM => "text-sm",
+        shared::SIZE_LG => "text-lg",
+        _ => "text-base",
+    };
+    let class_parts = [layout, size, props.class.as_str(), extra_class];
+    html! {
+        dl
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+        {
+            (children)
+        }
+    }
+}
+
+#[must_use]
 /// Renders description list markup.
 pub fn DescriptionList(
     props: &DescriptionListProps,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
-    let children = children.borrow();
-    let attrs = props.attributes.clone();
-    html! {
-        dl
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-        {
-            (children)
-        }
-    }
+    render_description_list_with_extra_class(props, "", children)
 }
 
 #[must_use]
@@ -437,12 +507,13 @@ pub fn DescriptionTerm(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.attributes.clone();
+    let attrs = &props.attributes;
+    let class_parts = ["font-semibold text-foreground", props.class.as_str()];
     html! {
         dt
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -456,12 +527,13 @@ pub fn DescriptionDetails(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.attributes.clone();
+    let attrs = &props.attributes;
+    let class_parts = ["text-muted-foreground", props.class.as_str()];
     html! {
         dd
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -471,17 +543,13 @@ pub fn DescriptionDetails(
 #[must_use]
 /// Renders unordered list markup.
 pub fn UnorderedList(props: &ListProps, children: Markup) -> Markup {
-    let mut list_props = props.clone();
-    list_props.ordered = false;
-    List(&list_props, children)
+    render_list_with_extra_class(props, false, "", children)
 }
 
 #[must_use]
 /// Renders ordered list markup.
 pub fn OrderedList(props: &ListProps, children: Markup) -> Markup {
-    let mut list_props = props.clone();
-    list_props.ordered = true;
-    List(&list_props, children)
+    render_list_with_extra_class(props, true, "", children)
 }
 
 #[must_use]

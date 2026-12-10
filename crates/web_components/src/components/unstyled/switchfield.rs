@@ -334,57 +334,75 @@ pub fn camel_to_kebab(s: &str) -> String {
     result
 }
 
-/// Escape attr for the component's rendered output.
-fn escape_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
 /// Value describing bound checkbox in component rendering.
-struct BoundCheckbox<'a>(/** Borrowed properties rendered by this adapter. */ &'a SwitchProps);
+struct BoundCheckbox<'a> {
+    /// Form field name attribute, if non-empty.
+    name: &'a str,
+    /// Precomputed Datastar signal name.
+    signal: &'a str,
+}
 
 impl Render for BoundCheckbox<'_> {
     /// Appends the component's HTML representation to the supplied output buffer.
     fn render_to(&self, output: &mut String) {
-        let props = self.0;
         output.push_str("<input type=\"checkbox\"");
-        if !props.name.is_empty() {
+        if !self.name.is_empty() {
             output.push_str(" name=\"");
-            output.push_str(&escape_attr(&props.name));
+            self.name.render_to(output);
             output.push('"');
         }
-        output.push_str(" value=\"on\" class=\"sr-only\" tabindex=\"-1\" aria-hidden=\"true\" ");
-        output.push_str(props.get_checkbox_bind_attribute_name());
-        output.push_str("=\"");
-        output.push_str(&escape_attr(&props.get_checkbox_bind_value()));
+        output.push_str(
+            " value=\"on\" class=\"sr-only\" tabindex=\"-1\" aria-hidden=\"true\" data-bind=\"",
+        );
+        self.signal.render_to(output);
         output.push_str("\">");
     }
 }
 
-#[must_use]
-/// Renders switch markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
-pub fn Switch(props: &SwitchProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders switch markup without cloning `SwitchProps` or its attribute map.
+fn render_switch(props: &SwitchProps, aria_label: &str) -> Markup {
+    let attrs = &props.attributes;
+    let signal = props.get_signal_name();
+    let thumb_checked = props.get_thumb_checked_position();
     html! {
-        div data-signals=(props.get_data_signals()) {
+        div data-signals=(maud::display(format_args!("{{ {signal}: {} }}", props.checked))) {
             button
                 type="button"
                 id=[shared::optional_attr(&props.id)]
-                class=(props.build_container_classes())
+                class=(shared::render_classes(&[
+                    "inline-flex items-center cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                    props.class.as_str(),
+                ]))
                 disabled[props.disabled || props.loading]
-                role=[shared::attr_value(&attrs, "role")]
-                data-attr:aria-checked=[shared::attr_value(&attrs, "data-attr:aria-checked")]
-                data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
+                role="switch"
+                data-attr:aria-checked=(maud::display(format_args!("${signal}")))
+                data-on:click=(maud::display(format_args!("${signal} = !${signal}")))
+                aria-label=[shared::attr_or(attrs, "aria-label", aria_label)]
+                aria-describedby=[shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
             {
-                (BoundCheckbox(props))
-                span class=(props.build_track_base_classes()) data-class=(props.get_track_data_class()) {
-                    span class=(props.build_thumb_base_classes()) data-class=(props.get_thumb_data_class()) {
+                (BoundCheckbox {
+                    name: props.name.as_str(),
+                    signal: signal.as_str(),
+                })
+                span
+                    class=(shared::render_classes(&[
+                        "flex items-center rounded-full transition-all duration-200 ease-in-out ring-1 ring-inset ring-border",
+                        props.get_track_size_classes(),
+                    ]))
+                    data-class=(maud::display(format_args!(
+                        "{{ 'bg-success': ${signal}, 'bg-[var(--switch-track)]': !${signal} }}"
+                    )))
+                {
+                    span
+                        class=(shared::render_classes(&[
+                            "bg-[var(--switch-thumb)] rounded-full shadow-lg ring-1 ring-border/20 transition-all duration-200 ease-in-out",
+                            props.get_thumb_size_classes(),
+                        ]))
+                        data-class=(maud::display(format_args!(
+                            "{{ '{thumb_checked}': ${signal}, 'translate-x-0.5': !${signal} }}"
+                        )))
+                    {
                         @if props.loading {
                             svg class="animate-spin h-3 w-3 text-primary mx-auto" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" {
                                 circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" {}
@@ -399,6 +417,12 @@ pub fn Switch(props: &SwitchProps) -> Markup {
 }
 
 #[must_use]
+/// Renders switch markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
+pub fn Switch(props: &SwitchProps) -> Markup {
+    render_switch(props, props.aria_label.as_str())
+}
+
+#[must_use]
 /// Renders switch with label markup.
 pub fn SwitchWithLabel(
     props: &SwitchProps,
@@ -407,7 +431,6 @@ pub fn SwitchWithLabel(
 ) -> Markup {
     let label = label.into();
     let helper_text = helper_text.into();
-    let switch_props = props.clone().with_aria_label(&label);
     html! {
         div class="flex items-center justify-between" {
             div class="flex flex-col flex-1 mr-4" {
@@ -421,7 +444,7 @@ pub fn SwitchWithLabel(
                     p class="text-sm text-muted-foreground mt-1" { (&helper_text) }
                 }
             }
-            (Switch(&switch_props))
+            (render_switch(props, &label))
         }
     }
 }

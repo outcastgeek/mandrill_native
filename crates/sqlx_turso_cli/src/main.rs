@@ -5,6 +5,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     env, fmt, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -297,11 +298,11 @@ fn workspace_packages_from_metadata(
         mut packages,
         workspace_members,
     } = serde_json::from_str(metadata).map_err(CliError::MetadataJson)?;
-    packages.retain(|package| {
-        workspace_members
-            .iter()
-            .any(|member| member.0 == package.id)
-    });
+    let member_ids: HashSet<&str> = workspace_members
+        .iter()
+        .map(|member| member.0.as_ref())
+        .collect();
+    packages.retain(|package| member_ids.contains(package.id.as_ref()));
     packages.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     packages.dedup_by(|left, right| left.name == right.name);
     if packages.is_empty() {

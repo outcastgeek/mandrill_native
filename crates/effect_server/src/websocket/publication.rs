@@ -5,27 +5,21 @@ use super::{
 };
 use crate::prepared_request_storage::Loan;
 use effect::{Exit, Scope};
-use futures_util::lock::{Mutex as MetadataMutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
-#[cfg(test)]
-use std::sync::Mutex;
-
-// Only short publication bookkeeping is held here. Futures mutex storage is
-// inline, and no callback, wake, native disposal or await runs under this gate.
-fn metadata<T>(value: &MetadataMutex<T>) -> MutexGuard<'_, T> {
-    loop {
-        if let Some(guard) = value.try_lock() {
-            return guard;
-        }
-        std::hint::spin_loop();
-    }
+// Only short publication bookkeeping is held here; no callback, wake, native
+// disposal or await runs under this gate.
+fn metadata<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 type Signal = effect::PreparedSender<()>;
 pub(super) struct UpgradeState {
-    state: MetadataMutex<State>,
+    state: Mutex<State>,
     release_acknowledgement: tokio::sync::Mutex<Option<effect::PreparedReceiver<()>>>,
-    delivery: MetadataMutex<Option<effect::PreparedReceiver<()>>>,
+    delivery: Mutex<Option<effect::PreparedReceiver<()>>>,
     socket: effect::memory::SharedFrameValue<AxumSocketSlot>,
     #[cfg(test)]
     pub(super) disposals: std::sync::atomic::AtomicUsize,
@@ -64,7 +58,7 @@ impl PendingUpgrade {
         let (delivered, delivery) = memory.channels.try_channel()?;
         let (acknowledged, acknowledgement) = memory.channels.try_channel()?;
         let value = UpgradeState {
-            state: MetadataMutex::new(State {
+            state: Mutex::new(State {
                 upgrade: Some(upgrade),
                 halves: Some(halves),
                 active: false,
@@ -76,7 +70,7 @@ impl PendingUpgrade {
                 ownership_failure: None,
             }),
             release_acknowledgement: tokio::sync::Mutex::new(Some(acknowledgement)),
-            delivery: MetadataMutex::new(Some(delivery)),
+            delivery: Mutex::new(Some(delivery)),
             socket: socket.try_clone()?,
             #[cfg(test)]
             disposals: std::sync::atomic::AtomicUsize::new(0),
@@ -228,7 +222,18 @@ impl PendingUpgrade {
                 .disposals
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        metadata(&self.0.state).released = true;
+        let (ownership_failure, error) = {
+            let mut state = metadata(&self.0.state);
+            state.released = true;
+            let ownership_failure = state.ownership_failure.take();
+            let error = if ownership_failure.is_some() {
+                None
+            } else {
+                state.failure.take()
+            };
+            drop(state);
+            (ownership_failure, error)
+        };
         #[cfg(test)]
         if let Some(failure) = self
             .0
@@ -237,14 +242,15 @@ impl PendingUpgrade {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
+            drop(ownership_failure);
+            drop(error);
+            drop(acknowledgement);
             return Err(ServerError::Transport(failure));
         }
-        let ownership_failure = metadata(&self.0.state).ownership_failure.take();
+        drop(acknowledgement);
         if let Some(error) = ownership_failure {
             return Err(ServerError::Transport(error));
         }
-        let error = metadata(&self.0.state).failure.take();
-        drop(acknowledgement);
         error.map_or(Ok(()), |error| Err(ServerError::WebSocketUpgrade(error)))
     }
 }
@@ -279,8 +285,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> UpgradeReply<E, R> {
     }
     pub(crate) fn register(self, scope: &Scope<E>) -> (PendingUpgrade, Effect<(), E, R>) {
         // The cleanup alias was admitted before the upgrade can be published.
-        let mapping =
-            MetadataMutex::new(Some((self.cleanup_pending, self.mapping, self.callbacks)));
+        let mapping = Mutex::new(Some((self.cleanup_pending, self.mapping, self.callbacks)));
         let registration = effect::effect_finalizer! { future; storage: &self.storage, cleanup: &self.cleanup, scope: scope,
             release: move |_, _| {
                 let mapping = metadata(&mapping).take();

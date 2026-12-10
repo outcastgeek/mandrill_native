@@ -330,9 +330,13 @@ pub enum RpcStreamServerError<E, Backend> {
     /// The operation differs from the required or recorded value.
     OperationMismatch,
     /// The received request kind is invalid in the current protocol state. Retains the `RpcEnvelopeKind` detail.
-    UnexpectedRequestKind(/** Inbound envelope kind where the protocol expects a request. */ RpcEnvelopeKind),
+    UnexpectedRequestKind(
+        /** Inbound envelope kind where the protocol expects a request. */ RpcEnvelopeKind,
+    ),
     /// The received acknowledgement kind is invalid in the current protocol state. Retains the `RpcEnvelopeKind` detail.
-    UnexpectedAcknowledgementKind(/** Inbound envelope kind where the protocol expects acknowledgement. */ RpcEnvelopeKind),
+    UnexpectedAcknowledgementKind(
+        /** Inbound envelope kind where the protocol expects acknowledgement. */ RpcEnvelopeKind,
+    ),
     /// The correlation differs from the required or recorded value.
     CorrelationMismatch,
     /// The required sequence is missing.

@@ -65,16 +65,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &SwitchProps) -> SwitchProps {
-    props.clone()
-}
-
-#[must_use]
 /// Renders `Switch` using the base markup with this family's styling applied.
 pub fn Switch(props: &SwitchProps) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Switch(&neo_props)
+    base::Switch(props)
 }
 
 #[must_use]

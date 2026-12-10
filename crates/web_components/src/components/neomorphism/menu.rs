@@ -4,6 +4,7 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
+#[cfg(test)]
 use crate::components::shared;
 use crate::components::unstyled::menu as base;
 use maud::Markup;
@@ -84,14 +85,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addContentNeomorphClasses(props: &MenuContentProps) -> MenuContentProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addItemNeomorphClasses(props: &MenuItemProps) -> MenuItemProps {
@@ -110,15 +104,20 @@ fn addItemNeomorphClasses(props: &MenuItemProps) -> MenuItemProps {
 #[must_use]
 /// Renders `MenuContent` using the base markup with this family's styling applied.
 pub fn MenuContent(props: &MenuContentProps, children: Markup) -> Markup {
-    let neo_props = addContentNeomorphClasses(props);
-    base::MenuContent(&neo_props, children)
+    base::render_menu_content_with_extra_class(props, "neomorph-flat", children)
 }
 
 #[must_use]
 /// Renders `MenuItem` using the base markup with this family's styling applied.
 pub fn MenuItem(props: &MenuItemProps, children: Markup) -> Markup {
-    let neo_props = addItemNeomorphClasses(props);
-    base::MenuItem(&neo_props, children)
+    let neomorph_class = if props.disabled {
+        ""
+    } else if props.destructive {
+        "hover:neomorph-flat-sm"
+    } else {
+        "hover:neomorph-hover-lift"
+    };
+    base::render_menu_item_with_prefix_class(props, neomorph_class, children)
 }
 
 #[cfg(test)]

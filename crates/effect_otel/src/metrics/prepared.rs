@@ -7,7 +7,38 @@ use effect::memory::{
 };
 use effect::{MetricDescriptor, MetricDomain, MetricKind, MetricLabels};
 use opentelemetry::KeyValue;
-use std::{alloc::Layout, num::NonZeroUsize, ops::Range, sync::Mutex};
+use std::{alloc::Layout, num::NonZeroUsize, ops::Range, sync::RwLock};
+
+/// FNV-1a 64-bit offset basis used as a fast lookup prefilter.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime multiplier used as a fast lookup prefilter.
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Mix one byte slice into a running 64-bit prefilter hash.
+fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Compute a 64-bit prefilter hash for a metric descriptor name.
+fn hash_name(name: &str) -> u64 {
+    hash_bytes(FNV_OFFSET_BASIS, name.as_bytes())
+}
+
+/// Compute a 64-bit prefilter hash for an ordered metric label map.
+fn hash_labels(labels: &MetricLabels) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for (key, value) in labels.as_map() {
+        hash = hash_bytes(hash, &key.len().to_ne_bytes());
+        hash = hash_bytes(hash, key.as_bytes());
+        hash = hash_bytes(hash, &value.len().to_ne_bytes());
+        hash = hash_bytes(hash, value.as_bytes());
+    }
+    hash
+}
 
 /// Shared lease retaining one admitted prepared metric label series.
 type SeriesOwner = SharedSlot<'static, Series>;
@@ -84,6 +115,8 @@ pub(super) struct Series {
     labels: FixedVector<'static, Label>,
     /// Native attributes retained for an admitted metric series or telemetry record.
     attributes: FixedVector<'static, KeyValue>,
+    /// Fast 64-bit prefilter hash over the ordered label keys and values.
+    labels_hash: u64,
 }
 
 impl Series {
@@ -98,6 +131,7 @@ impl Series {
             text: memory.text(region, Bytes::new(capacity.label_bytes_per_series.get()))?,
             labels: FixedVector::prepare(memory.allocator(region)?, labels)?,
             attributes: FixedVector::prepare(memory.allocator(region)?, labels)?,
+            labels_hash: 0,
         })
     }
 
@@ -112,6 +146,16 @@ impl Series {
         })
     }
 
+    /// Compare this admitted series against borrowed redacted labels using the hash prefilter.
+    fn matches_labels(&self, labels: &MetricLabels, labels_hash: u64) -> bool {
+        self.labels_hash == labels_hash
+            && self.labels.len() == labels.as_map().len()
+            && self.labels().eq(labels
+                .as_map()
+                .iter()
+                .map(|(key, value)| (key.as_ref(), value.as_ref())))
+    }
+
     /// Borrow admitted native attributes or charge the complete SDK attribute collection at ingress.
     pub(super) fn attributes(&self) -> &[KeyValue] {
         self.attributes.as_slice()
@@ -119,7 +163,7 @@ impl Series {
 }
 
 /// Exclusive staged series record that can be published only after all labels fit.
-pub(super) struct SeriesDraft {
+struct SeriesDraft {
     /// Admitted prepared record lease retained until publication or rollback.
     slot: SlotLease<'static, Series>,
     /// Admission control retained until accepted work settles.
@@ -128,7 +172,7 @@ pub(super) struct SeriesDraft {
 
 impl SeriesDraft {
     /// Stage the supplied labels or signal metadata in the selected bounded record before publication.
-    pub(super) fn stage(&mut self, labels: &MetricLabels) -> Result<(), OtelMetricError> {
+    fn stage(&mut self, labels: &MetricLabels, labels_hash: u64) -> Result<(), OtelMetricError> {
         if labels.as_map().len() > self.slot.labels.capacity() {
             return Err(OtelMetricError::CapacityReached);
         }
@@ -146,6 +190,7 @@ impl SeriesDraft {
                 })
                 .map_err(|_| OtelMetricError::CapacityReached)?;
         }
+        self.slot.labels_hash = labels_hash;
         Ok(())
     }
 
@@ -175,6 +220,8 @@ struct Descriptor {
     name: [u8; super::NATIVE_NAME_MAX_BYTES],
     /// Byte length delimiting the name in packed identity storage.
     name_len: usize,
+    /// Fast 64-bit prefilter hash over the metric name bytes.
+    name_hash: u64,
     /// Metric unit retained as part of the descriptor’s native identity.
     unit: [u8; super::NATIVE_UNIT_MAX_BYTES],
     /// Byte length delimiting the unit in packed descriptor identity storage.
@@ -201,6 +248,7 @@ impl Descriptor {
     fn set_identity(
         &mut self,
         name: &str,
+        name_hash: u64,
         portable: Option<(MetricKind, MetricDomain)>,
         definition: &MetricDefinition,
     ) -> Result<(), OtelMetricError> {
@@ -213,6 +261,7 @@ impl Descriptor {
             .ok_or(OtelMetricError::InvalidDefinition)?
             .copy_from_slice(definition.unit.as_bytes());
         self.name_len = name.len();
+        self.name_hash = name_hash;
         self.unit_len = definition.unit.len();
         self.portable = portable;
         self.definition_kind = definition.kind;
@@ -234,12 +283,11 @@ impl Descriptor {
 
     /// Reuse a matching series or publish the staged series when this descriptor has spare capacity.
     fn admit_series(&mut self, draft: SeriesDraft) -> Result<SeriesOwner, OtelMetricError> {
-        if let Some(series) = self
-            .series
-            .as_slice()
-            .iter()
-            .find(|series| series.labels().eq(draft.slot.labels()))
-        {
+        if let Some(series) = self.series.as_slice().iter().find(|series| {
+            series.labels_hash == draft.slot.labels_hash
+                && series.labels.len() == draft.slot.labels.len()
+                && series.labels().eq(draft.slot.labels())
+        }) {
             return series.try_clone().map_err(capacity_error);
         }
         if self.series.len() == self.series.capacity() {
@@ -253,10 +301,47 @@ impl Descriptor {
     }
 }
 
+/// Borrowed descriptor lookup identity paired with its precomputed name hash.
+#[derive(Clone, Copy)]
+struct DescriptorKey<'a> {
+    /// Metric instrument name.
+    name: &'a str,
+    /// Precomputed 64-bit prefilter hash for `name`.
+    name_hash: u64,
+    /// Portable metric kind and domain when called through `MetricRecorder::record`.
+    portable: Option<(MetricKind, MetricDomain)>,
+}
+
+/// Find an admitted descriptor using its 64-bit name hash prefilter before byte comparison.
+fn find_descriptor<'a>(
+    entries: &'a [DescriptorOwner],
+    name: &str,
+    name_hash: u64,
+) -> Option<&'a Descriptor> {
+    let bytes = name.as_bytes();
+    entries
+        .iter()
+        .find(|entry| entry.name_hash == name_hash && entry.name() == bytes)
+        .map(std::ops::Deref::deref)
+}
+
+/// Find a mutable admitted descriptor using its 64-bit name hash prefilter before byte comparison.
+fn find_descriptor_mut<'a>(
+    entries: &'a mut [DescriptorOwner],
+    name: &str,
+    name_hash: u64,
+) -> Option<&'a mut Descriptor> {
+    let bytes = name.as_bytes();
+    entries
+        .iter_mut()
+        .find(|entry| entry.name_hash == name_hash && entry.name() == bytes)
+        .map(std::ops::DerefMut::deref_mut)
+}
+
 /// Selected ordinary or prepared metric identity and series admission registry.
 pub(super) struct Registry {
     /// Bounded identity index or test counter retained for admission bookkeeping.
-    entries: Mutex<FixedVector<'static, DescriptorOwner>>,
+    entries: RwLock<FixedVector<'static, DescriptorOwner>>,
     /// Bounded pool of admitted native metric descriptor records.
     descriptors: SlotPool<'static, Descriptor>,
     /// Bounded retained metric label-series records for one descriptor.
@@ -276,7 +361,7 @@ impl Registry {
         capacity.storage_bytes(policy)?;
         let descriptors = policy.descriptors.get();
         Ok(Self {
-            entries: Mutex::new(FixedVector::prepare(
+            entries: RwLock::new(FixedVector::prepare(
                 memory.allocator(region)?,
                 descriptors,
             )?),
@@ -284,6 +369,7 @@ impl Registry {
                 Ok(Descriptor {
                     name: [0; super::NATIVE_NAME_MAX_BYTES],
                     name_len: 0,
+                    name_hash: 0,
                     unit: [0; super::NATIVE_UNIT_MAX_BYTES],
                     unit_len: 0,
                     portable: None,
@@ -304,38 +390,117 @@ impl Registry {
     }
 
     /// Reserve an exclusive series record before staging metric label content.
-    pub(super) fn draft(&self) -> Result<SeriesDraft, OtelMetricError> {
-        let admission = self.drafts.try_checkout().map_err(capacity_error)?;
-        let mut slot = self.series.try_checkout().map_err(capacity_error)?;
+    fn draft(&self) -> Result<SeriesDraft, OtelMetricError> {
+        let admission = self.drafts.checkout().map_err(capacity_error)?;
+        let mut slot = self.series.checkout().map_err(capacity_error)?;
         slot.text.clear();
         slot.labels.clear();
         slot.attributes.clear();
+        slot.labels_hash = 0;
         Ok(SeriesDraft {
             slot,
             _admission: admission,
         })
     }
 
-    /// Admit the requested metric descriptor and staged series under the registry’s identity rules.
-    pub(super) fn admit(
+    /// Look up or admit a native instrument without label staging.
+    pub(super) fn admit_native(
         &self,
         name: &str,
-        descriptor: Option<&MetricDescriptor>,
+        definition: &MetricDefinition,
+        build: impl FnOnce() -> NativeInstrument,
+    ) -> Result<NativeInstrument, OtelMetricError> {
+        let name_hash = hash_name(name);
+        let hit = {
+            let entries = self
+                .entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            find_descriptor(entries.as_slice(), name, name_hash).map(|entry| {
+                if !entry.matches(None, definition) {
+                    return Err(OtelMetricError::ConflictingDefinition);
+                }
+                entry.native.clone().ok_or(OtelMetricError::CapacityReached)
+            })
+        };
+        if let Some(result) = hit {
+            return result;
+        }
+        let key = DescriptorKey {
+            name,
+            name_hash,
+            portable: None,
+        };
+        self.admit(key, definition, None, build)
+            .map(|(native, _)| native)
+    }
+
+    /// Look up an existing descriptor and label series under a read lock before staging a draft.
+    pub(super) fn admit_labels(
+        &self,
+        name: &str,
+        descriptor: &MetricDescriptor,
+        definition: &MetricDefinition,
+        labels: &MetricLabels,
+        build: impl FnOnce() -> NativeInstrument,
+    ) -> Result<(NativeInstrument, SeriesOwner), OtelMetricError> {
+        let name_hash = hash_name(name);
+        let labels_hash = hash_labels(labels);
+        let portable = Some((descriptor.kind(), descriptor.domain()));
+        let hit = {
+            let entries = self
+                .entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            find_descriptor(entries.as_slice(), name, name_hash).and_then(|entry| {
+                if !entry.matches(portable, definition) {
+                    return Some(Err(OtelMetricError::ConflictingDefinition));
+                }
+                let Some(native) = entry.native.as_ref() else {
+                    return Some(Err(OtelMetricError::CapacityReached));
+                };
+                entry
+                    .series
+                    .as_slice()
+                    .iter()
+                    .find(|series| series.matches_labels(labels, labels_hash))
+                    .map(|series| {
+                        series
+                            .try_clone()
+                            .map_err(capacity_error)
+                            .map(|observation| (native.clone(), observation))
+                    })
+            })
+        };
+        if let Some(result) = hit {
+            return result;
+        }
+        let mut draft = self.draft()?;
+        draft.stage(labels, labels_hash)?;
+        let key = DescriptorKey {
+            name,
+            name_hash,
+            portable,
+        };
+        let (native, observation) = self.admit(key, definition, Some(draft), build)?;
+        let observation = observation.ok_or(OtelMetricError::CapacityReached)?;
+        Ok((native, observation))
+    }
+
+    /// Admit the requested metric descriptor and staged series under the registry’s identity rules.
+    fn admit(
+        &self,
+        key: DescriptorKey<'_>,
         definition: &MetricDefinition,
         draft: Option<SeriesDraft>,
         build: impl FnOnce() -> NativeInstrument,
     ) -> Result<(NativeInstrument, Option<SeriesOwner>), OtelMetricError> {
-        let portable = descriptor.map(|descriptor| (descriptor.kind(), descriptor.domain()));
         let mut entries = self
             .entries
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = entries
-            .as_mut_slice()
-            .iter_mut()
-            .find(|entry| entry.name() == name.as_bytes())
-        {
-            if !entry.matches(portable, definition) {
+        if let Some(entry) = find_descriptor_mut(entries.as_mut_slice(), key.name, key.name_hash) {
+            if !entry.matches(key.portable, definition) {
                 return Err(OtelMetricError::ConflictingDefinition);
             }
             let native = entry
@@ -343,11 +508,12 @@ impl Registry {
                 .clone()
                 .ok_or(OtelMetricError::CapacityReached)?;
             let observation = draft.map(|draft| entry.admit_series(draft)).transpose()?;
+            drop(entries);
             return Ok((native, observation));
         }
 
-        let mut entry = self.descriptors.try_checkout().map_err(capacity_error)?;
-        entry.set_identity(name, portable, definition)?;
+        let mut entry = self.descriptors.checkout().map_err(capacity_error)?;
+        entry.set_identity(key.name, key.name_hash, key.portable, definition)?;
         entries
             .push(entry)
             .map_err(|_| OtelMetricError::CapacityReached)?;
@@ -355,17 +521,15 @@ impl Registry {
 
         // Keep the concrete descriptor reservation visible without calling the SDK
         // under the registry gate. Panic or refusal retires the pending generation.
-        let rollback = std::mem::DropGuard::new((), |()| self.remove_pending(name));
+        let rollback =
+            std::mem::DropGuard::new((), |()| self.remove_pending(key.name, key.name_hash));
         let native = build();
         let observation = draft.map(SeriesDraft::publish).transpose()?;
         let mut entries = self
             .entries
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = entries
-            .as_mut_slice()
-            .iter_mut()
-            .find(|entry| entry.name() == name.as_bytes())
+        let entry = find_descriptor_mut(entries.as_mut_slice(), key.name, key.name_hash)
             .ok_or(OtelMetricError::CapacityReached)?;
         let observation = if let Some((resident, observation)) = observation {
             entry
@@ -383,15 +547,16 @@ impl Registry {
     }
 
     /// Remove the unpublished descriptor reservation after native instrument construction fails.
-    fn remove_pending(&self, name: &str) {
+    fn remove_pending(&self, name: &str, name_hash: u64) {
+        let bytes = name.as_bytes();
         let mut entries = self
             .entries
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let retired = entries
             .as_slice()
             .iter()
-            .position(|entry| entry.name() == name.as_bytes())
+            .position(|entry| entry.name_hash == name_hash && entry.name() == bytes)
             .and_then(|index| {
                 entries.as_mut_slice().split_at_mut(index).1.rotate_left(1);
                 entries.pop()

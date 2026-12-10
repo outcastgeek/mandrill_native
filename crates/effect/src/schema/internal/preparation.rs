@@ -38,9 +38,16 @@ impl PreparedStructure {
 /// Variants of frame used by schema internal preparation.
 enum Frame {
     /// Preparation traversal first entering a schema node before its children.
-    Enter(/** Preparation traversal first entering a schema node before its children. */ SchemaAst, /** Recorded count or zero-based position used by this structural traversal branch. */ usize),
+    Enter(
+        /** Preparation traversal first entering a schema node before its children. */ SchemaAst,
+        /** Recorded count or zero-based position used by this structural traversal branch. */
+        usize,
+    ),
     /// Preparation traversal leaving a node after all its children have been processed.
-    Leave(/** Recorded count or zero-based position used by this structural traversal branch. */ usize),
+    Leave(
+        /** Recorded count or zero-based position used by this structural traversal branch. */
+        usize,
+    ),
 }
 
 /// Preparation counts every acyclic occurrence, including shared nodes.

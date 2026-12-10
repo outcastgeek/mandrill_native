@@ -192,9 +192,15 @@ impl FrameParts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedFrameError {
     /// Original frame protocol rejection.
-    Framing(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] FrameError),
+    Framing(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        FrameError,
+    ),
     /// Actual prepared storage refusal.
-    Memory(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] crate::memory::MemoryError),
+    Memory(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        crate::memory::MemoryError,
+    ),
 }
 impl std::fmt::Display for PreparedFrameError {
     /// Format the retained encoding or physical-memory failure through its typed representation.
@@ -279,7 +285,10 @@ enum DecodeState<P> {
         bytes: P,
     },
     /// Terminal protocol or memory error returned by subsequent operations.
-    Poisoned(#[doc = "Original typed encoding, schema, or storage cause retained for this failure."] PreparedFrameError),
+    Poisoned(
+        #[doc = "Original typed encoding, schema, or storage cause retained for this failure."]
+        PreparedFrameError,
+    ),
 }
 /// Storage-independent frame decoder state machine.
 struct FrameCore<P> {

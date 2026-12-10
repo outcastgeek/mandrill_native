@@ -148,7 +148,7 @@ struct _State(Movable):
 comptime _StatePointer = Pointer[_State, MutUntrackedOrigin]
 
 
-struct _Guard[origin: ImmOrigin]:
+struct _Guard[origin: ImmOrigin](Movable):
     var state: _StatePointer
     var owner: ImmPointer[SharedSlot[_State], Self.origin]
     var token: Int
@@ -166,7 +166,7 @@ struct _Guard[origin: ImmOrigin]:
 
     def __deinit__(deinit self):
         _ = self.state[].gate.unlock(self.token)
-        _ = self.owner[].value().gate.counter.load()
+        _ = self.owner[]._unsafe_index
 
 
 def _unlink[
@@ -186,21 +186,89 @@ def _unlink[
     waiter[].next = None
 
 
-def _notify(state: _StatePointer):
-    """Caller holds the state gate; dispatch only queues native execution."""
+comptime _NOTIFY_BATCH = 16
+
+
+def _collect_waiters(
+    state: _StatePointer,
+    mut wakes: Array[Optional[_RunWake], _NOTIFY_BATCH],
+    mut natives: Array[Optional[AnyCoroutine], _NOTIFY_BATCH],
+    limit: Int,
+) -> Tuple[Int, Bool]:
+    """Caller holds state[].gate. Extract up to `limit` armed waiters."""
+    var closed = state[].closed
+    var budget = state[].available
+    var count = 0
     var current = state[].head
     while current:
         var pointer: _WaitPointer = current.value()
+        if not closed:
+            if pointer[].weight > budget:
+                return count, False
+            budget -= pointer[].weight
+        var has_wake = Bool(pointer[].wake)
+        var has_native = Bool(pointer[].native)
+        if has_wake or has_native:
+            if count == limit:
+                return count, True
+            if has_wake:
+                wakes[count] = pointer[].wake.take()
+            if has_native:
+                natives[count] = pointer[].native
+                pointer[].native = None
+            count += 1
         current = pointer[].next
-        var wake: Optional[_RunWake] = None
-        if pointer[].wake:
-            wake = pointer[].wake.take()
-        var native = pointer[].native
-        pointer[].native = None
-        if case .some(ref ready) = wake:
+    return count, False
+
+
+def _dispatch_waiters(
+    mut wakes: Array[Optional[_RunWake], _NOTIFY_BATCH],
+    mut natives: Array[Optional[AnyCoroutine], _NOTIFY_BATCH],
+    count: Int,
+):
+    for index in range(count):
+        if wakes[index]:
+            var ready = wakes[index].take()
             ready.notify()
-        if case .some(handle) = native:
+            _ = ready^
+        if natives[index]:
+            var handle = natives[index].take()
             _schedule_resume(handle)
+
+
+def _notify_and_unlock[
+    origin: ImmOrigin
+](state: _StatePointer, var lock: _Guard[origin]):
+    """Wake satisfiable prefix (or all waiters if closed) outside the gate."""
+    var owner = lock.owner
+    if not state[].head:
+        _ = lock^
+        return
+    var closed = state[].closed
+    var remaining = state[].available
+    var limit = _NOTIFY_BATCH if closed else min(_NOTIFY_BATCH, remaining)
+    if limit <= 0:
+        _ = lock^
+        return
+    var wakes = Array[Optional[_RunWake], _NOTIFY_BATCH]()
+    var natives = Array[Optional[AnyCoroutine], _NOTIFY_BATCH]()
+    var count, more = _collect_waiters(state, wakes, natives, limit)
+    _ = lock^
+    _dispatch_waiters(wakes, natives, count)
+    if not closed:
+        remaining -= count
+    while more:
+        var next_lock = _Guard(state, owner)
+        closed = state[].closed
+        limit = _NOTIFY_BATCH if closed else min(_NOTIFY_BATCH, remaining)
+        if limit <= 0 or not state[].head:
+            _ = next_lock^
+            return
+        count, more = _collect_waiters(state, wakes, natives, limit)
+        _ = next_lock^
+        _dispatch_waiters(wakes, natives, count)
+        if not closed:
+            remaining -= count
 
 
 struct _SemaphoreStateRegion:
@@ -372,8 +440,7 @@ struct PreparedSemaphore(Movable, UnsafeAuditedCapture):
             raise _error(SemaphoreError.capacity_exceeded)
         state[].issued += count.value()
         state[].available += count.value()
-        _notify(state)
-        _ = lock
+        _notify_and_unlock(state, lock^)
 
     def close_now(self) -> Bool:
         var state = self._unsafe_state._unsafe_mut_pointer()
@@ -381,8 +448,9 @@ struct PreparedSemaphore(Movable, UnsafeAuditedCapture):
         var first = not state[].closed
         state[].closed = True
         if first:
-            _notify(state)
-        _ = lock
+            _notify_and_unlock(state, lock^)
+        else:
+            _ = lock^
         return first
 
     def try_acquire_now(
@@ -485,8 +553,7 @@ struct PreparedSemaphorePermit(Movable, UnsafeAuditedCapture):
         if self._unsafe_weight > state[].issued - state[].available:
             raise _error(SemaphoreError.accounting_violation)
         state[].available += self._unsafe_weight
-        _notify(state)
-        _ = lock
+        _notify_and_unlock(state, lock^)
         self._unsafe_state = None
         return True
 
@@ -499,8 +566,9 @@ struct PreparedSemaphorePermit(Movable, UnsafeAuditedCapture):
             # overflow counters or crash the destructor.
             if self._unsafe_weight <= state[].issued - state[].available:
                 state[].available += self._unsafe_weight
-                _notify(state)
-            _ = lock
+                _notify_and_unlock(state, lock^)
+            else:
+                _ = lock^
             # The raw pointer carries no origin; retain the real owner through
             # the final counter update and unlock, including last-owner drop.
             _ = owner
@@ -551,8 +619,7 @@ struct PreparedSemaphoreAcquire(PendingOperation, UnsafeAuditedCapture):
         elif self._unsafe_granted:
             state[].available += self._unsafe_weight
         self._unsafe_granted = False
-        _notify(state)
-        _ = lock
+        _notify_and_unlock(state, lock^)
         self._unsafe_record = None
         self._unsafe_state = None
 
@@ -564,13 +631,13 @@ struct PreparedSemaphoreAcquire(PendingOperation, UnsafeAuditedCapture):
         if context.interrupted() or self._unsafe_interrupted:
             self._cancel()
             return Outcome[Self.A, Self.E].failure(self.cancelled())
-        var state = self._unsafe_state.value()._unsafe_mut_pointer()
-        var lock = _Guard(
-            state, Pointer(to=self._unsafe_state.value()).as_imm()
-        )
         if not self._unsafe_granted:
+            var state = self._unsafe_state.value()._unsafe_mut_pointer()
+            var lock = _Guard(
+                state, Pointer(to=self._unsafe_state.value()).as_imm()
+            )
             if state[].closed:
-                _ = lock
+                _ = lock^
                 self._cancel()
                 return Outcome[Self.A, Self.E].failure(
                     _error(SemaphoreError.closed)
@@ -589,12 +656,12 @@ struct PreparedSemaphoreAcquire(PendingOperation, UnsafeAuditedCapture):
                     return Outcome[Self.A, Self.E].failure(
                         SemaphoreError(SemaphoreError.memory_refused, error^)
                     )
+                _ = lock^
                 return None
             _unlink(state, pointer)
             state[].available -= self._unsafe_weight
             self._unsafe_granted = True
-            _notify(state)
-        _ = lock
+            _notify_and_unlock(state, lock^)
         self._unsafe_record = None
         var owner = self._unsafe_state.take()
         self._unsafe_granted = False
@@ -669,8 +736,7 @@ struct PreparedSemaphoreAcquire(PendingOperation, UnsafeAuditedCapture):
                 _unlink(state, pointer)
             elif self._unsafe_granted:
                 state[].available += self._unsafe_weight
-            _notify(state)
-            _ = lock
+            _notify_and_unlock(state, lock^)
             _ = self._unsafe_record
             _ = owner
 

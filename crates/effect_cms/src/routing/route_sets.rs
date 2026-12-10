@@ -22,7 +22,7 @@ use effect_server::Request;
 use crate::definitions::{
     RESOURCE_VIEW_MODE_DASHBOARD, RESOURCE_VIEW_MODE_EDIT, RESOURCE_VIEW_MODE_MANAGE,
     RESOURCE_VIEW_MODE_NEW, Registry, ResourceDefinition, ResourceKind, ResourceRouteSet,
-    ResourceViewMode, find_resource_definition,
+    ResourceViewMode,
 };
 
 use super::composition_helpers::ManagementRequestDetector;
@@ -114,9 +114,14 @@ pub fn resource_route_set_for_kind<R: Registry + ?Sized>(
     kind: &ResourceKind,
     manage: bool,
 ) -> ResourceRouteSet {
-    find_resource_definition(resources, kind).map_or_else(ResourceRouteSet::default, |definition| {
-        resource_route_set_for_definition(&definition, manage)
-    })
+    let Some(resources) = resources else {
+        return ResourceRouteSet::default();
+    };
+    let mut routes = ResourceRouteSet::default();
+    let _ = resources.visit_definition(kind, &mut |definition| {
+        routes = resource_route_set_for_definition(definition, manage);
+    });
+    routes
 }
 
 /// Select the detail route name for a surface.

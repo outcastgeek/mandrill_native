@@ -181,9 +181,15 @@ impl Parent {
 /// Owns a shared state slot under the selected cancellation policy.
 enum Node {
     /// Owns a state slot allocated by ordinary construction.
-    Ordinary(/** Counted ordinary slot taken explicitly at drop. */ ManuallyDrop<SharedSlot<'static, State>>),
+    Ordinary(
+        /** Counted ordinary slot taken explicitly at drop. */
+        ManuallyDrop<SharedSlot<'static, State>>,
+    ),
     /// Owns a state slot checked out from selected storage.
-    Prepared(/** Counted prepared slot taken explicitly at drop. */ ManuallyDrop<SharedSlot<'static, State>>),
+    Prepared(
+        /** Counted prepared slot taken explicitly at drop. */
+        ManuallyDrop<SharedSlot<'static, State>>,
+    ),
 }
 impl Node {
     /// Wraps an ordinary slot for iterative retirement.
@@ -689,9 +695,14 @@ enum CancellationWait {
     /// The request was already visible when the wait was admitted.
     Ready,
     /// Ordinary event listener registered at admission.
-    Ordinary(/** Native listener for the ordinary notification event. */ event_listener::EventListener),
+    Ordinary(
+        /** Native listener for the ordinary notification event. */ event_listener::EventListener,
+    ),
     /// Prepared notification slot reserved at admission.
-    Prepared(/** Listener lease for the prepared notification backing. */ prepared_notification::Registration),
+    Prepared(
+        /** Listener lease for the prepared notification backing. */
+        prepared_notification::Registration,
+    ),
 }
 
 impl OwnedCancellationWait {
@@ -729,11 +740,15 @@ pub struct PreparedCancellationBank {
 /// A checked-out state
 /// remains owned through its last token; distinct reservations never share a
 /// request flag or parent. Listener capacity is explicit per state.
-pub struct PreparedCancellationPool(/** Bank of detached states and prepared observers. */ PreparedCancellationBank);
+pub struct PreparedCancellationPool(
+    /** Bank of detached states and prepared observers. */ PreparedCancellationBank,
+);
 
 /// One native owner's prepared children, linked to its original parent token.
 /// Escaped children retain the existing loader anchor through their last drop.
-pub struct PreparedCancellationTree(/** Root and child authority retained by the tree. */ pub(crate) LoaderCancellation);
+pub struct PreparedCancellationTree(
+    /** Root and child authority retained by the tree. */ pub(crate) LoaderCancellation,
+);
 impl PreparedCancellationTree {
     ///
     /// # Errors

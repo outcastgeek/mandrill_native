@@ -92,9 +92,15 @@ impl<E: From<effect_app::AppError> + Send + 'static> ScopeFunding<E> {
 /// Command-line selection of ordinary or explicitly prepared scope execution.
 enum ScopeSelection {
     /// Use the ordinary system-backed representation retained here.
-    System(#[doc = "Original typed cause retained for this failure."] ScopeFunding<effect_app::AppError>),
+    System(
+        #[doc = "Original typed cause retained for this failure."]
+        ScopeFunding<effect_app::AppError>,
+    ),
     /// Use the managed data or scope backing retained by this variant.
-    Managed(#[doc = "Original typed cause retained for this failure."] ScopeFunding<effect_app::ManagedAppError>),
+    Managed(
+        #[doc = "Original typed cause retained for this failure."]
+        ScopeFunding<effect_app::ManagedAppError>,
+    ),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -207,7 +213,10 @@ struct Arguments {
 /// Command-line, memory setup, or console failure returned by the executable boundary.
 enum CliError {
     /// Command-line configuration failed validation.
-    Configuration(#[doc = "Static validation detail identifying the rejected configuration or input shape."] &'static str),
+    Configuration(
+        #[doc = "Static validation detail identifying the rejected configuration or input shape."]
+        &'static str,
+    ),
     /// Native provider construction or command admission failed.
     Provider(#[doc = "Original typed cause retained for this failure."] effect::Defect),
     /// Managed application provider or workspace construction failed.

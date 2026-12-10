@@ -23,7 +23,9 @@ pub enum CafeError {
     /// A checked OTel operation failed.
     Otel(#[doc = "Original typed cause retained for this failure."] effect_otel::NativeError),
     /// Owned acquisition/flush/shutdown retained its ordered failures.
-    Lifecycle(#[doc = "Original typed cause retained for this failure."] effect_otel::LifecycleError),
+    Lifecycle(
+        #[doc = "Original typed cause retained for this failure."] effect_otel::LifecycleError,
+    ),
     /// Server input or transport failed.
     Server(#[doc = "Original typed cause retained for this failure."] effect_server::ServerError),
 }

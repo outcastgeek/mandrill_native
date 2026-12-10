@@ -164,59 +164,26 @@ pub fn schema_object_json_ld(input: SchemaObjectJSONLDInput) -> String {
 /// Build one collection page document.
 #[must_use]
 pub fn collection_page_json_ld(name: &str, description: &str, url: &str, count: i64) -> String {
-    let mut data = Map::new();
-    data.insert(
-        "@context".to_owned(),
-        Value::String("https://schema.org".to_owned()),
-    );
-    data.insert(
-        "@type".to_owned(),
-        Value::String("CollectionPage".to_owned()),
-    );
-    data.insert("name".to_owned(), Value::String(name.trim().to_owned()));
-    data.insert(
-        "description".to_owned(),
-        Value::String(description.trim().to_owned()),
-    );
-    data.insert("url".to_owned(), Value::String(url.trim().to_owned()));
-    data.insert("numberOfItems".to_owned(), Value::from(count));
-    json_ld(&data)
+    json_ld_serializable(&CollectionPageRef {
+        context: "https://schema.org",
+        kind: "CollectionPage",
+        description: description.trim(),
+        name: name.trim(),
+        number_of_items: count,
+        url: url.trim(),
+    })
 }
 
 /// Build one item-list document.
 #[must_use]
 pub fn item_list_json_ld(name: &str, url: &str, entries: &[ItemListEntry]) -> String {
-    let mut items: Vec<Value> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let url = entry.url.trim();
-        let entry_name = entry.name.trim();
-        if url.is_empty() && entry_name.is_empty() {
-            continue;
-        }
-        let position = if entry.position <= 0 {
-            i64::try_from(items.len())
-                .unwrap_or(i64::MAX)
-                .saturating_add(1)
-        } else {
-            entry.position
-        };
-        let mut item = Map::new();
-        item.insert("@type".to_owned(), Value::String("ListItem".to_owned()));
-        item.insert("position".to_owned(), Value::from(position));
-        item.insert("url".to_owned(), Value::String(url.to_owned()));
-        item.insert("name".to_owned(), Value::String(entry_name.to_owned()));
-        items.push(Value::Object(item));
-    }
-    let mut data = Map::new();
-    data.insert(
-        "@context".to_owned(),
-        Value::String("https://schema.org".to_owned()),
-    );
-    data.insert("@type".to_owned(), Value::String("ItemList".to_owned()));
-    data.insert("name".to_owned(), Value::String(name.trim().to_owned()));
-    data.insert("url".to_owned(), Value::String(url.trim().to_owned()));
-    data.insert("itemListElement".to_owned(), Value::Array(items));
-    json_ld(&data)
+    json_ld_serializable(&ItemListRef {
+        context: "https://schema.org",
+        kind: "ItemList",
+        items: ItemsRef(entries),
+        name: name.trim(),
+        url: url.trim(),
+    })
 }
 
 /// Build the collection-page and item-list documents in that order.
@@ -405,9 +372,13 @@ pub fn video_twitter_meta(video: Option<&StructuredVideo>) -> Vec<MetaTag> {
 /// Serialize one JSON object as compact JSON text.
 #[must_use]
 pub fn json_ld(data: &Map<String, Value>) -> String {
+    json_ld_serializable(data)
+}
+
+fn json_ld_serializable(document: &impl Serialize) -> String {
     let mut buffer = Vec::new();
     let mut serializer = serde_json::Serializer::with_formatter(&mut buffer, HtmlSafeFormatter);
-    match data.serialize(&mut serializer) {
+    match document.serialize(&mut serializer) {
         Ok(()) => String::from_utf8(buffer).unwrap_or_default(),
         Err(_) => String::new(),
     }
@@ -535,6 +506,19 @@ pub fn write_item_list_json_ld(
         },
         output,
     )
+}
+
+#[derive(Serialize)]
+struct CollectionPageRef<'a> {
+    #[serde(rename = "@context")]
+    context: &'static str,
+    #[serde(rename = "@type")]
+    kind: &'static str,
+    description: &'a str,
+    name: &'a str,
+    #[serde(rename = "numberOfItems")]
+    number_of_items: i64,
+    url: &'a str,
 }
 
 #[derive(Serialize)]

@@ -253,17 +253,7 @@ impl PreparedRpcDecoder {
                 CompleteFrames::Extra => return Err(PreparedRpcWireError::ExtraFrames),
             };
         let document = self.envelope.parse(payload).map_err(envelope_issue)?;
-        let header = read_header(document.root())?;
-        let metadata = document
-            .root()
-            .get(wire::METADATA)
-            .ok_or(RpcWireError::InvalidEnvelope)?;
-        validate_metadata(metadata)?;
-        let payload_index = document
-            .root()
-            .get(wire::PAYLOAD)
-            .ok_or(RpcWireError::InvalidEnvelope)?
-            .node_index();
+        let (header, payload_index) = read_envelope(document.root())?;
         Ok(PreparedRpcEnvelope {
             version: header.version,
             kind: header.kind,
@@ -362,45 +352,79 @@ impl PreparedRpcEnvelope {
     }
 }
 
-fn read_header(root: PreparedJsonValue<'_>) -> Result<PreparedRpcHeader<'_>, RpcWireError> {
+struct EnvelopeFields<'a> {
+    operation: Option<PreparedJsonValue<'a>>,
+    revision: Option<PreparedJsonValue<'a>>,
+    call: Option<PreparedJsonValue<'a>>,
+    kind: Option<PreparedJsonValue<'a>>,
+    payload: Option<PreparedJsonValue<'a>>,
+    metadata: Option<PreparedJsonValue<'a>>,
+    sequence: Option<PreparedJsonValue<'a>>,
+}
+
+fn read_envelope(
+    root: PreparedJsonValue<'_>,
+) -> Result<(PreparedRpcHeader<'_>, usize), RpcWireError> {
     if root.kind() != Some(PreparedJsonKind::Object) {
         return Err(RpcWireError::InvalidEnvelope);
     }
-    let sequence_field = root.get(wire::SEQUENCE);
-    if root.len() != wire::REQUIRED_FIELDS.len() + usize::from(sequence_field.is_some()) {
-        return Err(RpcWireError::InvalidEnvelope);
-    }
+    let mut fields = EnvelopeFields {
+        operation: None,
+        revision: None,
+        call: None,
+        kind: None,
+        payload: None,
+        metadata: None,
+        sequence: None,
+    };
+    let mut count = 0usize;
     let mut field = root.first_child();
     while let Some(child) = field {
         let name = child.property_name().ok_or(RpcWireError::InvalidEnvelope)?;
-        if name != wire::SEQUENCE && !wire::REQUIRED_FIELDS.contains(&name) {
+        let target = match name {
+            wire::OPERATION => &mut fields.operation,
+            wire::REVISION => &mut fields.revision,
+            wire::CALL => &mut fields.call,
+            wire::KIND => &mut fields.kind,
+            wire::PAYLOAD => &mut fields.payload,
+            wire::METADATA => &mut fields.metadata,
+            wire::SEQUENCE => &mut fields.sequence,
+            _ => return Err(RpcWireError::InvalidEnvelope),
+        };
+        if target.replace(child).is_some() {
             return Err(RpcWireError::InvalidEnvelope);
         }
+        count += 1;
         field = child.next_sibling();
     }
-    let operation = root
-        .get(wire::OPERATION)
+    let expected = wire::REQUIRED_FIELDS.len() + usize::from(fields.sequence.is_some());
+    if count != expected || root.len() != expected {
+        return Err(RpcWireError::InvalidEnvelope);
+    }
+    let operation = fields
+        .operation
         .and_then(PreparedJsonValue::as_str)
         .ok_or(RpcWireError::InvalidEnvelope)?;
     OperationId::validate(operation).map_err(RpcWireError::InvalidOperation)?;
-    let version = root
-        .get(wire::REVISION)
+    let version = fields
+        .revision
         .and_then(unsigned)
         .and_then(|value| u32::try_from(value).ok())
         .and_then(NonZeroU32::new)
         .map(RpcVersion::new)
         .ok_or(RpcWireError::InvalidRevision)?;
-    let call = root
-        .get(wire::CALL)
+    let call = fields
+        .call
         .and_then(PreparedJsonValue::as_str)
         .ok_or(RpcWireError::InvalidEnvelope)?;
     RpcCallId::validate(call).map_err(RpcWireError::InvalidCall)?;
-    let kind = root
-        .get(wire::KIND)
+    let kind = fields
+        .kind
         .and_then(PreparedJsonValue::as_str)
         .and_then(RpcEnvelopeKind::from_wire)
         .ok_or(RpcWireError::UnknownKind)?;
-    let sequence = sequence_field
+    let sequence = fields
+        .sequence
         .map(|value| {
             unsigned(value)
                 .and_then(NonZeroU64::new)
@@ -408,13 +432,22 @@ fn read_header(root: PreparedJsonValue<'_>) -> Result<PreparedRpcHeader<'_>, Rpc
         })
         .transpose()?;
     validate_sequence(kind, sequence)?;
-    Ok(PreparedRpcHeader {
-        operation,
-        version,
-        call,
-        kind,
-        sequence,
-    })
+    let metadata = fields.metadata.ok_or(RpcWireError::InvalidEnvelope)?;
+    validate_metadata(metadata)?;
+    let payload_index = fields
+        .payload
+        .ok_or(RpcWireError::InvalidEnvelope)?
+        .node_index();
+    Ok((
+        PreparedRpcHeader {
+            operation,
+            version,
+            call,
+            kind,
+            sequence,
+        },
+        payload_index,
+    ))
 }
 
 fn unsigned(value: PreparedJsonValue<'_>) -> Option<u64> {

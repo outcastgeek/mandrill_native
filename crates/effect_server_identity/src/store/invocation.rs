@@ -58,7 +58,7 @@ impl PreparedIdentityInvocations {
 
     /// Initialize a fresh private diagnostic carrier in one prepared invocation slot.
     fn reserve(&self) -> Result<InvocationOwner, MemoryError> {
-        let mut cell = self.cells.try_checkout()?;
+        let mut cell = self.cells.checkout()?;
         *cell = Some(InvocationDiagnostics {
             failure: MetadataLock::new(None),
         });
@@ -71,7 +71,10 @@ pub(crate) enum InvocationOwner {
     /// Native shared carrier for an ordinary invocation.
     Ordinary(#[doc = "Private first-failure diagnostic carrier."] Arc<InvocationDiagnostics>),
     /// Prepared carrier retained until its final invocation alias retires.
-    Prepared(#[doc = "Optional live prepared diagnostic slot."] Option<SharedSlot<'static, Option<InvocationDiagnostics>>>),
+    Prepared(
+        #[doc = "Optional live prepared diagnostic slot."]
+        Option<SharedSlot<'static, Option<InvocationDiagnostics>>>,
+    ),
 }
 impl Clone for InvocationOwner {
     #[expect(

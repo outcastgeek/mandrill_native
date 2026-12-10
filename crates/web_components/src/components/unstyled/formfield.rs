@@ -244,11 +244,19 @@ impl FormFieldProps {
 
 /// Computes label for the component's markup or client-side bindings.
 fn label(props: &FormFieldProps) -> Markup {
+    let label_classes = [
+        "text-sm font-medium",
+        if props.has_error() {
+            "text-destructive"
+        } else {
+            ""
+        },
+    ];
     html! {
         @if !props.label.is_empty() {
             label
                 for=[if props.for_id.is_empty() { None } else { Some(props.for_id.as_str()) }]
-                class=(props.build_label_classes())
+                class=(shared::render_classes(&label_classes))
             {
                 (&props.label)
                 @if props.required {
@@ -292,12 +300,41 @@ fn helper_or_error(props: &FormFieldProps) -> Markup {
     }
 }
 
-#[must_use]
-/// Renders form field markup.
-pub fn FormField(props: &FormFieldProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Computes the class fragments for a form field container with an optional trailing class.
+fn form_field_class_parts<'a>(props: &'a FormFieldProps, extra_class: &'a str) -> [&'a str; 6] {
+    let layout_class = if props.layout == "horizontal" {
+        "flex flex-row items-start gap-4"
+    } else {
+        "flex flex-col gap-1.5"
+    };
+    [
+        "form-field",
+        layout_class,
+        if props.has_error() {
+            "form-field-error"
+        } else {
+            ""
+        },
+        if props.disabled {
+            "opacity-50 pointer-events-none"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+        extra_class,
+    ]
+}
+
+/// Renders form field markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_form_field_with_extra_class(
+    props: &FormFieldProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
+    let class_parts = form_field_class_parts(props, extra_class);
     html! {
-        div class=(props.build_classes()) {
+        div class=(shared::render_classes(&class_parts)) {
             (label(props))
             div class="form-field-content" {
                 (children)
@@ -305,6 +342,12 @@ pub fn FormField(props: &FormFieldProps, children: impl std::borrow::Borrow<Mark
             (helper_or_error(props))
         }
     }
+}
+
+#[must_use]
+/// Renders form field markup.
+pub fn FormField(props: &FormFieldProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_form_field_with_extra_class(props, "", children)
 }
 
 #[must_use]
@@ -317,13 +360,14 @@ pub fn FormFieldWithIcon(
 ) -> Markup {
     let icon = icon.borrow();
     let children = children.borrow();
+    let class_parts = form_field_class_parts(props, "");
     html! {
-        div class=(props.build_classes()) {
+        div class=(shared::render_classes(&class_parts)) {
             (label(props))
             div class="form-field-content relative" {
                 @if icon_position == "left" {
                     div class="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" {
-                        (icon.clone())
+                        (icon)
                     }
                 }
                 (children)

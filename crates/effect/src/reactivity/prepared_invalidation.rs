@@ -207,12 +207,19 @@ impl PreparedInvalidationRegistry {
     #[must_use]
     pub fn revision_of(&self, keys: &[InvalidationKey]) -> Option<NonZeroU64> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .keys
-            .as_slice()
+        let entries = state.keys.as_slice();
+        let revision = keys
             .iter()
-            .filter_map(|entry| keys.contains(&entry.key).then_some(entry.revision))
-            .max()
+            .filter_map(|key| {
+                entries
+                    .binary_search_by(|entry| entry.key.cmp(key))
+                    .ok()
+                    .and_then(|index| entries.get(index))
+                    .map(|entry| entry.revision)
+            })
+            .max();
+        drop(state);
+        revision
     }
 
     /// Publish one batch and update all of its remembered revisions together.
@@ -261,13 +268,17 @@ impl PreparedInvalidationRegistry {
                 }
                 .into());
             }
-            if !batch.as_slice().contains(&key) {
+            if let Err(index) = batch.as_slice().binary_search(&key) {
                 batch
                     .try_push(key)
                     .map_err(|_| MemoryError::CollectionReservationFailed)?;
+                if let Some(tail) = batch.as_mut_slice().get_mut(index..)
+                    && tail.len() > 1
+                {
+                    tail.rotate_right(1);
+                }
             }
         }
-        batch.as_mut_slice().sort_unstable();
 
         let publication = self.hub.admit_publication_mode(false)?;
         let (batch, commit) = revision_commit(
@@ -299,10 +310,15 @@ fn revision_commit<'a>(
         drop(state);
         return Err(PreparedInvalidationError::RevisionExhausted);
     };
+    let entries = state.keys.as_slice();
     let missing = keys
         .as_slice()
         .iter()
-        .filter(|key| !state.keys.as_slice().iter().any(|entry| entry.key == **key))
+        .filter(|key| {
+            entries
+                .binary_search_by(|entry| entry.key.cmp(key))
+                .is_err()
+        })
         .count();
     if missing > state.keys.capacity() - state.keys.len() {
         drop(state);
@@ -313,18 +329,27 @@ fn revision_commit<'a>(
         move |batch: &PreparedInvalidationBatch| {
             state.next = revision.get().checked_add(1).and_then(NonZeroU64::new);
             for key in batch.keys() {
-                if let Some(entry) = state
+                match state
                     .keys
-                    .as_mut_slice()
-                    .iter_mut()
-                    .find(|entry| &entry.key == key)
+                    .as_slice()
+                    .binary_search_by(|entry| entry.key.cmp(key))
                 {
-                    entry.revision = revision;
-                } else {
-                    state.keys.push_reserved(KeyRevision {
-                        key: key.clone(),
-                        revision,
-                    });
+                    Ok(index) => {
+                        if let Some(entry) = state.keys.as_mut_slice().get_mut(index) {
+                            entry.revision = revision;
+                        }
+                    }
+                    Err(index) => {
+                        state.keys.push_reserved(KeyRevision {
+                            key: key.clone(),
+                            revision,
+                        });
+                        if let Some(tail) = state.keys.as_mut_slice().get_mut(index..)
+                            && tail.len() > 1
+                        {
+                            tail.rotate_right(1);
+                        }
+                    }
                 }
             }
             commit();

@@ -838,7 +838,7 @@ impl WebSocketMemory {
             });
         }
         let frame = self.owners.reserve::<Inner>()?;
-        let controls = self.controls.try_checkout()?;
+        let controls = self.controls.checkout()?;
         controls.sending.reset()?;
         controls.receiving.reset()?;
         controls.closing.reset()?;
@@ -1178,7 +1178,7 @@ impl WebSocketConnection {
                         ));
                     }
                 };
-                let mut bytes = match connection.inner.messages.try_checkout() {
+                let mut bytes = match connection.inner.messages.checkout() {
                     Ok(bytes) => MessageBuffer(Some(bytes)),
                     Err(error) => return Exit::Fail(WebSocketError::Memory(error)),
                 };

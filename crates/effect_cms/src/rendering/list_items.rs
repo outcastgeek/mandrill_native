@@ -15,10 +15,8 @@ use crate::definitions::{
     RESOURCE_LIST_LAYOUT_FEATURED, RESOURCE_SECTION_KEY_FEATURED, RESOURCE_SECTION_KEY_GRID,
     RESOURCE_SECTION_KEY_RESULTS, RESOURCE_SECTION_KEY_SECONDARY, Registry, ResourceListDefinition,
     ResourceListItemDefinition, ResourceListSectionDefinition, ResourceSectionKey, SharedList,
-    find_resource_definition,
 };
 use crate::localization::TranslateKeyFunc;
-use crate::queries::first_non_blank;
 
 use super::list_vms::{
     ResourceItemActionVM, ResourceListItemVM, ResourceListSectionVM, ResourceMetaVM,
@@ -121,12 +119,34 @@ pub fn build_resource_list_items(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
 ) -> Vec<ResourceListItemVM> {
+    let mut meta_labels = None;
+    build_resource_list_items_inner(definition, states, request, translate_key, &mut meta_labels)
+}
+
+/// Build list items while reusing resolved metadata labels across sibling and nested items.
+fn build_resource_list_items_inner(
+    definition: &ResourceListItemDefinition,
+    states: &[ResourceListItemState],
+    request: &Request,
+    translate_key: Option<&TranslateKeyFunc<Request>>,
+    meta_labels: &mut Option<Vec<String>>,
+) -> Vec<ResourceListItemVM> {
     let mut items = Vec::with_capacity(states.len());
     for state in states {
         let key = state.key.trim();
         if key.is_empty() {
             continue;
         }
+        let labels = meta_labels
+            .get_or_insert_with(|| resolve_meta_labels(definition, request, translate_key));
+        let meta = detached_nonempty(build_resource_list_item_meta(labels, &state.meta));
+        let children = Some(SharedList::new(build_resource_list_items_inner(
+            definition,
+            &state.children,
+            request,
+            translate_key,
+            meta_labels,
+        )));
         items.push(ResourceListItemVM {
             key: key.to_owned(),
             title: state.title.trim(),
@@ -137,19 +157,9 @@ pub fn build_resource_list_items(
             image_url: state.image_url.trim(),
             action_label: state.action_label.trim().to_owned(),
             action_href: state.action_href.trim().to_owned(),
-            actions: detached_nonempty(clone_item_actions(&state.actions)),
-            children: Some(SharedList::new(build_resource_list_items(
-                definition,
-                &state.children,
-                request,
-                translate_key,
-            ))),
-            meta: detached_nonempty(build_resource_list_item_meta(
-                definition,
-                &state.meta,
-                request,
-                translate_key,
-            )),
+            actions: detached_nonempty(state.actions.clone()),
+            children,
+            meta,
         });
     }
     items
@@ -164,32 +174,41 @@ pub fn build_resource_list_items_for_kind<R: Registry + ?Sized>(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
 ) -> Vec<ResourceListItemVM> {
-    let Some(definition) = find_resource_definition(Some(resources), kind) else {
-        return Vec::new();
-    };
-    build_resource_list_items(&definition.list.item, states, request, translate_key)
+    let mut items = Vec::new();
+    let _ = resources.visit_definition(kind, &mut |definition| {
+        items = build_resource_list_items(&definition.list.item, states, request, translate_key);
+    });
+    items
+}
+
+/// Resolve declared item metadata labels once for a list tree.
+fn resolve_meta_labels(
+    definition: &ResourceListItemDefinition,
+    request: &Request,
+    translate_key: Option<&TranslateKeyFunc<Request>>,
+) -> Vec<String> {
+    definition.meta.with(|declared| {
+        declared
+            .iter()
+            .map(|meta| resolve_list_text(&meta.label, request, translate_key, &meta.label_key))
+            .collect()
+    })
 }
 
 /// Build the declared metadata projection for one item.
 fn build_resource_list_item_meta(
-    definition: &ResourceListItemDefinition,
+    labels: &[String],
     state: &[ResourceListItemMetaState],
-    request: &Request,
-    translate_key: Option<&TranslateKeyFunc<Request>>,
 ) -> Vec<ResourceMetaVM> {
-    let declared = definition.meta.to_vec();
-    if declared.is_empty() {
+    if labels.is_empty() {
         return Vec::new();
     }
-    let mut items = Vec::with_capacity(declared.len());
-    for (index, meta) in declared.iter().enumerate() {
+    let mut items = Vec::with_capacity(labels.len());
+    for (index, label) in labels.iter().enumerate() {
         let supplied = state.get(index).cloned().unwrap_or_default();
         items.push(ResourceMetaVM {
             component: supplied.component,
-            label: first_non_blank(&[
-                meta.label.clone(),
-                list_builder_text(request, translate_key, &meta.label_key),
-            ]),
+            label: label.clone(),
             value: supplied.value,
             href: supplied.href,
         });
@@ -211,26 +230,23 @@ pub fn build_resource_list_sections(
     if state.items.is_empty() {
         return Vec::new();
     }
-    let declared = definition.sections.to_vec();
-    let section = declared.first().map_or_else(
-        || ResourceListSectionDefinition {
-            key: ResourceSectionKey::new(RESOURCE_SECTION_KEY_RESULTS),
-            ..ResourceListSectionDefinition::default()
-        },
-        Clone::clone,
-    );
-    let override_state = state
-        .sections
-        .get(&section.key)
-        .cloned()
-        .unwrap_or_default();
-    vec![build_resource_list_section(
-        &section,
-        &override_state,
-        &state.items,
-        request,
-        translate_key,
-    )]
+    let default_section = ResourceListSectionDefinition {
+        key: ResourceSectionKey::new(RESOURCE_SECTION_KEY_RESULTS),
+        ..ResourceListSectionDefinition::default()
+    };
+    let empty_state = ResourceListSectionState::default();
+    definition.sections.with(|declared| {
+        let section = declared.first().unwrap_or(&default_section);
+        let override_state = state.sections.get(&section.key).unwrap_or(&empty_state);
+        vec![build_resource_list_section(
+            &section.key,
+            section,
+            override_state,
+            &state.items,
+            request,
+            translate_key,
+        )]
+    })
 }
 
 /// Build the declared list sections through a registered definition.
@@ -242,14 +258,16 @@ pub fn build_resource_list_sections_for_kind<R: Registry + ?Sized>(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
 ) -> Vec<ResourceListSectionVM> {
-    let Some(definition) = find_resource_definition(Some(resources), kind) else {
-        return Vec::new();
-    };
-    build_resource_list_sections(&definition.list, state, request, translate_key)
+    let mut sections = Vec::new();
+    let _ = resources.visit_definition(kind, &mut |definition| {
+        sections = build_resource_list_sections(&definition.list, state, request, translate_key);
+    });
+    sections
 }
 
 /// Build one section, preferring the supplied override value.
 fn build_resource_list_section(
+    key: &ResourceSectionKey,
     definition: &ResourceListSectionDefinition,
     state: &ResourceListSectionState,
     items: &[ResourceListItemVM],
@@ -262,15 +280,14 @@ fn build_resource_list_section(
         state.items.as_slice()
     };
     ResourceListSectionVM {
-        key: definition.key.clone(),
-        title: first_non_blank(&[
-            state.title.clone(),
-            list_builder_text(request, translate_key, &definition.title_key),
-        ]),
-        description: first_non_blank(&[
-            state.description.clone(),
-            list_builder_text(request, translate_key, &definition.description_key),
-        ]),
+        key: key.clone(),
+        title: resolve_list_text(&state.title, request, translate_key, &definition.title_key),
+        description: resolve_list_text(
+            &state.description,
+            request,
+            translate_key,
+            &definition.description_key,
+        ),
         items: clone_list_items(items),
     }
 }
@@ -286,24 +303,28 @@ fn build_featured_resource_list_sections(
     if base_sections.is_empty() {
         return Vec::new();
     }
-    let mut declared = BTreeMap::new();
-    for section in definition.sections.to_vec() {
-        declared.insert(section.key.clone(), section);
-    }
-    let mut sections = Vec::with_capacity(base_sections.len());
-    for base in base_sections {
-        let mut section = declared.get(&base.key).cloned().unwrap_or_default();
-        section.key = base.key.clone();
-        let override_state = state.sections.get(&base.key).cloned().unwrap_or_default();
-        sections.push(build_resource_list_section(
-            &section,
-            &override_state,
-            &base.items,
-            request,
-            translate_key,
-        ));
-    }
-    sections
+    let default_section = ResourceListSectionDefinition::default();
+    let empty_state = ResourceListSectionState::default();
+    definition.sections.with(|declared| {
+        let mut sections = Vec::with_capacity(base_sections.len());
+        for base in &base_sections {
+            let section = declared
+                .iter()
+                .rev()
+                .find(|candidate| candidate.key == base.key)
+                .unwrap_or(&default_section);
+            let override_state = state.sections.get(&base.key).unwrap_or(&empty_state);
+            sections.push(build_resource_list_section(
+                &base.key,
+                section,
+                override_state,
+                &base.items,
+                request,
+                translate_key,
+            ));
+        }
+        sections
+    })
 }
 
 /// Split list items into the source featured/secondary/grid shape.
@@ -356,21 +377,28 @@ pub fn resource_split_list_sections(
 fn clone_list_items(items: &[ResourceListItemVM]) -> Vec<ResourceListItemVM> {
     items
         .iter()
-        .map(|item| {
-            let mut item = item.clone();
-            item.meta = item
+        .map(|item| ResourceListItemVM {
+            key: item.key.clone(),
+            title: item.title.clone(),
+            summary: item.summary.clone(),
+            detail_href: item.detail_href.clone(),
+            external_href: item.external_href.clone(),
+            status: item.status.clone(),
+            image_url: item.image_url.clone(),
+            meta: item
                 .meta
                 .as_ref()
-                .and_then(|values| detached_nonempty(values.to_vec()));
-            item.actions = item
+                .and_then(|values| values.with(|slice| detached_nonempty(slice.to_vec()))),
+            actions: item
                 .actions
                 .as_ref()
-                .and_then(|values| detached_nonempty(values.to_vec()));
-            item.children = item
+                .and_then(|values| values.with(|slice| detached_nonempty(slice.to_vec()))),
+            action_label: item.action_label.clone(),
+            action_href: item.action_href.clone(),
+            children: item
                 .children
                 .as_ref()
-                .and_then(|values| detached_nonempty(clone_list_items(&values.to_vec())));
-            item
+                .and_then(|values| values.with(|slice| detached_nonempty(clone_list_items(slice)))),
         })
         .collect()
 }
@@ -383,9 +411,20 @@ fn detached_nonempty<T>(values: Vec<T>) -> Option<SharedList<T>> {
     }
 }
 
-/// Copy item actions.
-fn clone_item_actions(items: &[ResourceItemActionVM]) -> Vec<ResourceItemActionVM> {
-    items.to_vec()
+/// Prefer a trimmed non-blank override, otherwise translate and trim the fallback key.
+fn resolve_list_text(
+    preferred: &str,
+    request: &Request,
+    translate_key: Option<&TranslateKeyFunc<Request>>,
+    key: &str,
+) -> String {
+    let trimmed = preferred.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    list_builder_text(request, translate_key, key)
+        .trim()
+        .to_owned()
 }
 
 /// Resolve one builder text key.

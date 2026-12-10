@@ -154,15 +154,31 @@ pub const fn intToString(value: i32) -> &'static str {
 #[must_use]
 /// Renders stats bar markup.
 pub fn StatsBar(props: &StatsBarProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let variant_classes = match props.variant.as_str() {
+        "card" => "text-center",
+        "separated" => "divide-x divide-border",
+        _ => "",
+    };
+    let extra = props.class.trim();
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(maud::display(format_args!(
+                "grid grid-cols-{} md:grid-cols-{} lg:grid-cols-{} gap-{}{}{}{}{}",
+                intToString(props.columns_sm),
+                intToString(props.columns_md),
+                intToString(props.columns),
+                props.gap,
+                if variant_classes.is_empty() { "" } else { " " },
+                variant_classes,
+                if extra.is_empty() { "" } else { " " },
+                extra,
+            )))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @for item in &props.items {
-                (statcard::StatCard(&item.clone().with_class(props.item_class.clone())))
+                (statcard::render_stat_card_with_class(item, props.item_class.as_str()))
             }
         }
     }

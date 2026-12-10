@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::sidebar as base;
 use maud::Markup;
 
@@ -35,33 +34,15 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addSidebarClasses(props: &SidebarProps) -> SidebarProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `Sidebar` using the base markup with this family's styling applied.
 pub fn Sidebar(props: &SidebarProps, children: Markup) -> Markup {
-    let neo_props = addSidebarClasses(props);
-    base::Sidebar(&neo_props, children)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addItemClasses(props: &SidebarItemProps) -> SidebarItemProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-hover-lift"]);
-    props
+    base::render_sidebar_with_extra_class(props, children, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `SidebarItem` using the base markup with this family's styling applied.
 pub fn SidebarItem(props: &SidebarItemProps) -> Markup {
-    let neo_props = addItemClasses(props);
-    base::SidebarItem(&neo_props)
+    base::render_sidebar_item_with_extra_class(props, "neomorph-hover-lift")
 }
 
 #[cfg(test)]

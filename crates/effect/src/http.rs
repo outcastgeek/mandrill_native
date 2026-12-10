@@ -68,7 +68,7 @@ impl HttpMethod {
 /// A validated status code returned by an HTTP transport.
 pub struct HttpStatus(
     /// Numeric status code supplied by the HTTP transport.
-    pub u16
+    pub u16,
 );
 /// Caller-supplied timeout, size, and response handling bounds for an HTTP request.
 pub struct RequestOptions {
@@ -358,7 +358,7 @@ impl HttpResponseStorage {
         let abort_panic = memory.panics.try_reserve()?;
         let close_panic = memory.panics.try_reserve()?;
         let retirement = failures.reserve_failures()?;
-        let reads = memory.reads.try_checkout()?;
+        let reads = memory.reads.checkout()?;
         reads.reset_idle()?;
         // A shutdown observer and lifetime are physical before transport I/O.
         let draining = reads.admit_drain()?;

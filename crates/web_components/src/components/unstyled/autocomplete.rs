@@ -358,88 +358,145 @@ fn attr<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> std::option::Opt
     shared::attr_value(attrs, name)
 }
 
-/// Computes described by for the component's markup or client-side bindings.
-fn described_by<'a>(
-    props: &'a AutocompleteProps,
-    attrs: &'a BTreeMap<String, String>,
-) -> std::option::Option<String> {
-    if props.validation.error && !props.get_error_id().is_empty() {
-        Some(props.get_error_id())
+/// Computes `aria-describedby` without cloning `props.attributes`.
+fn described_by(props: &AutocompleteProps) -> std::option::Option<std::borrow::Cow<'_, str>> {
+    if props.validation.error && !props.id.is_empty() {
+        Some(std::borrow::Cow::Owned(format!("{}-error", props.id)))
     } else {
-        attr(attrs, "aria-describedby").map(str::to_string)
+        shared::attr_or(
+            &props.attributes,
+            "aria-describedby",
+            &props.aria_described_by,
+        )
+        .map(std::borrow::Cow::Borrowed)
     }
 }
 
 #[must_use]
 /// Computes build options map signal for the component's markup or client-side bindings.
 pub fn buildOptionsMapSignal(signal_name: &str, options: &[Option]) -> String {
-    let entries = options
-        .iter()
-        .filter(|option| !option.disabled && !option.value.is_empty())
-        .map(|option| {
-            format!(
-                "\"{}\":\"{}\"",
-                json_escape(&option.label),
-                json_escape(&option.value)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{{ {signal_name}: {{{entries}}} }}")
+    let mut output = String::with_capacity(signal_name.len() + 8 + options.len() * 24);
+    output.push_str("{ ");
+    output.push_str(signal_name);
+    output.push_str(": {");
+    let mut first = true;
+    for option in options {
+        if option.disabled || option.value.is_empty() {
+            continue;
+        }
+        if !first {
+            output.push(',');
+        }
+        first = false;
+        output.push('"');
+        push_json_escaped(&mut output, &option.label);
+        output.push_str("\":\"");
+        push_json_escaped(&mut output, &option.value);
+        output.push('"');
+    }
+    output.push_str("} }");
+    output
 }
 
-/// Computes json escape for the component's markup or client-side bindings.
-fn json_escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+/// Appends `value` escaped for double-quoted JS/JSON strings (`\`, `"`, `\n`, `\r`) in one byte scan.
+fn push_json_escaped(output: &mut String, value: &str) {
+    let mut last = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        let escaped = match byte {
+            b'\\' => "\\\\",
+            b'"' => "\\\"",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            _ => continue,
+        };
+        if index > last
+            && let Some(chunk) = value.get(last..index)
+        {
+            output.push_str(chunk);
+        }
+        output.push_str(escaped);
+        last = index + 1;
+    }
+    if let Some(tail) = value.get(last..) {
+        output.push_str(tail);
+    }
+}
+
+/// Renders autocomplete markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_autocomplete_with_extra_class(
+    props: &AutocompleteProps,
+    extra_class: &str,
+) -> Markup {
+    render_autocomplete(props, extra_class, None)
 }
 
 #[must_use]
 /// Renders autocomplete markup.
 pub fn Autocomplete(props: &AutocompleteProps) -> Markup {
-    render_autocomplete(props, None)
+    render_autocomplete(props, "", None)
 }
 
 #[must_use]
 /// Renders autocomplete with datastar markup.
 pub fn AutocompleteWithDatastar(props: &AutocompleteProps, signal_name: &str) -> Markup {
-    render_autocomplete(props, Some(signal_name))
+    render_autocomplete(props, "", Some(signal_name))
 }
 
 /// Render autocomplete for the component's rendered output.
 fn render_autocomplete(
     props: &AutocompleteProps,
+    extra_class: &str,
     signal_name: std::option::Option<&str>,
 ) -> Markup {
-    let attrs = props.build_attributes();
+    let wrapper_classes = [
+        "relative inline-flex items-center",
+        if props.full_width { "w-full" } else { "" },
+    ];
+    let class_parts = [
+        "w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150",
+        shared::input_size_classes(props.size),
+        if props.validation.error {
+            "border-destructive focus-visible:ring-destructive"
+        } else {
+            ""
+        },
+        if props.full_width { "w-full" } else { "" },
+        props.class.as_str(),
+        extra_class,
+    ];
+    let datalist_id: std::borrow::Cow<'_, str> = if !props.datalist_id.is_empty() {
+        std::borrow::Cow::Borrowed(&props.datalist_id)
+    } else if !props.id.is_empty() {
+        std::borrow::Cow::Owned(format!("{}List", props.id))
+    } else {
+        std::borrow::Cow::Owned(format!("{}List", props.name))
+    };
+    let described = described_by(props);
     let input_expr =
         signal_name.map(|name| format!("${name} = ${name}Map[evt.target.value] || ''"));
     let signal_map =
         signal_name.map(|name| buildOptionsMapSignal(&format!("{name}Map"), &props.options));
     html! {
-        div class=(props.build_wrapper_classes()) data-signals=[signal_map] {
+        div class=(shared::render_classes(&wrapper_classes)) data-signals=[signal_map] {
             input
                 type="text"
                 name=[optional(&props.name)]
                 id=[optional(&props.id)]
                 placeholder=[optional(&props.placeholder)]
                 value=[optional(&props.value)]
-                list=(props.get_datalist_id())
-                class=(props.build_classes())
+                list=(datalist_id.as_ref())
+                class=(shared::render_classes(&class_parts))
                 disabled[props.disabled]
                 required[props.required]
                 autocomplete="off"
-                aria-label=[attr(&attrs, "aria-label")]
-                aria-describedby=[described_by(props, &attrs)]
-                aria-invalid=[attr(&attrs, "aria-invalid")]
-                data-testid=[attr(&attrs, "data-testid")]
-                data-on:input=[input_expr.clone()]
-                data-on:change=[input_expr]
+                aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+                aria-describedby=[described.as_deref()]
+                aria-invalid=[if props.validation.aria_invalid { Some("true") } else { attr(&props.attributes, "aria-invalid") }]
+                data-testid=[attr(&props.attributes, "data-testid")]
+                data-on:input=[input_expr.as_deref()]
+                data-on:change=[input_expr.as_deref()]
             {}
-            datalist id=(props.get_datalist_id()) {
+            datalist id=(datalist_id.as_ref()) {
                 @for option in &props.options {
                     @if !option.disabled {
                         option value=(&option.label) data-value=[if signal_name.is_none() { optional(&option.value) } else { None }] {}

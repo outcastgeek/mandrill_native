@@ -13,7 +13,10 @@ use std::task::{Context, Poll};
 
 #[derive(Clone)]
 /// Retains the native runtime context entered by each prepared provider worker.
-struct NativeContext(#[doc = "Caller-selected runtime owner retained for native worker context entry."] RuntimeHandle);
+struct NativeContext(
+    #[doc = "Caller-selected runtime owner retained for native worker context entry."]
+    RuntimeHandle,
+);
 impl ProviderWorkerContext for NativeContext {
     /// Scoped native runtime entry restored when the worker finishes the current operation.
     type Guard<'a> = native_async_runtime::PreparedRuntimeGuard<'a>;

@@ -265,47 +265,110 @@ pub fn getSizeClass(size: &str) -> &'static str {
     }
 }
 
+/// Renders either a numeric ARIA bound or a fallback attribute value without allocating.
+enum AriaBound<'a> {
+    /// Numeric value rendered directly.
+    Int(i32),
+    /// Borrowed custom attribute value.
+    Str(&'a str),
+}
+
+impl maud::Render for AriaBound<'_> {
+    fn render_to(&self, output: &mut String) {
+        match *self {
+            Self::Int(value) => value.render_to(output),
+            Self::Str(value) => value.render_to(output),
+        }
+    }
+}
+
 #[must_use]
-/// Renders progress markup.
-pub fn Progress(props: &ProgressProps) -> Markup {
-    let attrs = props.build_attributes();
-    let bar_style = if props.indeterminate {
-        "width: 100%".to_string()
+/// Renders progress markup with an explicit label toggle and optional extra classes appended.
+pub(crate) fn render_progress_with_extra_class(
+    props: &ProgressProps,
+    show_label: bool,
+    extra_class: &str,
+) -> Markup {
+    let attrs = &props.attributes;
+    let percentage = if props.indeterminate {
+        100
     } else {
-        format!("width: {}%", props.get_percentage())
+        props.get_percentage()
+    };
+    let aria_valuenow = if props.indeterminate {
+        shared::attr_value(attrs, "aria-valuenow").map(AriaBound::Str)
+    } else {
+        Some(AriaBound::Int(props.value))
+    };
+    let aria_valuemin = if props.indeterminate {
+        shared::attr_value(attrs, "aria-valuemin")
+    } else {
+        Some("0")
+    };
+    let aria_valuemax = if props.indeterminate {
+        shared::attr_value(attrs, "aria-valuemax").map(AriaBound::Str)
+    } else {
+        Some(AriaBound::Int(props.max))
     };
     html! {
         div class="w-full" {
-            @if props.show_label {
+            @if show_label {
                 div class="flex justify-between items-center mb-1" {
                     span class="text-sm font-medium text-foreground" {
-                        (props.get_label_text())
+                        @if !props.label.is_empty() {
+                            (&props.label)
+                        } @else if props.indeterminate {
+                            (shared::default_strings().loading_text)
+                        } @else {
+                            (percentage) "%"
+                        }
                     }
                 }
             }
             div
-                class=(props.build_container_classes())
-                role=(shared::attr_value(&attrs, "role").unwrap_or("progressbar"))
-                aria-valuenow=[shared::attr_value(&attrs, "aria-valuenow")]
-                aria-valuemin=[shared::attr_value(&attrs, "aria-valuemin")]
-                aria-valuemax=[shared::attr_value(&attrs, "aria-valuemax")]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
+                class=(shared::render_classes(&[
+                    "w-full overflow-hidden bg-muted rounded-full",
+                    shared::progress_size_classes(props.size),
+                    props.class.as_str(),
+                    extra_class,
+                ]))
+                role="progressbar"
+                aria-valuenow=[aria_valuenow]
+                aria-valuemin=[aria_valuemin]
+                aria-valuemax=[aria_valuemax]
+                aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+                aria-describedby=[shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)]
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
             {
-                div class=(props.build_bar_classes()) style=(bar_style) {}
+                div
+                    class=(shared::render_classes(&[
+                        "h-full transition-all duration-300 ease-in-out",
+                        shared::progress_variant_classes(props.variant),
+                        if props.animated { "animate-pulse" } else { "" },
+                        if props.indeterminate {
+                            "animate-progress-indeterminate"
+                        } else {
+                            ""
+                        },
+                    ]))
+                    style=(maud::display(format_args!("width: {percentage}%")))
+                {}
             }
         }
     }
 }
 
 #[must_use]
+/// Renders progress markup.
+pub fn Progress(props: &ProgressProps) -> Markup {
+    render_progress_with_extra_class(props, props.show_label, "")
+}
+
+#[must_use]
 /// Renders progress with label markup.
 pub fn ProgressWithLabel(props: &ProgressProps) -> Markup {
-    let mut next = props.clone();
-    next.show_label = true;
-    Progress(&next)
+    render_progress_with_extra_class(props, true, "")
 }
 
 #[must_use]
@@ -318,11 +381,11 @@ pub fn CircularProgress(
     let class = class.into();
     html! {
         div
-            class=(shared::build_classes(&["inline-flex items-center justify-center", class.as_str()]))
+            class=(shared::render_classes(&["inline-flex items-center justify-center", class.as_str()]))
             role="progressbar"
             aria-label=(shared::default_strings().progress_loading_aria_label)
         {
-            svg class=(shared::build_classes(&["animate-spin", getSizeClass(size)])) fill="none" viewBox="0 0 24 24" {
+            svg class=(shared::render_classes(&["animate-spin", getSizeClass(size)])) fill="none" viewBox="0 0 24 24" {
                 circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" {}
                 path class=(shared::progress_variant_classes(variant)) fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" {}
             }

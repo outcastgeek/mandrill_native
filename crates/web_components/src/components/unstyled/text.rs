@@ -312,34 +312,56 @@ fn text_attrs<'a>(attrs: &'a BTreeMap<String, String>, name: &str) -> Option<&'a
 }
 
 #[must_use]
-/// Renders text markup.
-pub fn Text(props: &TextProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders text markup with optional extra classes appended.
+pub(crate) fn render_text_with_extra_class(
+    props: &TextProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
-    let class = props.build_classes();
+    let attrs = &props.attributes;
+    let class_parts = [
+        "text",
+        text_size_class(props.size),
+        text_weight_class(props.weight),
+        text_variant_class(props.variant),
+        text_align_class(props.align),
+        text_leading_class(props.leading),
+        if props.truncate { "truncate" } else { "" },
+        line_clamp_class(props.line_clamp),
+        props.class.as_str(),
+        extra_class,
+    ];
+    let class = shared::render_classes(&class_parts);
     match props.as_element {
         "span" => {
-            html! { span class=(class) id=[text_attrs(&attrs, "id")] title=[text_attrs(&attrs, "title")] data-show=[text_attrs(&attrs, "data-show")] data-text=[text_attrs(&attrs, "data-text")] { (children) } }
+            html! { span class=(class) id=[text_attrs(attrs, "id")] title=[text_attrs(attrs, "title")] data-show=[text_attrs(attrs, "data-show")] data-text=[text_attrs(attrs, "data-text")] { (children) } }
         }
         "div" => {
-            html! { div class=(class) id=[text_attrs(&attrs, "id")] title=[text_attrs(&attrs, "title")] data-show=[text_attrs(&attrs, "data-show")] data-text=[text_attrs(&attrs, "data-text")] { (children) } }
+            html! { div class=(class) id=[text_attrs(attrs, "id")] title=[text_attrs(attrs, "title")] data-show=[text_attrs(attrs, "data-show")] data-text=[text_attrs(attrs, "data-text")] { (children) } }
         }
         "label" => {
-            html! { label class=(class) for=[text_attrs(&attrs, "for")] id=[text_attrs(&attrs, "id")] title=[text_attrs(&attrs, "title")] data-show=[text_attrs(&attrs, "data-show")] data-text=[text_attrs(&attrs, "data-text")] { (children) } }
+            html! { label class=(class) for=[text_attrs(attrs, "for")] id=[text_attrs(attrs, "id")] title=[text_attrs(attrs, "title")] data-show=[text_attrs(attrs, "data-show")] data-text=[text_attrs(attrs, "data-text")] { (children) } }
         }
         "strong" => {
-            html! { strong class=(class) id=[text_attrs(&attrs, "id")] title=[text_attrs(&attrs, "title")] data-show=[text_attrs(&attrs, "data-show")] data-text=[text_attrs(&attrs, "data-text")] { (children) } }
+            html! { strong class=(class) id=[text_attrs(attrs, "id")] title=[text_attrs(attrs, "title")] data-show=[text_attrs(attrs, "data-show")] data-text=[text_attrs(attrs, "data-text")] { (children) } }
         }
         "em" => {
-            html! { em class=(class) id=[text_attrs(&attrs, "id")] title=[text_attrs(&attrs, "title")] data-show=[text_attrs(&attrs, "data-show")] data-text=[text_attrs(&attrs, "data-text")] { (children) } }
+            html! { em class=(class) id=[text_attrs(attrs, "id")] title=[text_attrs(attrs, "title")] data-show=[text_attrs(attrs, "data-show")] data-text=[text_attrs(attrs, "data-text")] { (children) } }
         }
         "small" => {
-            html! { small class=(class) id=[text_attrs(&attrs, "id")] title=[text_attrs(&attrs, "title")] data-show=[text_attrs(&attrs, "data-show")] data-text=[text_attrs(&attrs, "data-text")] { (children) } }
+            html! { small class=(class) id=[text_attrs(attrs, "id")] title=[text_attrs(attrs, "title")] data-show=[text_attrs(attrs, "data-show")] data-text=[text_attrs(attrs, "data-text")] { (children) } }
         }
         _ => {
-            html! { p class=(class) id=[text_attrs(&attrs, "id")] title=[text_attrs(&attrs, "title")] data-show=[text_attrs(&attrs, "data-show")] data-text=[text_attrs(&attrs, "data-text")] { (children) } }
+            html! { p class=(class) id=[text_attrs(attrs, "id")] title=[text_attrs(attrs, "title")] data-show=[text_attrs(attrs, "data-show")] data-text=[text_attrs(attrs, "data-text")] { (children) } }
         }
     }
+}
+
+#[must_use]
+/// Renders text markup.
+pub fn Text(props: &TextProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_text_with_extra_class(props, children, "")
 }
 
 #[must_use]
@@ -456,7 +478,7 @@ pub fn ClampedText(
 pub fn InlineCode(class: impl Into<String>, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
     let class = class.into();
-    html! { code class=(shared::build_classes(&["relative rounded bg-muted px-[0.3rem] py-[0.2rem] font-mono text-sm font-semibold", class.as_str()])) { (children) } }
+    html! { code class=(shared::render_classes(&["relative rounded bg-muted px-[0.3rem] py-[0.2rem] font-mono text-sm font-semibold", class.as_str()])) { (children) } }
 }
 
 #[must_use]
@@ -464,7 +486,7 @@ pub fn InlineCode(class: impl Into<String>, children: impl std::borrow::Borrow<M
 pub fn Blockquote(class: impl Into<String>, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
     let class = class.into();
-    html! { blockquote class=(shared::build_classes(&["mt-6 border-l-2 border-muted pl-6 italic text-muted-foreground", class.as_str()])) { (children) } }
+    html! { blockquote class=(shared::render_classes(&["mt-6 border-l-2 border-muted pl-6 italic text-muted-foreground", class.as_str()])) { (children) } }
 }
 
 #[must_use]
@@ -472,7 +494,7 @@ pub fn Blockquote(class: impl Into<String>, children: impl std::borrow::Borrow<M
 pub fn Large(class: impl Into<String>, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
     let class = class.into();
-    html! { div class=(shared::build_classes(&["text-lg font-semibold", class.as_str()])) { (children) } }
+    html! { div class=(shared::render_classes(&["text-lg font-semibold", class.as_str()])) { (children) } }
 }
 
 #[must_use]
@@ -480,7 +502,7 @@ pub fn Large(class: impl Into<String>, children: impl std::borrow::Borrow<Markup
 pub fn Muted(class: impl Into<String>, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
     let class = class.into();
-    html! { p class=(shared::build_classes(&["text-sm text-muted-foreground", class.as_str()])) { (children) } }
+    html! { p class=(shared::render_classes(&["text-sm text-muted-foreground", class.as_str()])) { (children) } }
 }
 
 #[must_use]
@@ -488,7 +510,7 @@ pub fn Muted(class: impl Into<String>, children: impl std::borrow::Borrow<Markup
 pub fn Lead(class: impl Into<String>, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
     let class = class.into();
-    html! { p class=(shared::build_classes(&["text-xl text-muted-foreground", class.as_str()])) { (children) } }
+    html! { p class=(shared::render_classes(&["text-xl text-muted-foreground", class.as_str()])) { (children) } }
 }
 
 /// Value describing raw html in component rendering.
@@ -517,12 +539,11 @@ pub fn RichContentAttributes() -> BTreeMap<String, String> {
 /// Renders rich content markup. Emits client-side event bindings for its controls.
 pub fn RichContent(content: &str, class: impl Into<String>) -> Markup {
     let class = class.into();
-    let attrs = RichContentAttributes();
     html! {
         div
-            class=(shared::build_classes(&["prose prose-sm dark:prose-invert max-w-none rich-content", class.as_str()]))
-            data-rich-content=(text_attrs(&attrs, "data-rich-content").unwrap_or("true"))
-            data-on:load=(text_attrs(&attrs, "data-on:load").unwrap_or("window.processChatContent?.($el)"))
+            class=(shared::render_classes(&["prose prose-sm dark:prose-invert max-w-none rich-content", class.as_str()]))
+            data-rich-content="true"
+            data-on:load="window.processChatContent?.($el)"
         {
             (RawHtml(content))
         }
@@ -533,12 +554,11 @@ pub fn RichContent(content: &str, class: impl Into<String>) -> Markup {
 /// Renders rich content large markup. Emits client-side event bindings for its controls.
 pub fn RichContentLarge(content: &str, class: impl Into<String>) -> Markup {
     let class = class.into();
-    let attrs = RichContentAttributes();
     html! {
         div
-            class=(shared::build_classes(&["prose prose-lg dark:prose-invert max-w-none rich-content", class.as_str()]))
-            data-rich-content=(text_attrs(&attrs, "data-rich-content").unwrap_or("true"))
-            data-on:load=(text_attrs(&attrs, "data-on:load").unwrap_or("window.processChatContent?.($el)"))
+            class=(shared::render_classes(&["prose prose-lg dark:prose-invert max-w-none rich-content", class.as_str()]))
+            data-rich-content="true"
+            data-on:load="window.processChatContent?.($el)"
         {
             (RawHtml(content))
         }
@@ -549,12 +569,11 @@ pub fn RichContentLarge(content: &str, class: impl Into<String>) -> Markup {
 /// Renders rich content inline markup. Emits client-side event bindings for its controls.
 pub fn RichContentInline(content: &str, class: impl Into<String>) -> Markup {
     let class = class.into();
-    let attrs = RichContentAttributes();
     html! {
         span
-            class=(shared::build_classes(&["prose prose-sm dark:prose-invert max-w-none rich-content [&>p]:inline [&>p]:m-0", class.as_str()]))
-            data-rich-content=(text_attrs(&attrs, "data-rich-content").unwrap_or("true"))
-            data-on:load=(text_attrs(&attrs, "data-on:load").unwrap_or("window.processChatContent?.($el)"))
+            class=(shared::render_classes(&["prose prose-sm dark:prose-invert max-w-none rich-content [&>p]:inline [&>p]:m-0", class.as_str()]))
+            data-rich-content="true"
+            data-on:load="window.processChatContent?.($el)"
         {
             (RawHtml(content))
         }

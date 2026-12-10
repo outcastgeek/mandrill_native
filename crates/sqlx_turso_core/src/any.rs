@@ -142,24 +142,22 @@ impl AnyConnectionBackend for TursoConnection {
         persistent: bool,
         arguments: Option<AnyArguments>,
     ) -> BoxStream<'_, sqlx_core::Result<Either<AnyQueryResult, AnyRow>>> {
-        let arguments = match arguments
+        let arguments = arguments
             .map(AnyArguments::convert_into::<TursoArguments>)
             .transpose()
-            .map_err(Error::Encode)
-        {
-            Ok(arguments) => arguments,
-            Err(error) => return stream::once(async move { Err(error) }).boxed(),
-        };
+            .map_err(Error::Encode);
 
-        stream::once(async move { self.fetch_many_sql(query, persistent, arguments).await })
-            .try_flatten()
-            .and_then(|item| async move {
-                match item {
-                    Either::Left(result) => Ok(Either::Left(AnyQueryResult::from(result))),
-                    Either::Right(row) => Ok(Either::Right(AnyRow::try_from(row)?)),
-                }
-            })
-            .boxed()
+        stream::once(async move {
+            self.open_fetch_many_state(query, persistent, arguments?)
+                .await
+                .map(crate::executor::fetch_many_stream)
+        })
+        .try_flatten()
+        .map(|item| match item? {
+            Either::Left(result) => Ok(Either::Left(AnyQueryResult::from(result))),
+            Either::Right(row) => Ok(Either::Right(AnyRow::try_from(row)?)),
+        })
+        .boxed()
     }
 
     fn fetch_optional(
@@ -174,15 +172,10 @@ impl AnyConnectionBackend for TursoConnection {
             .map_err(Error::Encode);
 
         async move {
-            let mut stream = self.fetch_many_sql(query, persistent, arguments?).await?;
-
-            while let Some(result) = stream.try_next().await? {
-                if let Either::Right(row) = result {
-                    return AnyRow::try_from(row).map(Some);
-                }
-            }
-
-            Ok(None)
+            self.fetch_optional_sql(query, persistent, arguments?)
+                .await?
+                .map(AnyRow::try_from)
+                .transpose()
         }
         .boxed()
     }

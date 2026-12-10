@@ -67,7 +67,9 @@ fn native_sleep_frame_refuses_and_reuses_after_pending_drop() -> TestResult {
 /// Verify that ordinary tokio clock admits before registration and reuses after cancellation.
 fn ordinary_tokio_clock_admits_before_registration_and_reuses_after_cancellation() -> TestResult {
     /// Test environment exposing the capability exercised by this scenario.
-    struct Environment(#[doc = "Native clock capability exposed to the integration-test Effect."] TokioClock);
+    struct Environment(
+        #[doc = "Native clock capability exposed to the integration-test Effect."] TokioClock,
+    );
     impl HasClock for Environment {
         /// Clock capability exposed to the integration-test program.
         type Clock = dyn Clock;

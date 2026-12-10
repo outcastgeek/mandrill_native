@@ -117,18 +117,28 @@ impl CheckmarkListProps {
 #[must_use]
 /// Renders checkmark list markup.
 pub fn CheckmarkList(props: &CheckmarkListProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let spacing_class = match props.spacing {
+        "tight" => "space-y-2",
+        "normal" => "space-y-4",
+        "relaxed" => "space-y-6",
+        _ => "",
+    };
     html! {
         ul
-            class=(props.build_classes())
+            class=(shared::render_classes(&[spacing_class, props.class.as_str()]))
             role="list"
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @for item in &props.items {
                 @if item.icon_color.is_empty() {
-                    (CheckmarkItem(&item.clone().with_icon_color(&props.icon_color).with_icon_style(props.icon_style)))
+                    (crate::components::unstyled::checkmarkitem::render_checkmark_item(
+                        item,
+                        props.icon_color.as_str(),
+                        props.icon_style,
+                    ))
                 } @else {
                     (CheckmarkItem(item))
                 }

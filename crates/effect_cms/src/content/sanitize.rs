@@ -68,8 +68,8 @@
 //! These native representation differences are disclosed; exact malformed-token
 //! or serializer byte identity is not claimed and no renderer fork is introduced.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::num::NonZeroUsize;
@@ -89,237 +89,93 @@ use html5ever::tokenizer::{
 use html5ever::{LocalName, QualName, ns};
 use regex::Regex;
 
-/// The content policy value, built once.
+/// Filter one element's attributes under the content sanitation policy.
 ///
-/// An immutable, compiled allow list. It holds no service, provider or mutable state,
-/// so it is a constant rather than a service locator.
-static CONTENT_SANITIZE_POLICY: LazyLock<SanitizePolicy> =
-    LazyLock::new(build_content_sanitize_policy);
-
-/// One attribute value rule.
-#[derive(Clone, Debug)]
-enum AttributeValueRule {
-    /// Any value is allowed.
-    Any,
-    /// The value must match the pattern with unanchored search.
-    Pattern(Regex),
-    /// No value is allowed; used only when a literal pattern cannot be compiled.
-    Deny,
+/// Order: data attributes, then element rules, then global rules; an empty
+/// result returns before the URL policy; otherwise URL attributes are validated
+/// and `rel="nofollow"` is applied to link elements.
+fn sanitize_attributes<'a>(
+    element: &str,
+    attrs: &'a [html5ever::Attribute],
+) -> CleanAttributes<'a> {
+    if attrs.is_empty() {
+        return CleanAttributes::default();
+    }
+    let mut clean = CleanAttributes {
+        entries: Vec::with_capacity(attrs.len()),
+    };
+    for attribute in attrs {
+        let key = attribute_key(attribute);
+        let value: &'a str = &attribute.value;
+        if is_data_attribute(&key)
+            || element_rule_matches(element, &key, value)
+            || global_rule_matches(&key, value)
+        {
+            clean.push_attribute(attribute, &key, value);
+        }
+    }
+    if clean.is_empty() {
+        return clean;
+    }
+    clean.retain_valid_urls(element);
+    if is_link_element(element) {
+        clean.add_nofollow();
+    }
+    clean
 }
 
-impl AttributeValueRule {
-    /// Whether this rule allows `value`.
-    fn matches(&self, value: &str) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Pattern(regex) => regex.is_match(value),
-            Self::Deny => false,
-        }
+/// Validate one URL value against the content policy.
+///
+/// A value with a space, tab or newline is rejected: a `data:`
+/// rescue path exists only to make a data URI parseable, and this policy allows
+/// no `data` scheme, so it can never produce an accepted result here.
+fn sanitize_url(raw: &str) -> Option<Cow<'_, str>> {
+    let trimmed = raw.trim();
+    if trimmed
+        .bytes()
+        .any(|byte| byte == b' ' || byte.is_ascii_control())
+    {
+        return None;
     }
-}
-
-/// The content sanitation policy.
-#[derive(Debug)]
-struct SanitizePolicy {
-    /// Element-specific attribute rules.
-    element_attributes: BTreeMap<&'static str, BTreeMap<&'static str, Vec<AttributeValueRule>>>,
-    /// Elements the policy allows.
-    allowed_elements: BTreeSet<&'static str>,
-    /// Attribute rules that apply to every allowed element.
-    global_attributes: BTreeMap<&'static str, Vec<AttributeValueRule>>,
-    /// Whether `data-*` attributes are allowed.
-    allow_data_attributes: bool,
-    /// The URL parsing and scheme policy.
-    urls: UrlPolicy,
-    /// Whether link elements gain `rel="nofollow"`.
-    require_nofollow_on_links: bool,
-}
-
-/// The URL-specific sanitation rules.
-#[derive(Debug)]
-struct UrlPolicy {
-    /// Whether URLs must be parseable and allowed by this policy.
-    require_parseable: bool,
-    /// Whether relative URLs are allowed.
-    allow_relative: bool,
-    /// The allowed URL schemes.
-    allowed_schemes: &'static [&'static str],
-}
-
-impl SanitizePolicy {
-    /// An empty policy with the seeded element sets.
-    const fn new() -> Self {
-        Self {
-            element_attributes: BTreeMap::new(),
-            allowed_elements: BTreeSet::new(),
-            global_attributes: BTreeMap::new(),
-            allow_data_attributes: false,
-            urls: UrlPolicy {
-                require_parseable: false,
-                allow_relative: false,
-                allowed_schemes: &[],
-            },
-            require_nofollow_on_links: false,
-        }
-    }
-
-    /// Allow these elements with no attributes of their own.
-    fn allow_elements(&mut self, names: &[&'static str]) {
-        for name in names {
-            self.allowed_elements.insert(*name);
-        }
-    }
-
-    /// Allow attributes on specific elements.
-    fn allow_element_attributes(
-        &mut self,
-        elements: &[&'static str],
-        attributes: &[&'static str],
-        rule: &AttributeValueRule,
-    ) {
-        for element in elements {
-            self.allowed_elements.insert(*element);
-            let entry = self.element_attributes.entry(*element).or_default();
-            for attribute in attributes {
-                entry.entry(*attribute).or_default().push(rule.clone());
+    let parsed = parse_scheme(trimmed);
+    let scheme = match &parsed {
+        ParsedScheme::Invalid => return None,
+        ParsedScheme::Relative => None,
+        ParsedScheme::Absolute(scheme) => {
+            if !matches!(scheme.as_ref(), "mailto" | "http" | "https") {
+                return None;
             }
+            Some(scheme.as_ref())
         }
-    }
-
-    /// Allow attributes on every element.
-    fn allow_global_attributes(&mut self, attributes: &[&'static str], rule: &AttributeValueRule) {
-        for attribute in attributes {
-            self.global_attributes
-                .entry(*attribute)
-                .or_default()
-                .push(rule.clone());
-        }
-    }
-
-    /// Whether the policy allows this element name.
-    ///
-    /// This policy declares no element-name regexes, so an element is allowed
-    /// exactly when an element or attribute rule registered it.
-    fn allows_element(&self, element: &str) -> bool {
-        self.allowed_elements.contains(element)
-    }
-
-    /// Whether the policy emits this element when no attribute survived.
-    ///
-    /// The policy seeds [`ELEMENTS_WITHOUT_ATTRIBUTES`] with the elements
-    /// it knows are valid without any attribute; an allowed element outside that set
-    /// is dropped when its attributes are all filtered out.
-    fn allows_element_without_attributes(element: &str) -> bool {
-        ELEMENTS_WITHOUT_ATTRIBUTES.contains(&element)
-    }
-
-    /// Whether one element-specific attribute rule allows the value.
-    fn element_rule_matches(&self, element: &str, attribute: &str, value: &str) -> bool {
-        let Some(attributes) = self.element_attributes.get(element) else {
-            return false;
-        };
-        let Some(rules) = attributes.get(attribute) else {
-            return false;
-        };
-        rules.iter().any(|rule| rule.matches(value))
-    }
-
-    /// Whether one global attribute rule allows the value.
-    fn global_rule_matches(&self, attribute: &str, value: &str) -> bool {
-        let Some(rules) = self.global_attributes.get(attribute) else {
-            return false;
-        };
-        rules.iter().any(|rule| rule.matches(value))
-    }
-
-    /// Filter one element's attributes.
-    ///
-    /// Order: data attributes, then element rules, then
-    /// global rules; an empty result returns before the URL policy; otherwise URL
-    /// attributes are validated and `rel="nofollow"` is applied to link elements.
-    fn sanitize_attributes(
-        &self,
-        element: &str,
-        attrs: &[html5ever::Attribute],
-    ) -> CleanAttributes {
-        let mut clean = CleanAttributes::default();
-        for attribute in attrs {
-            let key = attribute_key(attribute);
-            let value: &str = &attribute.value;
-            if self.allow_data_attributes && is_data_attribute(&key) {
-                clean.push(&key, value);
-                continue;
-            }
-            if self.element_rule_matches(element, &key, value) {
-                clean.push(&key, value);
-                continue;
-            }
-            if self.global_rule_matches(&key, value) {
-                clean.push(&key, value);
-            }
-        }
-        if !self.urls.require_parseable || clean.is_empty() {
-            return clean;
-        }
-        clean.retain_valid_urls(self, element);
-        if self.require_nofollow_on_links && is_link_element(element) {
-            clean.add_nofollow();
-        }
-        clean
-    }
-
-    /// Validate one URL value against the policy.
-    ///
-    /// A value with a space, tab or newline is rejected: a `data:`
-    /// rescue path exists only to make a data URI parseable, and this policy allows
-    /// no `data` scheme, so it can never produce an accepted result here.
-    fn sanitize_url(&self, raw: &str) -> Option<String> {
-        let trimmed = raw.trim();
-        if trimmed.contains(' ') || trimmed.contains('\t') || trimmed.contains('\n') {
-            return None;
-        }
-        if has_control_characters(trimmed) {
-            return None;
-        }
-        let parsed = parse_scheme(trimmed);
-        let scheme = match &parsed {
-            ParsedScheme::Invalid => return None,
-            ParsedScheme::Relative => {
-                if !self.urls.allow_relative {
-                    return None;
-                }
-                None
-            }
-            ParsedScheme::Absolute(scheme) => {
-                if !self
-                    .urls
-                    .allowed_schemes
-                    .iter()
-                    .any(|allowed| *allowed == scheme)
-                {
-                    return None;
-                }
-                Some(scheme.as_str())
-            }
-        };
-        let encoded = encode_content_url(trimmed, scheme)?;
-        (!encoded.is_empty()).then_some(encoded)
-    }
+    };
+    let encoded = encode_content_url(trimmed, scheme)?;
+    (!encoded.is_empty()).then_some(encoded)
 }
 
 /// The allowed attributes of one element, in their surviving source order.
 #[derive(Debug, Default)]
-struct CleanAttributes {
+struct CleanAttributes<'a> {
     /// The attribute name/value pairs.
-    entries: Vec<(QualName, String)>,
+    entries: Vec<(QualName, Cow<'a, str>)>,
 }
 
-impl CleanAttributes {
-    /// Append one surviving attribute.
-    fn push(&mut self, key: &str, value: &str) {
+impl<'a> CleanAttributes<'a> {
+    /// Append one surviving attribute, reusing the tokenizer's `LocalName` atom when unprefixed.
+    fn push_attribute(&mut self, attribute: &html5ever::Attribute, key: &str, value: &'a str) {
+        let local = if attribute.name.prefix.is_none() {
+            attribute.name.local.clone()
+        } else {
+            LocalName::from(key)
+        };
+        self.entries
+            .push((QualName::new(None, ns!(), local), Cow::Borrowed(value)));
+    }
+
+    /// Append one static attribute.
+    fn push_static(&mut self, key: &'static str, value: &'static str) {
         self.entries.push((
             QualName::new(None, ns!(), LocalName::from(key)),
-            value.to_owned(),
+            Cow::Borrowed(value),
         ));
     }
 
@@ -334,13 +190,20 @@ impl CleanAttributes {
     }
 
     /// Drop or rewrite the URL attributes of a linkable element.
-    fn retain_valid_urls(&mut self, policy: &SanitizePolicy, element: &str) {
+    fn retain_valid_urls(&mut self, element: &str) {
         self.entries.retain_mut(|(key, value)| {
             if is_url_attribute(element, key.local.as_ref()) {
-                let Some(url) = policy.sanitize_url(value) else {
+                let Some(url) = sanitize_url(value.as_ref()) else {
                     return false;
                 };
-                *value = url;
+                match url {
+                    Cow::Borrowed(borrowed) => {
+                        if borrowed.len() != value.len() {
+                            *value = Cow::Owned(borrowed.to_owned());
+                        }
+                    }
+                    Cow::Owned(owned) => *value = Cow::Owned(owned),
+                }
             }
             true
         });
@@ -355,21 +218,52 @@ impl CleanAttributes {
         for (key, value) in &mut self.entries {
             if &*key.local == "rel" {
                 if !value.contains("nofollow") {
-                    value.push_str(" nofollow");
+                    value.to_mut().push_str(" nofollow");
                 }
                 nofollow_found = true;
             }
         }
         if !nofollow_found {
-            self.push("rel", "nofollow");
+            self.push_static("rel", "nofollow");
         }
     }
 }
 
+/// Lightweight tracking of whether the most recently started element is `script` or `style`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RecentTag {
+    /// Any tag other than `script` or `style`, or no open tag.
+    #[default]
+    Other,
+    /// An open `script` tag whose character data must be suppressed.
+    Script,
+    /// An open `style` tag whose character data must be suppressed.
+    Style,
+}
+
+impl RecentTag {
+    /// Classify a tag name with the ASCII-only unsafe-element check.
+    ///
+    /// Non-ASCII lookalikes (such as Cyrillic `і`) escape to `\uXXXX` under the
+    /// policy's normalization and therefore never match `script` or `style`.
+    const fn classify(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("script") {
+            Self::Script
+        } else if name.eq_ignore_ascii_case("style") {
+            Self::Style
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Whether this tag suppresses character content and is dropped outright.
+    const fn is_unsafe(self) -> bool {
+        !matches!(self, Self::Other)
+    }
+}
+
 /// The sanitizer state for one document.
-struct SanitizeState<'policy, W: io::Write> {
-    /// The policy being applied.
-    policy: &'policy SanitizePolicy,
+struct SanitizeState<W: io::Write> {
     /// The serializer that writes the surviving tokens.
     ///
     /// The surviving tokens are written by the HTML serializer for the
@@ -379,8 +273,8 @@ struct SanitizeState<'policy, W: io::Write> {
     skip_closing_tag: bool,
     /// The dropped start tags whose end tags are swallowed.
     closing_tags_to_skip: SkipTags,
-    /// The most recently started element name, used for the raw-text guard.
-    most_recently_started_token: String,
+    /// The most recently started unsafe element class, used for the raw-text guard.
+    recent_tag: RecentTag,
     /// Whether a dropped skip-content element is currently suppressing its content.
     skip_element_content: bool,
     /// How many dropped skip-content elements are currently open.
@@ -522,17 +416,13 @@ impl PreparedHtmlSanitizer {
                 capacity: Bytes::new(self.limits.input_bytes.get()),
             });
         }
-        let mut output = self.output.try_checkout()?;
-        let skipped = SkipTags::Prepared(self.skipped.try_checkout()?);
+        let mut output = self.output.checkout()?;
+        let skipped = SkipTags::Prepared(self.skipped.checkout()?);
         output.clear();
         if html.trim().is_empty() {
             output.extend_from_slice(html.as_bytes())?;
         } else {
-            let mut state = SanitizeState::new(
-                &CONTENT_SANITIZE_POLICY,
-                BufferWriter::new(&mut output),
-                skipped,
-            );
+            let mut state = SanitizeState::new(BufferWriter::new(&mut output), skipped);
             state.selected = Some(SelectedLimits {
                 limits: self.limits,
                 tags: 0,
@@ -552,9 +442,9 @@ impl PreparedHtmlSanitizer {
     }
 }
 
-impl<'policy, W: io::Write> SanitizeState<'policy, W> {
+impl<W: io::Write> SanitizeState<W> {
     /// A fresh state with no output.
-    fn new(policy: &'policy SanitizePolicy, writer: W, skipped: SkipTags) -> Self {
+    fn new(writer: W, skipped: SkipTags) -> Self {
         let options = SerializeOpts {
             // The filtered token stream is not a tree: a stray end tag must be
             // written, not panic, and it must not shift a real element's parent.
@@ -563,11 +453,10 @@ impl<'policy, W: io::Write> SanitizeState<'policy, W> {
             ..SerializeOpts::default()
         };
         Self {
-            policy,
             serializer: HtmlSerializer::new(writer, options),
             skip_closing_tag: false,
             closing_tags_to_skip: skipped,
-            most_recently_started_token: String::new(),
+            recent_tag: RecentTag::Other,
             skip_element_content: false,
             skipping_elements_count: 0,
             selected: None,
@@ -609,7 +498,7 @@ impl<'policy, W: io::Write> SanitizeState<'policy, W> {
     /// Write character data through the serializer unless raw or skipped content is
     /// suppressed.
     fn write_text(&mut self, data: &str) {
-        if self.skip_element_content || is_unsafe_element(&self.most_recently_started_token) {
+        if self.skip_element_content || self.recent_tag.is_unsafe() {
             return;
         }
         self.writer_failed = self.serializer.write_text(data).is_err();
@@ -622,14 +511,15 @@ impl<'policy, W: io::Write> SanitizeState<'policy, W> {
     /// so leaving a void element open would suppress the elements that follow it.
     /// A non-void self-closing token keeps its open element, because HTML parsing
     /// ignores the slash and the token is emitted unchanged.
-    fn write_start_tag(&mut self, name: &str, attributes: &CleanAttributes) {
-        let element = qualified_element_name(name);
+    fn write_start_tag(&mut self, local: &LocalName, attributes: &CleanAttributes<'_>) {
+        let name: &str = local.as_ref();
+        let element = QualName::new(None, ns!(html), local.clone());
         let started = self.serializer.start_elem(
             element.clone(),
             attributes
                 .entries
                 .iter()
-                .map(|(name, value)| (name, value.as_str())),
+                .map(|(attr_name, value)| (attr_name, value.as_ref())),
         );
         self.writer_failed = started.is_err();
         if !self.writer_failed && is_void_element(name) {
@@ -638,10 +528,10 @@ impl<'policy, W: io::Write> SanitizeState<'policy, W> {
     }
 
     /// Write one surviving end tag through the serializer.
-    fn write_end_tag(&mut self, name: &str) {
+    fn write_end_tag(&mut self, local: &LocalName) {
         self.writer_failed = self
             .serializer
-            .end_elem(qualified_element_name(name))
+            .end_elem(QualName::new(None, ns!(html), local.clone()))
             .is_err();
     }
 
@@ -649,7 +539,7 @@ impl<'policy, W: io::Write> SanitizeState<'policy, W> {
     fn process_tag(&mut self, tag: &Tag) {
         let name: &str = tag.name.as_ref();
         if tag.kind == TagKind::EndTag {
-            self.process_end_tag(name);
+            self.process_end_tag(&tag.name);
             return;
         }
         if tag.self_closing {
@@ -657,19 +547,19 @@ impl<'policy, W: io::Write> SanitizeState<'policy, W> {
             return;
         }
 
-        self.most_recently_started_token = normalise_element_name(name);
-        if is_unsafe_element(&self.most_recently_started_token) {
+        self.recent_tag = RecentTag::classify(name);
+        if self.recent_tag.is_unsafe() {
             return;
         }
-        if !self.policy.allows_element(name) {
-            if ELEMENTS_SKIPPING_CONTENT.contains(&name) {
+        if !allows_element(name) {
+            if skips_element_content(name) {
                 self.skip_element_content = true;
                 self.skipping_elements_count += 1;
             }
             return;
         }
-        let attributes = self.policy.sanitize_attributes(name, &tag.attrs);
-        if attributes.is_empty() && !SanitizePolicy::allows_element_without_attributes(name) {
+        let attributes = sanitize_attributes(name, &tag.attrs);
+        if attributes.is_empty() && !allows_element_without_attributes(name) {
             self.skip_closing_tag = true;
             if let Err(error) = self.closing_tags_to_skip.push(tag.name.clone())
                 && let Some(limits) = &mut self.selected
@@ -681,41 +571,42 @@ impl<'policy, W: io::Write> SanitizeState<'policy, W> {
         if self.skip_element_content {
             return;
         }
-        self.write_start_tag(name, &attributes);
+        self.write_start_tag(&tag.name, &attributes);
     }
 
     /// Apply the policy to a self-closing tag token.
     fn process_self_closing_tag(&mut self, name: &str, tag: &Tag) {
-        if is_unsafe_element(&normalise_element_name(name)) {
+        if RecentTag::classify(name).is_unsafe() {
             return;
         }
-        if !self.policy.allows_element(name) {
+        if !allows_element(name) {
             return;
         }
-        let attributes = self.policy.sanitize_attributes(name, &tag.attrs);
-        if attributes.is_empty() && !SanitizePolicy::allows_element_without_attributes(name) {
+        let attributes = sanitize_attributes(name, &tag.attrs);
+        if attributes.is_empty() && !allows_element_without_attributes(name) {
             return;
         }
         if self.skip_element_content {
             return;
         }
-        self.write_start_tag(name, &attributes);
+        self.write_start_tag(&tag.name, &attributes);
     }
 
     /// Apply the policy to an end tag token.
-    fn process_end_tag(&mut self, name: &str) {
-        let normalised = normalise_element_name(name);
-        if self.most_recently_started_token == normalised {
-            self.most_recently_started_token.clear();
+    fn process_end_tag(&mut self, local: &LocalName) {
+        let name: &str = local.as_ref();
+        let classified = RecentTag::classify(name);
+        if self.recent_tag == classified {
+            self.recent_tag = RecentTag::Other;
         }
-        if is_unsafe_element(&normalised) {
+        if classified.is_unsafe() {
             return;
         }
         if self.skip_closing_tag
             && self
                 .closing_tags_to_skip
                 .last()
-                .is_some_and(|pending| &**pending == name)
+                .is_some_and(|pending| pending == local)
         {
             self.closing_tags_to_skip.pop();
             if self.closing_tags_to_skip.last().is_none() {
@@ -723,10 +614,10 @@ impl<'policy, W: io::Write> SanitizeState<'policy, W> {
             }
             return;
         }
-        if !self.policy.allows_element(name) {
+        if !allows_element(name) {
             // No element-name regex is declared by this policy, so a disallowed end
             // tag can never be an allowed element's closing tag.
-            if ELEMENTS_SKIPPING_CONTENT.contains(&name) {
+            if skips_element_content(name) {
                 self.skipping_elements_count -= 1;
                 if self.skipping_elements_count == 0 {
                     self.skip_element_content = false;
@@ -737,17 +628,17 @@ impl<'policy, W: io::Write> SanitizeState<'policy, W> {
         if self.skip_element_content {
             return;
         }
-        self.write_end_tag(name);
+        self.write_end_tag(local);
     }
 }
 
 /// The token sink that applies the sanitizer state to every token.
-struct SanitizeSink<'state, 'policy, W: io::Write> {
+struct SanitizeSink<'state, W: io::Write> {
     /// The sanitizer state borrowed for this synchronous tokenizer run.
-    state: &'state RefCell<SanitizeState<'policy, W>>,
+    state: &'state RefCell<SanitizeState<W>>,
 }
 
-impl<W: io::Write> TokenSink for SanitizeSink<'_, '_, W> {
+impl<W: io::Write> TokenSink for SanitizeSink<'_, W> {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
@@ -801,8 +692,7 @@ pub fn sanitize_html(html: &str) -> String {
         return html.to_owned();
     }
     let state = SanitizeState::new(
-        &CONTENT_SANITIZE_POLICY,
-        Vec::new(),
+        Vec::with_capacity(html.len()),
         SkipTags::Ordinary(Vec::new()),
     );
     let bytes = tokenize(html, state).serializer.writer;
@@ -812,10 +702,7 @@ pub fn sanitize_html(html: &str) -> String {
     }
 }
 
-fn tokenize<'policy, W: io::Write>(
-    html: &str,
-    state: SanitizeState<'policy, W>,
-) -> SanitizeState<'policy, W> {
+fn tokenize<W: io::Write>(html: &str, state: SanitizeState<W>) -> SanitizeState<W> {
     let state = RefCell::new(state);
     {
         let input = BufferQueue::default();
@@ -827,325 +714,466 @@ fn tokenize<'policy, W: io::Write>(
     state.into_inner()
 }
 
-fn allow_content_tables(policy: &mut SanitizePolicy) {
-    // AllowTables.
-    policy.allow_element_attributes(
-        &["table"],
-        &["height", "width"],
-        &pattern(NUMBER_OR_PERCENT),
-    );
-    policy.allow_element_attributes(&["table"], &["summary"], &pattern(PARAGRAPH));
-    policy.allow_elements(&["caption"]);
-    policy.allow_element_attributes(&["col", "colgroup"], &["align"], &pattern(CELL_ALIGN));
-    policy.allow_element_attributes(
-        &["col", "colgroup"],
-        &["height", "width"],
-        &pattern(NUMBER_OR_PERCENT),
-    );
-    policy.allow_element_attributes(&["col", "colgroup"], &["span"], &pattern(INTEGER));
-    policy.allow_element_attributes(
-        &["col", "colgroup"],
-        &["valign"],
-        &pattern(CELL_VERTICAL_ALIGN),
-    );
-    policy.allow_element_attributes(&["thead", "tr"], &["align"], &pattern(CELL_ALIGN));
-    policy.allow_element_attributes(&["thead", "tr"], &["valign"], &pattern(CELL_VERTICAL_ALIGN));
-    policy.allow_element_attributes(&["td", "th"], &["abbr"], &pattern(PARAGRAPH));
-    policy.allow_element_attributes(&["td", "th"], &["align"], &pattern(CELL_ALIGN));
-    policy.allow_element_attributes(&["td", "th"], &["colspan", "rowspan"], &pattern(INTEGER));
-    policy.allow_element_attributes(
-        &["td", "th"],
-        &["headers"],
-        &pattern(SPACE_SEPARATED_TOKENS),
-    );
-    policy.allow_element_attributes(
-        &["td", "th"],
-        &["height", "width"],
-        &pattern(NUMBER_OR_PERCENT),
-    );
-    policy.allow_element_attributes(&["td", "th"], &["scope"], &pattern(SCOPE));
-    policy.allow_element_attributes(&["td", "th"], &["valign"], &pattern(CELL_VERTICAL_ALIGN));
-    // The `(?i)|nowrap` rule has an empty alternative that matches every value; the
-    // effective behavior is "any value", which is preserved.
-    policy.allow_element_attributes(&["td", "th"], &["nowrap"], &AttributeValueRule::Any);
-    policy.allow_element_attributes(&["tbody", "tfoot"], &["align"], &pattern(CELL_ALIGN));
-    policy.allow_element_attributes(
-        &["tbody", "tfoot"],
-        &["valign"],
-        &pattern(CELL_VERTICAL_ALIGN),
-    );
-}
-
-/// Build the content policy plus its four additions.
-fn build_content_sanitize_policy() -> SanitizePolicy {
-    let mut policy = SanitizePolicy::new();
-
-    // AllowStandardAttributes: language, direction, identity and title.
-    policy.allow_global_attributes(&["dir"], &pattern(DIRECTION));
-    policy.allow_global_attributes(&["lang"], &pattern(LANGUAGE));
-    policy.allow_global_attributes(&["id"], &pattern(IDENTIFIER));
-    policy.allow_global_attributes(&["title"], &pattern(PARAGRAPH));
-
-    // AllowStandardURLs: parseable URLs that are relative or mailto/http/https,
-    // with rel="nofollow" on link elements.
-    policy.urls.require_parseable = true;
-    policy.urls.allow_relative = true;
-    policy.urls.allowed_schemes = &["mailto", "http", "https"];
-    policy.require_nofollow_on_links = true;
-
-    // Sectioning roots, headings and content grouping.
-    policy.allow_elements(&["article", "aside", "figure", "section", "summary"]);
-    policy.allow_elements(&["h1", "h2", "h3", "h4", "h5", "h6", "hgroup"]);
-    policy.allow_elements(&["br", "div", "hr", "p", "span", "wbr"]);
-    policy.allow_element_attributes(&["details"], &["open"], &pattern(DETAILS_OPEN));
-    policy.allow_element_attributes(&["blockquote"], &["cite"], &AttributeValueRule::Any);
-
-    // Links and image maps.
-    policy.allow_element_attributes(&["a"], &["href"], &AttributeValueRule::Any);
-    policy.allow_element_attributes(&["map"], &["name"], &pattern(MAP_NAME));
-    policy.allow_element_attributes(&["area"], &["alt"], &pattern(PARAGRAPH));
-    policy.allow_element_attributes(&["area"], &["coords"], &pattern(AREA_COORDS));
-    policy.allow_element_attributes(&["area"], &["href"], &AttributeValueRule::Any);
-    policy.allow_element_attributes(&["area"], &["rel"], &pattern(SPACE_SEPARATED_TOKENS));
-    policy.allow_element_attributes(&["area"], &["shape"], &pattern(AREA_SHAPE));
-    policy.allow_element_attributes(&["img"], &["usemap"], &pattern(USEMAP));
-
-    // Phrase and style elements.
-    policy.allow_elements(&[
-        "abbr",
-        "acronym",
-        "cite",
-        "code",
-        "dfn",
-        "em",
-        "figcaption",
-        "mark",
-        "s",
-        "samp",
-        "strong",
-        "sub",
-        "sup",
-        "var",
-    ]);
-    policy.allow_element_attributes(&["q"], &["cite"], &AttributeValueRule::Any);
-    policy.allow_element_attributes(&["time"], &["datetime"], &pattern(ISO8601));
-    policy.allow_elements(&["b", "i", "pre", "small", "strike", "tt", "u"]);
-
-    // Bidirectional and ruby annotation elements.
-    policy.allow_element_attributes(&["bdi", "bdo"], &["dir"], &pattern(DIRECTION));
-    policy.allow_elements(&["rp", "rt", "ruby"]);
-
-    // Change tracking.
-    policy.allow_element_attributes(&["del", "ins"], &["cite"], &pattern(PARAGRAPH));
-    policy.allow_element_attributes(&["del", "ins"], &["datetime"], &pattern(ISO8601));
-
-    // AllowLists.
-    policy.allow_element_attributes(&["ol", "ul"], &["type"], &pattern(LIST_TYPE));
-    policy.allow_element_attributes(&["li"], &["type"], &pattern(LIST_TYPE));
-    policy.allow_element_attributes(&["li"], &["value"], &pattern(INTEGER));
-    policy.allow_elements(&["dl", "dt", "dd"]);
-
-    allow_content_tables(&mut policy);
-
-    // Presentation data: meter and progress values.
-    policy.allow_element_attributes(
-        &["meter"],
-        &["value", "min", "max", "low", "high", "optimum"],
-        &pattern(NUMBER),
-    );
-    policy.allow_element_attributes(&["progress"], &["value", "max"], &pattern(NUMBER));
-
-    // AllowImages.
-    policy.allow_element_attributes(&["img"], &["align"], &pattern(IMAGE_ALIGN));
-    policy.allow_element_attributes(&["img"], &["alt"], &pattern(PARAGRAPH));
-    policy.allow_element_attributes(&["img"], &["height", "width"], &pattern(NUMBER_OR_PERCENT));
-    policy.allow_element_attributes(&["img"], &["src"], &AttributeValueRule::Any);
-
-    // The content owner's own additions.
-    policy.allow_global_attributes(&["class"], &pattern(PARAGRAPH));
-    policy.allow_element_attributes(
-        &["h1", "h2", "h3", "h4", "h5", "h6"],
-        &["id"],
-        &pattern(HTML_ID),
-    );
-    policy.allow_element_attributes(
-        &["span", "code", "pre"],
-        &["style"],
-        &AttributeValueRule::Any,
-    );
-    policy.allow_data_attributes = true;
-
-    policy
-}
-
-/// Compile one policy pattern, or deny the rule when the literal cannot compile.
-///
-/// Every pattern below is a literal policy pattern, so the denial branch is
-/// unreachable in practice; it exists so a policy typo can never panic or admit a
-/// value.
-fn pattern(source: &str) -> AttributeValueRule {
-    Regex::new(source).map_or_else(|_| AttributeValueRule::Deny, AttributeValueRule::Pattern)
-}
-
-// The policy's value patterns. `\s` is the ASCII set `[\t\n\f\r ]`, so it is
-// spelled out instead of Rust's Unicode `\s`.
-
-/// `(?i)^(rtl|ltr)$`
-const DIRECTION: &str = r"(?i)^(rtl|ltr)$";
-/// `[a-zA-Z]{2,20}` — unanchored.
-const LANGUAGE: &str = r"[a-zA-Z]{2,20}";
-/// `[a-zA-Z0-9\:\-_\.]+` — unanchored.
-const IDENTIFIER: &str = r"[a-zA-Z0-9:._-]+";
-/// `^[A-Za-z][A-Za-z0-9_\-:.]*$` — the content owner's heading id rule.
-const HTML_ID: &str = r"^[A-Za-z][A-Za-z0-9:._-]*$";
 /// Paragraph-safe value, with ASCII `\s`.
 const PARAGRAPH: &str = r"^[\p{L}\p{N}\t\n\x0c\r _',\[\]!./\\()-]*$";
 /// Space-separated tokens, with ASCII `\s`.
 const SPACE_SEPARATED_TOKENS: &str = r"^([\t\n\x0c\r \p{L}\p{N}_-]+)$";
-/// `Integer`
-const INTEGER: &str = r"^[0-9]+$";
 /// `Number`
 const NUMBER: &str = r"^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$";
-/// `NumberOrPercent`
-const NUMBER_OR_PERCENT: &str = r"^[0-9]+[%]?$";
 /// `ISO8601` (`time`, `del` and `ins` `datetime`).
 ///
 /// The `.` before the fractional digits is unescaped in the policy pattern, so it
 /// matches any character: `1997-07-16T19:20:30x45` survives and is kept here rather
 /// than silently narrowed.
 const ISO8601: &str = r"^[0-9]{4}(-[0-9]{2}(-[0-9]{2}([ T][0-9]{2}(:[0-9]{2}){1,2}(.[0-9]{1,6})?Z?([-+][0-9]{2}:[0-9]{2})?)?)?)?$";
-/// `ListType`
-const LIST_TYPE: &str = r"(?i)^(circle|disc|square|a|A|i|I|1)$";
-/// `CellAlign`
-const CELL_ALIGN: &str = r"(?i)^(center|justify|left|right|char)$";
-/// `CellVerticalAlign`
-const CELL_VERTICAL_ALIGN: &str = r"(?i)^(baseline|bottom|middle|top)$";
-/// `ImageAlign`
-const IMAGE_ALIGN: &str =
-    r"(?i)^(left|right|top|texttop|middle|absmiddle|baseline|bottom|absbottom)$";
 /// The image-map `name` rule.
 const MAP_NAME: &str = r"^([\p{L}\p{N}_-]+)$";
-/// The image-map `coords` rule.
-const AREA_COORDS: &str = r"^([0-9]+,)+[0-9]+$";
-/// The image-map `shape` rule.
-const AREA_SHAPE: &str = r"(?i)^(default|circle|rect|poly)$";
-/// The image `usemap` rule.
-const USEMAP: &str = r"(?i)^#[\p{L}\p{N}_-]+$";
-/// The table-cell `scope` rule; unanchored.
-const SCOPE: &str = r"(?i)(?:row|col)(?:group)?";
-/// `(?i)^(|open)$` — the `details` `open` rule.
-const DETAILS_OPEN: &str = r"(?i)^(?:open)?$";
 
-/// Whether this normalized element name is one the policy refuses outright.
-fn is_unsafe_element(normalised: &str) -> bool {
-    normalised == "script" || normalised == "style"
+/// Whether the policy allows this element name.
+fn allows_element(element: &str) -> bool {
+    matches!(
+        element,
+        "a" | "abbr"
+            | "acronym"
+            | "area"
+            | "article"
+            | "aside"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "blockquote"
+            | "br"
+            | "caption"
+            | "cite"
+            | "code"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "del"
+            | "details"
+            | "dfn"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "figcaption"
+            | "figure"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "hgroup"
+            | "hr"
+            | "i"
+            | "img"
+            | "ins"
+            | "li"
+            | "map"
+            | "mark"
+            | "meter"
+            | "ol"
+            | "p"
+            | "pre"
+            | "progress"
+            | "q"
+            | "rp"
+            | "rt"
+            | "ruby"
+            | "s"
+            | "samp"
+            | "section"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "sub"
+            | "summary"
+            | "sup"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "time"
+            | "tr"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+            | "wbr"
+    )
 }
 
-/// The elements valid without any attribute.
-///
-/// It decides whether an allowed element survives after its attributes are filtered
-/// out; it is not an allow list.
-const ELEMENTS_WITHOUT_ATTRIBUTES: &[&str] = &[
-    "abbr",
-    "acronym",
-    "address",
-    "article",
-    "aside",
-    "audio",
-    "b",
-    "bdi",
-    "blockquote",
-    "body",
-    "br",
-    "button",
-    "canvas",
-    "caption",
-    "center",
-    "cite",
-    "code",
-    "col",
-    "colgroup",
-    "datalist",
-    "dd",
-    "del",
-    "details",
-    "dfn",
-    "div",
-    "dl",
-    "dt",
-    "em",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "head",
-    "header",
-    "hgroup",
-    "hr",
-    "html",
-    "i",
-    "ins",
-    "kbd",
-    "li",
-    "mark",
-    "marquee",
-    "nav",
-    "ol",
-    "optgroup",
-    "option",
-    "p",
-    "picture",
-    "pre",
-    "q",
-    "rp",
-    "rt",
-    "ruby",
-    "s",
-    "samp",
-    "script",
-    "section",
-    "select",
-    "small",
-    "span",
-    "strike",
-    "strong",
-    "style",
-    "sub",
-    "summary",
-    "sup",
-    "svg",
-    "table",
-    "tbody",
-    "td",
-    "textarea",
-    "tfoot",
-    "th",
-    "thead",
-    "title",
-    "time",
-    "tr",
-    "tt",
-    "u",
-    "ul",
-    "var",
-    "video",
-    "wbr",
-];
+/// Whether the policy emits this element when no attribute survived.
+fn allows_element_without_attributes(element: &str) -> bool {
+    matches!(
+        element,
+        "abbr"
+            | "acronym"
+            | "address"
+            | "article"
+            | "aside"
+            | "audio"
+            | "b"
+            | "bdi"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "button"
+            | "canvas"
+            | "caption"
+            | "center"
+            | "cite"
+            | "code"
+            | "col"
+            | "colgroup"
+            | "datalist"
+            | "dd"
+            | "del"
+            | "details"
+            | "dfn"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "html"
+            | "i"
+            | "ins"
+            | "kbd"
+            | "li"
+            | "mark"
+            | "marquee"
+            | "nav"
+            | "ol"
+            | "optgroup"
+            | "option"
+            | "p"
+            | "picture"
+            | "pre"
+            | "q"
+            | "rp"
+            | "rt"
+            | "ruby"
+            | "s"
+            | "samp"
+            | "script"
+            | "section"
+            | "select"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "style"
+            | "sub"
+            | "summary"
+            | "sup"
+            | "svg"
+            | "table"
+            | "tbody"
+            | "td"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "time"
+            | "tr"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+            | "video"
+            | "wbr"
+    )
+}
 
-/// The elements marked as skip-content.
-///
-/// When a disallowed element in this set is opened, its character content is not
-/// emitted until its closing tag.
-const ELEMENTS_SKIPPING_CONTENT: &[&str] = &[
-    "frame", "frameset", "iframe", "noembed", "noframes", "noscript", "nostyle", "object",
-    "script", "style", "title",
-];
+/// Whether a disallowed element suppresses its character content until closed.
+fn skips_element_content(element: &str) -> bool {
+    matches!(
+        element,
+        "frame"
+            | "frameset"
+            | "iframe"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "nostyle"
+            | "object"
+            | "script"
+            | "style"
+            | "title"
+    )
+}
+
+/// Whether an element-specific attribute rule allows `value`.
+fn element_rule_matches(element: &str, attribute: &str, value: &str) -> bool {
+    match (element, attribute) {
+        ("blockquote" | "q", "cite")
+        | ("a" | "area", "href")
+        | ("img", "src")
+        | ("td" | "th", "nowrap")
+        | ("span" | "code" | "pre", "style") => true,
+        ("details", "open") => is_details_open(value),
+        ("map", "name") => is_map_name(value),
+        ("area" | "img", "alt")
+        | ("del" | "ins", "cite")
+        | ("table", "summary")
+        | ("td" | "th", "abbr") => is_paragraph(value),
+        ("area", "coords") => is_area_coords(value),
+        ("area", "rel") | ("td" | "th", "headers") => is_space_separated_tokens(value),
+        ("area", "shape") => is_area_shape(value),
+        ("img", "usemap") => is_usemap(value),
+        ("img", "align") => is_image_align(value),
+        ("img" | "table" | "col" | "colgroup" | "td" | "th", "height" | "width") => {
+            is_number_or_percent(value)
+        }
+        ("time" | "del" | "ins", "datetime") => is_iso8601(value),
+        ("bdi" | "bdo", "dir") => is_direction(value),
+        ("ol" | "ul" | "li", "type") => is_list_type(value),
+        ("li", "value") | ("col" | "colgroup", "span") | ("td" | "th", "colspan" | "rowspan") => {
+            is_integer(value)
+        }
+        ("col" | "colgroup" | "thead" | "tr" | "td" | "th" | "tbody" | "tfoot", "align") => {
+            is_cell_align(value)
+        }
+        ("col" | "colgroup" | "thead" | "tr" | "td" | "th" | "tbody" | "tfoot", "valign") => {
+            is_cell_vertical_align(value)
+        }
+        ("td" | "th", "scope") => is_scope(value),
+        ("meter", "value" | "min" | "max" | "low" | "high" | "optimum")
+        | ("progress", "value" | "max") => is_number(value),
+        ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", "id") => is_html_id(value),
+        _ => false,
+    }
+}
+
+/// Whether a global attribute rule allows `value`.
+fn global_rule_matches(attribute: &str, value: &str) -> bool {
+    match attribute {
+        "dir" => is_direction(value),
+        "lang" => is_language(value),
+        "id" => is_identifier(value),
+        "title" | "class" => is_paragraph(value),
+        _ => false,
+    }
+}
+
+/// `(?i)^(rtl|ltr)$`
+const fn is_direction(value: &str) -> bool {
+    value.eq_ignore_ascii_case("rtl") || value.eq_ignore_ascii_case("ltr")
+}
+
+/// `[a-zA-Z]{2,20}` — unanchored.
+fn is_language(value: &str) -> bool {
+    let mut prev_alpha = false;
+    for byte in value.bytes() {
+        if byte.is_ascii_alphabetic() {
+            if prev_alpha {
+                return true;
+            }
+            prev_alpha = true;
+        } else {
+            prev_alpha = false;
+        }
+    }
+    false
+}
+
+/// `[a-zA-Z0-9:._-]+` — unanchored.
+fn is_identifier(value: &str) -> bool {
+    value
+        .bytes()
+        .any(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'_' | b'-'))
+}
+
+/// `^[A-Za-z][A-Za-z0-9:._-]*$` — heading id rule.
+fn is_html_id(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'_' | b'-'))
+}
+
+/// Paragraph-safe value, with ASCII fast-path and Unicode regex fallback.
+fn is_paragraph(value: &str) -> bool {
+    static PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(PARAGRAPH).ok());
+    if value.is_ascii() {
+        return value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'\t'
+                        | b'\n'
+                        | 0x0c
+                        | b'\r'
+                        | b' '
+                        | b'_'
+                        | b'\''
+                        | b','
+                        | b'['
+                        | b']'
+                        | b'!'
+                        | b'.'
+                        | b'/'
+                        | b'\\'
+                        | b'('
+                        | b')'
+                        | b'-'
+                )
+        });
+    }
+    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+}
+
+/// Space-separated tokens, with ASCII fast-path and Unicode regex fallback.
+fn is_space_separated_tokens(value: &str) -> bool {
+    static PATTERN: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(SPACE_SEPARATED_TOKENS).ok());
+    if value.is_empty() {
+        return false;
+    }
+    if value.is_ascii() {
+        return value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' ' | b'_' | b'-')
+        });
+    }
+    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+}
+
+/// `^[0-9]+$`
+fn is_integer(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `^[0-9]+[%]?$`
+fn is_number_or_percent(value: &str) -> bool {
+    let digits = value.strip_suffix('%').unwrap_or(value);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$`
+fn is_number(value: &str) -> bool {
+    static PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(NUMBER).ok());
+    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+}
+
+/// `ISO8601` (`time`, `del` and `ins` `datetime`).
+fn is_iso8601(value: &str) -> bool {
+    static PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(ISO8601).ok());
+    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+}
+
+/// `(?i)^(circle|disc|square|a|A|i|I|1)$`
+fn is_list_type(value: &str) -> bool {
+    value.eq_ignore_ascii_case("circle")
+        || value.eq_ignore_ascii_case("disc")
+        || value.eq_ignore_ascii_case("square")
+        || value.eq_ignore_ascii_case("a")
+        || value.eq_ignore_ascii_case("i")
+        || value == "1"
+}
+
+/// `(?i)^(center|justify|left|right|char)$`
+const fn is_cell_align(value: &str) -> bool {
+    value.eq_ignore_ascii_case("center")
+        || value.eq_ignore_ascii_case("justify")
+        || value.eq_ignore_ascii_case("left")
+        || value.eq_ignore_ascii_case("right")
+        || value.eq_ignore_ascii_case("char")
+}
+
+/// `(?i)^(baseline|bottom|middle|top)$`
+const fn is_cell_vertical_align(value: &str) -> bool {
+    value.eq_ignore_ascii_case("baseline")
+        || value.eq_ignore_ascii_case("bottom")
+        || value.eq_ignore_ascii_case("middle")
+        || value.eq_ignore_ascii_case("top")
+}
+
+/// `(?i)^(left|right|top|texttop|middle|absmiddle|baseline|bottom|absbottom)$`
+const fn is_image_align(value: &str) -> bool {
+    value.eq_ignore_ascii_case("left")
+        || value.eq_ignore_ascii_case("right")
+        || value.eq_ignore_ascii_case("top")
+        || value.eq_ignore_ascii_case("texttop")
+        || value.eq_ignore_ascii_case("middle")
+        || value.eq_ignore_ascii_case("absmiddle")
+        || value.eq_ignore_ascii_case("baseline")
+        || value.eq_ignore_ascii_case("bottom")
+        || value.eq_ignore_ascii_case("absbottom")
+}
+
+/// `^([\p{L}\p{N}_-]+)$`
+fn is_map_name(value: &str) -> bool {
+    static PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(MAP_NAME).ok());
+    if value.is_empty() {
+        return false;
+    }
+    if value.is_ascii() {
+        return value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    }
+    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+}
+
+/// `^([0-9]+,)+[0-9]+$`
+fn is_area_coords(value: &str) -> bool {
+    let mut count = 0usize;
+    for part in value.split(',') {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+/// `(?i)^(default|circle|rect|poly)$`
+const fn is_area_shape(value: &str) -> bool {
+    value.eq_ignore_ascii_case("default")
+        || value.eq_ignore_ascii_case("circle")
+        || value.eq_ignore_ascii_case("rect")
+        || value.eq_ignore_ascii_case("poly")
+}
+
+/// `(?i)^#[\p{L}\p{N}_-]+$`
+fn is_usemap(value: &str) -> bool {
+    value.strip_prefix('#').is_some_and(is_map_name)
+}
+
+/// `(?i)(?:row|col)(?:group)?` — unanchored.
+fn is_scope(value: &str) -> bool {
+    value
+        .as_bytes()
+        .windows(3)
+        .any(|window| window.eq_ignore_ascii_case(b"row") || window.eq_ignore_ascii_case(b"col"))
+}
+
+/// `(?i)^(?:open)?$`
+const fn is_details_open(value: &str) -> bool {
+    value.is_empty() || value.eq_ignore_ascii_case("open")
+}
 
 /// Whether this element is a link element for the `rel="nofollow"` rule.
 fn is_link_element(element: &str) -> bool {
@@ -1164,47 +1192,24 @@ fn is_url_attribute(element: &str, attribute: &str) -> bool {
     }
 }
 
-/// Normalize an element name: quote to ASCII and lowercase, escaping non-ASCII.
-///
-/// A lookalike such as a Cyrillic `і` in `scrіpt` becomes `scr\u0456pt` and can never
-/// equal `script`.
-fn normalise_element_name(value: &str) -> String {
-    let mut normalised = String::with_capacity(value.len());
-    for character in value.chars() {
-        if character.is_ascii() {
-            if character == '"' || character == '\\' {
-                normalised.push('\\');
-            }
-            normalised.push(character.to_ascii_lowercase());
-            continue;
-        }
-        let code = u32::from(character);
-        if code <= 0xffff {
-            let _ = write!(normalised, "\\u{code:04x}");
-        } else {
-            let _ = write!(normalised, "\\U{code:08x}");
-        }
-    }
-    normalised
-}
-
 /// The attribute name the policy sees.
 ///
 /// A single lowercased attribute name is kept, so a prefixed name is rendered as
 /// `prefix:local` here.
-fn attribute_key(attribute: &html5ever::Attribute) -> String {
+fn attribute_key(attribute: &html5ever::Attribute) -> Cow<'_, str> {
     let local: &str = attribute.name.local.as_ref();
-    attribute.name.prefix.as_ref().map_or_else(
-        || local.to_owned(),
-        |prefix| {
+    attribute
+        .name
+        .prefix
+        .as_ref()
+        .map_or(Cow::Borrowed(local), |prefix| {
             let prefix: &str = prefix.as_ref();
             let mut key = String::with_capacity(prefix.len() + 1 + local.len());
             key.push_str(prefix);
             key.push(':');
             key.push_str(local);
-            key
-        },
-    )
+            Cow::Owned(key)
+        })
 }
 
 /// The data-attribute rule.
@@ -1221,13 +1226,8 @@ fn is_data_attribute(value: &str) -> bool {
         return false;
     }
     !rest
-        .chars()
-        .any(|character| character.is_ascii_uppercase() || character == ';')
-}
-
-/// Whether the value contains an ASCII control character.
-fn has_control_characters(value: &str) -> bool {
-    value.chars().any(|character| character.is_ascii_control())
+        .bytes()
+        .any(|byte| byte.is_ascii_uppercase() || byte == b';')
 }
 
 /// Whether the value contains a `%` that is not followed by two hex digits.
@@ -1252,32 +1252,27 @@ fn has_invalid_percent_escape(value: &str) -> bool {
 }
 
 /// The URL scheme classification, including a malformed absolute prefix.
-enum ParsedScheme {
+enum ParsedScheme<'a> {
     Invalid,
     Relative,
-    Absolute(String),
+    Absolute(Cow<'a, str>),
 }
 
 /// Classify a value's scheme, distinguishing an absolute location from a relative
 /// one.
-fn parse_scheme(value: &str) -> ParsedScheme {
-    let first_segment_end = value
-        .char_indices()
-        .find_map(|(index, character)| {
-            if character == '/' || character == '?' || character == '#' {
-                Some(index)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(value.len());
+fn parse_scheme(value: &str) -> ParsedScheme<'_> {
+    let first_segment_end = value.find(['/', '?', '#']).unwrap_or(value.len());
     let Some(first_segment) = value.get(..first_segment_end) else {
         return ParsedScheme::Invalid;
     };
     match first_segment.split_once(':') {
         Some((prefix, _rest)) => {
             if is_valid_scheme(prefix) {
-                ParsedScheme::Absolute(prefix.to_ascii_lowercase())
+                if prefix.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    ParsedScheme::Absolute(Cow::Owned(prefix.to_ascii_lowercase()))
+                } else {
+                    ParsedScheme::Absolute(Cow::Borrowed(prefix))
+                }
             } else {
                 ParsedScheme::Invalid
             }
@@ -1289,71 +1284,115 @@ fn parse_scheme(value: &str) -> ParsedScheme {
 /// Whether the prefix is a valid URL scheme: a letter followed by letters, digits,
 /// `+`, `-` or `.`.
 fn is_valid_scheme(prefix: &str) -> bool {
-    let mut characters = prefix.chars();
-    match characters.next() {
-        Some(first) if first.is_ascii_alphabetic() => {}
-        _ => return false,
-    }
-    characters
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.'))
+    let mut bytes = prefix.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
 /// Serialize a syntactically admitted URL with its original escaped component hints.
 pub fn encode_reference_url(raw: &str) -> Option<String> {
     match parse_scheme(raw) {
         ParsedScheme::Invalid => None,
-        ParsedScheme::Relative => encode_content_url(raw, None),
-        ParsedScheme::Absolute(scheme) => encode_content_url(raw, Some(&scheme)),
+        ParsedScheme::Relative => encode_content_url(raw, None).map(Cow::into_owned),
+        ParsedScheme::Absolute(scheme) => {
+            encode_content_url(raw, Some(scheme.as_ref())).map(Cow::into_owned)
+        }
     }
 }
 
 /// Encode the URL components consumed by the sanitation policy. Raw query and
 /// opaque data remain untouched; paths/fragments retain valid original escapes.
-fn encode_content_url(raw: &str, scheme: Option<&str>) -> Option<String> {
+fn encode_content_url<'a>(raw: &'a str, scheme: Option<&str>) -> Option<Cow<'a, str>> {
     let (before_fragment, fragment) = raw
         .split_once('#')
-        .map_or((raw, None), |(a, b)| (a, Some(b)));
+        .map_or((raw, None), |(before, after)| (before, Some(after)));
     let (address, query) = before_fragment
         .split_once('?')
-        .map_or((before_fragment, None), |(a, b)| (a, Some(b)));
-    let mut result = String::new();
-    let rest = if let Some(scheme) = scheme {
-        result.push_str(scheme);
-        result.push(':');
-        address.get(scheme.len() + 1..)?
-    } else {
-        address
+        .map_or((before_fragment, None), |(before, after)| {
+            (before, Some(after))
+        });
+    let (scheme_unchanged, rest) = match scheme {
+        Some(scheme) => (raw.starts_with(scheme), address.get(scheme.len() + 1..)?),
+        None => (true, address),
+    };
+    let encoded_fragment = match fragment {
+        Some(value) if !value.is_empty() => Some(encode_content_component(value, true)?),
+        Some(_) | None => None,
+    };
+    let fragment_unchanged = match (fragment, &encoded_fragment) {
+        (None, None) | (Some(_), Some(Cow::Borrowed(_))) => true,
+        (None, Some(_)) | (Some(_), None | Some(Cow::Owned(_))) => false,
     };
     if scheme.is_some() && !rest.starts_with('/') {
-        result.push_str(rest);
-    } else {
-        let has_authority =
-            rest.starts_with("//") && (scheme.is_some() || !rest.starts_with("///"));
-        let (authority, path) = if has_authority {
-            let tail = &rest[2..];
-            let end = tail.find('/').unwrap_or(tail.len());
-            (Some(&tail[..end]), &tail[end..])
-        } else {
-            (None, rest)
-        };
-        if let Some(authority) = authority {
-            let authority = encode_content_authority(authority, scheme)?;
-            if !authority.is_empty() || (scheme.is_some() && !path.is_empty()) {
-                result.push_str("//");
-                result.push_str(&authority);
-            }
+        if scheme_unchanged && fragment_unchanged {
+            return Some(Cow::Borrowed(raw));
         }
-        result.push_str(&encode_content_component(path, false)?);
+        let mut result = String::with_capacity(raw.len());
+        if let Some(scheme) = scheme {
+            result.push_str(scheme);
+            result.push(':');
+        }
+        result.push_str(rest);
+        if let Some(query) = query {
+            result.push('?');
+            result.push_str(query);
+        }
+        if let Some(fragment) = encoded_fragment {
+            result.push('#');
+            result.push_str(&fragment);
+        }
+        return Some(Cow::Owned(result));
     }
+    let has_authority = rest.starts_with("//") && (scheme.is_some() || !rest.starts_with("///"));
+    let (authority, path) = if has_authority {
+        let tail = rest.strip_prefix("//")?;
+        let end = tail.find('/').unwrap_or(tail.len());
+        let (auth, path) = tail.split_at(end);
+        (Some(auth), path)
+    } else {
+        (None, rest)
+    };
+    let encoded_authority = match authority {
+        Some(authority) => Some(encode_content_authority(authority, scheme)?),
+        None => None,
+    };
+    let emit_authority = encoded_authority
+        .as_ref()
+        .is_some_and(|auth| !auth.is_empty() || (scheme.is_some() && !path.is_empty()));
+    let encoded_path = encode_content_component(path, false)?;
+    let authority_unchanged = match &encoded_authority {
+        None => true,
+        Some(Cow::Borrowed(_)) => emit_authority,
+        Some(Cow::Owned(_)) => false,
+    };
+    if scheme_unchanged
+        && authority_unchanged
+        && matches!(encoded_path, Cow::Borrowed(_))
+        && fragment_unchanged
+    {
+        return Some(Cow::Borrowed(raw));
+    }
+    let mut result = String::with_capacity(raw.len());
+    if let Some(scheme) = scheme {
+        result.push_str(scheme);
+        result.push(':');
+    }
+    if emit_authority && let Some(authority) = encoded_authority {
+        result.push_str("//");
+        result.push_str(&authority);
+    }
+    result.push_str(&encoded_path);
     if let Some(query) = query {
         result.push('?');
         result.push_str(query);
     }
-    if let Some(fragment) = fragment.filter(|v| !v.is_empty()) {
+    if let Some(fragment) = encoded_fragment {
         result.push('#');
-        result.push_str(&encode_content_component(fragment, true)?);
+        result.push_str(&fragment);
     }
-    Some(result)
+    Some(Cow::Owned(result))
 }
 
 fn unescape_content_component(raw: &str) -> Option<Vec<u8>> {
@@ -1362,58 +1401,73 @@ fn unescape_content_component(raw: &str) -> Option<Vec<u8>> {
     }
     Some(percent_encoding::percent_decode_str(raw).collect())
 }
-fn content_path_safe(byte: u8, fragment: bool) -> bool {
+const fn content_path_safe(byte: u8, fragment: bool) -> bool {
     byte.is_ascii_alphanumeric()
-        || b"-_.~$&+,/:;=@".contains(&byte)
-        || (fragment && b"?!()*".contains(&byte))
+        || matches!(
+            byte,
+            b'-' | b'_'
+                | b'.'
+                | b'~'
+                | b'$'
+                | b'&'
+                | b'+'
+                | b','
+                | b'/'
+                | b':'
+                | b';'
+                | b'='
+                | b'@'
+        )
+        || (fragment && matches!(byte, b'?' | b'!' | b'(' | b')' | b'*'))
 }
-fn encode_content_component(raw: &str, fragment: bool) -> Option<String> {
-    let decoded = unescape_content_component(raw)?;
-    if raw
-        .bytes()
-        .all(|byte| content_path_safe(byte, fragment) || b"!'()*[]%".contains(&byte))
-    {
-        return Some(raw.to_owned());
+fn encode_content_component(raw: &str, fragment: bool) -> Option<Cow<'_, str>> {
+    if has_invalid_percent_escape(raw) {
+        return None;
     }
-    let mut result = String::new();
-    for byte in decoded {
+    if raw.bytes().all(|byte| {
+        content_path_safe(byte, fragment)
+            || matches!(byte, b'!' | b'\'' | b'(' | b')' | b'*' | b'[' | b']' | b'%')
+    }) {
+        return Some(Cow::Borrowed(raw));
+    }
+    let mut result = String::with_capacity(raw.len());
+    for byte in percent_encoding::percent_decode_str(raw) {
         if content_path_safe(byte, fragment) {
             result.push(char::from(byte));
         } else {
             let _ = write!(result, "%{byte:02X}");
         }
     }
-    Some(result)
+    Some(Cow::Owned(result))
 }
-fn content_host_safe(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:[]<>\"".contains(&byte)
+const fn content_host_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'_'
+                | b'.'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'['
+                | b']'
+                | b'<'
+                | b'>'
+                | b'"'
+        )
 }
-fn encode_content_authority(authority: &str, scheme: Option<&str>) -> Option<String> {
-    let (user, host) = authority
-        .rsplit_once('@')
-        .map_or((None, authority), |(u, h)| (Some(u), h));
-    let mut result = String::new();
-    if let Some(user) = user {
-        if !crate::url_text::valid_raw_userinfo(user) {
-            return None;
-        }
-        let (name, password) = user
-            .split_once(':')
-            .map_or((user, None), |(n, p)| (n, Some(p)));
-        for (index, value) in std::iter::once(name).chain(password).enumerate() {
-            if index != 0 {
-                result.push(':');
-            }
-            for byte in unescape_content_component(value)? {
-                if byte.is_ascii_alphanumeric() || b"-_.~$&+,;=".contains(&byte) {
-                    result.push(char::from(byte));
-                } else {
-                    let _ = write!(result, "%{byte:02X}");
-                }
-            }
-        }
-        result.push('@');
-    }
+/// Validate a host component and report whether it consists solely of safe ASCII bytes.
+fn validate_content_host(host: &str, scheme: Option<&str>) -> Option<bool> {
     let port_valid = |port: &str| {
         port.is_empty()
             || port
@@ -1426,10 +1480,10 @@ fn encode_content_authority(authority: &str, scheme: Option<&str>) -> Option<Str
     let bracketed = host.starts_with('[');
     if bracketed {
         let end = host.rfind(']')?;
-        if !port_valid(&host[end + 1..]) {
+        if !port_valid(host.get(end + 1..)?) {
             return None;
         }
-        let decoded = unescape_content_component(&host[1..end])?;
+        let decoded = unescape_content_component(host.get(1..end)?)?;
         let text = std::str::from_utf8(&decoded).ok()?;
         let address = match text.split_once('%') {
             Some((_, "")) => return None,
@@ -1443,15 +1497,17 @@ fn encode_content_authority(authority: &str, scheme: Option<&str>) -> Option<Str
         } else {
             host.rfind(':')?
         };
-        if !port_valid(&host[index..]) {
+        if !port_valid(host.get(index..)?) {
             return None;
         }
     }
     let bytes = host.as_bytes();
     let mut index = 0;
     let zone = if bracketed { host.find("%25") } else { None };
+    let mut host_plain_ascii = true;
     while let Some(&byte) = bytes.get(index) {
         if byte == b'%' {
+            host_plain_ascii = false;
             let escaped = host.get(index..index + 3)?;
             let decoded = *unescape_content_component(escaped)?.first()?;
             if zone.is_some_and(|start| index >= start) {
@@ -1463,20 +1519,70 @@ fn encode_content_authority(authority: &str, scheme: Option<&str>) -> Option<Str
             }
             index += 3;
         } else {
-            if byte < 128 && !content_host_safe(byte) {
+            if byte >= 128 {
+                host_plain_ascii = false;
+            } else if !content_host_safe(byte) {
                 return None;
             }
             index += 1;
         }
     }
-    for byte in unescape_content_component(host)? {
-        if content_host_safe(byte) {
-            result.push(char::from(byte));
-        } else {
-            let _ = write!(result, "%{byte:02X}");
+    Some(host_plain_ascii)
+}
+
+/// Validate and percent-encode an authority's userinfo prefix.
+fn append_encoded_userinfo(user: &str, result: &mut String) -> Option<()> {
+    if !crate::url_text::valid_raw_userinfo(user) {
+        return None;
+    }
+    let (name, password) = user
+        .split_once(':')
+        .map_or((user, None), |(n, p)| (n, Some(p)));
+    for (index, value) in std::iter::once(name).chain(password).enumerate() {
+        if index != 0 {
+            result.push(':');
+        }
+        for byte in unescape_content_component(value)? {
+            if byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b',' | b';' | b'='
+                )
+            {
+                result.push(char::from(byte));
+            } else {
+                let _ = write!(result, "%{byte:02X}");
+            }
         }
     }
-    Some(result)
+    result.push('@');
+    Some(())
+}
+
+fn encode_content_authority<'a>(authority: &'a str, scheme: Option<&str>) -> Option<Cow<'a, str>> {
+    let (user, host) = authority
+        .rsplit_once('@')
+        .map_or((None, authority), |(u, h)| (Some(u), h));
+    let host_plain_ascii = validate_content_host(host, scheme)?;
+    if user.is_none() && host_plain_ascii {
+        return Some(Cow::Borrowed(host));
+    }
+    let mut result = String::with_capacity(authority.len());
+    if let Some(user) = user {
+        append_encoded_userinfo(user, &mut result)?;
+    }
+    if host_plain_ascii {
+        result.push_str(host);
+    } else {
+        for byte in unescape_content_component(host)? {
+            if content_host_safe(byte) {
+                result.push(char::from(byte));
+            } else {
+                let _ = write!(result, "%{byte:02X}");
+            }
+        }
+    }
+    Some(Cow::Owned(result))
 }
 
 /// Whether this element name is a void element for the serializer's element stack.
@@ -1506,9 +1612,4 @@ fn is_void_element(name: &str) -> bool {
             | "track"
             | "wbr"
     )
-}
-
-/// One element name in the HTML namespace for the serializer.
-fn qualified_element_name(name: &str) -> QualName {
-    QualName::new(None, ns!(html), LocalName::from(name))
 }

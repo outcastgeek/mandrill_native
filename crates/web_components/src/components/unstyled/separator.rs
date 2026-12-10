@@ -193,32 +193,74 @@ impl SeparatorProps {
 }
 
 #[must_use]
-/// Renders separator markup. Emits client-side event bindings for its controls.
-pub fn Separator(props: &SeparatorProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders separator markup with optional extra classes appended.
+pub(crate) fn render_separator_with_extra_class(
+    props: &SeparatorProps,
+    extra_class: &str,
+) -> Markup {
+    let attrs = &props.attributes;
+    let is_vertical = props.orientation == "vertical";
+    let base_classes = if is_vertical {
+        "inline-block h-full"
+    } else {
+        "w-full"
+    };
+    let spacing_class = match (props.orientation, props.spacing) {
+        ("vertical", "none") => "mx-0",
+        ("vertical", "sm") => "mx-2",
+        ("vertical", "lg") => "mx-6",
+        ("vertical", _) => "mx-4",
+        (_, "none") => "my-0",
+        (_, "sm") => "my-2",
+        (_, "lg") => "my-6",
+        (_, _) => "my-4",
+    };
+    let style_class = match props.style {
+        "dashed" => "border-dashed",
+        "dotted" => "border-dotted",
+        _ => "border-solid",
+    };
+    let orientation_class = if is_vertical {
+        "border-l h-full w-0"
+    } else {
+        "border-t w-full h-0"
+    };
+    let line_class_parts = ["border-border", style_class, orientation_class];
+    let line_classes = shared::render_classes(&line_class_parts);
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&[
+                base_classes,
+                spacing_class,
+                props.class.as_str(),
+                extra_class,
+            ]))
             role="separator"
-            aria-orientation=(shared::attr_value(&attrs, "aria-orientation").unwrap_or("horizontal"))
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            data-on:load=[shared::attr_value(&attrs, "data-on:load")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
+            aria-orientation=(if is_vertical { "vertical" } else { "horizontal" })
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-on:click=[shared::attr_value(attrs, "data-on:click")]
+            data-on:load=[shared::attr_value(attrs, "data-on:load")]
+            data-show=[shared::attr_value(attrs, "data-show")]
+            data-bind=[shared::attr_value(attrs, "data-bind")]
         {
             @if props.has_text && !props.text.is_empty() {
                 div class=(props.build_text_container_classes()) {
-                    div class=(props.build_line_classes()) style="flex: 1;" {}
+                    div class=(line_classes) style="flex: 1;" {}
                     span class=(props.build_text_classes()) { (props.text) }
-                    div class=(props.build_line_classes()) style="flex: 1;" {}
+                    div class=(line_classes) style="flex: 1;" {}
                 }
             } @else {
-                div class=(props.build_line_classes()) {}
+                div class=(line_classes) {}
             }
         }
     }
+}
+
+#[must_use]
+/// Renders separator markup. Emits client-side event bindings for its controls.
+pub fn Separator(props: &SeparatorProps) -> Markup {
+    render_separator_with_extra_class(props, "")
 }
 
 #[must_use]

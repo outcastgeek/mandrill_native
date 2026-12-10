@@ -38,7 +38,10 @@ struct Scratch {
     path: FixedVector<'static, Frame>,
 }
 /// Affine validation scratch and writer owners returned when checking ends or unwinds.
-struct Lease(/** Physical backing owner retaining this payload generation until final release. */ SlotLease<'static, Scratch>);
+struct Lease(
+    /** Physical backing owner retaining this payload generation until final release. */
+    SlotLease<'static, Scratch>,
+);
 impl Drop for Lease {
     fn drop(&mut self) {
         self.0.path.clear();
@@ -132,7 +135,7 @@ impl PreparedJsonValidationPool {
         &self,
         limits: super::ParseLimits,
     ) -> Result<PreparedJsonLimitsReservation, MemoryError> {
-        let scratch = Lease(self.scratch.try_checkout()?);
+        let scratch = Lease(self.scratch.checkout()?);
         let writer = self.writers.admit_serde_counting(JsonWriterPolicy {
             bytes: limits.bytes,
             depth: limits.depth,
@@ -291,12 +294,11 @@ impl PreparedJsonValidationPool {
     }
     /// Checks structural parse limits using the already-admitted traversal scratch.
     fn check_parse_with_scratch(
-        value: super::PreparedJsonValue<'_>,
+        root: super::PreparedJsonValue<'_>,
         limits: &super::ParseLimits,
         mut scratch: Lease,
         mut writer: super::JsonWriter,
     ) -> Result<(), SchemaIssue> {
-        let root = View::Managed(value);
         let mut nodes = 0usize;
         let mut current = Some(root);
         loop {
@@ -316,42 +318,47 @@ impl PreparedJsonValidationPool {
                 if nodes > limits.nodes.get() {
                     return Err(limit(SchemaResource::Steps));
                 }
-                if let Kind::Array(count) | Kind::Object(count) = value.kind()? {
-                    if count > limits.collection.get() {
-                        return Err(limit(SchemaResource::Width));
+                match value.kind().ok_or_else(invalid)? {
+                    super::PreparedJsonKind::Array | super::PreparedJsonKind::Object => {
+                        let count = value.len();
+                        if count > limits.collection.get() {
+                            return Err(limit(SchemaResource::Width));
+                        }
+                        depth
+                            .checked_add(1)
+                            .ok_or_else(|| limit(SchemaResource::Depth))?;
+                        if count > 0 {
+                            let first = value.first_child().ok_or_else(invalid)?;
+                            if scratch
+                                .0
+                                .path
+                                .push(Frame {
+                                    next: first.node_index(),
+                                })
+                                .is_err()
+                            {
+                                return Err(SchemaIssue::new(SchemaIssueKind::Memory(
+                                    MemoryError::NoSlot,
+                                )));
+                            }
+                            current = Some(first);
+                            continue;
+                        }
                     }
-                    depth
-                        .checked_add(1)
-                        .ok_or_else(|| limit(SchemaResource::Depth))?;
-                    if count > 0 && scratch.0.path.push(Frame { next: 0 }).is_err() {
-                        return Err(SchemaIssue::new(SchemaIssueKind::Memory(
-                            MemoryError::NoSlot,
-                        )));
-                    }
+                    super::PreparedJsonKind::Null
+                    | super::PreparedJsonKind::Bool(_)
+                    | super::PreparedJsonKind::Number
+                    | super::PreparedJsonKind::String => {}
                 }
             }
             loop {
-                let Some((frame, ancestors)) = scratch.0.path.as_slice().split_last() else {
+                let Some(frame) = scratch.0.path.as_mut_slice().last_mut() else {
                     root.write_to(&mut writer)?;
                     return writer.finish_sink();
                 };
-                let parent = locate_reverse(root, ancestors).ok_or_else(invalid)?;
-                let count = match parent.kind()? {
-                    Kind::Array(n) | Kind::Object(n) => n,
-                    Kind::Null | Kind::Bool | Kind::Number | Kind::String(_) => {
-                        return Err(invalid());
-                    }
-                };
-                if let Some(index) = count.checked_sub(frame.next.saturating_add(1)) {
-                    let child = parent.child(index).ok_or_else(invalid)?.1;
-                    scratch
-                        .0
-                        .path
-                        .as_mut_slice()
-                        .last_mut()
-                        .ok_or_else(invalid)?
-                        .next += 1;
-                    current = Some(child);
+                if let Some(sibling) = root.value_at(frame.next).next_sibling() {
+                    frame.next = sibling.node_index();
+                    current = Some(sibling);
                     break;
                 }
                 scratch.0.path.pop();
@@ -383,7 +390,8 @@ impl PreparedJsonValidationPool {
             if let Some(value) = current.take() {
                 nodes = check_view_node_budget(nodes, root, &scratch.0, policy, issues)?;
                 let path = scratch.0.path.as_slice();
-                match value.kind()? {
+                let kind = value.kind()?;
+                match kind {
                     Kind::String(text) => {
                         let count = text.chars().count();
                         if count > policy.string_length.get() {
@@ -430,39 +438,88 @@ impl PreparedJsonValidationPool {
                                 ),
                             ));
                         }
-                        if matches!(value.kind()?, Kind::Object(_)) {
-                            check_property_names(value, count, root, path, issues, policy)?;
+                        if matches!(kind, Kind::Object(_)) {
+                            check_property_names(value, root, path, issues, policy)?;
                         }
-                        if count > 0 && scratch.0.path.push(Frame { next: 0 }).is_err() {
-                            return Err(SchemaIssue::new(SchemaIssueKind::Memory(
-                                MemoryError::NoSlot,
-                            )));
+                        if count > 0
+                            && let Some(first) = push_container_frame(value, &mut scratch.0.path)?
+                        {
+                            current = Some(first);
+                            continue;
                         }
                     }
                     Kind::Null | Kind::Bool => {}
                 }
             }
-            loop {
-                let Some((frame, ancestors)) = scratch.0.path.as_slice().split_last() else {
-                    root.write_to(&mut writer)?;
-                    return writer.finish_sink();
+            let Some(child) = next_view_child(root, &mut scratch.0.path)? else {
+                root.write_to(&mut writer)?;
+                return writer.finish_sink();
+            };
+            current = Some(child);
+        }
+    }
+}
+/// Pushes a traversal frame for a non-empty container and returns the first managed child directly.
+fn push_container_frame<'a>(
+    value: View<'a>,
+    path: &mut FixedVector<'static, Frame>,
+) -> Result<Option<View<'a>>, SchemaIssue> {
+    match value {
+        View::Managed(node) => {
+            let first = node.first_child().ok_or_else(invalid)?;
+            if path
+                .push(Frame {
+                    next: first.node_index(),
+                })
+                .is_err()
+            {
+                return Err(SchemaIssue::new(SchemaIssueKind::Memory(
+                    MemoryError::NoSlot,
+                )));
+            }
+            Ok(Some(View::Managed(first)))
+        }
+        View::Native(_) => {
+            if path.push(Frame { next: 0 }).is_err() {
+                return Err(SchemaIssue::new(SchemaIssueKind::Memory(
+                    MemoryError::NoSlot,
+                )));
+            }
+            Ok(None)
+        }
+    }
+}
+/// Advances to the next sibling or unwinds completed container frames for native or managed views.
+fn next_view_child<'a>(
+    root: View<'a>,
+    path: &mut FixedVector<'static, Frame>,
+) -> Result<Option<View<'a>>, SchemaIssue> {
+    loop {
+        match root {
+            View::Managed(root_val) => {
+                let Some(frame) = path.as_mut_slice().last_mut() else {
+                    return Ok(None);
                 };
-                let parent = locate(root, ancestors).ok_or_else(invalid)?;
-                if let Some((_, child)) = parent.child(frame.next) {
-                    let frame = scratch
-                        .0
-                        .path
-                        .as_mut_slice()
-                        .last_mut()
-                        .ok_or_else(invalid)?;
+                if let Some(sibling) = root_val.value_at(frame.next).next_sibling() {
+                    frame.next = sibling.node_index();
+                    return Ok(Some(View::Managed(sibling)));
+                }
+                path.pop();
+            }
+            View::Native(root_val) => {
+                let Some((frame, ancestors)) = path.as_slice().split_last() else {
+                    return Ok(None);
+                };
+                let parent = locate_native(root_val, ancestors).ok_or_else(invalid)?;
+                if let Some((_, child)) = native_child(parent, frame.next) {
+                    let frame = path.as_mut_slice().last_mut().ok_or_else(invalid)?;
                     frame.next = frame
                         .next
                         .checked_add(1)
                         .ok_or_else(|| limit(SchemaResource::JsonDepth))?;
-                    current = Some(child);
-                    break;
+                    return Ok(Some(View::Native(child)));
                 }
-                scratch.0.path.pop();
+                path.pop();
             }
         }
     }
@@ -470,26 +527,48 @@ impl PreparedJsonValidationPool {
 /// Checks object property-name scalar lengths using the selected invocation policy.
 fn check_property_names(
     value: View<'_>,
-    count: usize,
     root: View<'_>,
     path: &[Frame],
     issues: Option<&super::PreparedIssueMemory>,
     policy: SchemaPolicy,
 ) -> Result<(), SchemaIssue> {
-    for index in (0..count).rev() {
-        let (name, _) = value.child(index).ok_or_else(invalid)?;
-        let name = name.ok_or_else(invalid)?;
-        let length = name.chars().count();
-        if length > policy.string_length.get() {
-            let issue = demand(
-                SchemaResource::StringLength,
-                policy.string_length.get(),
-                length,
-            );
-            return Err(located(root, path, issues, Some(name), issue));
+    let limit = policy.string_length.get();
+    match value {
+        View::Native(JsonValue::Object(fields)) => {
+            for (name, _) in fields.iter().rev() {
+                let length = name.chars().count();
+                if length > limit {
+                    let issue = demand(SchemaResource::StringLength, limit, length);
+                    return Err(located(root, path, issues, Some(name), issue));
+                }
+            }
+            Ok(())
         }
+        View::Managed(object) => {
+            let mut violation = None;
+            let mut cursor = object.first_child();
+            while let Some(child) = cursor {
+                let name = child.property_name().ok_or_else(invalid)?;
+                let length = name.chars().count();
+                if length > limit {
+                    violation = Some((name, length));
+                }
+                cursor = child.next_sibling();
+            }
+            if let Some((name, length)) = violation {
+                let issue = demand(SchemaResource::StringLength, limit, length);
+                return Err(located(root, path, issues, Some(name), issue));
+            }
+            Ok(())
+        }
+        View::Native(
+            JsonValue::Null
+            | JsonValue::Bool(_)
+            | JsonValue::Number(_)
+            | JsonValue::String(_)
+            | JsonValue::Array(_),
+        ) => Err(invalid()),
     }
-    Ok(())
 }
 /// Refuses another structural node when its logical traversal bound is exhausted.
 fn check_view_node_budget(
@@ -555,7 +634,10 @@ enum View<'a> {
     /// Borrowed native representation or diagnostic storage.
     Native(/** Borrowed native representation or diagnostic storage. */ &'a JsonValue),
     /// Borrowed managed document view retaining its original ownership boundary.
-    Managed(/** Borrowed managed document view retaining its original ownership boundary. */ super::PreparedJsonValue<'a>),
+    Managed(
+        /** Borrowed managed document view retaining its original ownership boundary. */
+        super::PreparedJsonValue<'a>,
+    ),
 }
 /// Representation-independent JSON kind used by validation without materializing native values.
 enum Kind<'a> {
@@ -568,9 +650,15 @@ enum Kind<'a> {
     /// Decoded string value whose text remains owned by its selected backing.
     String(/** Borrowed or shared original text retained for this value or diagnostic. */ &'a str),
     /// Ordered array container whose children retain their original positional meaning.
-    Array(/** Recorded count or zero-based position used by this structural traversal branch. */ usize),
+    Array(
+        /** Recorded count or zero-based position used by this structural traversal branch. */
+        usize,
+    ),
     /// Named-member object retaining the selected duplicate and member-order policy.
-    Object(/** Recorded count or zero-based position used by this structural traversal branch. */ usize),
+    Object(
+        /** Recorded count or zero-based position used by this structural traversal branch. */
+        usize,
+    ),
 }
 impl<'a> View<'a> {
     /// Classifies the borrowed representation node without materializing an alternate tree.
@@ -593,35 +681,13 @@ impl<'a> View<'a> {
             },
         })
     }
-    /// Borrows the requested structural child while keeping its original representation owner live.
-    fn child(self, index: usize) -> Option<(Option<&'a str>, Self)> {
-        match self {
-            Self::Native(JsonValue::Array(values)) => {
-                values.get(index).map(|value| (None, Self::Native(value)))
-            }
-            Self::Native(JsonValue::Object(values)) => values
-                .iter()
-                .nth(index)
-                .map(|(name, value)| (Some(name.as_str()), Self::Native(value))),
-            Self::Managed(value) => {
-                let mut child = value.first_child();
-                for _ in 0..index {
-                    child = match child {
-                        Some(value) => value.next_sibling(),
-                        None => break,
-                    };
-                }
-                child.map(|value| (value.property_name(), Self::Managed(value)))
-            }
-            Self::Native(
-                JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::String(_),
-            ) => None,
-        }
-    }
     /// Consumes one or more ASCII digits, refusing an empty required digit sequence.
     fn digits(self) -> Result<usize, SchemaIssue> {
         /// Formatting sink counting numeric digits against the selected logical digit bound.
-        struct Digits(/** Recorded count or zero-based position used by this structural traversal branch. */ usize);
+        struct Digits(
+            /** Recorded count or zero-based position used by this structural traversal branch. */
+            usize,
+        );
         impl std::fmt::Write for Digits {
             /// Consumes one formatting fragment in the selected bounded comparison, counting, or output sink.
             fn write_str(&mut self, value: &str) -> std::fmt::Result {
@@ -660,23 +726,22 @@ impl<'a> View<'a> {
         }
     }
 }
-/// Decorates the issue with the current traversal path while preserving the selected issue-storage refusal.
-fn locate<'a>(root: View<'a>, path: &[Frame]) -> Option<View<'a>> {
-    let mut value = root;
-    for frame in path {
-        value = value.child(frame.next.checked_sub(1)?)?.1;
+/// Borrows the requested structural child of a native JSON container.
+fn native_child(value: &JsonValue, index: usize) -> Option<(Option<&str>, &JsonValue)> {
+    match value {
+        JsonValue::Array(values) => values.get(index).map(|value| (None, value)),
+        JsonValue::Object(values) => values
+            .iter()
+            .nth(index)
+            .map(|(name, value)| (Some(name.as_str()), value)),
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::String(_) => None,
     }
-    Some(value)
 }
-/// Prepends retained traversal segments in reverse visitation order to produce the root-to-leaf issue path.
-fn locate_reverse<'a>(root: View<'a>, path: &[Frame]) -> Option<View<'a>> {
+/// Follows index frames from a native JSON root to the parent container of the current node.
+fn locate_native<'a>(root: &'a JsonValue, path: &[Frame]) -> Option<&'a JsonValue> {
     let mut value = root;
     for frame in path {
-        let count = match value.kind().ok()? {
-            Kind::Array(n) | Kind::Object(n) => n,
-            Kind::Null | Kind::Bool | Kind::Number | Kind::String(_) => return None,
-        };
-        value = value.child(count.checked_sub(frame.next)?)?.1;
+        value = native_child(value, frame.next.checked_sub(1)?)?.1;
     }
     Some(value)
 }
@@ -698,27 +763,56 @@ fn located(
             SchemaIssue::new(SchemaIssueKind::Memory(MemoryError::UnsupportedRunContract))
         };
     };
-    let segments = path
-        .iter()
-        .enumerate()
-        .filter_map(|(depth, frame)| {
-            let index = frame.next.checked_sub(1)?;
-            let parent = locate(root, path.get(..depth)?)?;
-            match parent.child(index) {
-                Some((Some(name), _)) => Some(
-                    super::schema_issue::format_diagnostic_text(
-                        Some(issues),
-                        format_args!("{name}"),
+    let tail = last.into_iter().map(|name| {
+        super::schema_issue::format_diagnostic_text(Some(issues), format_args!("{name}"))
+            .map(IssueSegment::PreparedPropertyName)
+    });
+    match root {
+        View::Native(root) => {
+            let segments = path
+                .iter()
+                .enumerate()
+                .filter_map(|(depth, frame)| {
+                    let index = frame.next.checked_sub(1)?;
+                    let parent = locate_native(root, path.get(..depth)?)?;
+                    match native_child(parent, index) {
+                        Some((Some(name), _)) => Some(
+                            super::schema_issue::format_diagnostic_text(
+                                Some(issues),
+                                format_args!("{name}"),
+                            )
+                            .map(IssueSegment::PreparedField),
+                        ),
+                        Some((None, _)) => Some(Ok(IssueSegment::Index(index))),
+                        None => None,
+                    }
+                })
+                .chain(tail);
+            issues.locate(issue, segments)
+        }
+        View::Managed(root) => {
+            let segments = path
+                .iter()
+                .filter_map(|frame| {
+                    let node = root.value_at(frame.next);
+                    node.property_name().map_or_else(
+                        || {
+                            node.array_index_in_parent()
+                                .map(|index| Ok(IssueSegment::Index(index)))
+                        },
+                        |name| {
+                            Some(
+                                super::schema_issue::format_diagnostic_text(
+                                    Some(issues),
+                                    format_args!("{name}"),
+                                )
+                                .map(IssueSegment::PreparedField),
+                            )
+                        },
                     )
-                    .map(IssueSegment::PreparedField),
-                ),
-                Some((None, _)) => Some(Ok(IssueSegment::Index(index))),
-                None => None,
-            }
-        })
-        .chain(last.into_iter().map(|name| {
-            super::schema_issue::format_diagnostic_text(Some(issues), format_args!("{name}"))
-                .map(IssueSegment::PreparedPropertyName)
-        }));
-    issues.locate(issue, segments)
+                })
+                .chain(tail);
+            issues.locate(issue, segments)
+        }
+    }
 }

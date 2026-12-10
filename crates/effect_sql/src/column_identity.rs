@@ -140,6 +140,7 @@ impl fmt::Debug for ColumnKey {
 /// Column key allocation and row name/ordinal lookup contracts.
 mod tests {
     use super::*;
+    use crate::RowError;
     use effect::memory::{MemoryPlan, Partition};
     #[test]
     /// Verify that reporting an ordinal decode error retains the native source without allocating a label.

@@ -6,7 +6,9 @@ use std::sync::Arc;
 /// Distinguishes a storage admission refusal from a scope that is already closed.
 pub(in crate::scope::prepared) enum PreflightError {
     /// Physical capacity refusal preserved in its explicit memory/error channel.
-    Capacity(/** Owned payload whose lifetime is retained by this variant or adapter. */ MemoryError),
+    Capacity(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */ MemoryError,
+    ),
     /// Scope is no longer open for this prepared acquisition promise.
     Closed,
 }
@@ -26,9 +28,14 @@ pub struct Entry<E: Send + 'static> {
 /// System or counted-prepared backing retaining the promised root registration entry.
 enum EntryOwner<E: Send + 'static> {
     /// Counted prepared backing retaining the selected physical generation.
-    Prepared(/** Owned payload whose lifetime is retained by this variant or adapter. */ SharedSlot<'static, Inner<E>>),
+    Prepared(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */
+        SharedSlot<'static, Inner<E>>,
+    ),
     /// Ordinary scope/context ownership using the same canonical lifecycle protocol.
-    Ordinary(/** Owned payload whose lifetime is retained by this variant or adapter. */ Arc<Inner<E>>),
+    Ordinary(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */ Arc<Inner<E>>,
+    ),
 }
 impl<E: Send + 'static> std::ops::Deref for EntryOwner<E> {
     /// Borrowed canonical state or fixed registration collection exposed by this ownership adapter.

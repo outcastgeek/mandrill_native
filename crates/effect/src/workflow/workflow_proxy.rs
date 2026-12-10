@@ -281,9 +281,14 @@ pub enum WorkflowReply {
     /// The operation was accepted for processing.
     Accepted,
     /// The state was reconstructed from a recorded snapshot.
-    Snapshot(/** Stored snapshot, or absence if the run could not be found. */ Option<WorkflowSnapshotReply>),
+    Snapshot(
+        /** Stored snapshot, or absence if the run could not be found. */
+        Option<WorkflowSnapshotReply>,
+    ),
     /// The workflow is waiting for or executing a named activity. Contains `Option<RecordedActivity>`.
-    Activity(/** Recorded activity result if the requested entry exists. */ Option<RecordedActivity>),
+    Activity(
+        /** Recorded activity result if the requested entry exists. */ Option<RecordedActivity>,
+    ),
     /// The workflow is waiting for or recording a named signal. Contains `Option<RecordedSignal>`.
     Signal(/** Recorded signal if the requested entry exists. */ Option<RecordedSignal>),
     /// Suspend until the named signal is recorded. Contains `SignalWait`.
@@ -295,9 +300,13 @@ pub enum WorkflowReply {
     /// Clear a deadline previously registered with the engine. Contains `Box<DeadlineClear>`.
     DeadlineClear(/** Result of clearing the registered deadline. */ Box<DeadlineClear>),
     /// Run the registered recovery action. Contains `RecordedCompensation`.
-    Compensation(/** One recorded compensation available to the recovery worker. */ RecordedCompensation),
+    Compensation(
+        /** One recorded compensation available to the recovery worker. */ RecordedCompensation,
+    ),
     /// One or more recovery actions remain recorded. Contains `Vec<RecordedCompensation>`.
-    Compensations(/** Outstanding recorded compensations returned to recovery. */ Vec<RecordedCompensation>),
+    Compensations(
+        /** Outstanding recorded compensations returned to recovery. */ Vec<RecordedCompensation>,
+    ),
     /// The workflow is coordinating a durable race. Contains `Option<RecordedRace>`.
     Race(/** Recorded durable race state if it exists. */ Option<RecordedRace>),
     /// The operation ended because cancellation was requested. Contains `CancellationOutcome`.

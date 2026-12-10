@@ -3,8 +3,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::needless_pass_by_value)]
 
+use crate::components::ComponentInfo;
+#[cfg(test)]
+use crate::components::shared;
 use crate::components::unstyled::switch as base;
-use crate::components::{ComponentInfo, shared};
 
 pub use base::{SwitchProps, SwitchWithLabel};
 
@@ -22,6 +24,7 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &SwitchProps) -> SwitchProps {
@@ -33,8 +36,7 @@ fn addNeomorphClasses(props: &SwitchProps) -> SwitchProps {
 #[must_use]
 /// Renders `Switch` using the base markup with this family's styling applied.
 pub fn Switch(props: &SwitchProps) -> maud::Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Switch(&neo_props)
+    base::render_switch_with_prefix_class(props, "neomorph-switch")
 }
 
 #[cfg(test)]

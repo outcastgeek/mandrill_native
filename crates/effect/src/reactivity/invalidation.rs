@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 
 /// A stable namespace/domain key, not a process hash or source-location name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct InvalidationKey(/** Reference-counted canonical identity bytes, shared when a key is copied. */ Arc<[u8]>);
+pub struct InvalidationKey(
+    /** Reference-counted canonical identity bytes, shared when a key is copied. */ Arc<[u8]>,
+);
 
 impl InvalidationKey {
     #[must_use]
@@ -53,7 +55,8 @@ enum KeyStorage {
     Ordinary(/** Shared owner of the complete slice. */ Arc<[InvalidationKey]>),
     /// Retains the buffer checked out of the caller's pool.
     Regional(
-        /** Shared regional slot emptied by the last snapshot owner before checkout reuse. */ Option<
+        /** Shared regional slot emptied by the last snapshot owner before checkout reuse. */
+        Option<
             crate::memory::SharedSlot<
                 'static,
                 crate::memory::FixedVector<'static, InvalidationKey>,
@@ -104,13 +107,17 @@ impl InvalidationKeys {
                 .as_deref_mut()
                 .ok_or(crate::memory::MemoryError::Closed)?;
             for key in keys {
-                if !values.as_slice().contains(&key) {
+                if let Err(index) = values.as_slice().binary_search(&key) {
                     values
                         .push(key)
                         .map_err(|_| crate::memory::MemoryError::NoSlot)?;
+                    if let Some(tail) = values.as_mut_slice().get_mut(index..)
+                        && tail.len() > 1
+                    {
+                        tail.rotate_right(1);
+                    }
                 }
             }
-            values.as_mut_slice().sort_unstable();
         }
         Ok(Self::from_region(
             buffer.0.take().ok_or(crate::memory::MemoryError::Closed)?,
@@ -176,7 +183,10 @@ pub struct InvalidationBatch {
 /// A capacity or publication failure while sending invalidations.
 pub enum InvalidationError {
     /// The publication channel rejected or failed the operation. Retains the `PubSubError` detail.
-    PubSub(/** Failure reported by the publication hub, including selected-storage errors. */ PubSubError),
+    PubSub(
+        /** Failure reported by the publication hub, including selected-storage errors. */
+        PubSubError,
+    ),
     /// The provider rejected work before accepting ownership. Retains the `SemaphoreError` detail.
     Admission(/** Failure to acquire the write-order permit. */ SemaphoreError),
     /// No further revision can be allocated without exceeding its range.
@@ -191,7 +201,8 @@ enum RevisionIndex {
     Ordinary(/** Ordered key-to-revision map. */ BTreeMap<InvalidationKey, NonZeroU64>),
     /// Stores the index in a caller-funded bounded vector.
     Regional(
-        /** Exclusive lease on the vector returned when the registry state is dropped. */ crate::memory::SlotLease<
+        /** Exclusive lease on the vector returned when the registry state is dropped. */
+        crate::memory::SlotLease<
             'static,
             crate::memory::FixedVector<'static, (InvalidationKey, NonZeroU64)>,
         >,
@@ -204,8 +215,9 @@ impl RevisionIndex {
             Self::Ordinary(values) => values.get(key),
             Self::Regional(values) => values
                 .as_slice()
-                .iter()
-                .find(|(candidate, _)| candidate == key)
+                .binary_search_by(|(candidate, _)| candidate.cmp(key))
+                .ok()
+                .and_then(|index| values.as_slice().get(index))
                 .map(|(_, value)| value),
         }
     }
@@ -213,11 +225,13 @@ impl RevisionIndex {
     fn get_mut(&mut self, key: &InvalidationKey) -> Option<&mut NonZeroU64> {
         match self {
             Self::Ordinary(values) => values.get_mut(key),
-            Self::Regional(values) => values
-                .as_mut_slice()
-                .iter_mut()
-                .find(|(candidate, _)| candidate == key)
-                .map(|(_, value)| value),
+            Self::Regional(values) => {
+                let slice = values.as_mut_slice();
+                let index = slice
+                    .binary_search_by(|(candidate, _)| candidate.cmp(key))
+                    .ok()?;
+                slice.get_mut(index).map(|(_, value)| value)
+            }
         }
     }
     /// Records a revision after the caller has admitted any new regional key.
@@ -226,17 +240,24 @@ impl RevisionIndex {
             Self::Ordinary(values) => {
                 values.insert(key, revision);
             }
-            Self::Regional(values) => {
-                if let Some((_, value)) = values
-                    .as_mut_slice()
-                    .iter_mut()
-                    .find(|(candidate, _)| candidate == &key)
-                {
-                    *value = revision;
-                } else {
-                    values.push_reserved((key, revision));
+            Self::Regional(values) => match values
+                .as_slice()
+                .binary_search_by(|(candidate, _)| candidate.cmp(&key))
+            {
+                Ok(index) => {
+                    if let Some((_, value)) = values.as_mut_slice().get_mut(index) {
+                        *value = revision;
+                    }
                 }
-            }
+                Err(index) => {
+                    values.push_reserved((key, revision));
+                    if let Some(tail) = values.as_mut_slice().get_mut(index..)
+                        && tail.len() > 1
+                    {
+                        tail.rotate_right(1);
+                    }
+                }
+            },
         }
     }
     /// Checks that all new distinct keys fit in the remaining index capacity.
@@ -264,15 +285,22 @@ enum RegistryOwner {
     Ordinary(/** Shared mutex that guards the registry state. */ Arc<Mutex<RegistryState>>),
     /// Retains a state lock in preallocated shared storage.
     Regional(
-        /** Shared frame holding the registry metadata lock. */ crate::memory::SharedFrameValue<crate::internal::destruction::MetadataLock<RegistryState>>,
+        /** Shared frame holding the registry metadata lock. */
+        crate::memory::SharedFrameValue<crate::internal::destruction::MetadataLock<RegistryState>>,
     ),
 }
 /// Keeps the state lock held while an index snapshot or update is in progress.
 enum RegistryGuard<'a> {
     /// Holds the ordinary state mutex until dropped.
-    Ordinary(/** Mutex guard for accessing the registry state. */ std::sync::MutexGuard<'a, RegistryState>),
+    Ordinary(
+        /** Mutex guard for accessing the registry state. */
+        std::sync::MutexGuard<'a, RegistryState>,
+    ),
     /// Holds the regional metadata lock until dropped.
-    Regional(/** Metadata guard for accessing the registry state. */ crate::internal::destruction::MetadataGuard<'a, RegistryState>),
+    Regional(
+        /** Metadata guard for accessing the registry state. */
+        crate::internal::destruction::MetadataGuard<'a, RegistryState>,
+    ),
 }
 impl RegistryOwner {
     /// Acquires another state owner through the selected ownership mechanism.
@@ -526,7 +554,10 @@ impl InvalidationMemory {
 }
 /// Owns a checked-out vector while a key snapshot is populated.
 struct KeyScratch(
-    /** Exclusive scratch lease taken when ownership passes to an immutable snapshot. */ Option<crate::memory::SlotLease<'static, crate::memory::FixedVector<'static, InvalidationKey>>>,
+    /** Exclusive scratch lease taken when ownership passes to an immutable snapshot. */
+    Option<
+        crate::memory::SlotLease<'static, crate::memory::FixedVector<'static, InvalidationKey>>,
+    >,
 );
 impl KeyScratch {
     /// Borrows keys that have already been staged in the scratch slot.
@@ -615,7 +646,7 @@ impl InvalidationRegistry {
             .states
             .reserve::<crate::internal::destruction::MetadataLock<RegistryState>>()
             .map_err(memory_error)?;
-        let index = storage.indices.try_checkout().map_err(memory_error)?;
+        let index = storage.indices.checkout().map_err(memory_error)?;
         let hub = storage
             .hubs
             .create(None, false)
@@ -677,14 +708,18 @@ impl InvalidationRegistry {
             let admitted=(|| {
                 let registry=registry.try_clone().map_err(memory_error)?;
                 let memory=registry.memory.as_ref().ok_or_else(||memory_error(crate::memory::MemoryError::MissingRuntimeStorage))?;
-                let mut batch=KeyScratch(Some(memory.batches.try_checkout().map_err(memory_error)?));
-                let pending=KeyScratch(Some(memory.pending.try_checkout().map_err(memory_error)?));
+                let mut batch=KeyScratch(Some(memory.batches.checkout().map_err(memory_error)?));
+                let pending=KeyScratch(Some(memory.pending.checkout().map_err(memory_error)?));
                 let keys=keys.lock().take().ok_or(InvalidationError::InputConsumed)?;
                 for key in keys {
                     let values=batch.values_mut()?;
-                    if !values.as_slice().contains(&key) {values.push(key).map_err(|_|memory_error(crate::memory::MemoryError::NoSlot))?;}
+                    if let Err(index) = values.as_slice().binary_search(&key) {
+                        values.push(key).map_err(|_|memory_error(crate::memory::MemoryError::NoSlot))?;
+                        if let Some(tail) = values.as_mut_slice().get_mut(index..) && tail.len() > 1 {
+                            tail.rotate_right(1);
+                        }
+                    }
                 }
-                batch.values_mut()?.as_mut_slice().sort_unstable();
                 Ok::<_,InvalidationError>((registry,batch,pending))
             })();
             async move {

@@ -2446,9 +2446,9 @@ impl ItemInfoCardProps {
 #[must_use]
 /// Renders online indicator markup.
 pub fn OnlineIndicator(props: &OnlineIndicatorProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        span class=(props.build_classes()) aria-label=(getOnlineLabel(props.is_online)) data-testid=[attr(&attrs, "data-testid")] {
+        span class=(props.build_classes()) aria-label=(getOnlineLabel(props.is_online)) data-testid=[attr(attrs, "data-testid")] {
             @if props.is_online && props.show_pulse {
                 span class=(shared::build_classes(&["animate-ping absolute inline-flex rounded-full opacity-75", props.size_classes(), "bg-success"])) {}
             }
@@ -2460,9 +2460,9 @@ pub fn OnlineIndicator(props: &OnlineIndicatorProps) -> Markup {
 #[must_use]
 /// Renders notification bell markup.
 pub fn NotificationBell(props: &NotificationBellProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        button type="button" class=(props.build_classes()) aria-label=(getNotificationLabel(props.count)) data-testid=[attr(&attrs, "data-testid")] {
+        button type="button" class=(props.build_classes()) aria-label=(getNotificationLabel(props.count)) data-testid=[attr(attrs, "data-testid")] {
             svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class=(getBellClass(props.is_animating)) {
                 path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" {}
                 path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" {}
@@ -2479,9 +2479,9 @@ pub fn NotificationBell(props: &NotificationBellProps) -> Markup {
 #[must_use]
 /// Renders mobile menu button markup.
 pub fn MobileMenuButton(props: &MobileMenuButtonProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        button type="button" class=(props.build_classes()) aria-label=(props.resolved_label()) aria-expanded=(boolStr(props.is_open)) data-testid=[attr(&attrs, "data-testid")] {
+        button type="button" class=(props.build_classes()) aria-label=(props.resolved_label()) aria-expanded=(boolStr(props.is_open)) data-testid=[attr(attrs, "data-testid")] {
             div class="relative w-5 h-5" {
                 span class=(shared::build_classes(&["absolute block h-0.5 w-5 bg-current transform transition-all duration-300", getMenuLineTop(props.is_open)])) {}
                 span class=(shared::build_classes(&["absolute block h-0.5 w-5 bg-current top-1/2 -translate-y-1/2 transition-all duration-300", getMenuLineMiddle(props.is_open)])) {}
@@ -2494,7 +2494,7 @@ pub fn MobileMenuButton(props: &MobileMenuButtonProps) -> Markup {
 #[must_use]
 /// Renders animated progress markup.
 pub fn AnimatedProgress(props: &AnimatedProgressProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div class="w-full" {
             @if props.show_label {
@@ -2503,7 +2503,7 @@ pub fn AnimatedProgress(props: &AnimatedProgressProps) -> Markup {
                     span class="font-medium" { (props.progress_percent()) "%" }
                 }
             }
-            div class=(props.build_classes()) role="progressbar" aria-valuenow=(props.value) aria-valuemin="0" aria-valuemax=(props.max) data-testid=[attr(&attrs, "data-testid")] {
+            div class=(props.build_classes()) role="progressbar" aria-valuenow=(props.value) aria-valuemin="0" aria-valuemax=(props.max) data-testid=[attr(attrs, "data-testid")] {
                 div class=(props.bar_classes()) style=(format!("width: {}%", props.progress_percent())) {}
             }
         }
@@ -2554,9 +2554,9 @@ pub fn SimpleAnimatedProgress(value: i32, max: i32, class: &str) -> Markup {
 #[must_use]
 /// Renders spinner markup.
 pub fn Spinner(props: &SpinnerProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) role="status" aria-label=(props.resolved_label()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) role="status" aria-label=(props.resolved_label()) data-testid=[attr(attrs, "data-testid")] {
             span class="sr-only" { (props.resolved_label()) }
         }
     }
@@ -2571,9 +2571,9 @@ pub fn SimpleSpinner(class: &str) -> Markup {
 #[must_use]
 /// Renders svgspinner markup.
 pub fn SVGSpinner(props: &SVGSpinnerProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        svg class=(props.build_classes()) viewBox="0 0 24 24" fill="none" role="status" aria-label=(props.resolved_label()) data-testid=[attr(&attrs, "data-testid")] {
+        svg class=(props.build_classes()) viewBox="0 0 24 24" fill="none" role="status" aria-label=(props.resolved_label()) data-testid=[attr(attrs, "data-testid")] {
             circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" {}
             path class="opacity-100" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" {}
             title { (props.resolved_label()) }
@@ -2602,9 +2602,9 @@ pub fn SimpleSVGSpinner(size: &str, class: &str) -> Markup {
 #[must_use]
 /// Renders timer markup.
 pub fn Timer(props: &TimerProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) role="timer" aria-live="polite" aria-label=(timerAriaLabel(props.remaining_seconds)) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) role="timer" aria-live="polite" aria-label=(timerAriaLabel(props.remaining_seconds)) data-testid=[attr(attrs, "data-testid")] {
             span class=(getTimerTextClass(props.remaining_seconds, props.duration_seconds)) { (props.format_time()) }
             @if props.is_running {
                 span class="ml-2 text-xs text-muted-foreground" { "Running" }
@@ -2651,9 +2651,9 @@ pub fn QuizTimer(durationSeconds: i32, remainingSeconds: i32, isRunning: bool) -
 #[must_use]
 /// Renders generation state indicator markup.
 pub fn GenerationStateIndicator(props: &GenerationStateIndicatorProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) role="status" aria-live="polite" data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) role="status" aria-live="polite" data-testid=[attr(attrs, "data-testid")] {
             @if props.is_generating() && props.show_spinner {
                 (Spinner(&SpinnerProps::default().with_label("Generating")))
             }
@@ -2683,10 +2683,10 @@ pub fn SimpleGenerationStateIndicator(state: &str, message: &str) -> Markup {
 #[must_use]
 /// Renders processing progress markup.
 pub fn ProcessingProgress(props: &ProcessingProgressProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     let progress = props.percent.clamp(0, 100);
     html! {
-        div class=(shared::build_classes(&["space-y-2", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["space-y-2", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             @if props.show_label {
                 div class="flex items-center justify-between text-sm" {
                     span class="text-muted-foreground" { (&props.message) }
@@ -2756,9 +2756,9 @@ pub fn ProcessingError(message: &str, class: &str) -> Markup {
 #[must_use]
 /// Renders stat fragment markup.
 pub fn StatFragment(props: &StatFragmentProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] {
             @if !props.icon.is_empty() {
                 (iconOrSymbol(&props.icon, "text-xl", shared::SIZE_XL))
             }
@@ -2794,9 +2794,9 @@ pub fn StatFragmentWithIcon(value: &str, label: &str, icon: &str) -> Markup {
 #[must_use]
 /// Renders validation message markup.
 pub fn ValidationMessage(props: &ValidationMessageProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) id=(format!("{}-error", props.field)) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) id=(format!("{}-error", props.field)) data-testid=[attr(attrs, "data-testid")] {
             (&props.message)
         }
     }
@@ -2827,9 +2827,9 @@ pub fn ValidationSuccess(field: &str) -> Markup {
 #[must_use]
 /// Renders toast notification markup. Emits client-side event bindings for its controls.
 pub fn ToastNotification(props: &ToastNotificationProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] data-duration=(props.duration) {
+        div class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] data-duration=(props.duration) {
             span class=(props.icon_classes()) { (props.icon()) }
             p class=(shared::build_classes(&["text-sm font-medium flex-1", props.text_classes()])) { (&props.message) }
             @if props.dismissible {
@@ -2882,9 +2882,9 @@ pub fn ToastInfo(message: &str) -> Markup {
 #[must_use]
 /// Renders activity item markup.
 pub fn ActivityItem(props: &ActivityItemProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(shared::build_classes(&["p-3 bg-muted/50 rounded-lg", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["p-3 bg-muted/50 rounded-lg", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-center gap-2" {
                 @if !props.icon.is_empty() {
                     (iconOrSymbol(&props.icon, "text-sm", shared::SIZE_SM))
@@ -2979,10 +2979,10 @@ pub fn inlineNotificationIcon(notificationType: &str) -> Markup {
 #[must_use]
 /// Renders count badge component markup.
 pub fn CountBadgeComponent(props: &CountBadgeProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         @if props.should_show() {
-            span class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+            span class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] {
                 (props.display_count())
                 @if !props.label.is_empty() {
                     span class="sr-only" { (&props.label) }
@@ -3076,9 +3076,9 @@ pub fn DocumentCountBadge(count: i32) -> Markup {
 #[must_use]
 /// Renders form level validation markup. Emits client-side event bindings for its controls.
 pub fn FormLevelValidation(props: &FormLevelValidationProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) role=(props.role()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) role=(props.role()) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-start gap-3" {
                 span class=(shared::build_classes(&["mt-0.5", props.title_classes()])) { (props.icon()) }
                 div class="flex-1 space-y-1" {
@@ -3259,9 +3259,9 @@ pub fn QuizResultFragment(score: i32, total: i32, passed: bool) -> Markup {
 #[must_use]
 /// Renders item progress markup.
 pub fn ItemProgress(props: &ItemProgressProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-center justify-between gap-2" {
                 div class="flex items-center gap-2 flex-1 min-w-0" {
                     span class=(props.status_color()) { (props.status_icon()) }
@@ -3320,7 +3320,7 @@ pub fn FileProcessingItem(filename: &str, status: &str, percent: i32) -> Markup 
 #[must_use]
 /// Renders generation progress markup.
 pub fn GenerationProgress(props: &GenerationProgressProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     let title = if !props.title.is_empty() {
         props.title.clone()
     } else if props.is_generating() {
@@ -3331,7 +3331,7 @@ pub fn GenerationProgress(props: &GenerationProgressProps) -> Markup {
         "Error".to_string()
     };
     html! {
-        div class=(shared::build_classes(&["space-y-2 rounded-lg border bg-card p-4", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["space-y-2 rounded-lg border bg-card p-4", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-center gap-2" {
                 @if props.is_generating() {
                     (SimpleSpinner(""))
@@ -3435,9 +3435,9 @@ pub fn ToastErrorPositioned(message: &str, position: &str) -> Markup {
 #[must_use]
 /// Renders streaming content markup.
 pub fn StreamingContent(props: &StreamingContentProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(shared::build_classes(&["rounded-lg border bg-card p-4", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["rounded-lg border bg-card p-4", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-start gap-3" {
                 @if !props.icon.is_empty() {
                     (iconOrSymbol(&props.icon, "text-lg", shared::SIZE_MD))
@@ -3479,9 +3479,9 @@ pub fn StreamingContentWithIcon(icon: &str, content: &str, isComplete: bool) -> 
 #[must_use]
 /// Renders progress counter markup.
 pub fn ProgressCounter(props: &ProgressCounterProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(shared::build_classes(&["space-y-1", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["space-y-1", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             span class="text-sm text-muted-foreground" { (props.format_progress()) }
             @if props.show_bar {
                 div class="h-1.5 bg-muted rounded-full overflow-hidden mt-1" {
@@ -3518,10 +3518,10 @@ pub fn ProgressCounterWithBar(current: i32, total: i32, label: &str) -> Markup {
 #[must_use]
 /// Renders chat bubble markup.
 pub fn ChatBubble(props: &ChatBubbleProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div class=(props.wrapper_classes()) {
-            div class=(props.bubble_classes()) data-testid=[attr(&attrs, "data-testid")] {
+            div class=(props.bubble_classes()) data-testid=[attr(attrs, "data-testid")] {
                 p class="text-sm whitespace-pre-wrap" { (&props.content) }
             }
         }
@@ -3551,9 +3551,9 @@ pub fn ChatBubbleIncoming(content: &str) -> Markup {
 #[must_use]
 /// Renders stat card markup.
 pub fn StatCard(props: &StatCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-center gap-4" {
                 @if !props.icon.is_empty() {
                     div class="text-3xl" { (iconOrSymbol(&props.icon, "", shared::SIZE_XL)) }
@@ -3620,10 +3620,10 @@ pub fn NeomorphStatCard(title: &str, value: &str, icon: &str) -> Markup {
 #[must_use]
 /// Renders pagination markup.
 pub fn Pagination(props: &PaginationProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         @if props.total_pages > 1 {
-            nav class=(props.build_classes()) aria-label="Pagination" data-testid=[attr(&attrs, "data-testid")] {
+            nav class=(props.build_classes()) aria-label="Pagination" data-testid=[attr(attrs, "data-testid")] {
                 @if props.show_prev_next {
                     @if props.has_prev() {
                         a href=(props.get_page_url(props.current_page - 1)) class="px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors duration-150" { "‹" }
@@ -3682,9 +3682,9 @@ pub fn CompactPagination(currentPage: i32, totalPages: i32, baseURL: &str) -> Ma
 #[must_use]
 /// Renders simple stat markup.
 pub fn SimpleStat(props: &SimpleStatProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] {
             span class=(props.value_classes()) { (&props.value) }
             @if !props.label.is_empty() {
                 span class="text-sm text-muted-foreground" { (&props.label) }
@@ -3717,9 +3717,9 @@ pub fn SimpleStatAligned(value: &str, label: &str, align: &str) -> Markup {
 #[must_use]
 /// Renders icon stat card markup.
 pub fn IconStatCard(props: &IconStatCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-center gap-4" {
                 @if !props.icon.is_empty() {
                     div class="text-3xl" { (iconOrSymbol(&props.icon, "", shared::SIZE_XL)) }
@@ -3801,12 +3801,12 @@ pub fn userListItemContent(props: &UserListItemProps) -> Markup {
 #[must_use]
 /// Renders user list item markup.
 pub fn UserListItem(props: &UserListItemProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         @if props.href.is_empty() {
-            div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] { (userListItemContent(props)) }
+            div class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] { (userListItemContent(props)) }
         } @else {
-            a href=(&props.href) class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] { (userListItemContent(props)) }
+            a href=(&props.href) class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] { (userListItemContent(props)) }
         }
     }
 }
@@ -3844,9 +3844,9 @@ pub fn UserListItemWithStats(
 #[must_use]
 /// Renders ranking card markup.
 pub fn RankingCard(props: &RankingCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(shared::build_classes(&["rounded-lg border bg-card", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["rounded-lg border bg-card", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-center justify-between p-4" {
                 div class="flex items-center gap-4" {
                     div class=(shared::build_classes(&["flex items-center justify-center w-10 h-10 rounded-full font-bold", getRankClasses(props.rank)])) { "#" (props.rank) }
@@ -3882,9 +3882,9 @@ pub fn SimpleRankingCard(rank: i32, name: &str, value: i32, valueLabel: &str) ->
 #[must_use]
 /// Renders section card markup.
 pub fn SectionCard(props: &SectionCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(shared::build_classes(&["rounded-lg border bg-card", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["rounded-lg border bg-card", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             @if !props.title.is_empty() {
                 div class="flex items-center gap-2 px-6 py-4 border-b" {
                     @if !props.icon.is_empty() {
@@ -3923,9 +3923,9 @@ pub fn SectionCardWithIcon(title: &str, icon: &str) -> Markup {
 #[must_use]
 /// Renders mastery display markup.
 pub fn MasteryDisplay(props: &MasteryDisplayProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(shared::build_classes(&["space-y-1", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["space-y-1", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-center justify-between" {
                 @if !props.label.is_empty() {
                     span class="text-sm text-muted-foreground" { (&props.label) }
@@ -3965,9 +3965,9 @@ pub fn MasteryDisplayWithBar(percent: i32, label: &str) -> Markup {
 #[must_use]
 /// Renders activity row markup.
 pub fn ActivityRow(props: &ActivityRowProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(shared::build_classes(&["flex items-center justify-between py-2", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["flex items-center justify-between py-2", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             div class="text-sm font-medium" { (&props.date) }
             div class="flex items-center gap-4" {
                 @for stat in &props.stats {
@@ -4002,9 +4002,9 @@ pub fn SimpleActivityRow(date: &str, stats: &[&str]) -> Markup {
 #[must_use]
 /// Renders transcript message markup.
 pub fn TranscriptMessage(props: &TranscriptMessageProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(shared::build_classes(&["rounded-lg border bg-card p-4", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["rounded-lg border bg-card p-4", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             div class="flex items-center justify-between mb-2" {
                 span class=(shared::build_classes(&["text-sm font-medium", props.label_class()])) { (props.label()) }
                 @if !props.timestamp.is_empty() { time datetime=[optional(&props.timestamp_iso)] { (&props.timestamp) } }
@@ -4048,14 +4048,14 @@ pub fn TranscriptMessageWithLabel(
 #[must_use]
 /// Renders list item link card markup.
 pub fn ListItemLinkCard(props: &ListItemLinkCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     let status_class = if props.status_class.is_empty() {
         statusTypeClasses(&props.status)
     } else {
         props.status_class.as_str()
     };
     html! {
-        a href=(&props.href) class=(shared::build_classes(&["block rounded-lg border bg-card transition-colors hover:bg-muted/50", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        a href=(&props.href) class=(shared::build_classes(&["block rounded-lg border bg-card transition-colors hover:bg-muted/50", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             div class="p-4" {
                 div class="flex items-start justify-between gap-2 mb-3" {
                     h3 class="text-base font-semibold text-foreground truncate flex-1" { (&props.title) }
@@ -4118,9 +4118,9 @@ pub fn ListItemLinkCardWithStatus(
 #[must_use]
 /// Renders stat icon row markup.
 pub fn StatIconRow(props: &StatIconRowProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(shared::build_classes(&["flex items-center gap-4 text-sm text-muted-foreground", props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(shared::build_classes(&["flex items-center gap-4 text-sm text-muted-foreground", props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             @for stat in &props.stats {
                 span class="flex items-center gap-1.5" {
                     @if !stat.icon.is_empty() { (iconOrSymbol(&stat.icon, "", shared::SIZE_SM)) }
@@ -4149,9 +4149,9 @@ pub fn SimpleStatIconRow(stats: &[&str]) -> Markup {
 #[must_use]
 /// Renders status badge markup.
 pub fn StatusBadge(props: &StatusBadgeProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        span class=(shared::build_classes(&["px-2 py-0.5 text-xs font-medium rounded-full", statusTypeClasses(&props.status_type), props.class.as_str()])) data-testid=[attr(&attrs, "data-testid")] {
+        span class=(shared::build_classes(&["px-2 py-0.5 text-xs font-medium rounded-full", statusTypeClasses(&props.status_type), props.class.as_str()])) data-testid=[attr(attrs, "data-testid")] {
             (&props.status)
         }
     }
@@ -4194,9 +4194,9 @@ pub fn InactiveStatusBadge(status: &str) -> Markup {
 #[must_use]
 /// Renders item info card markup.
 pub fn ItemInfoCard(props: &ItemInfoCardProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
-        div class=(props.build_classes()) data-testid=[attr(&attrs, "data-testid")] {
+        div class=(props.build_classes()) data-testid=[attr(attrs, "data-testid")] {
             div class="p-4 space-y-2" {
                 div class="flex items-center justify-between gap-2" {
                     div class="flex items-center gap-2" {

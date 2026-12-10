@@ -146,16 +146,16 @@ struct State {
 }
 
 impl State {
-    fn find(&self, key: &[u8]) -> Option<usize> {
+    fn position(&self, key: &[u8]) -> Result<usize, usize> {
         self.records
             .as_slice()
-            .iter()
-            .position(|record| record.key.as_ref() == key)
+            .binary_search_by(|record| record.key.as_ref().cmp(key))
     }
 
     fn read(&self, key: &[u8], now: UtcMillis) -> Result<PreparedStoreRead, MemoryError> {
         let Some(record) = self
-            .find(key)
+            .position(key)
+            .ok()
             .and_then(|index| self.records.as_slice().get(index))
         else {
             return Ok(PreparedStoreRead::Missing);
@@ -233,7 +233,7 @@ impl PreparedMemoryKeyValueStore {
             }))
         })?;
         Ok(Self {
-            state: states.try_checkout()?.share(),
+            state: states.checkout()?.share(),
             keys: memory.buffers(region, capacity.key_slots.get(), capacity.key_bytes)?,
             values: memory.buffers(region, capacity.value_slots.get(), capacity.value_bytes)?,
             batches: PreparedChunkPool::prepare(
@@ -330,8 +330,8 @@ impl PreparedMemoryKeyValueStore {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let index = state.find(key);
-            let committed = self.commit(&mut state, index, key, Some((bytes, expires_at)));
+            let position = state.position(key);
+            let committed = self.commit(&mut state, position, key, Some((bytes, expires_at)));
             drop(state);
             committed?
         };
@@ -358,14 +358,15 @@ impl PreparedMemoryKeyValueStore {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let index = state.find(key);
-            let actual = index
+            let position = state.position(key);
+            let actual = position
+                .ok()
                 .and_then(|index| state.records.as_slice().get(index))
                 .map(|record| record.entry.revision);
             if actual != expected {
                 return Ok(CompareExchange::Conflict { actual });
             }
-            let committed = self.commit(&mut state, index, key, replacement);
+            let committed = self.commit(&mut state, position, key, replacement);
             drop(state);
             committed?
         };
@@ -382,7 +383,8 @@ impl PreparedMemoryKeyValueStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state
-                .find(key)
+                .position(key)
+                .ok()
                 .and_then(|index| state.records.remove_at(index))
         };
         record.map(|record| record.entry)
@@ -404,11 +406,11 @@ impl PreparedMemoryKeyValueStore {
     fn commit(
         &self,
         state: &mut State,
-        index: Option<usize>,
+        position: Result<usize, usize>,
         key: &[u8],
         replacement: Option<(&[u8], Option<UtcMillis>)>,
     ) -> Result<(StoreRevision, Option<PreparedStoreEntry>), PreparedStoreError> {
-        if index.is_none()
+        if position.is_err()
             && replacement.is_some()
             && state.records.len() == state.records.capacity()
         {
@@ -428,17 +430,26 @@ impl PreparedMemoryKeyValueStore {
                 },
                 revision,
             };
-            if let Some(record) =
-                index.and_then(|index| state.records.as_mut_slice().get_mut(index))
-            {
-                Some(std::mem::replace(&mut record.entry, entry))
-            } else {
-                let key = copy_bytes(&self.keys, key)?;
-                state.records.push_reserved(Record { key, entry });
-                None
+            match position {
+                Ok(index) => state
+                    .records
+                    .as_mut_slice()
+                    .get_mut(index)
+                    .map(|record| std::mem::replace(&mut record.entry, entry)),
+                Err(insert_at) => {
+                    let key = copy_bytes(&self.keys, key)?;
+                    state.records.push_reserved(Record { key, entry });
+                    if let Some(tail) = state.records.as_mut_slice().get_mut(insert_at..)
+                        && tail.len() > 1
+                    {
+                        tail.rotate_right(1);
+                    }
+                    None
+                }
             }
         } else {
-            index
+            position
+                .ok()
                 .and_then(|index| state.records.remove_at(index))
                 .map(|record| record.entry)
         };
@@ -451,7 +462,7 @@ fn copy_bytes(
     pool: &SlotPool<'static, Buffer<'static>>,
     input: &[u8],
 ) -> Result<BufferView<'static>, MemoryError> {
-    let mut output = pool.try_checkout()?;
+    let mut output = pool.checkout()?;
     output.clear();
     output.extend_from_slice(input)?;
     Ok(BufferView::new(output.share()))

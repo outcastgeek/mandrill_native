@@ -154,12 +154,21 @@ pub const fn intToString(value: i32) -> &'static str {
 /// Renders feature grid markup.
 pub fn FeatureGrid(props: &FeatureGridProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let extra = props.class.trim();
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(maud::display(format_args!(
+                "grid grid-cols-{} md:grid-cols-{} lg:grid-cols-{} gap-{}{}{}",
+                intToString(props.columns_sm),
+                intToString(props.columns_md),
+                intToString(props.columns),
+                props.gap,
+                if extra.is_empty() { "" } else { " " },
+                extra,
+            )))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }

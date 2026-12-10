@@ -209,11 +209,17 @@ enum CarouselOperation {
     /// Moves to the next slide, wrapping after the last slide.
     Next,
     /// Tests whether the given slide is the current slide.
-    Visibility(/** Total slides for initialization, or zero-based slide index for selection. */ i32),
+    Visibility(
+        /** Total slides for initialization, or zero-based slide index for selection. */ i32,
+    ),
     /// Chooses the active or inactive indicator classes for a slide.
-    IndicatorClass(/** Total slides for initialization, or zero-based slide index for selection. */ i32),
+    IndicatorClass(
+        /** Total slides for initialization, or zero-based slide index for selection. */ i32,
+    ),
     /// Sets the current slide to the given index.
-    IndicatorClick(/** Total slides for initialization, or zero-based slide index for selection. */ i32),
+    IndicatorClick(
+        /** Total slides for initialization, or zero-based slide index for selection. */ i32,
+    ),
 }
 impl std::fmt::Display for CarouselScript<'_> {
     /// Writes the selected carousel operation directly into the supplied formatter.

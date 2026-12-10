@@ -100,8 +100,18 @@ struct OwnedObjectValue[A: Movable & Deinitable](Movable, Sized):
                 raise issue^
         try:
             var needed = _checked_add(len(self), 1)
-            if needed > self.capacity():
-                self._entries.reserve_capacity(self._memory, needed)
+            var cap = self.capacity()
+            if needed > cap:
+                var grown = needed
+                if cap <= Int.max // 2:
+                    grown = max(needed, cap * 2)
+                try:
+                    self._entries.reserve_capacity(self._memory, grown)
+                except error:
+                    if grown > needed:
+                        self._entries.reserve_capacity(self._memory, needed)
+                    else:
+                        raise error^
         except error:
             raise SchemaIssue.backing(error)
         var incoming: Optional[OwnedObjectEntry[Self.A]] = OwnedObjectEntry[

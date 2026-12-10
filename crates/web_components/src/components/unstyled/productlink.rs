@@ -153,16 +153,23 @@ impl Render for RawHtml<'_> {
 #[must_use]
 /// Renders product link markup.
 pub fn ProductLink(props: &ProductLinkProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         a
             href=(&props.href)
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "flex items-start gap-3 p-3 rounded-lg transition-all duration-150",
+                props.class.as_str(),
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
-            div class=(props.build_icon_classes()) {
+            div class=(shared::render_classes(&[
+                "flex-shrink-0 w-10 h-10 rounded flex items-center justify-center text-primary-foreground",
+                props.icon_bg.as_str(),
+                props.icon_class.as_str(),
+            ])) {
                 (RawHtml(&props.icon))
             }
             div class="flex-1" {

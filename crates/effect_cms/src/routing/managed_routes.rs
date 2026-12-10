@@ -202,7 +202,7 @@ pub const PERMISSION_MODE_ALL: &str = "all";
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PermissionMode(
     /// Caller-supplied mode text retained exactly as provided.
-    String
+    String,
 );
 
 impl PermissionMode {

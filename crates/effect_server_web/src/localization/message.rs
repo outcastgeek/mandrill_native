@@ -277,7 +277,7 @@ enum Part {
 }
 
 /// Visit validated literals and fields while borrowing all source text.
-pub(super) fn visit_template(
+fn visit_template(
     source: &str,
     fields: &[&str],
     mut visit: impl FnMut(bool, &str) -> Result<(), LocalizationError>,
@@ -336,6 +336,14 @@ impl Template {
     /// # Errors
     /// Returns a template error for invalid brace syntax or fields outside the declared contract.
     pub fn parse(text: &str, fields: &[&str]) -> Result<Self, LocalizationError> {
+        if !text.contains(['{', '}']) {
+            let parts = if text.is_empty() {
+                Arc::from([])
+            } else {
+                Arc::from([Part::Text(Arc::from(text))])
+            };
+            return Ok(Self { parts });
+        }
         let mut literal = String::new();
         let mut parts = Vec::new();
         visit_template(text, fields, |field, text| {
@@ -400,7 +408,7 @@ impl Template {
 type Append<'a> = dyn FnMut(&str) -> Result<(), LocalizationError> + 'a;
 
 /// Write a checked message while enforcing the aggregate encoded-output byte ceiling.
-pub(super) fn write_bounded(
+fn write_bounded(
     maximum_bytes: usize,
     mut emit: impl FnMut(&str) -> Result<(), LocalizationError>,
     write: impl FnOnce(&mut Append<'_>) -> Result<(), LocalizationError>,

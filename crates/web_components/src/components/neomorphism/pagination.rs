@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::pagination as base;
 use maud::Markup;
 
@@ -30,48 +29,21 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addItemClasses(props: &PaginationItemProps) -> PaginationItemProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `PaginationItem` using the base markup with this family's styling applied.
 pub fn PaginationItem(props: &PaginationItemProps) -> Markup {
-    let neo_props = addItemClasses(props);
-    base::PaginationItem(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addPaginationClasses(props: &PaginationProps) -> PaginationProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_pagination_item_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `Pagination` using the base markup with this family's styling applied.
 pub fn Pagination(props: &PaginationProps) -> Markup {
-    let neo_props = addPaginationClasses(props);
-    base::Pagination(&neo_props)
-}
-
-#[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addSimplePaginationClasses(props: &SimplePaginationProps) -> SimplePaginationProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
+    base::render_pagination_with_extra_class(props, "neomorph-flat")
 }
 
 #[must_use]
 /// Renders `SimplePagination` using the base markup with this family's styling applied.
 pub fn SimplePagination(props: &SimplePaginationProps) -> Markup {
-    let neo_props = addSimplePaginationClasses(props);
-    base::SimplePagination(&neo_props)
+    base::render_simple_pagination_with_extra_class(props, "neomorph-flat")
 }
 
 #[cfg(test)]

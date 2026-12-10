@@ -9,7 +9,7 @@ use effect::memory::{BufferLease, BufferView};
 use effect_server::native::bytes::Bytes;
 use http::HeaderValue;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// CSP Level 3 directive names; source lists and valueless flags remain distinct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -159,25 +159,25 @@ impl CspSources {
     /// Select the standardized same-origin keyword.
     pub fn self_origin() -> Self {
         Self {
-            values: vec![CspSource::SelfOrigin].into(),
+            values: Arc::from([CspSource::SelfOrigin]),
         }
     }
     /// Select one per-response nonce source; no nonce is generated at construction.
     pub fn nonce() -> Self {
         Self {
-            values: vec![CspSource::Nonce].into(),
+            values: Arc::from([CspSource::Nonce]),
         }
     }
     /// Select the exclusive CSP none keyword.
     pub fn none() -> Self {
         Self {
-            values: vec![CspSource::None].into(),
+            values: Arc::from([CspSource::None]),
         }
     }
     /// Empty values for a valueless protocol directive.
     pub fn flag() -> Self {
         Self {
-            values: Vec::new().into(),
+            values: Arc::from([]),
         }
     }
 }
@@ -246,12 +246,15 @@ impl ResponseNonce {
 pub struct Csp {
     /// Ordered validated directive map.
     directives: BTreeMap<CspDirective, CspSources>,
+    /// Cached static header value when no directive requires a per-response nonce.
+    cached_static: OnceLock<HeaderValue>,
 }
 impl Csp {
     /// Start an explicitly empty policy; applications add their intended directives.
     pub const fn new() -> Self {
         Self {
             directives: BTreeMap::new(),
+            cached_static: OnceLock::new(),
         }
     }
     /// Insert a directive once. Replacing an existing directive must be explicit.
@@ -267,6 +270,7 @@ impl Csp {
         if self.directives.insert(directive, sources).is_some() {
             return Err(WebError::Configuration("duplicate CSP directive".into()));
         }
+        self.cached_static = OnceLock::new();
         Ok(self)
     }
     /// Replace a complete directive explicitly, including replacement of `none`.
@@ -280,6 +284,7 @@ impl Csp {
     ) -> Result<Self, WebError> {
         Self::check(directive, &sources)?;
         self.directives.insert(directive, sources);
+        self.cached_static = OnceLock::new();
         Ok(self)
     }
     /// Append sources without changing exclusivity or flag semantics.
@@ -300,6 +305,7 @@ impl Csp {
         let combined = CspSources::new(combined)?;
         Self::check(directive, &combined)?;
         self.directives.insert(directive, combined);
+        self.cached_static = OnceLock::new();
         drop(sources);
         Ok(self)
     }
@@ -328,12 +334,52 @@ impl Csp {
     /// # Errors
     /// Returns a configuration error if a required nonce is absent or the rendered policy is not a valid header value.
     pub fn header(&self, nonce: Option<&ResponseNonce>) -> Result<HeaderValue, WebError> {
-        let mut output = String::new();
+        if let Some(cached) = self.cached_static.get() {
+            return Ok(cached.clone());
+        }
+        let (len, used_nonce) = self.encoded_len(nonce)?;
+        let mut output = String::with_capacity(len);
         self.write_header(nonce, |text| {
             output.push_str(text);
             Ok(())
         })?;
-        HeaderValue::try_from(output).map_err(|_| WebError::Configuration("CSP header".into()))
+        let header = HeaderValue::try_from(output)
+            .map_err(|_| WebError::Configuration("CSP header".into()))?;
+        if !used_nonce {
+            let _ = self.cached_static.set(header.clone());
+        }
+        Ok(header)
+    }
+
+    /// Compute the exact rendered byte length and whether any directive consumed a nonce.
+    fn encoded_len(&self, nonce: Option<&ResponseNonce>) -> Result<(usize, bool), WebError> {
+        let mut len = 0_usize;
+        let mut used_nonce = false;
+        for (index, (directive, sources)) in self.directives.iter().enumerate() {
+            if index != 0 {
+                len = len.saturating_add(2);
+            }
+            len = len.saturating_add(directive.name().len());
+            for source in sources.values.iter() {
+                len = len.saturating_add(1);
+                let token_len = match source {
+                    CspSource::None => "'none'".len(),
+                    CspSource::SelfOrigin => "'self'".len(),
+                    CspSource::Nonce => {
+                        let nonce = nonce
+                            .ok_or_else(|| WebError::Configuration("missing CSP nonce".into()))?;
+                        used_nonce = true;
+                        "'nonce-'".len().saturating_add(nonce.as_str().len())
+                    }
+                    CspSource::UnsafeInline => "'unsafe-inline'".len(),
+                    CspSource::UnsafeEval => "'unsafe-eval'".len(),
+                    CspSource::StrictDynamic => "'strict-dynamic'".len(),
+                    CspSource::Native(value) => value.0.len(),
+                };
+                len = len.saturating_add(token_len);
+            }
+        }
+        Ok((len, used_nonce))
     }
 
     /// Render the validated policy into an admitted buffer and transfer its byte

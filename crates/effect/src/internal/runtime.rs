@@ -24,7 +24,7 @@ pub use prepared::{
 pub use prepared::{NativeGraphOrigins, panic_defect};
 use std::alloc::Global;
 use std::cell::UnsafeCell;
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -80,9 +80,15 @@ impl Step {
 #[derive(Clone)]
 pub enum OwnedPollInstrumentation {
     /// Ordinary native execution context representation.
-    Native(#[doc = "Shared instrumentation selected for ordinary execution."] Arc<dyn crate::PollInstrumentation>),
+    Native(
+        #[doc = "Shared instrumentation selected for ordinary execution."]
+        Arc<dyn crate::PollInstrumentation>,
+    ),
     /// Representation backed by explicitly prepared storage.
-    Prepared(#[doc = "Concrete instrumentation retained in prepared backing."] PreparedPollInstrumentation),
+    Prepared(
+        #[doc = "Concrete instrumentation retained in prepared backing."]
+        PreparedPollInstrumentation,
+    ),
 }
 impl OwnedPollInstrumentation {
     /// Retain the instrumentation selected for the current poll.
@@ -173,7 +179,9 @@ enum RunStorage {
 /// Ownership backing for the selected failure origin.
 enum FailureOriginOwner {
     /// Own the origin in ordinary system storage.
-    Ordinary(#[doc = "Counted system owner of the failure origin."] RegionalOwner<FailureOrigin, Global>),
+    Ordinary(
+        #[doc = "Counted system owner of the failure origin."] RegionalOwner<FailureOrigin, Global>,
+    ),
     /// Retain the origin in admitted frame storage.
     Prepared(#[doc = "Shared frame holding the exact failure-origin payload."] SharedRuntimeFrame),
 }
@@ -1012,17 +1020,17 @@ where
 ///
 /// # Returns
 /// Type: `Exit<A, E>`.
-pub async fn evaluate_context<A, E, R>(
+pub fn evaluate_context<A, E, R>(
     program: Effect<A, E, R>,
     env: Arc<R>,
     context: &Context,
-) -> Exit<A, E>
+) -> impl Future<Output = Exit<A, E>> + Send + '_
 where
     A: Send + 'static,
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    evaluate_inner(program, env, context, Publication::Publish).await
+    evaluate_inner(program, env, context, Publication::Publish)
 }
 
 /// Retains the nested execution outcome until transfer.
@@ -1144,73 +1152,220 @@ impl<A: Send + 'static, E: Send + 'static> PreparedNestedReservation<A, E> {
     }
 }
 
+/// State machine driving a pre-reserved nested evaluation without coroutine wrapper overhead.
+#[allow(clippy::large_enum_variant)]
+enum EvaluateReservedState<'a, A: Send + 'static, E: Send + 'static, F> {
+    /// Deferred startup state before the first poll invokes `entry`.
+    Init {
+        /// Execution context retained across this operation.
+        context: &'a Context,
+        /// Pre-reserved output and terminal callback storage.
+        reservation: PreparedNestedReservation<A, E>,
+        /// Deferred entry closure producing the first trampoline step.
+        entry: F,
+        /// Publication mode selected for the terminal outcome.
+        publication: Publication,
+    },
+    /// Active trampoline state driving the initialized step to completion.
+    Driving {
+        /// Current trampoline step.
+        step: Step,
+        /// Execution context retained across this operation.
+        context: &'a Context,
+        /// Retained output slot read once the trampoline reaches `Step::Done`.
+        output: SharedRuntimeFrame,
+        /// Native poll context captured on the first poll.
+        poll_context: PollContext,
+        /// Publication mode selected for the terminal outcome.
+        publication: Publication,
+    },
+    /// Terminal state after completion or panic unwinding.
+    Done,
+}
+
+/// Direct `Future` for pre-reserved nested evaluations, overlapping startup and driving states.
+pub struct EvaluateReserved<'a, A: Send + 'static, E: Send + 'static, F>(
+    EvaluateReservedState<'a, A, E, F>,
+);
+
+impl<'a, A: Send + 'static, E: Send + 'static, F> EvaluateReserved<'a, A, E, F> {
+    /// Construct a lazy pre-reserved evaluation future.
+    const fn new(
+        context: &'a Context,
+        reservation: PreparedNestedReservation<A, E>,
+        entry: F,
+        publication: Publication,
+    ) -> Self {
+        Self(EvaluateReservedState::Init {
+            context,
+            reservation,
+            entry,
+            publication,
+        })
+    }
+}
+
+impl<A: Send + 'static, E: Send + 'static, F: FnOnce(Finish<A, E>) -> Step> Future
+    for EvaluateReserved<'_, A, E, F>
+{
+    /// Terminal `Exit<A, E>` produced by this nested evaluation.
+    type Output = Exit<A, E>;
+
+    /// Lazily invoke `entry` on first poll, then drive the trampoline directly to settlement.
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: no field of `EvaluateReservedState` is structurally pinned or self-referential.
+        let this = unsafe { self.get_unchecked_mut() };
+        if matches!(this.0, EvaluateReservedState::Init { .. }) {
+            let EvaluateReservedState::Init {
+                context,
+                reservation,
+                entry,
+                publication,
+            } = std::mem::replace(&mut this.0, EvaluateReservedState::Done)
+            else {
+                return Poll::Ready(Exit::Die(Defect::from(
+                    LibraryDefect::MissingInterpreterOutcome,
+                )));
+            };
+            let PreparedNestedReservation {
+                output,
+                callback,
+                store,
+            } = reservation;
+            let step = entry(Once::prepared(
+                store,
+                NestedStore {
+                    output: callback,
+                    marker: std::marker::PhantomData,
+                },
+            ));
+            let poll_context = context.poll_context();
+            this.0 = EvaluateReservedState::Driving {
+                step,
+                context,
+                output,
+                poll_context,
+                publication,
+            };
+        }
+        let outcome = match &mut this.0 {
+            EvaluateReservedState::Driving {
+                step,
+                context,
+                output,
+                poll_context,
+                publication,
+            } => {
+                let current_context = *context;
+                let current_publication = *publication;
+                let mut finish = || {
+                    let outcome = nested_output::<A, E>(output).take().unwrap_or_else(|| {
+                        Exit::Die(Defect::from(LibraryDefect::MissingInterpreterOutcome))
+                    });
+                    match current_publication {
+                        Publication::Publish | Publication::Continue => {
+                            publish(outcome, current_context)
+                        }
+                        Publication::Raw => outcome,
+                    }
+                };
+                match poll_drive(
+                    step,
+                    current_context,
+                    poll_context,
+                    current_publication,
+                    &mut finish,
+                    cx,
+                ) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(outcome)) => outcome,
+                    Poll::Ready(Err(defect)) => {
+                        let outcome = Exit::Die(defect);
+                        match current_publication {
+                            Publication::Publish | Publication::Continue => {
+                                publish(outcome, current_context)
+                            }
+                            Publication::Raw => outcome,
+                        }
+                    }
+                }
+            }
+            EvaluateReservedState::Init { .. } | EvaluateReservedState::Done => {
+                Exit::Die(Defect::from(LibraryDefect::MissingInterpreterOutcome))
+            }
+        };
+        this.0 = EvaluateReservedState::Done;
+        Poll::Ready(outcome)
+    }
+}
+
 /// Evaluate a nested computation using its pre-reserved output and contextual callback state.
-pub async fn evaluate_context_reserved<A, E>(
+pub const fn evaluate_context_reserved<A, E, F>(
     context: &Context,
     reservation: PreparedNestedReservation<A, E>,
-    entry: impl FnOnce(Finish<A, E>) -> Step,
-) -> Exit<A, E>
+    entry: F,
+) -> EvaluateReserved<'_, A, E, F>
 where
     A: Send + 'static,
     E: Send + 'static,
+    F: FnOnce(Finish<A, E>) -> Step,
 {
-    evaluate_reserved(context, reservation, entry, Publication::Publish).await
+    EvaluateReserved::new(context, reservation, entry, Publication::Publish)
 }
 
 /// Evaluate a composed nested computation using its admitted callback and output reservations.
-pub async fn evaluate_composed_reserved<A: Send + 'static, E: Send + 'static>(
+pub const fn evaluate_composed_reserved<A: Send + 'static, E: Send + 'static, F>(
     context: &Context,
     reservation: PreparedNestedReservation<A, E>,
-    entry: impl FnOnce(Finish<A, E>) -> Step,
-) -> Exit<A, E> {
-    evaluate_reserved(context, reservation, entry, Publication::Continue).await
+    entry: F,
+) -> EvaluateReserved<'_, A, E, F>
+where
+    F: FnOnce(Finish<A, E>) -> Step,
+{
+    EvaluateReserved::new(context, reservation, entry, Publication::Continue)
 }
 
 /// Evaluate a raw nested computation using its admitted callback and output reservations.
-pub async fn evaluate_raw_reserved<A: Send + 'static, E: Send + 'static>(
+pub const fn evaluate_raw_reserved<A: Send + 'static, E: Send + 'static, F>(
     context: &Context,
     reservation: PreparedNestedReservation<A, E>,
-    entry: impl FnOnce(Finish<A, E>) -> Step,
-) -> Exit<A, E> {
-    evaluate_reserved(context, reservation, entry, Publication::Raw).await
+    entry: F,
+) -> EvaluateReserved<'_, A, E, F>
+where
+    F: FnOnce(Finish<A, E>) -> Step,
+{
+    EvaluateReserved::new(context, reservation, entry, Publication::Raw)
+}
+
+/// Evaluate a pre-reserved nested computation in either raw or composed publication mode.
+pub const fn evaluate_reserved_mode<A: Send + 'static, E: Send + 'static, F>(
+    context: &Context,
+    reservation: PreparedNestedReservation<A, E>,
+    entry: F,
+    raw: bool,
+) -> EvaluateReserved<'_, A, E, F>
+where
+    F: FnOnce(Finish<A, E>) -> Step,
+{
+    let publication = if raw {
+        Publication::Raw
+    } else {
+        Publication::Continue
+    };
+    EvaluateReserved::new(context, reservation, entry, publication)
 }
 
 /// Evaluate a nested operation using its admitted continuation and output backing.
-async fn evaluate_reserved<A: Send + 'static, E: Send + 'static>(
+const fn evaluate_reserved<A: Send + 'static, E: Send + 'static, F>(
     context: &Context,
     reservation: PreparedNestedReservation<A, E>,
-    entry: impl FnOnce(Finish<A, E>) -> Step,
+    entry: F,
     publication: Publication,
-) -> Exit<A, E> {
-    let PreparedNestedReservation {
-        output,
-        callback,
-        store,
-    } = reservation;
-    let step = entry(Once::prepared(
-        store,
-        NestedStore {
-            output: callback,
-            marker: std::marker::PhantomData,
-        },
-    ));
-    drive(step, context, publication, || {
-        let outcome = nested_output::<A, E>(&output)
-            .take()
-            .unwrap_or_else(|| Exit::Die(Defect::from(LibraryDefect::MissingInterpreterOutcome)));
-        match publication {
-            Publication::Publish | Publication::Continue => publish(outcome, context),
-            Publication::Raw => outcome,
-        }
-    })
-    .await
-    .unwrap_or_else(|defect| {
-        let outcome = Exit::Die(defect);
-        match publication {
-            Publication::Publish | Publication::Continue => publish(outcome, context),
-            Publication::Raw => outcome,
-        }
-    })
+) -> EvaluateReserved<'_, A, E, F>
+where
+    F: FnOnce(Finish<A, E>) -> Step,
+{
+    EvaluateReserved::new(context, reservation, entry, publication)
 }
 
 // A composed workflow owns the continuation after this sub-interpreter's Done.
@@ -1227,12 +1382,12 @@ async fn evaluate_reserved<A: Send + 'static, E: Send + 'static>(
 ///
 /// # Returns
 /// Type: `Exit<A, E>`.
-pub async fn evaluate_composed<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+pub fn evaluate_composed<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
     program: Effect<A, E, R>,
     env: Arc<R>,
     context: &Context,
-) -> Exit<A, E> {
-    evaluate_inner(program, env, context, Publication::Continue).await
+) -> impl Future<Output = Exit<A, E>> + Send + '_ {
+    evaluate_inner(program, env, context, Publication::Continue)
 }
 /// Variants of publication used by internal runtime.
 #[derive(Clone, Copy)]
@@ -1374,25 +1529,56 @@ impl DriveContext for Context {
         Self::acknowledge_clock(self);
     }
 }
-/// Drive transitions and native waits to completion using the selected poll context.
-async fn drive<T: Send>(
-    mut step: Step,
-    context: &(impl DriveContext + Sync),
+/// Direct `Future` driving trampoline transitions without an `async`/`poll_fn` wrapper layer.
+struct Drive<'a, C, F> {
+    /// Current trampoline step.
+    step: Step,
+    /// Borrowed drive context supplying poll context and clock acknowledgment.
+    context: &'a C,
+    /// Native poll context captured lazily on the first poll.
+    poll_context: Option<PollContext>,
+    /// Publication mode selected for the terminal outcome.
     publication: Publication,
-    mut finish: impl FnMut() -> T + Send,
-) -> Result<T, Defect> {
-    let mut poll_context = context.poll_context();
-    poll_fn(move |cx| {
+    /// Callback invoked once the trampoline settles to `Step::Done`.
+    finish: F,
+}
+
+impl<T: Send, C: DriveContext + Sync, F: FnMut() -> T + Send> Future for Drive<'_, C, F> {
+    /// Settled output or contract defect from driving the trampoline.
+    type Output = Result<T, Defect>;
+
+    /// Poll the current trampoline step directly.
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: no field of `Drive` is structurally pinned or self-referential.
+        let this = unsafe { self.get_unchecked_mut() };
+        let poll_context = this
+            .poll_context
+            .get_or_insert_with(|| this.context.poll_context());
         poll_drive(
-            &mut step,
-            context,
-            &mut poll_context,
-            publication,
-            &mut finish,
+            &mut this.step,
+            this.context,
+            poll_context,
+            this.publication,
+            &mut this.finish,
             cx,
         )
-    })
-    .await
+    }
+}
+
+/// Drive transitions and native waits to completion using the selected poll context.
+const fn drive<T: Send, C: DriveContext + Sync, F: FnMut() -> T + Send>(
+    step: Step,
+    context: &C,
+    publication: Publication,
+    finish: F,
+) -> Drive<'_, C, F> {
+    Drive {
+        step,
+        context,
+        poll_context: None,
+        publication,
+        finish,
+    }
 }
 /// Poll the current trampoline state until it settles or must wait.
 fn poll_drive<T>(
@@ -1413,15 +1599,40 @@ fn poll_drive<T>(
         *poll_context = selected;
         current = inner.take();
     }
-    let hook = poll_context.instrumentation.clone();
-    let captured_trace = poll_context.trace.clone();
-    let trace = match captured_trace.borrow() {
-        Ok(trace) => trace,
-        Err(error) => {
-            *step = Step::Done;
-            return Poll::Ready(Err(Defect::from(error)));
-        }
-    };
+    if let Some(hook) = poll_context.instrumentation.clone() {
+        let captured_trace = poll_context.trace.clone();
+        let trace = match captured_trace.borrow() {
+            Ok(trace) => trace,
+            Err(error) => {
+                *step = Step::Done;
+                return Poll::Ready(Err(Defect::from(error)));
+            }
+        };
+        let run = || {
+            poll_transition(
+                current,
+                step,
+                context,
+                poll_context,
+                publication,
+                finish,
+                cx,
+            )
+        };
+        return match hook.with_scope(trace, run) {
+            Ok(polled) => polled.map(Ok),
+            Err(defect) => {
+                // Retire a successor or suspended frame left by the one valid
+                // invocation; no later poll may run it after contract failure.
+                *step = Step::Done;
+                Poll::Ready(Err(defect))
+            }
+        };
+    }
+    if let Err(error) = poll_context.trace.borrow() {
+        *step = Step::Done;
+        return Poll::Ready(Err(Defect::from(error)));
+    }
     let run = || {
         poll_transition(
             current,
@@ -1433,17 +1644,6 @@ fn poll_drive<T>(
             cx,
         )
     };
-    if let Some(hook) = hook {
-        return match hook.with_scope(trace, run) {
-            Ok(polled) => polled.map(Ok),
-            Err(defect) => {
-                // Retire a successor or suspended frame left by the one valid
-                // invocation; no later poll may run it after contract failure.
-                *step = Step::Done;
-                Poll::Ready(Err(defect))
-            }
-        };
-    }
     if let Some((hook, trace)) = context.prepared_instrumentation() {
         return match hook.with_scope(trace, run) {
             Ok(polled) => polled.map(Ok),

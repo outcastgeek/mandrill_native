@@ -687,15 +687,17 @@ struct RecordCodec[F: RecordFields, K: def(var F.Values) -> F.Record](
         except error:
             raise SchemaIssue.backing(error)
         if active.unknown_fields.rejects:
-            for index in range(value.count()):
-                var field = value.child(index)
-                if not self._fields.value().contains(field.member_name()):
-                    var name = field.member_name()
+            var cursor = value.view().first_child()
+            while cursor:
+                var field = cursor.value()
+                var name = field.member_name()
+                if not self._fields.value().contains(name):
                     var issue: SchemaIssue
                     issue = self._resources.unknown(name)
                     issues.record_unknown(issue^)
                     if issues.unknown_stopped():
                         break
+                cursor = field.next_sibling()
         issues.begin_fields()
         var decoded = self._fields.value().decode_fields(
             value, context, issues, self._resources

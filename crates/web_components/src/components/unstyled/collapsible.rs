@@ -221,18 +221,62 @@ impl CollapsibleContentProps {
     }
 }
 
+/// Renders collapsible markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_collapsible_with_extra_class(
+    props: &CollapsibleProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
+    let class_parts = ["w-full", props.class.as_str(), extra_class];
+    html! {
+        div
+            class=(shared::render_classes(&class_parts))
+            data-state=[shared::attr_or_default(&props.attributes, "data-state", Some(props.get_state()))]
+            data-disabled=[if props.disabled { Some("true") } else { shared::attr_value(&props.attributes, "data-disabled") }]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+        {
+            (children)
+        }
+    }
+}
+
 #[must_use]
 /// Renders collapsible markup.
 pub fn Collapsible(props: &CollapsibleProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_collapsible_with_extra_class(props, "", children)
+}
+
+/// Renders collapsible trigger markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_collapsible_trigger_with_extra_class(
+    props: &CollapsibleTriggerProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = if props.as_child {
+        ["", props.class.as_str(), extra_class]
+    } else {
+        [
+            "flex items-center justify-between w-full",
+            props.class.as_str(),
+            extra_class,
+        ]
+    };
     html! {
-        div
-            class=(props.build_classes())
-            data-state=[shared::attr_value(&attrs, "data-state")]
-            data-disabled=[shared::attr_value(&attrs, "data-disabled")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+        button
+            type="button"
+            class=(shared::render_classes(&class_parts))
+            aria-expanded=[shared::attr_or_default(&props.attributes, "aria-expanded", Some("false"))]
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+            aria-controls=[shared::attr_value(&props.attributes, "aria-controls")]
+            data-on:click=[shared::attr_value(&props.attributes, "data-on:click")]
+            data-attr:aria-expanded=[shared::attr_value(&props.attributes, "data-attr:aria-expanded")]
+            data-attr:data-state=[shared::attr_value(&props.attributes, "data-attr:data-state")]
+            data-attr:data-expanded=[shared::attr_value(&props.attributes, "data-attr:data-expanded")]
         {
             (children)
         }
@@ -245,25 +289,7 @@ pub fn CollapsibleTrigger(
     props: &CollapsibleTriggerProps,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
-    let children = children.borrow();
-    let attrs = props.build_attributes();
-    html! {
-        button
-            type="button"
-            class=(props.build_classes())
-            aria-expanded=[shared::attr_value(&attrs, "aria-expanded")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            aria-controls=[shared::attr_value(&attrs, "aria-controls")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            data-attr:aria-expanded=[shared::attr_value(&attrs, "data-attr:aria-expanded")]
-            data-attr:data-state=[shared::attr_value(&attrs, "data-attr:data-state")]
-            data-attr:data-expanded=[shared::attr_value(&attrs, "data-attr:data-expanded")]
-        {
-            (children)
-        }
-    }
+    render_collapsible_trigger_with_extra_class(props, "", children)
 }
 
 #[must_use]
@@ -273,16 +299,19 @@ pub fn CollapsibleContent(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "overflow-hidden transition-all data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down",
+        props.class.as_str(),
+    ];
     html! {
         div
-            class=(props.build_classes())
-            data-state=[shared::attr_value(&attrs, "data-state")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            style=[shared::attr_value(&attrs, "style")]
-            data-attr:data-state=[shared::attr_value(&attrs, "data-attr:data-state")]
+            class=(shared::render_classes(&class_parts))
+            data-state=[shared::attr_or_default(&props.attributes, "data-state", Some("closed"))]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+            data-show=[shared::attr_value(&props.attributes, "data-show")]
+            style=[shared::attr_value(&props.attributes, "style")]
+            data-attr:data-state=[shared::attr_value(&props.attributes, "data-attr:data-state")]
         {
             (children)
         }

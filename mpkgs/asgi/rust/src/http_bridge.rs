@@ -11,7 +11,7 @@ use crate::abi::{
     AsgiQuickReply, AsgiReceiveEvent, AsgiScopeHeaderView, AsgiSlice, AsgiStatus,
 };
 use crate::bytes_bridge::{
-    lease_foreign_bytes, mojo_owned_to_bytes, mojo_static_to_bytes, take_foreign_bytes,
+    BridgeAllocatorCache, mojo_owned_to_bytes, mojo_static_to_bytes, take_foreign_bytes,
 };
 use crate::driver_future::AsgiInvocationDriver;
 use crate::extension_hooks::OwnedExtensionEntry;
@@ -21,17 +21,18 @@ use crate::ws_bridge::WsInvocation;
 use axum::body::Body;
 use bytes::Bytes;
 use effect::memory::PreparedMemory;
-use effect_server::{OutputLimit, Request, check_output_headers};
+use effect_server::{OutputLimit, Request};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 use http_body::{Body as HttpBody, Frame};
 use percent_encoding::percent_decode;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{Cursor, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use tokio::sync::{mpsc, oneshot};
 
@@ -68,6 +69,29 @@ fn push_range(buf: &mut Vec<u8>, bytes: &[u8]) -> ByteRange {
     }
 }
 
+#[inline]
+fn write_u8_decimal(buf: &mut [u8; 48], mut pos: usize, val: u8) -> usize {
+    if val >= 100 {
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0' + (val / 100);
+        }
+        pos += 1;
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0' + ((val / 10) % 10);
+        }
+        pos += 1;
+    } else if val >= 10 {
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0' + (val / 10);
+        }
+        pos += 1;
+    }
+    if let Some(slot) = buf.get_mut(pos) {
+        *slot = b'0' + (val % 10);
+    }
+    pos + 1
+}
+
 /// Stack-formatted IP string (IPv6 max text length is 39 bytes, fits in 48 bytes with 0 allocs).
 struct StackIpBuf {
     bytes: [u8; 48],
@@ -83,11 +107,36 @@ impl StackIpBuf {
     }
 
     fn format_ip(ip: IpAddr) -> Self {
-        let mut bytes = [0u8; 48];
-        let mut cursor = Cursor::new(bytes.as_mut_slice());
-        let _ = write!(cursor, "{ip}");
-        let len = usize::try_from(cursor.position()).unwrap_or(0);
-        Self { bytes, len }
+        match ip {
+            IpAddr::V4(v4) => {
+                let [a, b, c, d] = v4.octets();
+                let mut bytes = [0u8; 48];
+                let mut pos = write_u8_decimal(&mut bytes, 0, a);
+                if let Some(slot) = bytes.get_mut(pos) {
+                    *slot = b'.';
+                }
+                pos += 1;
+                pos = write_u8_decimal(&mut bytes, pos, b);
+                if let Some(slot) = bytes.get_mut(pos) {
+                    *slot = b'.';
+                }
+                pos += 1;
+                pos = write_u8_decimal(&mut bytes, pos, c);
+                if let Some(slot) = bytes.get_mut(pos) {
+                    *slot = b'.';
+                }
+                pos += 1;
+                pos = write_u8_decimal(&mut bytes, pos, d);
+                Self { bytes, len: pos }
+            }
+            IpAddr::V6(v6) => {
+                let mut bytes = [0u8; 48];
+                let mut cursor = Cursor::new(bytes.as_mut_slice());
+                let _ = write!(cursor, "{v6}");
+                let len = usize::try_from(cursor.position()).unwrap_or(0);
+                Self { bytes, len }
+            }
+        }
     }
 
     #[inline]
@@ -96,41 +145,30 @@ impl StackIpBuf {
     }
 }
 
-/// Zero-allocation percent-decoded path: borrows directly from `raw_path` when `%` is absent.
-#[allow(clippy::large_enum_variant)]
-enum BorrowedPath<'a> {
+enum HostBytes<'a> {
     Borrowed(&'a [u8]),
-    Stack { bytes: [u8; 512], len: usize },
-    Owned(Vec<u8>),
+    Stack(StackIpBuf),
 }
 
-impl<'a> BorrowedPath<'a> {
-    fn from_raw(raw: &'a [u8]) -> Self {
-        if !raw.contains(&b'%') {
-            return Self::Borrowed(raw);
-        }
-        let decoded = percent_decode(raw).decode_utf8_lossy();
-        let src = decoded.as_bytes();
-        if src.len() <= 512 {
-            let mut bytes = [0u8; 512];
-            if let Some(dst) = bytes.get_mut(..src.len()) {
-                dst.copy_from_slice(src);
-                return Self::Stack {
-                    bytes,
-                    len: src.len(),
-                };
-            }
-        }
-        Self::Owned(src.to_vec())
-    }
-
+impl HostBytes<'_> {
     #[inline]
     fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::Borrowed(s) => s,
-            Self::Stack { bytes, len } => bytes.get(..*len).unwrap_or(&[]),
-            Self::Owned(v) => v.as_slice(),
+            Self::Borrowed(bytes) => bytes,
+            Self::Stack(buf) => buf.as_bytes(),
         }
+    }
+}
+
+/// Zero-allocation percent-decoded path: borrows directly from `raw` when `%` is absent.
+#[inline]
+fn decode_path_bytes(raw: &[u8]) -> Cow<'_, [u8]> {
+    if !raw.contains(&b'%') {
+        return Cow::Borrowed(raw);
+    }
+    match percent_decode(raw).decode_utf8_lossy() {
+        Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+        Cow::Owned(s) => Cow::Owned(s.into_bytes()),
     }
 }
 
@@ -153,12 +191,12 @@ pub struct BorrowedScope<'a> {
     server_port: u16,
     method: &'a [u8],
     scheme: &'static [u8],
-    path: BorrowedPath<'a>,
+    path: Cow<'a, [u8]>,
     raw_path: &'a [u8],
     root_path: &'a [u8],
     query_string: &'a [u8],
     client_host: StackIpBuf,
-    server_host: StackIpBuf,
+    server_host: HostBytes<'a>,
     header_count: usize,
     extension_count: usize,
 }
@@ -172,16 +210,51 @@ impl<'a> BorrowedScope<'a> {
         root_path: &'a [u8],
         extensions: &'a [OwnedExtensionEntry],
     ) -> Self {
+        Self::build(
+            kind,
+            request,
+            HostBytes::Stack(StackIpBuf::format_ip(server_addr.ip())),
+            server_addr.port(),
+            root_path,
+            extensions,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn from_request_preformatted(
+        kind: u8,
+        request: &'a Request,
+        server_host: &'a [u8],
+        server_port: u16,
+        root_path: &'a [u8],
+        extensions: &'a [OwnedExtensionEntry],
+    ) -> Self {
+        Self::build(
+            kind,
+            request,
+            HostBytes::Borrowed(server_host),
+            server_port,
+            root_path,
+            extensions,
+        )
+    }
+
+    fn build(
+        kind: u8,
+        request: &'a Request,
+        server_host: HostBytes<'a>,
+        server_port: u16,
+        root_path: &'a [u8],
+        extensions: &'a [OwnedExtensionEntry],
+    ) -> Self {
         let raw_path = request.uri().path().as_bytes();
-        let path = BorrowedPath::from_raw(raw_path);
+        let path = decode_path_bytes(raw_path);
         let query_string = request.uri().query().map_or(&[][..], str::as_bytes);
         let peer = request.with_extensions(|ext| ext.get::<SocketAddr>().copied());
         let (client_host, client_port) = peer.map_or_else(
             || (StackIpBuf::empty(), 0),
             |addr| (StackIpBuf::format_ip(addr.ip()), addr.port()),
         );
-        let server_host = StackIpBuf::format_ip(server_addr.ip());
-        let server_port = server_addr.port();
         let scheme: &'static [u8] = if kind == ASGI_SCOPE_HTTP {
             b"http"
         } else {
@@ -222,7 +295,7 @@ impl<'a> BorrowedScope<'a> {
             server_port: self.server_port,
             method: AsgiSlice::from_bytes(self.method),
             scheme: AsgiSlice::from_bytes(self.scheme),
-            path: AsgiSlice::from_bytes(self.path.as_bytes()),
+            path: AsgiSlice::from_bytes(self.path.as_ref()),
             raw_path: AsgiSlice::from_bytes(self.raw_path),
             root_path: AsgiSlice::from_bytes(self.root_path),
             query_string: AsgiSlice::from_bytes(self.query_string),
@@ -271,10 +344,13 @@ impl<'a> SyncFastInvocation<'a> {
 
     #[must_use]
     pub fn header_at(&self, idx: usize) -> Option<AsgiHeaderPair> {
-        self.headers.iter().nth(idx).map(|(name, value)| AsgiHeaderPair {
-            name: AsgiSlice::from_bytes(name.as_str().as_bytes()),
-            value: AsgiSlice::from_bytes(value.as_bytes()),
-        })
+        self.headers
+            .iter()
+            .nth(idx)
+            .map(|(name, value)| AsgiHeaderPair {
+                name: AsgiSlice::from_bytes(name.as_str().as_bytes()),
+                value: AsgiSlice::from_bytes(value.as_bytes()),
+            })
     }
 
     #[must_use]
@@ -317,18 +393,36 @@ impl ScopeMetadata {
         root_path_bytes: &[u8],
         extensions: Vec<OwnedExtensionEntry>,
     ) -> Self {
+        let server_ip = StackIpBuf::format_ip(server_addr.ip());
+        Self::from_request_with_server_host(
+            kind,
+            request,
+            server_ip.as_bytes(),
+            server_addr.port(),
+            root_path_bytes,
+            extensions,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn from_request_with_server_host(
+        kind: u8,
+        request: &Request,
+        server_host_bytes: &[u8],
+        server_port: u16,
+        root_path_bytes: &[u8],
+        extensions: Vec<OwnedExtensionEntry>,
+    ) -> Self {
         let http_version_code = encode_http_version(request.version());
         let raw_path_bytes = request.uri().path().as_bytes();
-        let decoded_path = BorrowedPath::from_raw(raw_path_bytes);
-        let path_bytes = decoded_path.as_bytes();
+        let decoded_path = decode_path_bytes(raw_path_bytes);
+        let path_bytes = decoded_path.as_ref();
         let query_bytes = request.uri().query().map_or(&[][..], str::as_bytes);
         let peer = request.with_extensions(|ext| ext.get::<SocketAddr>().copied());
         let (client_ip, client_port) = peer.map_or_else(
             || (StackIpBuf::empty(), 0),
             |addr| (StackIpBuf::format_ip(addr.ip()), addr.port()),
         );
-        let server_ip = StackIpBuf::format_ip(server_addr.ip());
-        let server_port = server_addr.port();
 
         let scheme_bytes: &[u8] = if kind == ASGI_SCOPE_HTTP {
             b"http"
@@ -348,7 +442,7 @@ impl ScopeMetadata {
             + root_path_bytes.len()
             + query_bytes.len()
             + client_ip.as_bytes().len()
-            + server_ip.as_bytes().len();
+            + server_host_bytes.len();
         for (name, value) in request.headers() {
             total_bytes = total_bytes
                 .saturating_add(name.as_str().len())
@@ -363,7 +457,7 @@ impl ScopeMetadata {
         let root_path = push_range(&mut buf, root_path_bytes);
         let query_string = push_range(&mut buf, query_bytes);
         let client_host = push_range(&mut buf, client_ip.as_bytes());
-        let server_host = push_range(&mut buf, server_ip.as_bytes());
+        let server_host = push_range(&mut buf, server_host_bytes);
 
         let mut headers = Vec::with_capacity(request.headers().len());
         for (name, value) in request.headers() {
@@ -455,12 +549,18 @@ impl ScopeMetadata {
     }
 }
 
+/// Lazily allocated shared flags between `HttpInvocation` and streaming `AsgiResponseBody`.
+struct ResponseStreamFlags {
+    peer_disconnected: AtomicBool,
+    backpressured: AtomicBool,
+}
+
 /// Custom streaming response body pulling frames from a bounded channel and waking
-/// `WakeBridge` whenever capacity opens up or when the client drops the stream early.
+/// `WakeBridge` only when Mojo paused for backpressure or when the client drops early.
 struct AsgiResponseBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
     wake_bridge: Arc<WakeBridge>,
-    peer_disconnected: Arc<AtomicBool>,
+    flags: Arc<ResponseStreamFlags>,
     finished: bool,
 }
 
@@ -475,13 +575,17 @@ impl HttpBody for AsgiResponseBody {
         match self.rx.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(frame)) => {
-                // Freed a bounded channel slot — wake Mojo producer if backpressured.
-                self.wake_bridge.wake();
+                // Freed a bounded channel slot — wake Mojo producer ONLY if it paused for backpressure.
+                if self.flags.backpressured.swap(false, Ordering::SeqCst) {
+                    self.wake_bridge.wake();
+                }
                 Poll::Ready(Some(frame))
             }
             Poll::Ready(None) => {
                 self.finished = true;
-                self.wake_bridge.wake();
+                if self.flags.backpressured.swap(false, Ordering::SeqCst) {
+                    self.wake_bridge.wake();
+                }
                 Poll::Ready(None)
             }
         }
@@ -491,15 +595,66 @@ impl HttpBody for AsgiResponseBody {
 impl Drop for AsgiResponseBody {
     fn drop(&mut self) {
         if !self.finished {
-            self.peer_disconnected.store(true, Ordering::Release);
+            self.flags.peer_disconnected.store(true, Ordering::Release);
         }
         self.rx.close();
-        self.wake_bridge.wake();
+        if !self.finished || self.flags.backpressured.swap(false, Ordering::SeqCst) {
+            self.wake_bridge.wake();
+        }
+    }
+}
+
+#[inline]
+fn parse_header_name(bytes: &[u8]) -> Result<HeaderName, AsgiStatus> {
+    match bytes {
+        b"content-type" => Ok(http::header::CONTENT_TYPE),
+        b"content-length" => Ok(http::header::CONTENT_LENGTH),
+        b"cache-control" => Ok(http::header::CACHE_CONTROL),
+        b"connection" => Ok(http::header::CONNECTION),
+        b"location" => Ok(http::header::LOCATION),
+        b"etag" => Ok(http::header::ETAG),
+        b"vary" => Ok(http::header::VARY),
+        b"server" => Ok(http::header::SERVER),
+        b"date" => Ok(http::header::DATE),
+        b"set-cookie" => Ok(http::header::SET_COOKIE),
+        b"trailer" => Ok(http::header::TRAILER),
+        b"content-encoding" => Ok(http::header::CONTENT_ENCODING),
+        b"transfer-encoding" => Ok(http::header::TRANSFER_ENCODING),
+        b"access-control-allow-origin" => Ok(http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        b"x-content-type-options" => Ok(HeaderName::from_static("x-content-type-options")),
+        b"x-request-id" => Ok(HeaderName::from_static("x-request-id")),
+        _ => HeaderName::from_bytes(bytes).map_err(|_| AsgiStatus::Invalid),
+    }
+}
+
+#[inline]
+fn parse_header_value(bytes: &[u8]) -> Result<HeaderValue, AsgiStatus> {
+    match bytes {
+        b"text/plain" => Ok(HeaderValue::from_static("text/plain")),
+        b"text/plain; charset=utf-8" => Ok(HeaderValue::from_static("text/plain; charset=utf-8")),
+        b"application/json" => Ok(HeaderValue::from_static("application/json")),
+        b"application/json; charset=utf-8" => {
+            Ok(HeaderValue::from_static("application/json; charset=utf-8"))
+        }
+        b"application/octet-stream" => Ok(HeaderValue::from_static("application/octet-stream")),
+        b"text/html; charset=utf-8" => Ok(HeaderValue::from_static("text/html; charset=utf-8")),
+        b"text/html" => Ok(HeaderValue::from_static("text/html")),
+        b"no-store" => Ok(HeaderValue::from_static("no-store")),
+        b"no-cache" => Ok(HeaderValue::from_static("no-cache")),
+        b"no-cache, no-store, must-revalidate" => Ok(HeaderValue::from_static(
+            "no-cache, no-store, must-revalidate",
+        )),
+        b"nosniff" => Ok(HeaderValue::from_static("nosniff")),
+        b"close" => Ok(HeaderValue::from_static("close")),
+        b"keep-alive" => Ok(HeaderValue::from_static("keep-alive")),
+        b"*" => Ok(HeaderValue::from_static("*")),
+        b"" => Ok(HeaderValue::from_static("")),
+        _ => HeaderValue::from_bytes(bytes).map_err(|_| AsgiStatus::Invalid),
     }
 }
 
 /// Parse and validate response headers against the consumer's `AsgiHostCapacities`
-/// using untouched `effect_server::check_output_headers`.
+/// in a single pass matching `effect_server::check_output_headers` bounds.
 ///
 /// # Errors
 /// Returns `AsgiStatus::Invalid` for malformed names/values or `AsgiStatus::OutputLimit`
@@ -512,32 +667,37 @@ pub unsafe fn parse_and_validate_headers(
     header_count: usize,
     max_fields: usize,
     max_bytes: usize,
-    field_err: OutputLimit,
-    byte_err: OutputLimit,
+    _field_err: OutputLimit,
+    _byte_err: OutputLimit,
 ) -> Result<HeaderMap, AsgiStatus> {
-    if header_count > 0 && headers_ptr.is_null() {
+    if header_count == 0 {
+        return Ok(HeaderMap::new());
+    }
+    if headers_ptr.is_null() {
         return Err(AsgiStatus::Invalid);
     }
     if header_count > max_fields {
         return Err(AsgiStatus::OutputLimit);
     }
     let mut map = HeaderMap::with_capacity(header_count);
-    let pairs = if header_count == 0 {
-        &[][..]
-    } else {
-        // SAFETY: caller passed `header_count` contiguous `AsgiHeaderPair` entries.
-        unsafe { core::slice::from_raw_parts(headers_ptr, header_count) }
-    };
+    // SAFETY: caller passed `header_count` contiguous `AsgiHeaderPair` entries (`header_count > 0`).
+    let pairs = unsafe { core::slice::from_raw_parts(headers_ptr, header_count) };
+    let mut total_bytes = 0usize;
     for pair in pairs {
         // SAFETY: slice pointers are valid for the synchronous FFI call duration.
         let name_bytes = unsafe { pair.name.as_bytes() }.ok_or(AsgiStatus::Invalid)?;
         let value_bytes = unsafe { pair.value.as_bytes() }.ok_or(AsgiStatus::Invalid)?;
-        let name = HeaderName::from_bytes(name_bytes).map_err(|_| AsgiStatus::Invalid)?;
-        let value = HeaderValue::from_bytes(value_bytes).map_err(|_| AsgiStatus::Invalid)?;
+        let name = parse_header_name(name_bytes)?;
+        let value = parse_header_value(value_bytes)?;
+        total_bytes = total_bytes
+            .checked_add(name.as_str().len())
+            .and_then(|n| n.checked_add(value.as_bytes().len()))
+            .ok_or(AsgiStatus::OutputLimit)?;
+        if total_bytes > max_bytes {
+            return Err(AsgiStatus::OutputLimit);
+        }
         map.append(name, value);
     }
-    check_output_headers(&map, max_fields, max_bytes, field_err, byte_err)
-        .map_err(|_| AsgiStatus::OutputLimit)?;
     Ok(map)
 }
 
@@ -608,9 +768,22 @@ pub unsafe fn build_quick_reply_response(
     Ok(response)
 }
 
+enum ReserveOutcome<'a> {
+    Permit(mpsc::Permit<'a, Result<Frame<Bytes>, std::io::Error>>),
+    Pending,
+    Closed,
+}
+
+enum SendStep {
+    Sent,
+    Pending,
+    Closed,
+    Failed(AsgiStatus),
+}
+
 #[allow(clippy::struct_excessive_bools)]
 struct HttpState {
-    inbound_body: Option<Pin<Box<Body>>>,
+    inbound_body: Option<Body>,
     inbound_queue: VecDeque<(Bytes, bool)>,
     inbound_eof: bool,
     inbound_eof_delivered: bool,
@@ -618,7 +791,6 @@ struct HttpState {
     disconnect_delivered: bool,
     head_tx: Option<oneshot::Sender<http::Response<Body>>>,
     body_tx: Option<mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>>,
-    committed: bool,
     body_finished: bool,
     trailers_declared: bool,
     trailers_finished: bool,
@@ -628,10 +800,13 @@ struct HttpState {
 /// Live ASGI 3.0 HTTP invocation state shared between `MojoEffectFuture` and C-ABI calls.
 pub struct HttpInvocation {
     memory: Arc<PreparedMemory<'static>>,
+    bridge_allocator: BridgeAllocatorCache,
     capacities: AsgiHostCapacities,
     is_head_request: bool,
     wake_bridge: Arc<WakeBridge>,
-    peer_disconnected: Arc<AtomicBool>,
+    committed: AtomicBool,
+    peer_disconnected: AtomicBool,
+    stream_flags: OnceLock<Arc<ResponseStreamFlags>>,
     state: Mutex<HttpState>,
 }
 
@@ -647,12 +822,15 @@ impl HttpInvocation {
     ) -> Self {
         Self {
             memory,
+            bridge_allocator: BridgeAllocatorCache::new(),
             capacities,
             is_head_request: *method == Method::HEAD,
             wake_bridge,
-            peer_disconnected: Arc::new(AtomicBool::new(false)),
+            committed: AtomicBool::new(false),
+            peer_disconnected: AtomicBool::new(false),
+            stream_flags: OnceLock::new(),
             state: Mutex::new(HttpState {
-                inbound_body: Some(Box::pin(inbound_body)),
+                inbound_body: Some(inbound_body),
                 inbound_queue: VecDeque::new(),
                 inbound_eof: false,
                 inbound_eof_delivered: false,
@@ -660,7 +838,6 @@ impl HttpInvocation {
                 disconnect_delivered: false,
                 head_tx: Some(head_tx),
                 body_tx: None,
-                committed: false,
                 body_finished: false,
                 trailers_declared: false,
                 trailers_finished: false,
@@ -669,16 +846,59 @@ impl HttpInvocation {
         }
     }
 
+    #[inline]
+    fn is_peer_disconnected(&self) -> bool {
+        self.peer_disconnected.load(Ordering::Acquire)
+            || self
+                .stream_flags
+                .get()
+                .is_some_and(|flags| flags.peer_disconnected.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn set_peer_disconnected(&self) {
+        self.peer_disconnected.store(true, Ordering::Release);
+        if let Some(flags) = self.stream_flags.get() {
+            flags.peer_disconnected.store(true, Ordering::Release);
+        }
+    }
+
+    fn try_reserve_permit<'a>(
+        &self,
+        tx: &'a mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>,
+    ) -> ReserveOutcome<'a> {
+        match tx.try_reserve() {
+            Ok(permit) => ReserveOutcome::Permit(permit),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                let Some(flags) = self.stream_flags.get() else {
+                    return ReserveOutcome::Pending;
+                };
+                // Arm `backpressured` BEFORE re-checking `try_reserve()` so a concurrent
+                // `AsgiResponseBody::poll_frame` freeing the last slot cannot be missed.
+                flags.backpressured.store(true, Ordering::SeqCst);
+                match tx.try_reserve() {
+                    Ok(permit) => {
+                        flags.backpressured.store(false, Ordering::Release);
+                        ReserveOutcome::Permit(permit)
+                    }
+                    Err(mpsc::error::TrySendError::Full(())) => ReserveOutcome::Pending,
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        flags.backpressured.store(false, Ordering::Release);
+                        ReserveOutcome::Closed
+                    }
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => ReserveOutcome::Closed,
+        }
+    }
+
     #[must_use]
     pub fn is_committed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .committed
+        self.committed.load(Ordering::Acquire)
     }
 
     pub fn mark_disconnected(&self) {
-        self.peer_disconnected.store(true, Ordering::Release);
+        self.set_peer_disconnected();
         self.wake_bridge.wake();
     }
 
@@ -695,7 +915,7 @@ impl HttpInvocation {
                 guard.inbound_eof_delivered = true;
             }
             drop(guard);
-            let foreign = match lease_foreign_bytes(&self.memory, chunk) {
+            let foreign = match self.bridge_allocator.lease(&self.memory, chunk) {
                 Ok(f) => f,
                 Err(status) => return status,
             };
@@ -709,7 +929,7 @@ impl HttpInvocation {
             return AsgiStatus::Ok;
         }
 
-        if self.peer_disconnected.load(Ordering::Acquire) {
+        if self.is_peer_disconnected() {
             if !guard.disconnect_delivered {
                 guard.disconnect_delivered = true;
                 *out_event = AsgiReceiveEvent {
@@ -726,7 +946,6 @@ impl HttpInvocation {
 
         guard.mojo_wants_receive = true;
         drop(guard);
-        *out_event = AsgiReceiveEvent::default();
         AsgiStatus::Pending
     }
 
@@ -769,24 +988,33 @@ impl HttpInvocation {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.committed {
+        if self.committed.load(Ordering::Acquire) {
             return AsgiStatus::Protocol;
         }
         let Some(head_tx) = guard.head_tx.take() else {
             return AsgiStatus::Protocol;
         };
 
-        let frames_cap = usize::try_from(self.capacities.body_frames_per_request.max(1)).unwrap_or(1);
+        let frames_cap =
+            usize::try_from(self.capacities.body_frames_per_request.max(1)).unwrap_or(1);
         let response_body = if self.is_head_request || bodyless {
             guard.body_tx = None;
             Body::empty()
         } else {
             let (tx, rx) = mpsc::channel(frames_cap);
+            let flags = Arc::clone(self.stream_flags.get_or_init(|| {
+                Arc::new(ResponseStreamFlags {
+                    peer_disconnected: AtomicBool::new(
+                        self.peer_disconnected.load(Ordering::Acquire),
+                    ),
+                    backpressured: AtomicBool::new(false),
+                })
+            }));
             guard.body_tx = Some(tx);
             Body::new(AsgiResponseBody {
                 rx,
                 wake_bridge: Arc::clone(&self.wake_bridge),
-                peer_disconnected: Arc::clone(&self.peer_disconnected),
+                flags,
                 finished: false,
             })
         };
@@ -795,7 +1023,7 @@ impl HttpInvocation {
         *response.status_mut() = status;
         *response.headers_mut() = headers;
 
-        guard.committed = true;
+        self.committed.store(true, Ordering::Release);
         guard.trailers_declared = has_trailers;
         guard.response_status_bodyless = bodyless;
         if bodyless {
@@ -818,10 +1046,10 @@ impl HttpInvocation {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.committed || guard.body_finished {
+        if !self.committed.load(Ordering::Acquire) || guard.body_finished {
             return AsgiStatus::Protocol;
         }
-        if self.peer_disconnected.load(Ordering::Acquire) {
+        if self.is_peer_disconnected() {
             guard.body_tx = None;
             return AsgiStatus::Disconnected;
         }
@@ -845,33 +1073,40 @@ impl HttpInvocation {
             return AsgiStatus::Ok;
         }
 
-        let Some(tx) = guard.body_tx.clone() else {
-            return AsgiStatus::Disconnected;
+        // Check bounded channel permit BEFORE consuming caller's bytes, borrowing `body_tx`
+        // without per-chunk `Sender::clone()`.
+        let send_step = {
+            let Some(tx) = guard.body_tx.as_ref() else {
+                return AsgiStatus::Disconnected;
+            };
+            match self.try_reserve_permit(tx) {
+                ReserveOutcome::Permit(permit) => match make_bytes() {
+                    Ok(bytes) => {
+                        if bytes.is_empty() {
+                            drop(permit);
+                        } else {
+                            permit.send(Ok(Frame::data(bytes)));
+                        }
+                        SendStep::Sent
+                    }
+                    Err(status) => {
+                        drop(permit);
+                        SendStep::Failed(status)
+                    }
+                },
+                ReserveOutcome::Pending => SendStep::Pending,
+                ReserveOutcome::Closed => SendStep::Closed,
+            }
         };
-
-        // Check bounded channel permit BEFORE consuming caller's bytes!
-        let permit = match tx.try_reserve() {
-            Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Full(())) => return AsgiStatus::Pending,
-            Err(mpsc::error::TrySendError::Closed(())) => {
-                self.peer_disconnected.store(true, Ordering::Release);
+        match send_step {
+            SendStep::Sent => {}
+            SendStep::Pending => return AsgiStatus::Pending,
+            SendStep::Closed => {
+                self.set_peer_disconnected();
                 guard.body_tx = None;
                 return AsgiStatus::Disconnected;
             }
-        };
-
-        let bytes = match make_bytes() {
-            Ok(b) => b,
-            Err(status) => {
-                drop(permit);
-                return status;
-            }
-        };
-
-        if bytes.is_empty() {
-            drop(permit);
-        } else {
-            permit.send(Ok(Frame::data(bytes)));
+            SendStep::Failed(status) => return status,
         }
 
         if !more_body {
@@ -891,7 +1126,11 @@ impl HttpInvocation {
 
     /// # Safety
     /// Caller guarantees `static_bytes` points to `'static` immutable memory.
-    pub unsafe fn send_http_body_static(&self, static_bytes: AsgiSlice, more_body: bool) -> AsgiStatus {
+    pub unsafe fn send_http_body_static(
+        &self,
+        static_bytes: AsgiSlice,
+        more_body: bool,
+    ) -> AsgiStatus {
         self.send_body_impl(more_body, || unsafe { mojo_static_to_bytes(static_bytes) })
     }
 
@@ -936,7 +1175,7 @@ impl HttpInvocation {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.committed
+        if !self.committed.load(Ordering::Acquire)
             || !guard.trailers_declared
             || !guard.body_finished
             || guard.trailers_finished
@@ -949,22 +1188,32 @@ impl HttpInvocation {
             }
             return AsgiStatus::Ok;
         }
-        let Some(tx) = guard.body_tx.clone() else {
-            return AsgiStatus::Disconnected;
+        let send_step = {
+            let Some(tx) = guard.body_tx.as_ref() else {
+                return AsgiStatus::Disconnected;
+            };
+            match self.try_reserve_permit(tx) {
+                ReserveOutcome::Permit(permit) => {
+                    if trailers.is_empty() {
+                        drop(permit);
+                    } else {
+                        permit.send(Ok(Frame::trailers(trailers)));
+                    }
+                    SendStep::Sent
+                }
+                ReserveOutcome::Pending => SendStep::Pending,
+                ReserveOutcome::Closed => SendStep::Closed,
+            }
         };
-        let permit = match tx.try_reserve() {
-            Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Full(())) => return AsgiStatus::Pending,
-            Err(mpsc::error::TrySendError::Closed(())) => {
-                self.peer_disconnected.store(true, Ordering::Release);
+        match send_step {
+            SendStep::Sent => {}
+            SendStep::Pending => return AsgiStatus::Pending,
+            SendStep::Closed => {
+                self.set_peer_disconnected();
                 guard.body_tx = None;
                 return AsgiStatus::Disconnected;
             }
-        };
-        if trailers.is_empty() {
-            drop(permit);
-        } else {
-            permit.send(Ok(Frame::trailers(trailers)));
+            SendStep::Failed(status) => return status,
         }
         if !more_trailers {
             guard.trailers_finished = true;
@@ -1018,7 +1267,7 @@ impl HttpInvocation {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.committed {
+        if self.committed.load(Ordering::Acquire) {
             return AsgiStatus::Protocol;
         }
         let Some(head_tx) = guard.head_tx.take() else {
@@ -1034,7 +1283,7 @@ impl HttpInvocation {
         *response.status_mut() = status;
         *response.headers_mut() = headers;
 
-        guard.committed = true;
+        self.committed.store(true, Ordering::Release);
         guard.body_finished = true;
         guard.trailers_finished = true;
         guard.response_status_bodyless = bodyless;
@@ -1079,24 +1328,24 @@ impl HttpInvocation {
     /// # Safety
     /// `reply` must uphold the `AsgiQuickReply` C-ABI lifetime contract.
     pub unsafe fn commit_quick_reply(&self, reply: &AsgiQuickReply) -> AsgiStatus {
-        let response =
-            match unsafe { build_quick_reply_response(reply, self.is_head_request, &self.capacities) }
-            {
-                Ok(resp) => resp,
-                Err(status) => return status,
-            };
+        let response = match unsafe {
+            build_quick_reply_response(reply, self.is_head_request, &self.capacities)
+        } {
+            Ok(resp) => resp,
+            Err(status) => return status,
+        };
         let bodyless = is_bodyless_status(response.status());
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.committed {
+        if self.committed.load(Ordering::Acquire) {
             return AsgiStatus::Protocol;
         }
         let Some(head_tx) = guard.head_tx.take() else {
             return AsgiStatus::Protocol;
         };
-        guard.committed = true;
+        self.committed.store(true, Ordering::Release);
         guard.body_finished = true;
         guard.trailers_finished = true;
         guard.response_status_bodyless = bodyless;
@@ -1110,7 +1359,7 @@ impl HttpInvocation {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.peer_disconnected.load(Ordering::Acquire) {
+        if self.is_peer_disconnected() {
             let wake = guard.mojo_wants_receive && !guard.disconnect_delivered;
             if wake {
                 guard.mojo_wants_receive = false;
@@ -1133,7 +1382,7 @@ impl HttpInvocation {
                 guard.mojo_wants_receive = false;
                 return true;
             };
-            match body.as_mut().poll_frame(cx) {
+            match Pin::new(body).poll_frame(cx) {
                 Poll::Pending => return false,
                 Poll::Ready(None) => {
                     guard.inbound_body = None;
@@ -1166,7 +1415,7 @@ impl HttpInvocation {
                     guard.inbound_eof = true;
                     guard.mojo_wants_receive = false;
                     drop(guard);
-                    self.peer_disconnected.store(true, Ordering::Release);
+                    self.set_peer_disconnected();
                     return true;
                 }
             }
@@ -1188,9 +1437,8 @@ impl HttpInvocation {
         drop(guard);
         if let Some(head_tx) = head_tx {
             // App finished without committing a response head — send clean 500.
-            let mut resp = http::Response::new(Body::from(Bytes::from_static(
-                b"Internal Server Error",
-            )));
+            let mut resp =
+                http::Response::new(Body::from(Bytes::from_static(b"Internal Server Error")));
             *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
             let _ = head_tx.send(resp);
         } else if let Some(tx) = body_tx {

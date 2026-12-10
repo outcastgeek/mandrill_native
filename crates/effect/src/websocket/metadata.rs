@@ -2,7 +2,8 @@
 use std::ptr::NonNull;
 
 use crate::memory::{
-    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool,
+    Bytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId, SharedSlot,
+    SlotLease, SlotPool,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -24,7 +25,38 @@ pub struct WebSocketMetadataCapacity {
     pub close_description_bytes: usize,
 }
 /// Fixed region-backed UTF-8 bytes for one metadata string.
-type TextCell = FixedVector<'static, u8>;
+struct TextCell {
+    /// Pre-reserved regional byte vector storing the metadata text.
+    values: Vec<u8, RegionAllocator<'static>>,
+    /// Fixed logical byte limit enforced before copying text.
+    limit: usize,
+}
+impl TextCell {
+    /// Prepare a fixed-capacity regional byte vector for metadata text.
+    fn prepare(allocator: RegionAllocator<'static>, limit: usize) -> Result<Self, MemoryError> {
+        Ok(Self {
+            values: allocator.vector(limit)?,
+            limit,
+        })
+    }
+    /// Return the fixed maximum byte length admitted by this text cell.
+    const fn capacity(&self) -> usize {
+        self.limit
+    }
+    /// Borrow the initialized UTF-8 bytes stored in this text cell.
+    fn as_slice(&self) -> &[u8] {
+        &self.values
+    }
+    /// Reset the initialized byte length while retaining fixed backing.
+    fn clear(&mut self) {
+        self.values.clear();
+    }
+    /// Replace initialized bytes after checking that the input fits this cell.
+    fn replace_reserved(&mut self, bytes: &[u8]) {
+        self.values.clear();
+        self.values.extend_from_slice(bytes);
+    }
+}
 /// Reusable offered-protocol slot containing per-entry byte buffers.
 struct ProtocolCell {
     /// Per-protocol buffers retained in configured order for the whole slot.
@@ -89,13 +121,13 @@ impl WebSocketMetadataMemory {
         let _ = Self::storage_bytes(capacity)?;
         Ok(Self {
             uris: memory.slots(region, capacity.uris, |_| {
-                FixedVector::prepare(memory.allocator(region)?, capacity.uri_bytes)
+                TextCell::prepare(memory.allocator(region)?, capacity.uri_bytes)
             })?,
             protocols: memory.slots(region, capacity.protocol_sets, |_| {
                 let mut entries =
                     FixedVector::prepare(memory.allocator(region)?, capacity.protocols_per_set)?;
                 for _ in 0..capacity.protocols_per_set {
-                    entries.push_reserved(FixedVector::prepare(
+                    entries.push_reserved(TextCell::prepare(
                         memory.allocator(region)?,
                         capacity.protocol_bytes,
                     )?);
@@ -103,7 +135,7 @@ impl WebSocketMetadataMemory {
                 Ok(ProtocolCell { entries, len: 0 })
             })?,
             descriptions: memory.slots(region, capacity.close_descriptions, |_| {
-                FixedVector::prepare(memory.allocator(region)?, capacity.close_description_bytes)
+                TextCell::prepare(memory.allocator(region)?, capacity.close_description_bytes)
             })?,
         })
     }
@@ -172,10 +204,7 @@ fn copy_text(cell: &mut TextCell, value: &str) -> Result<(), MemoryError> {
             capacity: Bytes::new(cell.capacity()),
         });
     }
-    cell.clear();
-    for byte in value.as_bytes() {
-        cell.push_reserved(*byte);
-    }
+    cell.replace_reserved(value.as_bytes());
     Ok(())
 }
 /// Borrow text written from a complete string while retaining the backing.
@@ -185,7 +214,10 @@ fn text(cell: &TextCell) -> &str {
     unsafe { std::str::from_utf8_unchecked(cell.as_slice()) }
 }
 /// Exclusive metadata text slot reserved before native connection work begins.
-pub struct WebSocketTextStorage(/** Exclusive byte lease until publication or abandonment. */ Option<SlotLease<'static, TextCell>>);
+pub struct WebSocketTextStorage(
+    /** Exclusive byte lease until publication or abandonment. */
+    Option<SlotLease<'static, TextCell>>,
+);
 impl WebSocketTextStorage {
     ///
     /// # Errors
@@ -207,7 +239,10 @@ impl Drop for WebSocketTextStorage {
     }
 }
 /// Immutable metadata text retaining its prepared byte slot.
-pub struct WebSocketMetadataText(/** Shared byte slot, absent for the empty metadata value. */ Option<SharedSlot<'static, TextCell>>);
+pub struct WebSocketMetadataText(
+    /** Shared byte slot, absent for the empty metadata value. */
+    Option<SharedSlot<'static, TextCell>>,
+);
 impl WebSocketMetadataText {
     ///
     /// # Errors
@@ -249,7 +284,10 @@ impl Drop for WebSocketMetadataText {
     }
 }
 /// Staging owner for an offered set that may be rejected before publication.
-struct ProtocolStorage(/** Exclusive protocol slot kept until sharing or cleanup. */ Option<SlotLease<'static, ProtocolCell>>);
+struct ProtocolStorage(
+    /** Exclusive protocol slot kept until sharing or cleanup. */
+    Option<SlotLease<'static, ProtocolCell>>,
+);
 impl Drop for ProtocolStorage {
     /// Reset any partially constructed protocol list before returning its slot.
     fn drop(&mut self) {
@@ -259,7 +297,10 @@ impl Drop for ProtocolStorage {
     }
 }
 /// Immutable offered-protocol set preserving exact input order, case, and duplicates.
-pub struct WebSocketProtocols(/** Shared slot retaining every offered entry or no backing for an empty list. */ Option<SharedSlot<'static, ProtocolCell>>);
+pub struct WebSocketProtocols(
+    /** Shared slot retaining every offered entry or no backing for an empty list. */
+    Option<SharedSlot<'static, ProtocolCell>>,
+);
 impl WebSocketProtocols {
     ///
     /// # Errors

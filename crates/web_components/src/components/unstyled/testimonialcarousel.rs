@@ -151,19 +151,24 @@ pub fn buildVisibilityExpression(state_var: &str, index: usize) -> String {
 #[must_use]
 /// Renders testimonial carousel markup. Initializes the client-side signals used by its bindings.
 pub fn TestimonialCarousel(props: &TestimonialCarouselProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div
-            class=(format!("testimonial-carousel {}", props.class))
-            data-signals=(buildDatastarSignals(props))
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(maud::display(format_args!("testimonial-carousel {}", props.class)))
+            data-signals=(maud::display(format_args!(
+                "{{{}Current: 0, {}Total: {}}}",
+                props.state_var,
+                props.state_var,
+                props.testimonials.len()
+            )))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             div class="relative" {
                 div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8" {
                     @for (index, testimonial) in props.testimonials.iter().enumerate() {
                         div
-                            data-show=(buildVisibilityExpression(&props.state_var, index))
+                            data-show=(maud::display(format_args!("${}Current === {index}", props.state_var)))
                             style="display: none"
                             class="transition-opacity duration-300"
                         {

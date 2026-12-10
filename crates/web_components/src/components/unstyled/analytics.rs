@@ -114,6 +114,36 @@ impl GoogleAnalyticsPartytownProps {
         self.partytown_url.trim().to_string()
     }
 
+    /// Returns the trimmed valid JavaScript queue identifier or `dataLayer` without allocating.
+    fn data_layer_name_str(&self) -> &str {
+        let value = self.data_layer_name.trim();
+        if is_js_identifier(value) {
+            value
+        } else {
+            DEFAULT_DATA_LAYER_NAME
+        }
+    }
+
+    /// Returns the trimmed valid JavaScript function identifier or `gtag` without allocating.
+    fn gtag_function_name_str(&self) -> &str {
+        let value = self.gtag_function_name.trim();
+        if is_js_identifier(value) {
+            value
+        } else {
+            DEFAULT_GTAG_FUNCTION_NAME
+        }
+    }
+
+    /// Returns the trimmed worker script MIME type or `text/partytown` without allocating.
+    fn worker_script_type_str(&self) -> &str {
+        let value = self.worker_script_type.trim();
+        if value.is_empty() {
+            DEFAULT_WORKER_SCRIPT_TYPE
+        } else {
+            value
+        }
+    }
+
     #[must_use]
     /// Builds the tag script URL with an encoded tag ID and, for a custom queue name, an encoded `l` parameter. Preserves an existing query by appending with `&`.
     pub fn resolved_gtag_script_url(&self) -> String {
@@ -123,14 +153,21 @@ impl GoogleAnalyticsPartytownProps {
             self.gtag_script_base_url.trim()
         };
         let sep = if base.contains('?') { '&' } else { '?' };
-        let mut url = format!(
-            "{base}{sep}id={}",
-            encode_query(self.trimmed_gtag_id().as_str())
-        );
-        let data_layer = self.resolved_data_layer_name();
+        let gtag_id = self.gtag_id.trim();
+        let data_layer = self.data_layer_name_str();
+        let extra_len = if data_layer == DEFAULT_DATA_LAYER_NAME {
+            0
+        } else {
+            3 + data_layer.len()
+        };
+        let mut url = String::with_capacity(base.len() + 4 + gtag_id.len() + extra_len);
+        url.push_str(base);
+        url.push(sep);
+        url.push_str("id=");
+        push_encoded_query(&mut url, gtag_id);
         if data_layer != DEFAULT_DATA_LAYER_NAME {
             url.push_str("&l=");
-            url.push_str(&encode_query(&data_layer));
+            push_encoded_query(&mut url, data_layer);
         }
         url
     }
@@ -227,34 +264,87 @@ pub fn is_js_identifier(value: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
+/// Returns the uppercase ASCII hexadecimal byte for the low 4 bits of `nibble`.
+const fn hex_upper_byte(nibble: u8) -> u8 {
+    let value = nibble & 0x0F;
+    if value < 10 {
+        b'0' + value
+    } else {
+        b'A' + (value - 10)
+    }
+}
+
+/// Appends percent-encoded `value` into `output` in a single byte scan.
+fn push_encoded_query(output: &mut String, value: &str) {
+    let mut last = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        if matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+        ) {
+            continue;
+        }
+        if index > last
+            && let Some(chunk) = value.get(last..index)
+        {
+            output.push_str(chunk);
+        }
+        output.push('%');
+        output.push(char::from(hex_upper_byte(byte >> 4)));
+        output.push(char::from(hex_upper_byte(byte)));
+        last = index + 1;
+    }
+    if let Some(tail) = value.get(last..) {
+        output.push_str(tail);
+    }
+}
+
 #[must_use]
 /// Percent-encodes bytes outside the unreserved ASCII set for use in query parameters.
 pub fn encode_query(value: &str) -> String {
-    value
-        .bytes()
-        .flat_map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                vec![byte as char]
-            }
-            _ => format!("%{byte:02X}").chars().collect(),
-        })
-        .collect()
+    let mut output = String::with_capacity(value.len());
+    push_encoded_query(&mut output, value);
+    output
+}
+
+/// Escapes `<`, `>`, and `&` in serialized JSON in a single pass, returning `raw` untouched when clean.
+fn escape_json_for_script(raw: String) -> String {
+    if !raw.bytes().any(|byte| matches!(byte, b'<' | b'>' | b'&')) {
+        return raw;
+    }
+    let mut output = String::with_capacity(raw.len() + 16);
+    let mut last = 0;
+    for (index, byte) in raw.bytes().enumerate() {
+        let escaped = match byte {
+            b'<' => "\\u003c",
+            b'>' => "\\u003e",
+            b'&' => "\\u0026",
+            _ => continue,
+        };
+        if index > last
+            && let Some(chunk) = raw.get(last..index)
+        {
+            output.push_str(chunk);
+        }
+        output.push_str(escaped);
+        last = index + 1;
+    }
+    if let Some(tail) = raw.get(last..) {
+        output.push_str(tail);
+    }
+    output
 }
 
 #[must_use]
 /// Serializes JSON and escapes HTML delimiters so values cannot terminate the enclosing script element.
 pub fn json_for_script(value: &Value) -> String {
-    value
-        .to_string()
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
+    escape_json_for_script(value.to_string())
 }
 
 #[must_use]
 /// Encodes a string as a JSON literal with script-safe delimiter escaping.
 fn json_string_for_script(value: &str) -> String {
-    json_for_script(&json!(value))
+    escape_json_for_script(serde_json::to_string(value).unwrap_or_default())
 }
 
 #[must_use]
@@ -270,14 +360,16 @@ pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Ma
         return html! {};
     }
 
-    let partytown_url = props.resolved_partytown_url();
+    let partytown_url = props.partytown_url.trim();
     let gtag_url = props.resolved_gtag_script_url();
-    let worker_type = props.resolved_worker_script_type();
-    let data_layer = json_string_for_script(&props.resolved_data_layer_name());
-    let gtag_fn = json_string_for_script(&props.resolved_gtag_function_name());
+    let worker_type = props.worker_script_type_str();
+    let data_layer = json_string_for_script(props.data_layer_name_str());
+    let gtag_fn = json_string_for_script(props.gtag_function_name_str());
     let partytown_config = json_for_script(&props.resolved_partytown_config());
-    let gtag_id = json_string_for_script(&props.trimmed_gtag_id());
-    let gtag_config = json_for_script(&props.resolved_gtag_config_params());
+    let gtag_id = json_string_for_script(props.gtag_id.trim());
+    let gtag_config = escape_json_for_script(
+        serde_json::to_string(&props.gtag_config_params).unwrap_or_default(),
+    );
     let partytown_config_script = format!(
         "window[{data_layer}] = window[{data_layer}] || [];\nwindow.partytown = Object.assign({{}}, window.partytown || {{}}, {partytown_config});"
     );
@@ -297,7 +389,7 @@ pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Ma
         }
         @if !props.partytown_rendering.skip_partytown_script {
             script
-                src=(props.resolved_partytown_url())
+                src=(partytown_url)
                 defer
                 id=[attr(&props.partytown_script_attributes, "id")]
                 data-testid=[attr(&props.partytown_script_attributes, "data-testid")]
@@ -314,7 +406,7 @@ pub fn GoogleAnalyticsPartytownHead(props: &GoogleAnalyticsPartytownProps) -> Ma
         }
         @if !props.gtag_rendering.skip_gtag_script {
             script
-                type=(worker_type.as_str())
+                type=(worker_type)
                 src=(gtag_url)
                 id=[attr(&props.gtag_script_attributes, "id")]
                 data-testid=[attr(&props.gtag_script_attributes, "data-testid")]

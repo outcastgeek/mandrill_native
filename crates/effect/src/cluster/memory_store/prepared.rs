@@ -215,7 +215,10 @@ pub(super) enum History {
     /// Ordinary history whose backing can grow on append.
     Ordinary(/** Growable collection of accepted chunks. */ Vec<StoredChunk>),
     /// Prepared history with a fixed chunk capacity.
-    Prepared(/** Leased slice backing admitted before the record is published. */ PreparedChunkValues<StoredChunk>),
+    Prepared(
+        /** Leased slice backing admitted before the record is published. */
+        PreparedChunkValues<StoredChunk>,
+    ),
 }
 
 impl History {
@@ -257,9 +260,15 @@ impl std::ops::Deref for History {
 /// Acknowledgement cursors retained for readers of one message.
 pub(super) enum Observers {
     /// Ordinary cursor table keyed by observer identity.
-    Ordinary(/** Sorted map retaining registered observer states. */ BTreeMap<ClusterObserverId, ObserverState>),
+    Ordinary(
+        /** Sorted map retaining registered observer states. */
+        BTreeMap<ClusterObserverId, ObserverState>,
+    ),
     /// Prepared cursor table ordered by observer identity.
-    Prepared(/** Fixed backing holding identity and cursor pairs. */ PreparedChunkValues<(ClusterObserverId, ObserverState)>),
+    Prepared(
+        /** Fixed backing holding identity and cursor pairs. */
+        PreparedChunkValues<(ClusterObserverId, ObserverState)>,
+    ),
 }
 
 impl Observers {
@@ -292,18 +301,23 @@ impl Observers {
                 values.entry(observer).or_insert(cursor);
             }
             Self::Prepared(values) => {
-                if values.as_slice().iter().any(|(id, _)| id == &observer) {
+                let Err(position) = values
+                    .as_slice()
+                    .binary_search_by(|(id, _)| id.cmp(&observer))
+                else {
                     return Ok(());
-                }
+                };
                 if observer.as_bytes().len() > max_bytes.get() {
                     return Err(ClusterStoreError::CapacityExceeded);
                 }
                 values
                     .try_push((observer, cursor))
                     .map_err(|_| ClusterStoreError::CapacityExceeded)?;
-                values
-                    .as_mut_slice()
-                    .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                if let Some(tail) = values.as_mut_slice().get_mut(position..)
+                    && tail.len() > 1
+                {
+                    tail.rotate_right(1);
+                }
             }
         }
         Ok(())
@@ -313,11 +327,11 @@ impl Observers {
     pub(super) fn get_mut(&mut self, observer: &ClusterObserverId) -> Option<&mut ObserverState> {
         match self {
             Self::Ordinary(values) => values.get_mut(observer),
-            Self::Prepared(values) => values
-                .as_mut_slice()
-                .iter_mut()
-                .find(|(id, _)| id == observer)
-                .map(|(_, cursor)| cursor),
+            Self::Prepared(values) => {
+                let slice = values.as_mut_slice();
+                let index = slice.binary_search_by(|(id, _)| id.cmp(observer)).ok()?;
+                slice.get_mut(index).map(|(_, cursor)| cursor)
+            }
         }
     }
 
@@ -327,8 +341,8 @@ impl Observers {
             Self::Ordinary(values) => values.remove(observer).is_some(),
             Self::Prepared(values) => values
                 .as_slice()
-                .iter()
-                .position(|(id, _)| id == observer)
+                .binary_search_by(|(id, _)| id.cmp(observer))
+                .ok()
                 .and_then(|index| values.remove_at(index))
                 .is_some(),
         }
@@ -346,7 +360,10 @@ impl Observers {
 /// Prepared entries are always stored in acceptance order, including replacements.
 pub(super) enum RecordIndex {
     /// Fixed-capacity index preserving acceptance order.
-    Prepared(/** Region-backed entries holding lookup keys and records. */ FixedVector<'static, (MessageKey, Record)>),
+    Prepared(
+        /** Region-backed entries holding lookup keys and records. */
+        FixedVector<'static, (MessageKey, Record)>,
+    ),
 }
 
 impl RecordIndex {
@@ -491,7 +508,7 @@ impl PreparedClusterStoreCapacity {
 fn checkout_payload(
     pool: &SlotPool<'static, Buffer<'static>>,
 ) -> Result<PreparedPayload, MemoryError> {
-    let mut owned = pool.try_checkout()?;
+    let mut owned = pool.checkout()?;
     owned.clear();
     Ok(owned)
 }
@@ -871,7 +888,9 @@ impl PreparedClusterClaim {
 }
 
 /// Bounded, affine page of claims ordered by acceptance.
-pub struct PreparedClusterClaims(/** Prepared slots owning the claims in this page. */ PreparedChunkValues<PreparedClusterClaim>);
+pub struct PreparedClusterClaims(
+    /** Prepared slots owning the claims in this page. */ PreparedChunkValues<PreparedClusterClaim>,
+);
 
 impl PreparedClusterClaims {
     /// Access this page without copying its payloads or history.
@@ -977,7 +996,10 @@ impl PreparedClusterSnapshot {
 }
 
 /// Bounded inspection page in acceptance order.
-pub struct PreparedClusterSnapshots(/** Prepared slots owning the snapshots in this page. */ PreparedChunkValues<PreparedClusterSnapshot>);
+pub struct PreparedClusterSnapshots(
+    /** Prepared slots owning the snapshots in this page. */
+    PreparedChunkValues<PreparedClusterSnapshot>,
+);
 
 impl PreparedClusterSnapshots {
     /// Borrow the page without copying its snapshots.

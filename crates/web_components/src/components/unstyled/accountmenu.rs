@@ -182,18 +182,45 @@ fn chevron_up() -> Markup {
     }
 }
 
+/// Renders either a toggled `$signal = !$signal` expression or a raw attribute without allocating.
+enum MenuToggleClick<'a> {
+    /// Signal identifier toggled on click.
+    Signal(&'a str),
+    /// Borrowed custom click handler expression.
+    Raw(&'a str),
+}
+
+impl maud::Render for MenuToggleClick<'_> {
+    fn render_to(&self, output: &mut String) {
+        match *self {
+            Self::Signal(signal) => {
+                maud::display(format_args!("${signal} = !${signal}")).render_to(output);
+            }
+            Self::Raw(value) => value.render_to(output),
+        }
+    }
+}
+
 #[must_use]
 /// Renders trigger row markup. Emits client-side event bindings for its controls.
 pub fn TriggerRow(props: &TriggerRowProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let on_click = if props.menu_signal.is_empty() {
+        shared::attr_value(attrs, "data-on:click").map(MenuToggleClick::Raw)
+    } else {
+        Some(MenuToggleClick::Signal(props.menu_signal.as_str()))
+    };
     html! {
         button
             type="button"
-            class=(props.build_button_classes())
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&[
+                "account-menu-trigger-base relative inline-flex w-full items-center justify-start gap-3 text-left appearance-none cursor-pointer select-none transition-colors duration-150 focus-visible:outline-none",
+                props.button_class.as_str(),
+            ]))
+            data-on:click=[on_click]
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             div class="flex w-full items-center gap-3" {
                 (avatar::Avatar(
@@ -229,17 +256,17 @@ pub fn TriggerRow(props: &TriggerRowProps) -> Markup {
                         ))
                     }
                 }
-                div class=(shared::build_classes(&["account-menu-trigger-chevron", props.chevron_class.as_str()])) {
+                div class=(shared::render_classes(&["account-menu-trigger-chevron", props.chevron_class.as_str()])) {
                     @if !props.menu_signal.is_empty() {
                         span
                             class="account-menu-trigger-chevron-closed"
-                            data-show=(format!("!${}", props.menu_signal))
+                            data-show=(maud::display(format_args!("!${}", props.menu_signal)))
                         {
                             (chevron_down())
                         }
                         span
                             class="account-menu-trigger-chevron-open"
-                            data-show=(format!("${}", props.menu_signal))
+                            data-show=(maud::display(format_args!("${}", props.menu_signal)))
                             style="display:none"
                         {
                             (chevron_up())

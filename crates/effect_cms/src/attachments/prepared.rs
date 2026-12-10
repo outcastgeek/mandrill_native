@@ -123,8 +123,8 @@ impl PreparedAttachmentPool {
         form: Option<&ByteFormData>,
         normalize_role: Option<RoleNormalizerRef<'_>>,
     ) -> Result<PreparedAttachmentInputs, MemoryError> {
-        let mut rows = self.rows.try_checkout()?;
-        let mut bytes = self.bytes.try_checkout()?;
+        let mut rows = self.rows.checkout()?;
+        let mut bytes = self.bytes.checkout()?;
         rows.clear();
         bytes.clear();
 

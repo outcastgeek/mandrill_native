@@ -43,9 +43,15 @@ pub struct TokioProviders {
 /// Ownership of a runtime selected by the host.
 pub enum RuntimeOwner {
     /// Runtime retained through an ordinary shared owner.
-    Ordinary(#[doc = "Caller-selected runtime owner retained for native worker context entry."] Arc<Runtime>),
+    Ordinary(
+        #[doc = "Caller-selected runtime owner retained for native worker context entry."]
+        Arc<Runtime>,
+    ),
     /// Runtime retained through a caller-provisioned shared frame.
-    Regional(#[doc = "Caller-selected runtime owner retained for native worker context entry."] effect::memory::SharedFrameValue<Runtime>),
+    Regional(
+        #[doc = "Caller-selected runtime owner retained for native worker context entry."]
+        effect::memory::SharedFrameValue<Runtime>,
+    ),
 }
 
 impl RuntimeOwner {
@@ -54,6 +60,7 @@ impl RuntimeOwner {
     /// # Errors
     /// Returns the regional owner's retention error if another handle cannot
     /// be admitted. The original owner is unchanged.
+    #[inline]
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         match self {
             Self::Ordinary(runtime) => Ok(Self::Ordinary(Arc::clone(runtime))),
@@ -64,6 +71,7 @@ impl RuntimeOwner {
 
 impl From<Arc<Runtime>> for RuntimeOwner {
     /// Wrap the source value in its corresponding adapter representation without discarding its error or ownership information.
+    #[inline]
     fn from(runtime: Arc<Runtime>) -> Self {
         Self::Ordinary(runtime)
     }
@@ -74,6 +82,7 @@ impl std::ops::Deref for RuntimeOwner {
     type Target = Runtime;
 
     /// Borrow the selected native resource without changing its ownership or admission state.
+    #[inline]
     fn deref(&self) -> &Runtime {
         match self {
             Self::Ordinary(runtime) => runtime,
@@ -131,11 +140,14 @@ impl TokioProviders {
 
 #[derive(Clone)]
 /// Retains and enters the supplied Tokio runtime on prepared provider workers.
-struct TokioPreparedContext(#[doc = "Caller-selected runtime owner retained for native worker context entry."] Arc<Runtime>);
+struct TokioPreparedContext(
+    #[doc = "Caller-selected runtime owner retained for native worker context entry."] Arc<Runtime>,
+);
 impl effect::prepared_provider::ProviderWorkerContext for TokioPreparedContext {
     /// Scoped native runtime entry restored when the worker finishes the current operation.
     type Guard<'a> = tokio::runtime::EnterGuard<'a>;
     /// Enter the retained runtime on the current prepared worker and return its restoration guard.
+    #[inline]
     fn enter(&self) -> Self::Guard<'_> {
         self.0.enter()
     }
@@ -155,6 +167,7 @@ impl TokioTasks {
     /// # Errors
     /// Returns the selected owner or admission storage's retention error if an
     /// additional handle cannot be admitted. The original adapter is unchanged.
+    #[inline]
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             runtime: self.runtime.try_clone()?,
@@ -249,6 +262,7 @@ impl TokioTasks {
     /// Borrow the same runtime owner for a synchronous application's entry point.
     /// This exposes no additional provider configuration.
     #[must_use]
+    #[inline]
     /// # Returns
     /// Type: `&Runtime`.
     pub fn runtime(&self) -> &Runtime {
@@ -261,10 +275,12 @@ impl TokioTasks {
     /// # Errors
     /// Returns a retention error if the drain owner cannot be admitted. In that
     /// case the admission state and accepted jobs are unchanged.
+    #[inline]
     pub fn stop(&self) -> Result<ProviderDrain, MemoryError> {
         self.admission.stop()
     }
     #[must_use]
+    #[inline]
     /// Count tasks currently admitted through this adapter.
     /// # Returns
     /// Type: `usize`.
@@ -279,6 +295,7 @@ impl TaskSpawner for TokioTasks {
     ///
     /// # Returns
     /// Type: `Result<(), Defect>`.
+    #[inline]
     fn spawn(&self, task: ScheduledTask) -> Result<(), Defect> {
         let permit = self.admission.admit()?;
         let task = permit.task(task);
@@ -301,6 +318,7 @@ impl TokioBlocking {
     /// # Errors
     /// Returns the selected owner or admission storage's retention error if an
     /// additional handle cannot be admitted. The original adapter is unchanged.
+    #[inline]
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             runtime: self.runtime.try_clone()?,
@@ -378,10 +396,12 @@ impl TokioBlocking {
     /// # Errors
     /// Returns a retention error if the drain owner cannot be admitted. In that
     /// case the admission state and accepted jobs are unchanged.
+    #[inline]
     pub fn stop(&self) -> Result<ProviderDrain, MemoryError> {
         self.admission.stop()
     }
     #[must_use]
+    #[inline]
     /// Count blocking jobs currently admitted through this adapter.
     /// # Returns
     /// Type: `usize`.
@@ -396,6 +416,7 @@ impl BlockingExecutor for TokioBlocking {
     ///
     /// # Returns
     /// Type: `Result<(), Defect>`.
+    #[inline]
     fn submit(&self, job: ScheduledJob) -> Result<(), Defect> {
         let permit = self.admission.admit()?;
         let job = permit.job(job, self.diagnostics.clone());
@@ -416,6 +437,7 @@ impl TokioClock {
     /// # Errors
     /// Returns the selected runtime owner's retention error if an
     /// additional handle cannot be admitted. The original adapter is unchanged.
+    #[inline]
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             runtime: self.runtime.try_clone()?,
@@ -438,6 +460,7 @@ impl TokioClock {
     }
 
     #[must_use]
+    #[inline]
     /// Bind sleeps to a caller-owned runtime and establish a monotonic origin.
     /// # Parameters
     /// - `runtime` (`Arc<Runtime>`): The runtime supplied to this operation.
@@ -456,6 +479,7 @@ impl Clock for TokioClock {
     /// # Returns
     /// Type: `Duration`.
     /// Returns `Duration`.
+    #[inline]
     fn now(&self) -> Duration {
         self.origin.elapsed()
     }

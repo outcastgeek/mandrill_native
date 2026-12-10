@@ -20,7 +20,7 @@ from ..document import PreparedJsonDocument, admit_document, growing_document
 from ..owned_writer import JsonWriter
 from ..writer_state import JsonWriterPolicy
 from ...encoding.bytes import PreparedBytePool
-from ...memory.storage import PreparedMemory, MemoryError
+from ...memory.storage import PreparedMemory, MemoryError, _checked_add
 from ...memory.buffer import PreparedValues
 
 
@@ -229,12 +229,17 @@ struct _OrdinaryAccumulator(Movable):
         try:
             if len(self.issues) == self.issues.capacity():
                 var capacity = self.issues.capacity()
-                var grown = max(1, capacity)
+                var required = _checked_add(len(self.issues), 1)
+                var grown = max(required, 1)
                 if capacity <= Int.max // 2:
                     grown = max(grown, capacity * 2)
-                if grown == capacity:
-                    raise MemoryError(MemoryError.ArithmeticOverflow)
-                self.issues.reserve_capacity(self.memory, grown)
+                try:
+                    self.issues.reserve_capacity(self.memory, grown)
+                except error:
+                    if grown > required:
+                        self.issues.reserve_capacity(self.memory, required)
+                    else:
+                        raise error^
             self.issues.append(issue^)
         except error:
             raise SchemaIssue.backing(error)

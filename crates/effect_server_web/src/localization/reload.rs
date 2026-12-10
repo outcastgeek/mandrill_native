@@ -407,7 +407,7 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
                         Some(generations) if definition.catalogue.resource_count() > generations.resources.get() => {
                             return Exit::Fail(LocalizationError::Limit("catalogue resources".into()));
                         }
-                        Some(generations) => match generations.slots.try_checkout() {
+                        Some(generations) => match generations.slots.checkout() {
                             Ok(slot) => Some(slot),
                             Err(error) => return Exit::Fail(LocalizationError::Memory(error)),
                         },
@@ -576,27 +576,82 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogRuntime<C, R> {
         let storage = match self.memory.construction() {
             Ok(storage) => storage,
             Err(error) => {
-                return effect::effect_fail! {pool:&self.memory.recipes,error:error,on_capacity:LocalizationError::Memory,};
+                return effect::effect_fail! {
+                    pool: &self.memory.recipes,
+                    error: error,
+                    on_capacity: LocalizationError::Memory,
+                };
             }
         };
-        let read = effect_ref! {synchronized_read;reference:self.state,storage:&storage,};
+        let read_storage = match storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => return Effect::construction_refused(&storage, error),
+        };
+        let state = match self.state.try_clone() {
+            Ok(state) => state,
+            Err(error) => return Effect::construction_refused(&storage, error),
+        };
         let cultures = self.definition.cultures.clone();
         let missing = self.definition.missing;
         let selected = (self.definition.select_by)(request);
-        effect_future! {exit_with_context;storage:&storage,body:move|environment:Arc<R>,native| {
-            let cultures=cultures.clone();
-            let admitted=(||Ok::<_,MemoryError>((read.try_clone_recipe()?,selected.try_clone_recipe()?)))().map_err(LocalizationError::Memory);
-            async move {
-                let (read,selected)=match admitted{Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(error)};
-                let selection=match native.run(selected,Arc::clone(&environment)).await.into_failure::<PinnedCatalog<C>>(){Ok(selection)=>selection,Err(failure)=>return failure};
-                let state=match native.run(read,environment).await.into_failure::<PinnedCatalog<C>>(){Ok(state)=>state,Err(failure)=>return failure};
-                if !cultures.contains(&selection.ui)||!cultures.contains(&selection.formatting) {return Exit::Fail(LocalizationError::Definition("selected cultures".into()));}
-                let culture=match cultures.metadata(&selection.ui){Ok(culture)=>culture,Err(error)=>return Exit::Fail(error)};
-                let catalog=match state.catalog.try_clone(){Ok(catalog)=>catalog,Err(error)=>return Exit::Fail(LocalizationError::Memory(error))};
-                Exit::Success(PinnedCatalog{catalog,generation:state.status.generation,selection,culture,missing,marker:PhantomData})
-            }
-        },}
+        effect! {
+            bind;
+            storage: &storage,
+            program: selected,
+            body: move |selection| {
+                let cultures = cultures.clone();
+                let result_storage = match read_storage.try_clone() {
+                    Ok(storage) => storage,
+                    Err(error) => return Effect::construction_refused(&read_storage, error),
+                };
+                let read = effect_ref! {
+                    synchronized_read;
+                    reference: state,
+                    storage: &read_storage,
+                };
+                effect! {
+                    bind;
+                    storage: &read_storage,
+                    program: read,
+                    body: move |snapshot| {
+                        let pinned = pin_catalog(&cultures, selection.clone(), &snapshot, missing);
+                        effect::effect_from_result! {
+                            once;
+                            storage: &result_storage,
+                            result: pinned,
+                        }
+                    },
+                }
+            },
+        }
     }
+}
+
+/// Validate the selected UI and formatting cultures in a single metadata lookup and pin the snapshot generation.
+fn pin_catalog<C: Send + Sync + 'static>(
+    cultures: &CultureSet,
+    selection: Arc<CatalogSelection>,
+    state: &State<C>,
+    missing: MissingMessage,
+) -> Result<PinnedCatalog<C>, LocalizationError> {
+    let culture = cultures
+        .metadata(&selection.ui)
+        .map_err(|_| LocalizationError::Definition("selected cultures".into()))?;
+    if selection.formatting != selection.ui && !cultures.contains(&selection.formatting) {
+        return Err(LocalizationError::Definition("selected cultures".into()));
+    }
+    let catalog = state
+        .catalog
+        .try_clone()
+        .map_err(LocalizationError::Memory)?;
+    Ok(PinnedCatalog {
+        catalog,
+        generation: state.status.generation,
+        selection,
+        culture,
+        missing,
+        marker: PhantomData,
+    })
 }
 /// Request-local exact generation and language selection. Clone shares immutable
 /// catalogue ownership and cannot silently reload midway through rendering.
@@ -727,8 +782,7 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
             headers
                 .try_append(
                     http::header::VARY,
-                    http::HeaderValue::from_str(name.as_str())
-                        .map_err(|_| LocalizationError::Definition("language vary".into()))?,
+                    http::HeaderValue::from_name(name.clone()),
                 )
                 .map_err(|_| LocalizationError::Memory(MemoryError::CollectionReservationFailed))?;
         }

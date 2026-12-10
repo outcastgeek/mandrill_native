@@ -153,29 +153,71 @@ impl StatCardProps {
     }
 }
 
+/// Formats stat-card value gradient classes directly without allocating.
+struct StatCardValueClasses<'a> {
+    /// Starting gradient color token.
+    gradient_from: &'a str,
+    /// Ending gradient color token.
+    gradient_to: &'a str,
+    /// Optional middle gradient stop token.
+    via: &'a str,
+    /// Optional extra value classes.
+    value_class: &'a str,
+}
+
+impl std::fmt::Display for StatCardValueClasses<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "text-4xl md:text-5xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-{} to-{}",
+            self.gradient_from, self.gradient_to
+        )?;
+        if !self.via.is_empty() {
+            write!(f, " via-{}", self.via)?;
+        }
+        let extra = self.value_class.trim();
+        if !extra.is_empty() {
+            f.write_str(" ")?;
+            f.write_str(extra)?;
+        }
+        Ok(())
+    }
+}
+
 #[must_use]
-/// Renders stat card markup.
-pub fn StatCard(props: &StatCardProps) -> Markup {
-    let attrs = props.build_attributes();
+/// Renders stat card markup with an explicit outer class override.
+pub(crate) fn render_stat_card_with_class(props: &StatCardProps, class: &str) -> Markup {
+    let attrs = &props.attributes;
     html! {
         div
-            class=(format!("stat-card text-center {}", props.class))
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(maud::display(format_args!("stat-card text-center {class}")))
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if let Some(icon) = &props.icon {
                 div class="stat-icon mb-2 flex justify-center" {
-                    (icon.clone())
+                    (icon)
                 }
             }
-            div class=(props.build_value_classes()) {
+            div class=(maud::display(StatCardValueClasses {
+                gradient_from: props.gradient_from.as_str(),
+                gradient_to: props.gradient_to.as_str(),
+                via: props.via.as_str(),
+                value_class: props.value_class.as_str(),
+            })) {
                 (&props.value)
             }
-            div class=(format!("text-sm font-medium mt-2 {}", props.label_class)) {
+            div class=(maud::display(format_args!("text-sm font-medium mt-2 {}", props.label_class))) {
                 (&props.label)
             }
         }
     }
+}
+
+#[must_use]
+/// Renders stat card markup.
+pub fn StatCard(props: &StatCardProps) -> Markup {
+    render_stat_card_with_class(props, props.class.as_str())
 }
 
 #[must_use]

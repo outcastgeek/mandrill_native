@@ -1,5 +1,7 @@
 //! Explicit startup controls for the existing public response-header handle.
-use effect::memory::{Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool};
+use effect::memory::{
+    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
+};
 use http::HeaderMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,8 +41,8 @@ impl PreparedResponseHeadersPool {
     /// Returns arithmetic overflow or invalid layout when the selected registry
     /// and native-control demand cannot be represented.
     pub fn demand(controls: usize) -> Result<PreparedResponseHeadersDemand, MemoryError> {
-        let index = std::alloc::Layout::array::<Cell>(controls)
-            .map_err(|_| MemoryError::InvalidLayout)?;
+        let index =
+            std::alloc::Layout::array::<Cell>(controls).map_err(|_| MemoryError::InvalidLayout)?;
         Ok(PreparedResponseHeadersDemand {
             region_bytes: SlotPool::<Registry>::storage_bytes(1)?
                 .checked_add(Bytes::new(index.size()))?,
@@ -110,7 +112,10 @@ impl PreparedResponseHeadersPool {
             let mut map = control
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *map)
+            (!map.is_empty()).then(|| std::mem::take(&mut *map))
+        };
+        let Some(previous) = previous else {
+            return Ok(crate::ResponseHeaders(control));
         };
         // Keep the claim live while arbitrary old values retire. If a value's
         // destructor unwinds, restore the still-owned map before the claim drops.

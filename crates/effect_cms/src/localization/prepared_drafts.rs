@@ -146,7 +146,7 @@ impl PreparedLocalizedDrafts {
         if languages.len() > self.maximum_drafts.get() {
             return Err(MemoryError::NoSlot);
         }
-        let mut storage = self.slots.try_checkout()?;
+        let mut storage = self.slots.checkout()?;
         storage.records.clear();
         storage.bytes.clear();
         for language in languages {

@@ -153,12 +153,16 @@ struct _ConfEnv(
 
     def memory(ref self) -> ref[self] PreparedMemory:
         return Pointer[PreparedMemory, origin_of(self)](
-            unsafe_from_address=Int(Pointer(to=self.services.value().driver_mem))
+            unsafe_from_address=Int(
+                Pointer(to=self.services.value().driver_mem)
+            )
         )[]
 
     def asgi_driver_memory(ref self) -> ref[self] PreparedMemory:
         return Pointer[PreparedMemory, origin_of(self)](
-            unsafe_from_address=Int(Pointer(to=self.services.value().driver_mem))
+            unsafe_from_address=Int(
+                Pointer(to=self.services.value().driver_mem)
+            )
         )[]
 
     def asgi_cleanup_memory(ref self) -> ref[self] PreparedMemory:
@@ -170,7 +174,9 @@ struct _ConfEnv(
 
     def rust_server_allocator(ref self) -> ref[self] RegionAllocator:
         return Pointer[RegionAllocator, origin_of(self)](
-            unsafe_from_address=Int(Pointer(to=self.services.value().rust_alloc))
+            unsafe_from_address=Int(
+                Pointer(to=self.services.value().rust_alloc)
+            )
         )[]
 
     def asgi_payload_allocator(ref self) -> ref[self] RegionAllocator:
@@ -245,11 +251,14 @@ def _conf_fast_sync(
     services: SharedSlot[_ConfServices],
     mut reply: CAsgiQuickReply,
 ) -> Int32:
-    """Handle `/fast` and UTF-8 scope inspection in 1 FFI call without touching Effect driver."""
+    """Handle `/fast` and UTF-8 scope inspection in 1 FFI call without touching Effect driver.
+    """
     ref svc = services.value()
     if scope.path_equals("/fast"):
         _ = svc.state._unsafe_mut_pointer()[].fast_sync_hits.fetch_add(1)
-        return AsgiQuickReply.write_static[200, "text/plain"](reply, "fast-1ffi")
+        return AsgiQuickReply.write_static[200, "text/plain"](
+            reply, "fast-1ffi"
+        )
     if scope.path_starts_with("/caf"):
         _ = svc.state._unsafe_mut_pointer()[].fast_sync_hits.fetch_add(1)
         var summary = (
@@ -292,8 +301,10 @@ def _ws_after_msg2(
             env.memory().try_clone(), _on_mem
         )
         if ev.is_ws_disconnect():
-            _ = env.state_slot()._unsafe_mut_pointer()[].ws_close_code.store(
-                Int64(Int(ev.close_code))
+            _ = (
+                env.state_slot()
+                ._unsafe_mut_pointer()[]
+                .ws_close_code.store(Int64(Int(ev.close_code)))
             )
             if ev.disconnect_reason() == "bye 🦀":
                 _ = (
@@ -322,9 +333,9 @@ def _ws_after_msg1(
                     ._unsafe_mut_pointer()[]
                     .ws_utf8_text_ok.store(1)
                 )
-        return asgi_receive[AsgiError, _ConfEnv](c, _id_err).flat_map_with_storage[
-            Int, NoneType, _ws_after_msg2
-        ](c, 0)
+        return asgi_receive[AsgiError, _ConfEnv](
+            c, _id_err
+        ).flat_map_with_storage[Int, NoneType, _ws_after_msg2](c, 0)
     except err:
         return Effect[NoneType, AsgiError, _ConfEnv].refused(err^, _on_mem)
 
@@ -337,9 +348,9 @@ def _ws_after_accept(
         var c = EffectConstruction[AsgiError, _ConfEnv](
             env.memory().try_clone(), _on_mem
         )
-        return asgi_receive[AsgiError, _ConfEnv](c, _id_err).flat_map_with_storage[
-            Int, NoneType, _ws_after_msg1
-        ](c, 0)
+        return asgi_receive[AsgiError, _ConfEnv](
+            c, _id_err
+        ).flat_map_with_storage[Int, NoneType, _ws_after_msg1](c, 0)
     except err:
         return Effect[NoneType, AsgiError, _ConfEnv].refused(err^, _on_mem)
 
@@ -367,11 +378,7 @@ def _ws_after_connect(
         else:
             sub_ok = False
         if sub_ok and scope.scheme_equals("ws"):
-            _ = (
-                env.state_slot()
-                ._unsafe_mut_pointer()[]
-                .ws_subproto_ok.store(1)
-            )
+            _ = env.state_slot()._unsafe_mut_pointer()[].ws_subproto_ok.store(1)
         return (
             WsSessionHandle.begin(conn)
             .accept[AsgiError, _ConfEnv](c, _id_err, "chat.v2")
@@ -398,7 +405,11 @@ def _conf_dispatch(
                 c, _id_err
             ).flat_map_with_storage[Int, NoneType, _ws_after_connect](c, 0)
 
-        _ = env.state_slot()._unsafe_mut_pointer()[].effect_http_hits.fetch_add(1)
+        _ = (
+            env.state_slot()
+            ._unsafe_mut_pointer()[]
+            .effect_http_hits.fetch_add(1)
+        )
         if scope.path_equals("/many-headers"):
             # Exercise parameterized `HeaderBuf[32]` with 20 headers (> old 16 cap!).
             var hdrs = HeaderBuf[32]()
@@ -507,7 +518,10 @@ def _probe_conformance_job(ctx: c_size_t) abi("C") -> Int32:
     # 2. Multi-byte UTF-8 percent-decoded path + full AsgiScope fields
     var r2 = _raw_http_utf8(
         port,
-        "GET /caf%C3%A9/%F0%9F%A6%80?k=v HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        (
+            "GET /caf%C3%A9/%F0%9F%A6%80?k=v HTTP/1.1\r\nHost:"
+            " localhost\r\nConnection: close\r\n\r\n"
+        ),
     )
     if (
         "ver=3.0|spec=2.4|scheme=http|root=/app|path=/café/🦀|raw=/caf%C3%A9/%F0%9F%A6%80|q=k=v|chost=127.0.0.1|shost=127.0.0.1"
@@ -519,7 +533,10 @@ def _probe_conformance_job(ctx: c_size_t) abi("C") -> Int32:
     # 3. Parameterized HeaderBuf[32] with 20 headers
     var r3 = _raw_http_utf8(
         port,
-        "GET /many-headers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        (
+            "GET /many-headers HTTP/1.1\r\nHost: localhost\r\nConnection:"
+            " close\r\n\r\n"
+        ),
     )
     if (
         "200 OK" not in r3

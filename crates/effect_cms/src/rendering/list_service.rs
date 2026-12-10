@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use effect::{Effect, effect, effect_map_error, effect_try_sync};
+use effect::{Effect, effect_try_sync};
 use effect_server::Request;
 
 use crate::definitions::{
@@ -19,68 +19,21 @@ use crate::definitions::{
     RESOURCE_FILTER_SEARCH, RESOURCE_FILTER_SORT, RESOURCE_VIEW_MODE_LIST,
     RESOURCE_VIEW_MODE_MANAGE, Registry, ResourceDefinition, ResourceFieldKey,
     ResourceFilterDefinition, ResourceKind, ResourceRouteSet, ResourceViewMode,
+    UnknownResourceKind,
 };
 use crate::queries::{
-    DEFAULT_MAX_FILTER_VALUES, FilterValueOptions, ResourceListQuery, append_encoded_query,
-    filter_query_param, first_non_blank, normalize_filter_values, request_query_map,
-    resource_filter_mode,
+    DEFAULT_MAX_FILTER_VALUES, FilterValueOptions, QueryValues, ResourceListQuery,
+    append_encoded_query, filter_query_param, first_non_blank, normalize_filter_values,
+    request_query_map, resource_filter_mode,
 };
 use crate::routing::has_route_set;
-use crate::seo::{SEOVM, Service as SEOService};
+use crate::seo::Service as SEOService;
 
 use super::contracts::{ListPageOptions, SEOView, resolve_breadcrumb};
 use super::error::RenderingError;
 use super::list_vms::{
     ListFiltersVM, ListPaginationVM, ListToolbarVM, ResourceFilterOptionVM, ResourceListPageVM,
 };
-
-/// The resolved definition stage.
-pub(super) struct ListDefinitionResolved {
-    /// Request context.
-    request: Request,
-    /// Resource kind.
-    kind: ResourceKind,
-    /// Admitted query.
-    query: ResourceListQuery,
-    /// Registered definition.
-    definition: ResourceDefinition,
-}
-
-/// The resolved mode stage.
-pub(super) struct ListModeResolved {
-    /// The definition stage.
-    definition: ListDefinitionResolved,
-    /// Selected surface.
-    mode: ResourceViewMode,
-}
-
-/// The resolved SEO stage.
-pub(super) struct ListSeoResolved {
-    /// The mode stage.
-    mode: ListModeResolved,
-    /// Published SEO value.
-    seo: SEOVM,
-}
-
-impl ListDefinitionResolved {
-    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
-        let request = self.request.try_clone()?;
-        Ok(Self {
-            request,
-            kind: self.kind.clone(),
-            query: self.query.clone(),
-            definition: self.definition.clone(),
-        })
-    }
-}
-impl ListModeResolved {
-    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
-        Ok(Self {
-            definition: self.definition.try_clone()?,
-            mode: self.mode.clone(),
-        })
-    }
-}
 
 /// Produces list page view models.
 pub struct ListService<E>
@@ -145,47 +98,33 @@ where
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
         };
         let kind = kind.clone();
-        effect! {
-            let kind = kind.clone();
-            let query = query.clone();
-            let resources = Arc::clone(&resources);
-            let seo = seo.clone();
-            let options = options.clone();
-            let kind_for_definition = kind.clone();
-            let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-            let definition = effect_try_sync! {
-                once;
-                body: move || {
-                    resources
-                        .definition(&kind_for_definition)
-                        .map_err(RenderingError::Definition)
-                },
-            }?;
-            let management = options
-                .is_management_request
-                .as_ref()
-                .is_some_and(|detect| detect(&request));
-            let mode = decide_list_mode(&definition, management);
-            let mode_stage = ListModeResolved {
-                definition: ListDefinitionResolved {
-                    request,
-                    kind: kind.clone(),
-                    query: query.clone(),
-                    definition,
-                },
-                mode,
-            };
-            let seo_stage = resolve_list_seo(mode_stage, &seo)?;
-            build_list_page(seo_stage, &options)?
+        effect_try_sync! {
+            body {
+                let mut outcome = None;
+                resources
+                    .visit_definition(&kind, &mut |definition| {
+                        outcome = Some(build_list_page_sync(
+                            &request,
+                            &kind,
+                            definition,
+                            query.clone(),
+                            &seo,
+                            &options,
+                        ));
+                    })
+                    .map_err(RenderingError::Definition)?;
+                outcome.unwrap_or_else(|| {
+                    Err(RenderingError::Definition(UnknownResourceKind::new(
+                        kind.clone(),
+                    )))
+                })
+            },
         }
     }
 }
 
 /// Decide the list surface.
-pub(super) fn decide_list_mode(
-    definition: &ResourceDefinition,
-    management: bool,
-) -> ResourceViewMode {
+fn decide_list_mode(definition: &ResourceDefinition, management: bool) -> ResourceViewMode {
     if management && has_route_set(&definition.management_routes) {
         ResourceViewMode::new(RESOURCE_VIEW_MODE_MANAGE)
     } else {
@@ -193,112 +132,82 @@ pub(super) fn decide_list_mode(
     }
 }
 
-/// Resolve the SEO value for the mode stage.
-pub(super) fn resolve_list_seo<E, R>(
-    mode: ListModeResolved,
-    seo: &SEOService<E>,
-) -> Effect<ListSeoResolved, RenderingError<E>, R>
-where
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    let seo = seo.clone();
-    effect! {
-        let mode = mode.try_clone();
-        let seo = seo.clone();
-        let mode = match mode { Ok(mode) => mode, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-        let seo_vm = effect_map_error! {
-            program: seo.page::<R>(&mode.definition.request, &mode.definition.kind, &mode.mode),
-            map |error| { RenderingError::Seo(error) },
-        }?;
-        ListSeoResolved { mode, seo: seo_vm }
-    }
-}
-
-/// Assemble the page from the prepared stages.
-fn build_list_page<E, R>(
-    resolved: ListSeoResolved,
+/// Assemble and validate the list page synchronously from one borrowed definition.
+fn build_list_page_sync<E: Send + 'static>(
+    request: &Request,
+    kind: &ResourceKind,
+    definition: &ResourceDefinition,
+    query: ResourceListQuery,
+    seo_service: &SEOService<E>,
     options: &ListPageOptions<E>,
-) -> Effect<ResourceListPageVM, RenderingError<E>, R>
-where
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    let options = options.clone();
-    effect_try_sync! {
-        once;
-        body: move || {
-            let mode = resolved.mode.mode;
-            let stage = resolved.mode.definition;
-            let definition = &stage.definition;
-            let mut seo = resolved.seo;
-            if stage.query.filtered() && !definition.seo.indexable_filtered_list {
-                seo.indexable = false;
-                seo.included_in_sitemap = false;
-            }
-            let base_list_path = stage_list_path(&stage.request, definition, &options);
-            let filter_options = build_filter_options(
-                &stage.request,
-                definition,
-                &stage.query,
-                &base_list_path,
-                &options,
-            );
-            let mut page = ResourceListPageVM {
-                kind: stage.kind,
-                mode: mode.clone(),
-                title: translate_key(&stage.request, options.translate_key.as_ref(), &definition.display.list_title_key),
-                subtitle: translate_key(&stage.request, options.translate_key.as_ref(), &definition.display.list_subtitle_key),
-                breadcrumb: resolve_breadcrumb(
-                    options.breadcrumb.as_ref(),
-                    &stage.request,
-                    definition,
-                    &mode,
-                ),
-                routes: route_set_for_mode(
-                    options.route_set_for_mode.as_ref(),
-                    definition,
-                    &mode,
-                ),
-                query: stage.query,
-                filters: filter_options.clone(),
-                toolbar: ListToolbarVM {
-                    action: base_list_path,
-                    search_key: ResourceFieldKey::new(RESOURCE_FIELD_KEY_SEARCH),
-                    search_value: crate::commands::InputBytes::default(),
-                    sort_key: ResourceFieldKey::new(RESOURCE_FIELD_KEY_SORT),
-                    sort_value: crate::commands::InputBytes::default(),
-                },
-                filter_state: ListFiltersVM {
-                    options: filter_options,
-                },
-                pagination: ListPaginationVM {
-                    page: 0,
-                    page_size: 0,
-                    total_items: 0,
-                    total_pages: 1,
-                    has_prev: false,
-                    has_next: false,
-                    prev_href: String::new(),
-                    next_href: String::new(),
-                    links: Some(crate::definitions::SharedList::new(Vec::new())),
-                },
-                sections: Vec::new(),
-                seo,
-                seo_view: SEOView::none(),
-                ..ResourceListPageVM::default()
-            };
-            page.toolbar.search_value = page.query.search.clone();
-            page.toolbar.sort_value = page.query.sort.clone();
-            page.pagination.page = page.query.page;
-            page.pagination.page_size = page.query.page_size;
-            page.pagination.has_prev = page.query.page > 1;
-            if let Some(validate) = options.validate_page.as_ref() {
-                validate(&mut page).map_err(RenderingError::Consumer)?;
-            }
-            Ok::<ResourceListPageVM, RenderingError<E>>(page)
-        },
+) -> Result<ResourceListPageVM, RenderingError<E>> {
+    let management = options
+        .is_management_request
+        .as_ref()
+        .is_some_and(|detect| detect(request));
+    let mode = decide_list_mode(definition, management);
+    let mut seo = seo_service
+        .compute_page(request, kind, &mode)
+        .map_err(RenderingError::Seo)?;
+    if query.filtered() && !definition.seo.indexable_filtered_list {
+        seo.indexable = false;
+        seo.included_in_sitemap = false;
     }
+    let base_list_path = stage_list_path(request, definition, options);
+    let filter_options =
+        build_filter_options(request, definition, &query, &base_list_path, options);
+    let mut page = ResourceListPageVM {
+        kind: kind.clone(),
+        mode: mode.clone(),
+        title: translate_key(
+            request,
+            options.translate_key.as_ref(),
+            &definition.display.list_title_key,
+        ),
+        subtitle: translate_key(
+            request,
+            options.translate_key.as_ref(),
+            &definition.display.list_subtitle_key,
+        ),
+        breadcrumb: resolve_breadcrumb(options.breadcrumb.as_ref(), request, definition, &mode),
+        routes: route_set_for_mode(options.route_set_for_mode.as_ref(), definition, &mode),
+        query,
+        filters: filter_options.clone(),
+        toolbar: ListToolbarVM {
+            action: base_list_path,
+            search_key: ResourceFieldKey::new(RESOURCE_FIELD_KEY_SEARCH),
+            search_value: crate::commands::InputBytes::default(),
+            sort_key: ResourceFieldKey::new(RESOURCE_FIELD_KEY_SORT),
+            sort_value: crate::commands::InputBytes::default(),
+        },
+        filter_state: ListFiltersVM {
+            options: filter_options,
+        },
+        pagination: ListPaginationVM {
+            page: 0,
+            page_size: 0,
+            total_items: 0,
+            total_pages: 1,
+            has_prev: false,
+            has_next: false,
+            prev_href: String::new(),
+            next_href: String::new(),
+            links: Some(crate::definitions::SharedList::new(Vec::new())),
+        },
+        sections: Vec::new(),
+        seo,
+        seo_view: SEOView::none(),
+        ..ResourceListPageVM::default()
+    };
+    page.toolbar.search_value = page.query.search.clone();
+    page.toolbar.sort_value = page.query.sort.clone();
+    page.pagination.page = page.query.page;
+    page.pagination.page_size = page.query.page_size;
+    page.pagination.has_prev = page.query.page > 1;
+    if let Some(validate) = options.validate_page.as_ref() {
+        validate(&mut page).map_err(RenderingError::Consumer)?;
+    }
+    Ok(page)
 }
 
 /// Resolve the base list target.
@@ -339,25 +248,51 @@ fn build_filter_options<E: Send + 'static>(
     base_list_path: &str,
     options: &ListPageOptions<E>,
 ) -> Vec<ResourceFilterOptionVM> {
+    if definition.filters.is_empty() {
+        return Vec::new();
+    }
     let mut values = Vec::new();
-    for filter in definition.filters.to_vec() {
-        let declared_options = filter.options.to_vec();
-        if declared_options.is_empty() {
-            continue;
-        }
-        let active_value = filter_active_value(&filter, query);
-        for option in declared_options {
-            let option_value = option.value.as_str().to_owned();
-            let href = filter_option_href(request, &filter, &option_value, base_list_path);
-            values.push(ResourceFilterOptionVM {
-                key: filter.key.clone(),
-                active: filter_option_active(query, &filter, &option_value, &active_value),
-                value: option_value,
-                href,
-                label: translate_key(request, options.translate_key.as_ref(), &option.label_key),
+    let mut parsed_query: Option<QueryValues> = None;
+    definition.filters.with(|filters| {
+        for filter in filters {
+            if filter.options.is_empty() {
+                continue;
+            }
+            let active_value = filter_active_value(filter, query);
+            let param = filter_query_param(filter);
+            let multi_all = resource_filter_mode(filter).as_str() == RESOURCE_FILTER_MODE_MULTI_ALL;
+            let base_query = parsed_query.get_or_insert_with(|| request_query_map(request));
+            filter.options.with(|declared_options| {
+                for option in declared_options {
+                    let option_value = option.value.as_str().to_owned();
+                    let href = filter_option_href(
+                        base_query,
+                        &param,
+                        multi_all,
+                        &option_value,
+                        base_list_path,
+                    );
+                    values.push(ResourceFilterOptionVM {
+                        key: filter.key.clone(),
+                        active: filter_option_active(
+                            query,
+                            filter,
+                            multi_all,
+                            &option_value,
+                            &active_value,
+                        ),
+                        value: option_value,
+                        href,
+                        label: translate_key(
+                            request,
+                            options.translate_key.as_ref(),
+                            &option.label_key,
+                        ),
+                    });
+                }
             });
         }
-    }
+    });
     values
 }
 
@@ -385,14 +320,14 @@ fn filter_active_value(
 
 /// Build one option target, preserving the caller's query.
 fn filter_option_href(
-    request: &Request,
-    filter: &ResourceFilterDefinition,
+    base_query: &QueryValues,
+    param: &str,
+    multi_all: bool,
     option_value: &str,
     base_list_path: &str,
 ) -> String {
-    let mut query = request_query_map(request);
-    let param = filter_query_param(filter);
-    if resource_filter_mode(filter).as_str() == RESOURCE_FILTER_MODE_MULTI_ALL {
+    let mut query = base_query.clone();
+    if multi_all {
         if option_value.is_empty() {
             query.remove(param.as_bytes());
         } else {
@@ -425,14 +360,20 @@ fn filter_option_href(
 fn filter_option_active(
     query: &ResourceListQuery,
     filter: &ResourceFilterDefinition,
+    multi_all: bool,
     option_value: &str,
     active_value: &crate::commands::InputBytes,
 ) -> bool {
-    if resource_filter_mode(filter).as_str() == RESOURCE_FILTER_MODE_MULTI_ALL {
-        return query
-            .values_for_filter(&filter.key)
-            .iter()
-            .any(|value| value == option_value);
+    if multi_all {
+        if let Some(values) = query.filter_values.get(&filter.key)
+            && !values.is_empty()
+        {
+            return values.iter().any(|value| value == option_value);
+        }
+        return query.filters.get(&filter.key).is_some_and(|value| {
+            let trimmed = crate::validation::trim_unicode_whitespace(value.as_bytes());
+            !trimmed.is_empty() && trimmed == option_value.as_bytes()
+        });
     }
     !active_value.is_empty() && active_value == option_value
 }

@@ -245,21 +245,25 @@ fn decode_prefix_value<A: Send + 'static, B: Send + 'static>(
     if values.capacity() < decode.len() || remaining.capacity() < rest_needed {
         return Err(memory(crate::memory::MemoryError::NoSlot));
     }
+    let mut cursor = if count > 0 && (!decode.is_empty() || decode_rest.is_some()) {
+        input.try_first_child().map_err(memory)?
+    } else {
+        None
+    };
     for (index, element) in decode.iter().enumerate() {
         let value = if index < count {
-            let child = input
-                .try_get_index(index)
-                .map_err(memory)?
-                .ok_or_else(invalid)?;
+            let child = cursor.take().ok_or_else(invalid)?;
             let ctx = super::parse_context::child(context, IssueSegment::Index(index))?;
-            Some(
-                element
-                    .codec
-                    .decode_in_ref(&child, ctx.as_ref())
-                    .map_err(|issue| {
-                        super::prepared_issue_at(context, issue, IssueSegment::Index(index))
-                    })?,
-            )
+            let decoded = element
+                .codec
+                .decode_in_ref(&child, ctx.as_ref())
+                .map_err(|issue| {
+                    super::prepared_issue_at(context, issue, IssueSegment::Index(index))
+                })?;
+            if index + 1 < count && (index + 1 < decode.len() || decode_rest.is_some()) {
+                cursor = child.try_next_sibling().map_err(memory)?;
+            }
+            Some(decoded)
         } else if !element.required {
             None
         } else {
@@ -275,14 +279,14 @@ fn decode_prefix_value<A: Send + 'static, B: Send + 'static>(
     }
     for index in decode.len()..count {
         let codec = decode_rest.ok_or_else(|| decode_diag.additional())?;
-        let child = input
-            .try_get_index(index)
-            .map_err(memory)?
-            .ok_or_else(invalid)?;
+        let child = cursor.take().ok_or_else(invalid)?;
         let ctx = super::parse_context::child(context, IssueSegment::Index(index))?;
         let value = codec.decode_in_ref(&child, ctx.as_ref()).map_err(|issue| {
             super::prepared_issue_at(context, issue, IssueSegment::Index(index))
         })?;
+        if index + 1 < count {
+            cursor = child.try_next_sibling().map_err(memory)?;
+        }
         remaining
             .push(value)
             .map_err(|_| memory(crate::memory::MemoryError::NoSlot))?;

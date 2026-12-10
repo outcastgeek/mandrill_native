@@ -2,10 +2,25 @@
 
 use std::fmt;
 
-/// Write a quoted string with escapes, using raw backticks when requested and permitted by its characters.
-fn quote(output: &mut dyn fmt::Write, value: &str, ascii: bool, raw: bool) -> fmt::Result {
+/// Report whether a Unicode scalar is printable under the quote formatter's class.
+fn is_quote_printable(character: char, ascii: bool) -> Result<bool, fmt::Error> {
     static PRINTABLE: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^[\p{L}\p{M}\p{N}\p{P}\p{S} ]$"));
+    if character.is_ascii() {
+        return Ok(character.is_ascii_graphic() || character == ' ');
+    }
+    if ascii {
+        return Ok(false);
+    }
+    let mut encoded = [0; 4];
+    Ok(PRINTABLE
+        .as_ref()
+        .map_err(|_| fmt::Error)?
+        .is_match(character.encode_utf8(&mut encoded)))
+}
+
+/// Write a quoted string with escapes, using raw backticks when requested and permitted by its characters.
+fn quote(output: &mut dyn fmt::Write, value: &str, ascii: bool, raw: bool) -> fmt::Result {
     if raw
         && value
             .chars()
@@ -26,13 +41,7 @@ fn quote(output: &mut dyn fmt::Write, value: &str, ascii: bool, raw: bool) -> fm
             '\t' => output.write_str("\\t")?,
             '\u{b}' => output.write_str("\\v")?,
             _ => {
-                let mut encoded = [0; 4];
-                if (!ascii || c.is_ascii())
-                    && PRINTABLE
-                        .as_ref()
-                        .map_err(|_| fmt::Error)?
-                        .is_match(c.encode_utf8(&mut encoded))
-                {
+                if is_quote_printable(c, ascii)? {
                     output.write_char(c)?;
                 } else if (c as u32) < 0x20 || c == '\u{7f}' {
                     write!(output, "\\x{:02x}", c as u32)?;
@@ -227,7 +236,7 @@ pub fn format_one_string(label: &str, language: &str) -> String {
 
 /// Format string operands into an owned string, including diagnostics for malformed directives.
 pub fn format_strings(label: &str, arguments: &[&str]) -> String {
-    let mut output = String::new();
+    let mut output = String::with_capacity(label.len());
     let _ = write_format_strings(label, arguments, &mut output);
     output
 }
@@ -243,11 +252,17 @@ pub fn write_format_strings(
         next: 0,
         reordered: false,
     };
-    while let Some(character) = next(&mut input) {
-        if character != '%' {
-            output.write_char(character)?;
-            continue;
+    while !input.is_empty() {
+        let Some(percent) = input.find('%') else {
+            output.write_str(input)?;
+            break;
+        };
+        if let Some(literal) = input.get(..percent)
+            && !literal.is_empty()
+        {
+            output.write_str(literal)?;
         }
+        input = input.get(percent + 1..).unwrap_or_default();
         let flags = Flags::read(&mut input);
         let mut valid = true;
         let mut after_index = index(&mut input, &mut operand, &mut valid, arguments.len());
@@ -300,39 +315,52 @@ pub fn write_format_strings(
             continue;
         };
         operand.next += 1;
-        let render = |output: &mut dyn fmt::Write| {
-            let text = precision_prefix(argument, precision);
-            match verb {
-                'v' if !flags.contains(FormatFlag::Sharp) => output.write_str(text),
-                'v' => quote(output, text, false, false),
-                'q' => quote(
-                    output,
-                    text,
-                    flags.contains(FormatFlag::Plus),
-                    flags.contains(FormatFlag::Sharp),
-                ),
-                'T' => output.write_str(precision_prefix("string", precision)),
-                'x' | 'X' => write_hex(output, argument, precision, &flags, verb == 'x'),
-                'w' if flags.contains(FormatFlag::Sharp) => quote(output, text, false, false),
-                _ => output.write_str(text),
-            }
-        };
-        let unknown = !matches!(verb, 's' | 'v' | 'q' | 'T' | 'x' | 'X');
-        if unknown {
-            write!(output, "%!{verb}(string=")?;
-        }
-        write_padded(
-            output,
-            width,
-            flags.contains(FormatFlag::Left),
-            flags.contains(FormatFlag::Zero),
-            render,
-        )?;
-        if unknown {
-            output.write_char(')')?;
-        }
+        write_verb(output, verb, argument, width, precision, &flags)?;
     }
     write_extra_arguments(output, arguments, &operand)
+}
+
+/// Format a single resolved verb operand with width, precision, flags, and unknown-verb wrapping.
+fn write_verb(
+    output: &mut dyn fmt::Write,
+    verb: char,
+    argument: &str,
+    width: Option<usize>,
+    precision: Option<usize>,
+    flags: &Flags,
+) -> fmt::Result {
+    let render = |output: &mut dyn fmt::Write| {
+        let text = precision_prefix(argument, precision);
+        match verb {
+            'v' if !flags.contains(FormatFlag::Sharp) => output.write_str(text),
+            'v' => quote(output, text, false, false),
+            'q' => quote(
+                output,
+                text,
+                flags.contains(FormatFlag::Plus),
+                flags.contains(FormatFlag::Sharp),
+            ),
+            'T' => output.write_str(precision_prefix("string", precision)),
+            'x' | 'X' => write_hex(output, argument, precision, flags, verb == 'x'),
+            'w' if flags.contains(FormatFlag::Sharp) => quote(output, text, false, false),
+            _ => output.write_str(text),
+        }
+    };
+    let unknown = !matches!(verb, 's' | 'v' | 'q' | 'T' | 'x' | 'X');
+    if unknown {
+        write!(output, "%!{verb}(string=")?;
+    }
+    write_padded(
+        output,
+        width,
+        flags.contains(FormatFlag::Left),
+        flags.contains(FormatFlag::Zero),
+        render,
+    )?;
+    if unknown {
+        output.write_char(')')?;
+    }
+    Ok(())
 }
 
 /// Append unused-argument diagnostics unless explicit argument indexing was used.

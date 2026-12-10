@@ -227,9 +227,16 @@ impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static>
 /// Prepared or ordinary scope identity selected before resource-acquisition admission.
 enum AdmissionScope<'a, E: Send + 'static> {
     /// Counted prepared backing retaining the selected physical generation.
-    Prepared(/** Owned payload whose lifetime is retained by this variant or adapter. */ &'a PreparedScope<E>),
+    Prepared(
+        /** Owned payload whose lifetime is retained by this variant or adapter. */
+        &'a PreparedScope<E>,
+    ),
     /// Ordinary scope/context ownership using the same canonical lifecycle protocol.
-    Ordinary(/** Ordinary scope whose existing phase behavior is preserved. */ &'a crate::Scope<E>, /** Cleanup configuration admitted before the acquisition body. */ &'a crate::PreparedCleanupConfig<E>),
+    Ordinary(
+        /** Ordinary scope whose existing phase behavior is preserved. */ &'a crate::Scope<E>,
+        /** Cleanup configuration admitted before the acquisition body. */
+        &'a crate::PreparedCleanupConfig<E>,
+    ),
 }
 /// Retains scope and resource ownership and promises entry/cleanup controls before acquisition starts.
 fn prepare_admission<T, E, R>(

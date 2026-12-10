@@ -1,4 +1,5 @@
 """Affine initialized bytes from one retained, phase-checked memory region."""
+from std.memory import unsafe_memcpy
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from .storage import BufferLease, MemoryError, PreparedMemory, _Gate, _record
 
@@ -38,12 +39,12 @@ struct RegionAllocation(Movable, Sized, UnsafeAuditedCapture):
     ) raises MemoryError:
         """Admit the owner and complete layout before publishing any byte range.
         """
-        var retained = memory.try_clone()
-        # SAFETY: retained keeps this exact header alive throughout the common
-        # storage admission. Zero-sized admission returns no physical byte cell.
-        var bytes = PreparedMemory._allocate_region_bytes(
-            retained._unsafe_header, size, alignment, preparation
+        # SAFETY: memory borrows this exact header throughout the fused
+        # retain+admission gate. Zero-sized admission returns no physical cell.
+        var retained, bytes = PreparedMemory._retain_and_allocate_region_bytes(
+            memory._unsafe_header, size, alignment, preparation
         )
+        _ = memory
         self._memory = retained^
         self._bytes = bytes^
         self._size = size
@@ -62,13 +63,16 @@ struct RegionAllocation(Movable, Sized, UnsafeAuditedCapture):
         """Allocate zero-initialized bytes, including a no-cell empty owner."""
         return Self(memory, size, alignment, preparation=preparation)
 
+    @inline(.always)
     def __len__(self) -> Int:
         return self._size
 
+    @inline(.always)
     def size(self) -> Int:
         """Return the initialized byte length."""
         return self._size
 
+    @inline(.always)
     def alignment(self) -> Int:
         """Return the checked minimum alignment of this allocation."""
         return self._alignment
@@ -97,27 +101,30 @@ struct RegionAllocation(Movable, Sized, UnsafeAuditedCapture):
         self._mark_retained()
         return self^
 
+    @inline(.always)
     def get(self, index: Int) raises MemoryError -> UInt8:
         """Read one initialized byte, refusing indices outside this owner."""
         if index < 0 or index >= self._size:
             raise MemoryError(MemoryError.InvalidRange, index, self._size)
         guard case .some(bytes) = self._bytes else:
             raise MemoryError(MemoryError.InvalidLayout)
-        return bytes.get(index)
+        return bytes._unsafe_lease._unsafe_data()[unsafe_offset=index]
 
+    @inline(.always)
     def set(mut self, index: Int, value: UInt8) raises MemoryError:
         """Write one initialized byte under exclusive allocation ownership."""
         if index < 0 or index >= self._size:
             raise MemoryError(MemoryError.InvalidRange, index, self._size)
         guard case .some(ref bytes) = self._bytes else:
             raise MemoryError(MemoryError.InvalidLayout)
-        bytes.set(index, value)
+        bytes._unsafe_lease._unsafe_data()[unsafe_offset=index] = value
 
     def fill(mut self, value: UInt8):
         """Fill the initialized range; empty allocations perform no write."""
         if case .some(ref bytes) = self._bytes:
             bytes.fill(value)
 
+    @inline(.always)
     def _unsafe_ptr[
         origin: Origin, //
     ](ref[origin] self) -> Pointer[UInt8, Self._InteriorOrigin[origin]]:
@@ -136,11 +143,13 @@ struct RegionAllocation(Movable, Sized, UnsafeAuditedCapture):
             to=raw._get_ref_with_unsafe_interior_origin["bytes", origin]()
         )
 
+    @inline(.always)
     def as_span(ref self) -> Span[UInt8, Self._InteriorOrigin[origin_of(self)]]:
         """Borrow initialized bytes with this allocation's checked origin."""
         # SAFETY: checked construction initializes every byte in this length.
         return Span(unsafe_ptr=self._unsafe_ptr(), length=self._size)
 
+    @inline(.always)
     def mutable_span[
         origin: MutOrigin
     ](ref[origin] self) -> Span[mut=True, UInt8, Self._InteriorOrigin[origin]]:
@@ -159,11 +168,22 @@ struct RegionAllocation(Movable, Sized, UnsafeAuditedCapture):
         # it instead of max() silently repairing an invalid caller request.
         if alignment >= 1 and alignment & (alignment - 1) == 0:
             target_alignment = max(self._alignment, alignment)
-        var replacement = Self.allocate(
-            self._memory, size, target_alignment, preparation=self._preparation
+        var replacement = PreparedMemory._allocate_region_bytes(
+            self._memory._unsafe_header,
+            size,
+            target_alignment,
+            self._preparation,
+            retained=self._retained,
         )
-        for index in range(min(self._size, size)):
-            replacement.set(index, self.get(index))
-        if self._retained:
-            replacement._mark_retained()
-        self = replacement^
+        var copy_count = min(self._size, size)
+        if copy_count > 0:
+            if case .some(ref src_bytes) = self._bytes:
+                if case .some(ref dst_bytes) = replacement:
+                    unsafe_memcpy(
+                        dest=dst_bytes._unsafe_lease._unsafe_data(),
+                        src=src_bytes._unsafe_lease._unsafe_data(),
+                        count=copy_count,
+                    )
+        self._bytes = replacement^
+        self._size = size
+        self._alignment = target_alignment

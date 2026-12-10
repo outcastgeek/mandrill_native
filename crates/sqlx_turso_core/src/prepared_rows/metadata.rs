@@ -6,7 +6,12 @@ use std::marker::PhantomData;
 use std::mem::DropGuard;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Sentinel stored in `ReferenceState::fast` once ownership count hands off to the locked carry path.
+const OVERFLOW_SENTINEL: usize = usize::MAX;
+/// Column count above which `ColumnStorage::index` lazily builds a shared hash map.
+const COLUMN_NAME_INDEX_THRESHOLD: usize = 8;
 
 /// `Base-(usize::MAX` + 1) exact count. Normal ownership uses only the inline
 /// digit; exceptional carry storage uses the same allocator as the header.
@@ -65,9 +70,11 @@ impl References {
     }
 }
 
-/// An inline lock: no native mutex initialization or heap-owned lock state.
+/// Lock-free inline reference counter with one-way sentinel handoff to a locked exact carry path.
 struct ReferenceState {
-    /// Inline atomic lock protecting reference count digits.
+    /// Lock-free reference count in `[1, OVERFLOW_SENTINEL - 1]`, or `OVERFLOW_SENTINEL` once handed off.
+    fast: AtomicUsize,
+    /// Inline atomic lock protecting reference count digits after sentinel handoff.
     locked: AtomicBool,
     /// Payload protected by this counted owner or reference-state lock.
     value: UnsafeCell<References>,
@@ -76,9 +83,10 @@ struct ReferenceState {
 // guard; its contents and allocator are Send. No allocator call holds the guard.
 unsafe impl Sync for ReferenceState {}
 impl ReferenceState {
-    /// Initialize the inline reference lock and count for one newly created metadata owner.
+    /// Initialize the lock-free reference counter and carry state for one newly created metadata owner.
     const fn new(value: References) -> Self {
         Self {
+            fast: AtomicUsize::new(1),
             locked: AtomicBool::new(false),
             value: UnsafeCell::new(value),
         }
@@ -159,7 +167,7 @@ impl<T> Owner<T> {
         unsafe {
             pointer.as_ptr().write(Header {
                 references: ReferenceState::new(References {
-                    inline: 1,
+                    inline: 0,
                     high: Vec::new_in(allocator.clone()),
                 }),
                 allocator,
@@ -175,26 +183,56 @@ impl<T> Owner<T> {
     pub(super) fn get_mut(&mut self) -> Option<&mut T> {
         // SAFETY: the exclusive owner borrow and absence of Weak prevent creation
         // of another owner once the sole-reference observation succeeds.
-        let header = unsafe { self.pointer.as_ref() };
         {
-            let references = header.references.lock();
-            if references.inline != 1 || !references.high.is_empty() {
-                return None;
+            let header = unsafe { self.pointer.as_ref() };
+            let count = header.references.fast.load(Ordering::Acquire);
+            if count != 1 {
+                if count != OVERFLOW_SENTINEL {
+                    return None;
+                }
+                let references = header.references.lock();
+                if references.inline != 1 || !references.high.is_empty() {
+                    return None;
+                }
             }
         }
         Some(unsafe { &mut (*self.pointer.as_ptr()).value })
     }
 
-    /// Retain another owner, preparing any exceptional carry storage outside the private count lock.
+    /// Retain another owner via lock-free fast refcount, handing off to carry storage at sentinel.
     fn retain_with<E>(
         &self,
         grow: impl Fn(usize, &SharedAllocator) -> Result<Vec<usize, SharedAllocator>, E>,
     ) -> Result<Self, E> {
-        // SAFETY: this live owner retains the initialized header and its lock.
+        // SAFETY: this live owner retains the initialized header and its reference state.
         let header = unsafe { self.pointer.as_ref() };
+        let mut current = header.references.fast.load(Ordering::Relaxed);
+        while current < OVERFLOW_SENTINEL - 1 {
+            match header.references.fast.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Ok(Self {
+                        pointer: self.pointer,
+                        marker: PhantomData,
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
         loop {
             let required = {
                 let mut references = header.references.lock();
+                if header.references.fast.load(Ordering::Relaxed) != OVERFLOW_SENTINEL {
+                    let previous = header
+                        .references
+                        .fast
+                        .swap(OVERFLOW_SENTINEL, Ordering::AcqRel);
+                    references.inline = previous;
+                }
                 match references.increment() {
                     Ok(()) => {
                         return Ok(Self {
@@ -254,11 +292,31 @@ impl<T> Deref for Owner<T> {
 impl<T> Drop for Owner<T> {
     fn drop(&mut self) {
         // SAFETY: this is one counted owner of this exact initialized header.
-        // Release the lock before retiring its header on the final decrement.
-        let last = unsafe { self.pointer.as_ref() }
-            .references
-            .lock()
-            .decrement();
+        // Synchronize with all prior owner accesses before retiring on final decrement.
+        let last = {
+            let header = unsafe { self.pointer.as_ref() };
+            let mut current = header.references.fast.load(Ordering::Relaxed);
+            loop {
+                if current == OVERFLOW_SENTINEL {
+                    break header.references.lock().decrement();
+                }
+                match header.references.fast.compare_exchange_weak(
+                    current,
+                    current.saturating_sub(1),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        if current == 1 {
+                            std::sync::atomic::fence(Ordering::Acquire);
+                            break true;
+                        }
+                        break false;
+                    }
+                    Err(observed) => current = observed,
+                }
+            }
+        };
         if !last {
             return;
         }
@@ -376,7 +434,7 @@ pub struct Metadata {
     /// Independent configured byte budget for declared type names.
     type_bytes: usize,
     #[cfg(feature = "any")]
-    /// Lazily built `SQLx` Any name map retained after first conversion.
+    /// Lazily built shared name map required only at the `SQLx` Any conversion boundary.
     column_names:
         std::sync::OnceLock<std::sync::Arc<sqlx_core::HashMap<sqlx_core::ext::ustr::UStr, usize>>>,
 }
@@ -452,7 +510,9 @@ impl Metadata {
         names.clear();
         for column in native {
             names.extend_from_slice(column.name().as_bytes());
-            if let Some(kind) = column.decl_type() {
+            if let Some(kind) = column.decl_type()
+                && crate::TursoTypeInfo::static_name(kind).is_none()
+            {
                 names.extend_from_slice(kind.as_bytes());
             }
         }
@@ -460,29 +520,35 @@ impl Metadata {
         for (ordinal, column) in native.iter().enumerate() {
             let end = start + column.name().len();
             let name = ColumnName::regional(metadata.names.try_clone()?, start..end);
-            let kind_end = end + column.decl_type().map_or(0, str::len);
-            let kind = match column.decl_type() {
-                Some(_) => crate::TursoTypeInfo::from_prepared(ColumnName::regional(
-                    metadata.names.try_clone()?,
-                    end..kind_end,
-                )),
-                None => crate::TursoTypeInfo::NULL,
+            let (kind, next_start) = match column.decl_type() {
+                Some(decl) => {
+                    if let Some(static_decl) = crate::TursoTypeInfo::static_name(decl) {
+                        (crate::TursoTypeInfo::new(static_decl), end)
+                    } else {
+                        let kind_end = end + decl.len();
+                        let kind = crate::TursoTypeInfo::from_prepared(ColumnName::regional(
+                            metadata.names.try_clone()?,
+                            end..kind_end,
+                        ));
+                        (kind, kind_end)
+                    }
+                }
+                None => (crate::TursoTypeInfo::NULL, end),
             };
             metadata
                 .columns
                 .push(TursoColumn::from_prepared(ordinal, column, name, kind));
-            start = kind_end;
+            start = next_start;
         }
         Ok(ColumnStorage::Regional(owner.try_clone()?))
     }
 }
 
-/// Ordinary shared column metadata with a lazily built `SQLx` Any name map.
+/// Ordinary shared column metadata with a lazily built name map.
 pub struct NativeMetadata {
     /// Prepared or ordinary column vector retained by this metadata snapshot.
     columns: Vec<TursoColumn>,
-    #[cfg(feature = "any")]
-    /// Lazily built `SQLx` Any name map retained after first conversion.
+    /// Lazily built shared name map for wide ordinary result sets and `SQLx` Any conversion.
     column_names:
         std::sync::OnceLock<std::sync::Arc<sqlx_core::HashMap<sqlx_core::ext::ustr::UStr, usize>>>,
 }
@@ -534,17 +600,21 @@ impl ColumnStorage {
         }
         Self::Ordinary(std::sync::Arc::new(NativeMetadata {
             columns,
-            #[cfg(feature = "any")]
             column_names: std::sync::OnceLock::new(),
         }))
     }
     /// Resolve exact column names; internally captured duplicates select the final matching ordinal.
+    ///
+    /// Regional metadata always scans its pre-admitted slice so lookups never allocate on the
+    /// global heap outside `R`.
     pub(crate) fn index(&self, name: &str) -> Option<usize> {
         use sqlx_core::column::Column;
         match self {
             Self::Empty => None,
             Self::External { names, .. } => names.get(name).copied(),
-            Self::Ordinary(_) | Self::Regional(_) => self
+            Self::Ordinary(owner) => lookup_column_index(&owner.columns, &owner.column_names, name),
+            Self::Regional(owner) => owner
+                .columns
                 .iter()
                 .rev()
                 .find(|column| column.name() == name)
@@ -579,6 +649,28 @@ impl ColumnStorage {
             Self::External { names, .. } => names.clone(),
         }
     }
+}
+
+/// Resolve a column name via linear scan for narrow results or a lazily built map for wide results.
+fn lookup_column_index(
+    columns: &[TursoColumn],
+    column_names: &std::sync::OnceLock<
+        std::sync::Arc<sqlx_core::HashMap<sqlx_core::ext::ustr::UStr, usize>>,
+    >,
+    name: &str,
+) -> Option<usize> {
+    use sqlx_core::column::Column;
+    if columns.len() > COLUMN_NAME_INDEX_THRESHOLD {
+        return column_names
+            .get_or_init(|| crate::column::collect_column_names(columns))
+            .get(name)
+            .copied();
+    }
+    columns
+        .iter()
+        .rev()
+        .find(|column| column.name() == name)
+        .map(Column::ordinal)
 }
 
 #[cfg(test)]
@@ -653,10 +745,32 @@ mod tests {
     fn exact_counter_two_digit_carry_borrow_and_uniqueness() -> Result<(), Error> {
         let (allocator, live, _) = allocator();
         let mut owner = Owner::try_new(7u64, allocator)?;
+        // Verify fast-to-slow sentinel handoff right before usize::MAX.
+        {
+            let header = unsafe { owner.pointer.as_ref() };
+            header
+                .references
+                .fast
+                .store(OVERFLOW_SENTINEL - 1, Ordering::SeqCst);
+        }
+        let handoff = owner.clone();
+        {
+            let header = unsafe { owner.pointer.as_ref() };
+            assert_eq!(
+                header.references.fast.load(Ordering::SeqCst),
+                OVERFLOW_SENTINEL
+            );
+            let references = header.references.lock();
+            assert_eq!(references.inline, usize::MAX);
+            assert!(references.high.is_empty());
+        }
+        assert!(owner.get_mut().is_none());
+        drop(handoff);
         // Exercise exceptional arithmetic without creating usize::MAX aliases.
         {
             let header = unsafe { owner.pointer.as_ref() };
             let mut references = header.references.lock();
+            assert_eq!(references.inline, usize::MAX - 1);
             references.inline = usize::MAX;
             references.high = Vec::with_capacity_in(2, header.allocator.clone());
             references.high.extend([usize::MAX, usize::MAX]);
@@ -720,7 +834,12 @@ mod tests {
         let owner = Owner::try_new(7u64, allocator)?;
         {
             // SAFETY: this live owner retains the exact initialized header.
-            let mut references = unsafe { owner.pointer.as_ref() }.references.lock();
+            let header = unsafe { owner.pointer.as_ref() };
+            let mut references = header.references.lock();
+            header
+                .references
+                .fast
+                .store(OVERFLOW_SENTINEL, Ordering::SeqCst);
             references.inline = usize::MAX;
         }
         refuse.store(true, Ordering::SeqCst);

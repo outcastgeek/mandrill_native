@@ -5,6 +5,7 @@ Native Mojo coroutine lowering still allocates its own frame outside that slab;
 ``__await`` integration therefore does not establish whole-program allocation
 coverage. The private coroutine dependency is pinned to Mojo 1.3 nightly.
 """
+from std.atomic import Atomic, Ordering
 from std.utils.lock import BlockingSpinLock
 from std.builtin._coroutine import AnyCoroutine, _suspend_async
 from std.runtime._asyncrt import RaisingTask, create_raising_task
@@ -46,16 +47,16 @@ struct _Completion[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
     var lock_owner: Int
     var outcome: Optional[Outcome[Self.A, Self.E]]
     var waiter: Optional[AnyCoroutine]
-    var published: Bool
-    var publications: Int
+    var published: Atomic[Int64]
+    var publications: Atomic[Int64]
 
     def __init__(out self):
         self.lock = BlockingSpinLock()
         self.lock_owner = 0
         self.outcome = None
         self.waiter = None
-        self.published = False
-        self.publications = 0
+        self.published = Atomic[Int64](0)
+        self.publications = Atomic[Int64](0)
 
     def acquire(mut self):
         var marker = 0
@@ -69,13 +70,17 @@ struct _Completion[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
         _ = self.lock.unlock(key)
 
     def publish(mut self, var outcome: Outcome[Self.A, Self.E]):
+        if self.published.load[ordering=Ordering.acquire]() != 0:
+            return
         self.acquire()
-        if self.published:
+        if self.published.load[ordering=Ordering.relaxed]() != 0:
             self.release()
             return
         self.outcome = outcome^
-        self.published = True
-        self.publications += 1
+        self.publications.store[ordering=Ordering.release](
+            self.publications.load[ordering=Ordering.relaxed]() + 1
+        )
+        self.published.store[ordering=Ordering.release](1)
         var waiter = self.waiter
         self.waiter = None
         self.release()
@@ -85,6 +90,8 @@ struct _Completion[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
             _schedule_resume(handle)
 
     def take(mut self) -> Optional[Outcome[Self.A, Self.E]]:
+        if self.published.load[ordering=Ordering.acquire]() == 0:
+            return None
         self.acquire()
         var result = self.outcome^
         self.outcome = None
@@ -93,7 +100,7 @@ struct _Completion[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
 
     def register(mut self, handle: AnyCoroutine):
         self.acquire()
-        var ready = self.published
+        var ready = self.published.load[ordering=Ordering.relaxed]() != 0
         if not ready:
             self.waiter = handle
         self.release()
@@ -116,11 +123,10 @@ struct RunObserver[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
         _ = self._completion
         return result^
 
+    @inline(.always)
     def is_ready(self) -> Bool:
         var cell = self._completion._unsafe_mut_pointer()
-        cell[].acquire()
-        var ready = cell[].published
-        cell[].release()
+        var ready = cell[].published.load[ordering=Ordering.acquire]() != 0
         _ = self._completion
         return ready
 
@@ -133,11 +139,10 @@ struct RunObserver[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
         _ = self._completion
         return waiting
 
+    @inline(.always)
     def publication_count(self) -> Int:
         var cell = self._completion._unsafe_mut_pointer()
-        cell[].acquire()
-        var count = cell[].publications
-        cell[].release()
+        var count = Int(cell[].publications.load[ordering=Ordering.acquire]())
         _ = self._completion
         return count
 
@@ -297,6 +302,7 @@ struct RunDriver[Op: PendingOperation](Movable):
         _ = waker^
         return False
 
+    @inline(.always)
     def wake_armed(self) -> Bool:
         """Report whether the last pending poll armed this driver's wake channel.
         """
@@ -304,6 +310,7 @@ struct RunDriver[Op: PendingOperation](Movable):
             return False
         return self._context.value().value()._wake_armed
 
+    @inline(.always)
     def native_suspended(self) -> Bool:
         """Report whether the last pending poll suspended on a leaf PendingOperation.
         """
@@ -392,14 +399,27 @@ struct _RunAdmission[Op: PendingOperation](Movable):
 
     @staticmethod
     def prepare(memory: PreparedMemory) raises MemoryError -> Self:
-        var pending = memory.reserve[Self.Op]()
-        var completion = memory.reserve[_Completion[Self.Op.A, Self.Op.E]]()
-        var context = memory.reserve[RunContext]()
-        var initialized = (
-            completion^.initialize(_Completion[Self.Op.A, Self.Op.E]()).share()
+        var pending, initialized, observer, context = (
+            memory._reserve_run_admission[
+                Self.Op, _Completion[Self.Op.A, Self.Op.E], RunContext
+            ](_Completion[Self.Op.A, Self.Op.E]())
         )
-        var observer = initialized.try_clone()
         return Self(pending^, initialized^, observer^, context^)
+
+    @staticmethod
+    def prepare_with_memory(
+        memory: PreparedMemory,
+    ) raises MemoryError -> Tuple[Self, PreparedMemory, PreparedMemory]:
+        var pending, initialized, observer, context, admitted_mem, env_mem = (
+            memory._reserve_run_admission_with_memory[
+                Self.Op, _Completion[Self.Op.A, Self.Op.E], RunContext
+            ](_Completion[Self.Op.A, Self.Op.E]())
+        )
+        return (
+            Self(pending^, initialized^, observer^, context^),
+            admitted_mem^,
+            env_mem^,
+        )
 
     def start(
         deinit self, var operation: Self.Op, var runtime: RunContext
@@ -587,12 +607,12 @@ struct EffectOperation[
         var admitted_environment: PreparedMemory
         try:
             ref memory = environment.memory()
-            admission = _RunAdmission[Self].prepare(memory)
+            admission, admitted_memory, admitted_environment = _RunAdmission[
+                Self
+            ].prepare_with_memory(memory)
             if wake:
                 runtime._wake = _RunWake.prepare(memory)
                 runtime._enable_cancellation(memory)
-            admitted_memory = memory.try_clone()
-            admitted_environment = memory.try_clone()
         except refusal:
             return Start.failure(
                 _classify_capacity[Self.E, Self.Policy](
@@ -725,14 +745,15 @@ struct RawEffectOperation[
         var admitted_environment: PreparedMemory
         try:
             ref memory = environment.memory()
-            admission = _RunAdmission[Self].prepare(memory)
-            if case .some(ref selected_frames) = frames:
-                selected_frames._configure_context(runtime)
+            admission, admitted_memory, admitted_environment = _RunAdmission[
+                Self
+            ].prepare_with_memory(memory)
+            if frames:
+                var selected_frames = frames.take()
+                selected_frames^._into_context(runtime)
             if wake:
                 runtime._wake = _RunWake.prepare(memory)
                 runtime._enable_cancellation(memory)
-            admitted_memory = memory.try_clone()
-            admitted_environment = memory.try_clone()
         except refusal:
             return Start.failure(
                 FailureReason[Self.Domain].refused(Refusal.from_memory(refusal))
@@ -873,11 +894,11 @@ def start_effect_cancellable[
     var runtime = RunContext()
     try:
         ref memory = environment.memory()
-        admission = _RunAdmission[Op].prepare(memory)
+        admission, admitted_memory, admitted_environment = _RunAdmission[
+            Op
+        ].prepare_with_memory(memory)
         runtime._wake = _RunWake.prepare(memory)
         runtime._enable_cancellation(memory)
-        admitted_memory = memory.try_clone()
-        admitted_environment = memory.try_clone()
     except error:
         return Result.failure(
             _classify_capacity[Policy.E, Policy](on_memory, error, policy)

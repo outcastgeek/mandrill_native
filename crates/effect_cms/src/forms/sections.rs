@@ -26,7 +26,7 @@ use crate::attachments::{
 };
 use crate::definitions::{
     Registry, ResourceFieldKey, ResourceFieldKind, ResourceFormDefinition,
-    ResourceFormFieldDefinition, ResourceRouteSet, ResourceSectionKey, find_resource_definition,
+    ResourceFormFieldDefinition, ResourceRouteSet, ResourceSectionKey,
     resource_form_field_state_key as canonical_form_field_state_key,
 };
 use crate::localization::TranslateKeyFunc;
@@ -220,7 +220,7 @@ pub type BreadcrumbVM = ManagementBreadcrumbVM;
 /// Serialize one declared open-vocabulary value as its exact text.
 struct VocabularyText<'a, T: AsRef<str>>(
     /// Vocabulary member serialized using its declared string spelling.
-    &'a T
+    &'a T,
 );
 
 impl<T: AsRef<str>> Serialize for VocabularyText<'_, T> {
@@ -236,7 +236,7 @@ impl<T: AsRef<str>> Serialize for VocabularyText<'_, T> {
 /// Serialize the management breadcrumb contract value.
 struct BreadcrumbContract<'a>(
     /// Borrowed breadcrumb used to publish dashboard and current-page labels.
-    &'a ManagementBreadcrumbVM
+    &'a ManagementBreadcrumbVM,
 );
 
 impl Serialize for BreadcrumbContract<'_> {
@@ -257,7 +257,7 @@ impl Serialize for BreadcrumbContract<'_> {
 /// Serialize the resource route-set contract value.
 struct RouteSetContract<'a>(
     /// Borrowed route identities supplied to the page contract.
-    &'a ResourceRouteSet
+    &'a ResourceRouteSet,
 );
 
 impl Serialize for RouteSetContract<'_> {
@@ -289,7 +289,7 @@ impl Serialize for RouteSetContract<'_> {
 /// Serialize the offered submit-action contract values.
 struct SubmitActionsContract<'a>(
     /// Borrowed submit actions in their existing display order.
-    &'a [crate::commands::SubmitActionVM]
+    &'a [crate::commands::SubmitActionVM],
 );
 
 impl Serialize for SubmitActionsContract<'_> {
@@ -309,7 +309,7 @@ impl Serialize for SubmitActionsContract<'_> {
 /// Serialize one submit-action contract value.
 struct SubmitActionContract<'a>(
     /// Borrowed action and label supplied to the contract encoder.
-    &'a crate::commands::SubmitActionVM
+    &'a crate::commands::SubmitActionVM,
 );
 
 impl Serialize for SubmitActionContract<'_> {
@@ -328,7 +328,7 @@ impl Serialize for SubmitActionContract<'_> {
 /// Serialize the localized-widget contract values.
 struct WidgetsContract<'a>(
     /// Borrowed localized widget declarations in their configured order.
-    &'a [crate::definitions::LocalizedWidgetVM]
+    &'a [crate::definitions::LocalizedWidgetVM],
 );
 
 impl Serialize for WidgetsContract<'_> {
@@ -348,7 +348,7 @@ impl Serialize for WidgetsContract<'_> {
 /// Serialize one localized-widget contract value.
 struct WidgetContract<'a>(
     /// Borrowed widget identity and localization scope.
-    &'a crate::definitions::LocalizedWidgetVM
+    &'a crate::definitions::LocalizedWidgetVM,
 );
 
 impl Serialize for WidgetContract<'_> {
@@ -367,7 +367,7 @@ impl Serialize for WidgetContract<'_> {
 /// Serialize a validation-issue list, using the contract's explicit null absence.
 struct ValidationIssuesContract<'a>(
     /// Borrowed issues whose absence is represented as an explicit null.
-    &'a [ValidationIssueVM]
+    &'a [ValidationIssueVM],
 );
 
 impl Serialize for ValidationIssuesContract<'_> {
@@ -390,7 +390,7 @@ impl Serialize for ValidationIssuesContract<'_> {
 /// Serialize one localized validation-issue contract value.
 struct ValidationIssueContract<'a>(
     /// Borrowed issue whose field references use the published contract spelling.
-    &'a ValidationIssueVM
+    &'a ValidationIssueVM,
 );
 
 impl Serialize for ValidationIssueContract<'_> {
@@ -419,7 +419,7 @@ impl Serialize for ValidationIssueContract<'_> {
 /// encoded as nested objects/arrays.
 struct LocalizedTabsContract<'a>(
     /// Borrowed render model whose serializable members form the localized-tab contract.
-    &'a LocalizedTabsProps
+    &'a LocalizedTabsProps,
 );
 
 impl Serialize for LocalizedTabsContract<'_> {
@@ -452,7 +452,7 @@ impl Serialize for LocalizedTabsContract<'_> {
 /// Serialize one localized-tabs authoring contract value.
 struct AuthoringPropsContract<'a>(
     /// Borrowed authoring state and presentation text for localized tabs.
-    &'a LocalizedTabsAuthoringProps
+    &'a LocalizedTabsAuthoringProps,
 );
 
 impl Serialize for AuthoringPropsContract<'_> {
@@ -496,7 +496,7 @@ impl Serialize for AuthoringPropsContract<'_> {
 /// every string identity and a non-empty attachment list are encoded.
 struct MediaToolsContract<'a>(
     /// Borrowed attachment-tool data; the native request is render-only.
-    &'a LocalizedMediaToolsProps
+    &'a LocalizedMediaToolsProps,
 );
 
 impl Serialize for MediaToolsContract<'_> {
@@ -525,7 +525,7 @@ impl Serialize for MediaToolsContract<'_> {
 /// Serialize the localized-tab list.
 struct LocalizedTabsListContract<'a>(
     /// Borrowed tabs in their configured language order.
-    &'a [LocalizedTab]
+    &'a [LocalizedTab],
 );
 
 impl Serialize for LocalizedTabsListContract<'_> {
@@ -545,7 +545,7 @@ impl Serialize for LocalizedTabsListContract<'_> {
 /// Serialize one localized-tab contract value.
 struct LocalizedTabContract<'a>(
     /// Borrowed localized tab with validation and display data.
-    &'a LocalizedTab
+    &'a LocalizedTab,
 );
 
 impl Serialize for LocalizedTabContract<'_> {
@@ -582,7 +582,7 @@ impl Serialize for LocalizedTabContract<'_> {
 /// Serialize one media-attachment-manager contract value.
 struct MediaManagerContract<'a>(
     /// Borrowed attachment manager with its mounts and actions.
-    &'a MediaAttachmentManagerProps
+    &'a MediaAttachmentManagerProps,
 );
 
 impl Serialize for MediaManagerContract<'_> {
@@ -608,7 +608,7 @@ impl Serialize for MediaManagerContract<'_> {
 /// Serialize the media surface mount identities.
 struct SurfaceMountsContract<'a>(
     /// Borrowed identities of the media surface's form and dialog mounts.
-    &'a MediaSurfaceMounts
+    &'a MediaSurfaceMounts,
 );
 
 impl Serialize for SurfaceMountsContract<'_> {
@@ -631,7 +631,7 @@ impl Serialize for SurfaceMountsContract<'_> {
 /// Serialize the attachment form-item list.
 struct AttachmentItemsContract<'a>(
     /// Borrowed attachment records in their existing display order.
-    &'a [MediaAttachmentFormItem]
+    &'a [MediaAttachmentFormItem],
 );
 
 impl Serialize for AttachmentItemsContract<'_> {
@@ -651,7 +651,7 @@ impl Serialize for AttachmentItemsContract<'_> {
 /// Serialize one media attachment form-item contract value.
 struct AttachmentItemContract<'a>(
     /// Borrowed attachment form item and its resolved presentation values.
-    &'a MediaAttachmentFormItem
+    &'a MediaAttachmentFormItem,
 );
 
 impl Serialize for AttachmentItemContract<'_> {
@@ -904,10 +904,14 @@ pub fn build_resource_form_sections_for_kind<R: Registry + ?Sized>(
     state: &ResourceFormState,
     translate_key: Option<&TranslateKeyFunc<Request>>,
 ) -> Vec<ResourceFormSectionVM> {
-    let Some(definition) = find_resource_definition(resources, kind) else {
+    let Some(resources) = resources else {
         return Vec::new();
     };
-    build_resource_form_sections(request, &definition.form, state, translate_key)
+    let mut sections = Vec::new();
+    let _ = resources.visit_definition(kind, &mut |definition| {
+        sections = build_resource_form_sections(request, &definition.form, state, translate_key);
+    });
+    sections
 }
 
 /// Resolve the canonical state key for a declared field.

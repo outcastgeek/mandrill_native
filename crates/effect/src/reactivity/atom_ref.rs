@@ -27,7 +27,9 @@ pub enum AtomRefError {
     Publication(/** Cause returned by the source's publication channel. */ PubSubError),
     /// The source mutation committed, but dependents may not have received its
     /// invalidation. The caller must reconcile through authoritative state.
-    CommittedWithoutInvalidation(/** Invalidation failure after the source write committed. */ AtomRegistryError),
+    CommittedWithoutInvalidation(
+        /** Invalidation failure after the source write committed. */ AtomRegistryError,
+    ),
     /// The atom belongs to a different registry.
     ForeignRegistry,
     /// The provider rejected work before accepting ownership. Retains the `SemaphoreError` detail.
@@ -56,7 +58,10 @@ pub enum AtomDependencyError<E: Send + 'static> {
     /// Execution was interrupted.
     Interrupted,
     /// The finalization operation failed. Retains the `Finalization<SharedValue<AtomError<E>>>` detail.
-    FinalizationFailed(/** Primary and cleanup outcomes retained by the dependency. */ Finalization<SharedValue<AtomError<E>>>),
+    FinalizationFailed(
+        /** Primary and cleanup outcomes retained by the dependency. */
+        Finalization<SharedValue<AtomError<E>>>,
+    ),
 }
 
 /// Caller-selected controls for fresh source atoms. All descriptors must be

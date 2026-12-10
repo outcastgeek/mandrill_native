@@ -344,12 +344,13 @@ pub async fn initialize_merged_form_inner(
             .await
         {
             Ok(body) => {
-                let mut body_values = body.values.clone();
-                append_pairs(&mut body_values, merged);
-                merged = body_values;
                 if let Some(error) = &body.diagnostic {
                     diagnostic = Some(ServerError::Invalid(format!("parse form: {error}")));
                 }
+                let mut body_values = std::sync::Arc::try_unwrap(body)
+                    .map_or_else(|shared| shared.values.clone(), |owned| owned.values);
+                append_pairs(&mut body_values, merged);
+                merged = body_values;
             }
             Err(error) => diagnostic = Some(error),
         }
@@ -365,7 +366,11 @@ pub async fn initialize_merged_form_inner(
             )
             .await
         {
-            Ok(body) => append_pairs(&mut merged, body.values.clone()),
+            Ok(body) => append_pairs(
+                &mut merged,
+                std::sync::Arc::try_unwrap(body)
+                    .map_or_else(|shared| shared.values.clone(), |owned| owned.values),
+            ),
             Err(error) => {
                 if diagnostic.is_none() {
                     diagnostic = Some(error);

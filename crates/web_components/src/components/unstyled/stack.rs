@@ -163,23 +163,69 @@ impl StackProps {
 }
 
 #[must_use]
-/// Renders stack markup. Emits client-side event bindings for its controls.
-pub fn Stack(props: &StackProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders stack markup with optional extra classes appended.
+pub(crate) fn render_stack_with_extra_class(
+    props: &StackProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let direction_class = match props.direction {
+        shared::STACK_HORIZONTAL => "flex-row",
+        _ => "flex-col",
+    };
+    let gap_class = match props.gap {
+        "none" => "gap-0",
+        shared::SIZE_XS => "gap-1",
+        shared::SIZE_SM => "gap-2",
+        shared::SIZE_LG => "gap-6",
+        shared::SIZE_XL => "gap-8",
+        _ => "gap-4",
+    };
+    let align_class = match props.align {
+        shared::STACK_ALIGN_START => "items-start",
+        shared::STACK_ALIGN_CENTER => "items-center",
+        shared::STACK_ALIGN_END => "items-end",
+        _ => "items-stretch",
+    };
+    let justify_class = match props.justify {
+        shared::STACK_JUSTIFY_START => "justify-start",
+        shared::STACK_JUSTIFY_CENTER => "justify-center",
+        shared::STACK_JUSTIFY_END => "justify-end",
+        shared::STACK_JUSTIFY_BETWEEN => "justify-between",
+        shared::STACK_JUSTIFY_AROUND => "justify-around",
+        "evenly" => "justify-evenly",
+        _ => "justify-start",
+    };
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            role=[shared::attr_value(&attrs, "role")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
+            class=(shared::render_classes(&[
+                "flex",
+                direction_class,
+                gap_class,
+                align_class,
+                justify_class,
+                if props.wrap { "flex-wrap" } else { "" },
+                props.class.as_str(),
+                extra_class,
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            role=[shared::attr_value(attrs, "role")]
+            data-on:click=[shared::attr_value(attrs, "data-on:click")]
+            data-show=[shared::attr_value(attrs, "data-show")]
+            data-bind=[shared::attr_value(attrs, "data-bind")]
         {
             (children)
         }
     }
+}
+
+#[must_use]
+/// Renders stack markup. Emits client-side event bindings for its controls.
+pub fn Stack(props: &StackProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_stack_with_extra_class(props, children, "")
 }
 
 #[must_use]

@@ -228,9 +228,13 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let request_for_reservation = match request.try_clone() {
-        Ok(request) => request,
-        Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+    let request_for_reservation = if prepared.is_some() {
+        match request.try_clone() {
+            Ok(request) => Some(request),
+            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+        }
+    } else {
+        None
     };
     let request = match request.try_clone() {
         Ok(request) => request,
@@ -247,22 +251,18 @@ where
         let resolver = resolver.clone();
         let unauthenticated = unauthenticated.clone();
         let render_forbidden = render_forbidden.clone();
-        let resolver_for_lookup = resolver.clone();
-        let can_access_for_rule = can_access.clone();
-        let forbidden_for_render = render_forbidden.clone();
-        let unauthorized_for_render = unauthenticated.clone();
         let work = work.clone();
         // The factory closure is reusable, so every value a nested step closure
         // captures is first copied into a factory-local slot. A nested step then
         // takes the slot, never the factory's own required input.
-        let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-        let request_for_lookup = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-        let request_for_forbidden = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-        let request_for_unauthorized = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let resolve_capture = request.try_clone();
+        let render_capture = request.try_clone();
+        let resolve_request = match resolve_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let render_request = match render_capture { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let resolved = match explicit.as_ref() {
             Some(principal) => Some(principal.clone()),
             None => {
-                let found = resolver_for_lookup(&request_for_lookup)?;
+                let found = resolver(&resolve_request)?;
                 found
             }
         };
@@ -271,28 +271,29 @@ where
                 let checked = work.check_principal(&principal).map_err(|error| work.capacity_error(error));
                 effect_try_sync! { once; body: move || checked, }?;
             }
-            let allowed = can_access_for_rule.as_ref().is_none_or(|rule| rule(&principal));
+            let allowed = can_access.as_ref().is_none_or(|rule| rule(&principal));
             if allowed {
                 AccessOutcome::allowed()
             } else {
                 let reply = render_access_response(
-                    &request_for_forbidden,
-                    forbidden_for_render.as_ref(),
+                    &render_request,
+                    render_forbidden.as_ref(),
                     forbidden_status(),
                 )?;
                 AccessOutcome::denied(reply)
             }
         } else {
             let reply = render_access_response(
-                &request_for_unauthorized,
-                unauthorized_for_render.as_ref(),
+                &render_request,
+                unauthenticated.as_ref(),
                 unauthorized_status(),
             )?;
             AccessOutcome::denied(reply)
         };
         outcome
     };
-    let Some(prepared) = prepared else {
+    let (Some(prepared), Some(request_for_reservation)) = (prepared, request_for_reservation)
+    else {
         return program;
     };
     let error_mapper = Arc::clone(&prepared);

@@ -37,17 +37,26 @@ fn component_version() -> NonZeroU16 {
 pub struct KeyDocument {
     /// Original native document retained for exact durable reload.
     xml: String,
+    /// Parsed native key ring cached once to avoid reparsing XML during reload and persist.
+    ring: Arc<DataProtectionKeyRing>,
 }
 impl KeyDocument {
     /// Validate using the native parser before a document can be persisted/published.
     pub fn parse(xml: String) -> Result<Self, DataProtectionError> {
-        DataProtectionKeyRing::parse_xml(&xml)?;
-        Ok(Self { xml })
+        let ring = DataProtectionKeyRing::parse_xml(&xml)?;
+        Ok(Self {
+            xml,
+            ring: Arc::new(ring),
+        })
     }
     /// Borrow native key XML for an explicitly selected key-document backend.
     #[must_use]
     pub fn xml(&self) -> &str {
         &self.xml
+    }
+    /// Share the already-parsed key ring generation for publication.
+    pub(crate) fn ring(&self) -> Arc<DataProtectionKeyRing> {
+        self.ring.clone()
     }
 }
 impl std::fmt::Debug for KeyDocument {
@@ -180,17 +189,15 @@ impl KeyRepository {
         reason = "retains owned SQL diagnostics without an extra heap allocation"
     )]
     pub async fn reload(&self, now: OffsetDateTime) -> Result<KeyRingSnapshot, RecordError> {
-        let mut buffer = self.records.reserve_buffer()?;
+        let buffer = self.records.reserve_buffer()?;
         let _publication = self.publication.lock().await;
         let record = self
             .records
-            .find_reserved(&self.owner, self.id, now, buffer.as_mut())
+            .find_reserved(&self.owner, self.id, now, buffer.as_ref())
             .await?
             .ok_or(RecordError::Conflict)?;
-        let ring = DataProtectionKeyRing::parse_xml(record.value.xml())
-            .map_err(|_| RecordError::Corrupt)?;
         let snapshot = KeyRingSnapshot {
-            ring: Arc::new(ring),
+            ring: record.value.ring(),
             revision: record.revision,
         };
         *self
@@ -214,8 +221,7 @@ impl KeyRepository {
         let buffer = self.records.reserve_buffer()?;
         let _publication = self.publication.lock().await;
         let admission = self.records.reserve_write_with(buffer)?;
-        let ring =
-            DataProtectionKeyRing::parse_xml(document.xml()).map_err(|_| RecordError::Corrupt)?;
+        let ring = document.ring();
         let (revision, _) = self
             .records
             .write_reserved(
@@ -227,10 +233,7 @@ impl KeyRepository {
                 None,
             )
             .await?;
-        let snapshot = KeyRingSnapshot {
-            ring: Arc::new(ring),
-            revision,
-        };
+        let snapshot = KeyRingSnapshot { ring, revision };
         *self
             .current
             .write()
@@ -399,13 +402,13 @@ impl<T: AuthenticationTicketFormat + 'static> SessionRepository<T> {
         id: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<AuthenticationTicket>, SessionError> {
-        let mut buffer = self
+        let buffer = self
             .records
             .reserve_buffer()
             .map_err(SessionError::Storage)?;
         let Some(record) = self
             .records
-            .find_reserved(owner, id, now, buffer.as_mut())
+            .find_reserved(owner, id, now, buffer.as_ref())
             .await
             .map_err(SessionError::Storage)?
         else {

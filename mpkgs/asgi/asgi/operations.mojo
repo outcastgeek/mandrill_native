@@ -2,6 +2,7 @@
 
 from std.collections import Array
 from std.ffi import c_size_t
+from std.memory import unsafe_memcpy
 from effect import (
     Defect,
     Effect,
@@ -75,15 +76,43 @@ struct HeaderBuf[MaxHeaders: Int = 16](Copyable, Movable, UnsafeAuditedCapture):
     def audit_capture():
         pass
 
+    @inline(.always)
     def __init__(out self):
         comptime assert (
             Self.MaxHeaders >= 1
         ), "HeaderBuf MaxHeaders must be >= 1"
-        self.pairs = Array[CAsgiHeaderPair, Self.MaxHeaders](
-            fill=CAsgiHeaderPair.empty()
-        )
+        self.pairs = Array[CAsgiHeaderPair, Self.MaxHeaders](uninitialized=True)
         self.count = 0
 
+    @inline(.always)
+    def __init__(out self, *, copy: Self):
+        comptime assert (
+            Self.MaxHeaders >= 1
+        ), "HeaderBuf MaxHeaders must be >= 1"
+        self.pairs = Array[CAsgiHeaderPair, Self.MaxHeaders](uninitialized=True)
+        self.count = copy.count
+        if copy.count > 0:
+            unsafe_memcpy(
+                dest=Pointer(to=self.pairs[0]),
+                src=Pointer(to=copy.pairs[0]),
+                count=copy.count,
+            )
+
+    @inline(.always)
+    def __init__(out self, *, deinit move: Self):
+        comptime assert (
+            Self.MaxHeaders >= 1
+        ), "HeaderBuf MaxHeaders must be >= 1"
+        self.pairs = Array[CAsgiHeaderPair, Self.MaxHeaders](uninitialized=True)
+        self.count = move.count
+        if move.count > 0:
+            unsafe_memcpy(
+                dest=Pointer(to=self.pairs[0]),
+                src=Pointer(to=move.pairs[0]),
+                count=move.count,
+            )
+
+    @inline(.always)
     def push_static[name: StaticString, value: StaticString](mut self) -> Bool:
         """Append a compile-time validated `StaticHeader[name, value]`."""
         if self.count >= Self.MaxHeaders:
@@ -92,6 +121,7 @@ struct HeaderBuf[MaxHeaders: Int = 16](Copyable, Movable, UnsafeAuditedCapture):
         self.count += 1
         return True
 
+    @inline(.always)
     def push_raw(mut self, name: CAsgiSlice, value: CAsgiSlice) -> Bool:
         if self.count >= Self.MaxHeaders:
             return False
@@ -99,6 +129,7 @@ struct HeaderBuf[MaxHeaders: Int = 16](Copyable, Movable, UnsafeAuditedCapture):
         self.count += 1
         return True
 
+    @inline(.always)
     def _ptr(ref self) -> c_size_t:
         if self.count == 0:
             return c_size_t(0)

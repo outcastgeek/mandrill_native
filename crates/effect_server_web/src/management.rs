@@ -284,7 +284,7 @@ where
         body: move || {
             let bytes = match &storage {
                 Some(storage) => {
-                    let mut output = storage.buffers.try_checkout().map_err(|error| storage.capacity_error(error))?;
+                    let mut output = storage.buffers.checkout().map_err(|error| storage.capacity_error(error))?;
                     output.clear();
                     MetricsBytes::Prepared(output)
                 }

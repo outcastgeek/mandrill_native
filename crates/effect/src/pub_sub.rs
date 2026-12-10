@@ -117,7 +117,9 @@ enum HubOwner<A> {
     /// Owns an ordinary hub allocation.
     Ordinary(/** Native counted owner for the hub. */ Arc<Inner<A>>),
     /// Owns a hub initialized in selected frame storage.
-    Regional(/** Erased frame that retains the initialized hub. */ crate::memory::ErasedSharedFrame),
+    Regional(
+        /** Erased frame that retains the initialized hub. */ crate::memory::ErasedSharedFrame,
+    ),
 }
 impl<A> HubOwner<A> {
     /// Retains another hub owner, checking regional owner capacity.
@@ -179,7 +181,10 @@ enum PubSubListener {
     /// Waits through the ordinary event implementation.
     Ordinary(/** Listener registered through the native event. */ event_listener::EventListener),
     /// Waits through a bounded prepared registration.
-    Regional(/** Lease holding the prepared listener registration. */ prepared_notification::Registration),
+    Regional(
+        /** Lease holding the prepared listener registration. */
+        prepared_notification::Registration,
+    ),
 }
 impl PubSubListener {
     /// Consumes the listener and waits for its notification.
@@ -197,7 +202,10 @@ enum SpaceEvent {
     /// Uses directly provisioned regional observer backing.
     Regional(/** Owned prepared capacity event. */ prepared_notification::Event),
     /// Uses an event borrowed from a prepared pool.
-    Leased(/** Lease retaining a prepared capacity event. */ crate::memory::SlotLease<'static, prepared_notification::Event>),
+    Leased(
+        /** Lease retaining a prepared capacity event. */
+        crate::memory::SlotLease<'static, prepared_notification::Event>,
+    ),
 }
 impl SpaceEvent {
     /// Registers a listener under the event's selected allocation policy.
@@ -222,7 +230,10 @@ enum SubscriptionChanged {
     /// Shares a native event through ordinary counted ownership.
     Ordinary(/** Shared native subscription event. */ Arc<Event>),
     /// Shares an event slot admitted from prepared storage.
-    Regional(/** Counted slot retaining the prepared event. */ crate::memory::SharedSlot<'static, prepared_notification::Event>),
+    Regional(
+        /** Counted slot retaining the prepared event. */
+        crate::memory::SharedSlot<'static, prepared_notification::Event>,
+    ),
 }
 impl SubscriptionChanged {
     /// Retains the event, returning regional owner refusal.
@@ -256,8 +267,7 @@ pub struct PubSubConstruction<A: Send + Sync + 'static> {
     registries:
         crate::memory::SlotPool<'static, crate::memory::FixedVector<'static, (u64, Subscriber<A>)>>,
     /// Pool of bounded replay histories.
-    histories:
-        crate::memory::SlotPool<'static, crate::memory::FixedVector<'static, PubSubValue<A>>>,
+    histories: crate::memory::SlotPool<'static, FixedRing<PubSubValue<A>>>,
     /// Pool of publication-capacity events.
     spaces: crate::memory::SlotPool<'static, prepared_notification::Event>,
     /// Pool of individual subscriber events.
@@ -298,7 +308,7 @@ impl<A: Send + Sync + 'static> PubSubConstruction<A> {
                 .map_err(PubSubError::Memory)?,
             histories: memory
                 .slots(region, instances, |_| {
-                    crate::memory::FixedVector::prepare(memory.allocator(region)?, history)
+                    FixedRing::prepare(memory.allocator(region)?, history)
                 })
                 .map_err(PubSubError::Memory)?,
             spaces: memory
@@ -343,12 +353,9 @@ impl<A: Send + Sync + 'static> PubSubConstruction<A> {
             .frames
             .reserve::<Inner<A>>()
             .map_err(PubSubError::Memory)?;
-        let subscribers = self
-            .registries
-            .try_checkout()
-            .map_err(PubSubError::Memory)?;
-        let history = self.histories.try_checkout().map_err(PubSubError::Memory)?;
-        let space = self.spaces.try_checkout().map_err(PubSubError::Memory)?;
+        let subscribers = self.registries.checkout().map_err(PubSubError::Memory)?;
+        let history = self.histories.checkout().map_err(PubSubError::Memory)?;
+        let space = self.spaces.checkout().map_err(PubSubError::Memory)?;
         let events = self.events.try_clone().map_err(PubSubError::Memory)?;
         Ok(PubSub {
             inner: HubOwner::Regional(
@@ -358,7 +365,7 @@ impl<A: Send + Sync + 'static> PubSubConstruction<A> {
                             closed: false,
                             next_id: Some(0),
                             subscribers: SubscriberRegistry::Leased(subscribers),
-                            history: SubscriberBuffer::Regional(history),
+                            history: SubscriberBuffer::Regional(RegionalBuffer::Ring(history)),
                             current,
                         })),
                         space_changed: SpaceEvent::Leased(space),
@@ -386,7 +393,10 @@ enum PubSubValueStorage<A> {
     /// Shares a heap-owned value.
     Ordinary(/** Shared native payload owner. */ Arc<A>),
     /// Shares a typed payload through its erased regional frame.
-    Regional(/** Shared frame retaining the initialized payload type. */ crate::memory::ErasedSharedFrame),
+    Regional(
+        /** Shared frame retaining the initialized payload type. */
+        crate::memory::ErasedSharedFrame,
+    ),
 }
 impl<A> From<Arc<A>> for PubSubValue<A> {
     /// Uses the supplied ordinary owner as publication backing.
@@ -470,6 +480,41 @@ pub struct PubSubPublicationCapacity {
     pub retained_values: usize,
 }
 
+/// Pool of regional subscriber buffers using either a ring buffer or a caller-bound fixed vector.
+enum SubscriptionBufferPool<A: Send + Sync + 'static> {
+    /// Regional ring buffers provisioned by `PubSub::prepare_subscriptions`.
+    Ring(
+        /** Pool of circular regional subscriber buffers. */
+        crate::memory::SlotPool<'static, FixedRing<PubSubValue<A>>>,
+    ),
+    /// Compatibility vector buffers bound from external fixed-vector pools.
+    Vector(
+        /** Pool of caller-supplied fixed-vector subscriber buffers. */
+        crate::memory::SlotPool<'static, crate::memory::FixedVector<'static, PubSubValue<A>>>,
+    ),
+}
+impl<A: Send + Sync + 'static> SubscriptionBufferPool<A> {
+    /// Retain another handle to the underlying buffer slot pool.
+    fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        match self {
+            Self::Ring(pool) => pool.try_clone().map(Self::Ring),
+            Self::Vector(pool) => pool.try_clone().map(Self::Vector),
+        }
+    }
+    /// Check out one regional subscriber buffer using the blocking metadata gate.
+    fn checkout(&self) -> Result<RegionalBuffer<A>, crate::memory::MemoryError> {
+        match self {
+            Self::Ring(pool) => pool.checkout().map(RegionalBuffer::Ring),
+            Self::Vector(pool) => pool.checkout().map(RegionalBuffer::Vector),
+        }
+    }
+    #[cfg(test)]
+    /// Test helper preserving the historical checkout method name on buffer pools.
+    fn try_checkout(&self) -> Result<RegionalBuffer<A>, crate::memory::MemoryError> {
+        self.checkout()
+    }
+}
+
 /// Typed subscriber used by pub sub.
 ///
 /// # Type parameters
@@ -482,7 +527,7 @@ pub struct PubSubSubscriptionStorage<A: Send + Sync + 'static> {
     /// Hub identity for which these subscription buffers may be used.
     hub: HubOwner<A>,
     /// Pool of leased buffers for replay and live delivery.
-    buffers: crate::memory::SlotPool<'static, crate::memory::FixedVector<'static, PubSubValue<A>>>,
+    buffers: SubscriptionBufferPool<A>,
 }
 impl<A: Send + Sync + 'static> PubSubSubscriptionStorage<A> {
     ///
@@ -541,15 +586,9 @@ impl<A: Send + Sync + 'static> PubSubPublicationStorage<A> {
                 crate::memory::MemoryError::UnsupportedRunContract,
             ));
         }
-        let notifications = self
-            .notifications
-            .try_checkout()
-            .map_err(PubSubError::Memory)?;
-        let discarded = self.discarded.try_checkout().map_err(PubSubError::Memory)?;
-        let recipients = self
-            .recipients
-            .try_checkout()
-            .map_err(PubSubError::Memory)?;
+        let notifications = self.notifications.checkout().map_err(PubSubError::Memory)?;
+        let discarded = self.discarded.checkout().map_err(PubSubError::Memory)?;
+        let recipients = self.recipients.checkout().map_err(PubSubError::Memory)?;
         Ok(PublicationBuffers {
             recipients: ScratchValues::Regional(recipients),
             notifications: ScratchValues::Regional(notifications),
@@ -735,11 +774,8 @@ impl<A: Send + Sync + 'static> PubSubShutdownStorage<A> {
                 crate::memory::MemoryError::UnsupportedRunContract,
             ));
         }
-        let notifications = self
-            .notifications
-            .try_checkout()
-            .map_err(PubSubError::Memory)?;
-        let discarded = self.discarded.try_checkout().map_err(PubSubError::Memory)?;
+        let notifications = self.notifications.checkout().map_err(PubSubError::Memory)?;
+        let discarded = self.discarded.checkout().map_err(PubSubError::Memory)?;
         Ok(ShutdownBuffers {
             notifications: ScratchValues::Regional(notifications),
             discarded: ScratchValues::Regional(discarded),
@@ -772,7 +808,10 @@ enum ScratchValues<T> {
     /// Temporarily owns values in an ordinary vector.
     Ordinary(/** Ordinary transient storage for work values. */ Vec<T>),
     /// Temporarily owns values in a leased fixed-capacity vector.
-    Regional(/** Lease retaining bounded backing for work values. */ crate::memory::SlotLease<'static, crate::memory::FixedVector<'static, T>>),
+    Regional(
+        /** Lease retaining bounded backing for work values. */
+        crate::memory::SlotLease<'static, crate::memory::FixedVector<'static, T>>,
+    ),
 }
 impl<T> ScratchValues<T> {
     /// Returns the number of currently retained work values.
@@ -884,16 +923,188 @@ impl<A> PublicationBuffers<A> {
     }
 }
 
+/// Fixed-capacity regional FIFO ring buffer backed by optional slots.
+struct FixedRing<T> {
+    /// Pre-populated optional slots indexed circularly without shifting elements.
+    slots: crate::memory::FixedVector<'static, Option<T>>,
+    /// Index of the oldest occupied slot when `len > 0`.
+    head: usize,
+    /// Number of currently occupied items in FIFO order.
+    len: usize,
+}
+impl<T> FixedRing<T> {
+    /// Provision fixed regional storage for circular FIFO buffering.
+    fn prepare(
+        allocator: crate::memory::RegionAllocator<'static>,
+        capacity: usize,
+    ) -> Result<Self, crate::memory::MemoryError> {
+        let mut slots = crate::memory::FixedVector::prepare(allocator, capacity)?;
+        for _ in 0..capacity {
+            slots.push_reserved(None);
+        }
+        Ok(Self {
+            slots,
+            head: 0,
+            len: 0,
+        })
+    }
+    /// Return the number of buffered items.
+    const fn len(&self) -> usize {
+        self.len
+    }
+    /// Append one item after capacity admission has proven a vacant slot exists.
+    fn push_reserved(&mut self, value: T) {
+        let capacity = self.slots.capacity();
+        debug_assert!(self.len < capacity);
+        if capacity == 0 || self.len == capacity {
+            return;
+        }
+        let tail = if self.head < capacity - self.len {
+            self.head + self.len
+        } else {
+            self.head - (capacity - self.len)
+        };
+        if let Some(slot) = self.slots.as_mut_slice().get_mut(tail) {
+            *slot = Some(value);
+            self.len += 1;
+        }
+    }
+    /// Remove and return the oldest buffered item in FIFO order.
+    fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let capacity = self.slots.capacity();
+        let value = self.slots.as_mut_slice().get_mut(self.head)?.take();
+        self.head += 1;
+        if self.head == capacity {
+            self.head = 0;
+        }
+        self.len -= 1;
+        value
+    }
+    /// Drain all buffered items in FIFO order while keeping backing slots ready for reuse.
+    fn clear(&mut self) {
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        while let Some(value) = self.pop_front() {
+            failures.capture(|| drop(value));
+        }
+        self.head = 0;
+        self.len = 0;
+        failures.finish();
+    }
+    /// Borrow the two contiguous FIFO slices covering occupied entries.
+    fn slices(&self) -> (&[Option<T>], &[Option<T>]) {
+        let capacity = self.slots.capacity();
+        let slice = self.slots.as_slice();
+        let first_len = self.len.min(capacity.saturating_sub(self.head));
+        let second_len = self.len - first_len;
+        let first = slice
+            .get(self.head..self.head + first_len)
+            .unwrap_or_default();
+        let second = slice.get(..second_len).unwrap_or_default();
+        (first, second)
+    }
+}
+impl<T> Drop for FixedRing<T> {
+    /// Retire buffered items in FIFO order while preserving the first unwind.
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+/// Leased regional subscriber or history buffer.
+enum RegionalBuffer<A> {
+    /// Circular ring buffer leased from a prepared slot pool.
+    Ring(
+        /** Lease retaining the circular regional buffer. */
+        crate::memory::SlotLease<'static, FixedRing<PubSubValue<A>>>,
+    ),
+    /// Compatibility vector buffer leased from an external fixed-vector pool.
+    Vector(
+        /** Lease retaining the fixed-vector regional buffer. */
+        crate::memory::SlotLease<'static, crate::memory::FixedVector<'static, PubSubValue<A>>>,
+    ),
+}
+impl<A> RegionalBuffer<A> {
+    /// Return the number of retained payloads.
+    fn len(&self) -> usize {
+        match self {
+            Self::Ring(values) => values.len(),
+            Self::Vector(values) => values.len(),
+        }
+    }
+    /// Remove and return the earliest buffered payload.
+    fn pop_front(&mut self) -> Option<PubSubValue<A>> {
+        match self {
+            Self::Ring(values) => values.pop_front(),
+            Self::Vector(values) => values.remove_first(),
+        }
+    }
+    /// Append a payload after capacity admission.
+    fn push_reserved(&mut self, value: PubSubValue<A>) {
+        match self {
+            Self::Ring(values) => values.push_reserved(value),
+            Self::Vector(values) => values.push_reserved(value),
+        }
+    }
+    /// Empty the leased buffer before returning it to its slot pool.
+    fn clear(&mut self) {
+        match self {
+            Self::Ring(values) => values.clear(),
+            Self::Vector(values) => values.clear(),
+        }
+    }
+}
+/// Ordered borrowed iterator across ordinary, ring, and legacy vector buffers.
+enum SubscriberBufferIter<'a, A> {
+    /// Iterates an ordinary `VecDeque`.
+    Ordinary(
+        /** Borrowed ordinary queue iterator. */
+        std::collections::vec_deque::Iter<'a, PubSubValue<A>>,
+    ),
+    /// Iterates two contiguous slices of a regional ring buffer in FIFO order.
+    Ring {
+        /// First contiguous slice starting at `head`.
+        first: std::slice::Iter<'a, Option<PubSubValue<A>>>,
+        /// Wrapped second slice starting at index 0.
+        second: std::slice::Iter<'a, Option<PubSubValue<A>>>,
+    },
+    /// Iterates a compatibility fixed-vector buffer in slice order.
+    Vector(/** Borrowed slice iterator. */ std::slice::Iter<'a, PubSubValue<A>>),
+}
+impl<'a, A> Iterator for SubscriberBufferIter<'a, A> {
+    /// Borrowed retained payload owner.
+    type Item = &'a PubSubValue<A>;
+    /// Yield the next buffered payload in delivery order.
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Ordinary(iter) => iter.next(),
+            Self::Ring { first, second } => {
+                for slot in first.by_ref() {
+                    if let Some(value) = slot.as_ref() {
+                        return Some(value);
+                    }
+                }
+                for slot in second.by_ref() {
+                    if let Some(value) = slot.as_ref() {
+                        return Some(value);
+                    }
+                }
+                None
+            }
+            Self::Vector(iter) => iter.next(),
+        }
+    }
+}
+
 /// Ordered retained payloads in a subscription or replay history.
 enum SubscriberBuffer<A> {
     /// Uses an ordinary growable queue.
     Ordinary(/** Ordinary ordered publication queue. */ VecDeque<PubSubValue<A>>),
-    /// Uses an owned fixed-capacity vector.
-    Prepared(/** Owned regional publication buffer. */ crate::memory::FixedVector<'static, PubSubValue<A>>),
-    /// Uses a fixed-capacity vector leased from prepared inventory.
-    Regional(
-        /** Lease for the ordered regional buffer. */ crate::memory::SlotLease<'static, crate::memory::FixedVector<'static, PubSubValue<A>>>,
-    ),
+    /// Uses an owned fixed-capacity ring buffer.
+    Prepared(/** Owned regional publication buffer. */ FixedRing<PubSubValue<A>>),
+    /// Uses a fixed-capacity buffer leased from prepared inventory.
+    Regional(/** Lease for the ordered regional buffer. */ RegionalBuffer<A>),
 }
 impl<A> Default for SubscriberBuffer<A> {
     /// Creates an empty ordinary buffer.
@@ -914,15 +1125,26 @@ impl<A> SubscriberBuffer<A> {
 
     /// Borrows buffered payloads in delivery order.
     fn iter(&self) -> impl Iterator<Item = &PubSubValue<A>> {
-        let (ordinary, regional) = match self {
-            Self::Ordinary(values) => (Some(values.iter()), None),
-            Self::Prepared(values) => (None, Some(values.as_slice().iter())),
-            Self::Regional(values) => (None, Some(values.as_slice().iter())),
-        };
-        ordinary
-            .into_iter()
-            .flatten()
-            .chain(regional.into_iter().flatten())
+        match self {
+            Self::Ordinary(values) => SubscriberBufferIter::Ordinary(values.iter()),
+            Self::Prepared(values) => {
+                let (first, second) = values.slices();
+                SubscriberBufferIter::Ring {
+                    first: first.iter(),
+                    second: second.iter(),
+                }
+            }
+            Self::Regional(RegionalBuffer::Ring(values)) => {
+                let (first, second) = values.slices();
+                SubscriberBufferIter::Ring {
+                    first: first.iter(),
+                    second: second.iter(),
+                }
+            }
+            Self::Regional(RegionalBuffer::Vector(values)) => {
+                SubscriberBufferIter::Vector(values.as_slice().iter())
+            }
+        }
     }
     /// Returns the number of retained payloads.
     fn len(&self) -> usize {
@@ -936,8 +1158,8 @@ impl<A> SubscriberBuffer<A> {
     fn pop_front(&mut self) -> Option<PubSubValue<A>> {
         match self {
             Self::Ordinary(values) => values.pop_front(),
-            Self::Prepared(values) => values.remove_first(),
-            Self::Regional(values) => values.remove_first(),
+            Self::Prepared(values) => values.pop_front(),
+            Self::Regional(values) => values.pop_front(),
         }
     }
     /// Appends an owner after ordinary reserve or regional capacity checks.
@@ -958,7 +1180,9 @@ impl<A> Drop for SubscriberBuffer<A> {
     }
 }
 /// Owns a buffer while draining its payloads in delivery order.
-struct BufferedValues<A>(/** Ordered buffer retained by the draining iterator. */ SubscriberBuffer<A>);
+struct BufferedValues<A>(
+    /** Ordered buffer retained by the draining iterator. */ SubscriberBuffer<A>,
+);
 impl<A> Iterator for BufferedValues<A> {
     /// Retained payload owner transferred to the iterator consumer.
     type Item = PubSubValue<A>;
@@ -994,10 +1218,14 @@ enum SubscriberRegistry<A> {
     /// Uses a map ordered by the admitted subscription identifier.
     Ordinary(/** Native map of registered subscribers. */ BTreeMap<u64, Subscriber<A>>),
     /// Uses a directly owned bounded regional registry.
-    Regional(/** Owned regional registry of identifier and subscriber pairs. */ crate::memory::FixedVector<'static, (u64, Subscriber<A>)>),
+    Regional(
+        /** Owned regional registry of identifier and subscriber pairs. */
+        crate::memory::FixedVector<'static, (u64, Subscriber<A>)>,
+    ),
     /// Uses a bounded regional registry leased from prepared inventory.
     Leased(
-        /** Lease for the fixed-capacity registry. */ crate::memory::SlotLease<
+        /** Lease for the fixed-capacity registry. */
+        crate::memory::SlotLease<
             'static,
             crate::memory::FixedVector<'static, (u64, Subscriber<A>)>,
         >,
@@ -1066,16 +1294,26 @@ impl<A> SubscriberRegistry<A> {
     fn get_mut(&mut self, id: u64) -> Option<&mut Subscriber<A>> {
         match self {
             Self::Ordinary(values) => values.get_mut(&id),
-            Self::Regional(values) => values
-                .as_mut_slice()
-                .iter_mut()
-                .find(|(candidate, _)| *candidate == id)
-                .map(|(_, subscriber)| subscriber),
-            Self::Leased(values) => values
-                .as_mut_slice()
-                .iter_mut()
-                .find(|(candidate, _)| *candidate == id)
-                .map(|(_, subscriber)| subscriber),
+            Self::Regional(values) => {
+                let index = values
+                    .as_slice()
+                    .binary_search_by_key(&id, |(candidate, _)| *candidate)
+                    .ok()?;
+                values
+                    .as_mut_slice()
+                    .get_mut(index)
+                    .map(|(_, subscriber)| subscriber)
+            }
+            Self::Leased(values) => {
+                let index = values
+                    .as_slice()
+                    .binary_search_by_key(&id, |(candidate, _)| *candidate)
+                    .ok()?;
+                values
+                    .as_mut_slice()
+                    .get_mut(index)
+                    .map(|(_, subscriber)| subscriber)
+            }
         }
     }
     /// Removes the subscriber so its ownership can retire after the gate is released.
@@ -1085,15 +1323,15 @@ impl<A> SubscriberRegistry<A> {
             Self::Regional(values) => {
                 let index = values
                     .as_slice()
-                    .iter()
-                    .position(|(candidate, _)| *candidate == id)?;
+                    .binary_search_by_key(&id, |(candidate, _)| *candidate)
+                    .ok()?;
                 values.remove_at(index).map(|(_, subscriber)| subscriber)
             }
             Self::Leased(values) => {
                 let index = values
                     .as_slice()
-                    .iter()
-                    .position(|(candidate, _)| *candidate == id)?;
+                    .binary_search_by_key(&id, |(candidate, _)| *candidate)
+                    .ok()?;
                 values.remove_at(index).map(|(_, subscriber)| subscriber)
             }
         }
@@ -1401,7 +1639,7 @@ impl<A: Send + Sync + 'static> PubSub<A> {
             ReplayPolicy::None => 0,
             ReplayPolicy::Last(count) => count.get(),
         };
-        let history = crate::memory::FixedVector::prepare(
+        let history = FixedRing::prepare(
             memory.allocator(region).map_err(PubSubError::Memory)?,
             history_capacity,
         )
@@ -1449,7 +1687,7 @@ impl<A: Send + Sync + 'static> PubSub<A> {
             ReplayPolicy::None => 0,
             ReplayPolicy::Last(count) => count.get(),
         };
-        let history = crate::memory::FixedVector::prepare(
+        let history = FixedRing::prepare(
             memory.allocator(region).map_err(PubSubError::Memory)?,
             history_capacity,
         )
@@ -1568,11 +1806,11 @@ impl<A: Send + Sync + 'static> PubSub<A> {
     ) -> Result<PubSubSubscriptionStorage<A>, crate::memory::MemoryError> {
         let capacity = self.inner.options.capacity.get();
         let buffers = memory.slots(region, subscriptions, |_| {
-            crate::memory::FixedVector::prepare(memory.allocator(region)?, capacity)
+            FixedRing::prepare(memory.allocator(region)?, capacity)
         })?;
         Ok(PubSubSubscriptionStorage {
             hub: self.inner.try_clone()?,
-            buffers,
+            buffers: SubscriptionBufferPool::Ring(buffers),
         })
     }
 
@@ -1601,7 +1839,7 @@ impl<A: Send + Sync + 'static> PubSub<A> {
     ) -> Result<PubSubSubscriptionStorage<A>, crate::memory::MemoryError> {
         Ok(PubSubSubscriptionStorage {
             hub: self.inner.try_clone()?,
-            buffers: buffers.try_clone()?,
+            buffers: SubscriptionBufferPool::Vector(buffers.try_clone()?),
         })
     }
     /// Reports the exact metadata frame layout for one subscription.
@@ -1631,7 +1869,7 @@ impl<A: Send + Sync + 'static> PubSub<A> {
         effect_try_sync! {storage: storage,body: move || {
             if !hub.inner.same_owner(&subscriptions.hub) {return Err(on_capacity(crate::memory::MemoryError::UnsupportedRunContract));}
             let metadata=metadata.reserve::<SubscriptionInner<A>>().map_err(on_capacity)?;
-            let buffered=subscriptions.buffers.try_checkout().map_err(on_capacity)?;
+            let buffered=subscriptions.buffers.checkout().map_err(on_capacity)?;
             hub.subscribe_now_regional(metadata,buffered,on_capacity)
         },on_error: ::core::convert::identity,}
     }
@@ -1735,10 +1973,7 @@ impl<A: Send + Sync + 'static> PubSub<A> {
     fn subscribe_now_regional(
         &self,
         metadata: crate::memory::FrameReservation<'static, SubscriptionInner<A>>,
-        buffered: crate::memory::SlotLease<
-            'static,
-            crate::memory::FixedVector<'static, PubSubValue<A>>,
-        >,
+        buffered: RegionalBuffer<A>,
         on_capacity: fn(crate::memory::MemoryError) -> PubSubError,
     ) -> Result<Subscription<A>, PubSubError> {
         let mut state = self
@@ -1753,10 +1988,7 @@ impl<A: Send + Sync + 'static> PubSub<A> {
         &self,
         state: &mut State<A>,
         metadata: crate::memory::FrameReservation<'static, SubscriptionInner<A>>,
-        mut buffered: crate::memory::SlotLease<
-            'static,
-            crate::memory::FixedVector<'static, PubSubValue<A>>,
-        >,
+        mut buffered: RegionalBuffer<A>,
         on_capacity: fn(crate::memory::MemoryError) -> PubSubError,
     ) -> Result<Subscription<A>, PubSubError> {
         if state.closed {
@@ -1830,7 +2062,7 @@ impl<A: Send + Sync + 'static> PubSub<A> {
         effect_try_sync! {storage: storage,body: move || {
             if !hub.inner.same_owner(&subscriptions.hub) { return Err(on_capacity(crate::memory::MemoryError::UnsupportedRunContract)); }
             let metadata = metadata.reserve::<SubscriptionInner<A>>().map_err(on_capacity)?;
-            let buffered = subscriptions.buffers.try_checkout().map_err(on_capacity)?;
+            let buffered = subscriptions.buffers.checkout().map_err(on_capacity)?;
             let mut state = hub.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.closed { return Err(PubSubError::Shutdown); }
             let current = state.current.as_ref().ok_or(PubSubError::Shutdown)?.try_clone().map_err(on_capacity)?;
@@ -2243,7 +2475,8 @@ enum PublishAttempt<A> {
     Complete(
         /** Delivery and drop counts for this publication. */ PublishReport,
         /** Removed values awaiting retirement outside the gate. */ ScratchValues<PubSubValue<A>>,
-        /** Observer notifications pending delivery outside the gate. */ ScratchValues<Notification<A>>,
+        /** Observer notifications pending delivery outside the gate. */
+        ScratchValues<Notification<A>>,
     ),
     /// The attempt failed before delivering the candidate.
     Failed(/** Typed refusal for the publication attempt. */ PubSubError),

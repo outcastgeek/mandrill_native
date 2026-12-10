@@ -2,13 +2,14 @@
 
 use super::LiveSpan;
 use effect::memory::{
-    Buffer, Bytes, FixedVector, MemoryError, MetadataLock, PreparedMemory, RegionId, SharedSlot,
-    SlotLease, SlotPool,
+    Buffer, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease,
+    SlotPool,
 };
 use effect::{Annotations, Defect, LibraryDefect, SpanId, SpanStart};
 use std::alloc::Layout;
 use std::fmt;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 /// Native-word byte width used for packed metadata length prefixes.
@@ -53,16 +54,24 @@ impl PreparedTracingCapacity {
 struct SpanRecord {
     /// Prepared metadata bytes or recipes retained for this operation.
     metadata: Buffer<'static>,
-    /// Effect span identifier associated with this native span record.
-    id: Option<SpanId>,
+    /// Native non-zero span identifier associated with this native span record.
+    id: Option<NonZeroU64>,
     /// Native provider object or runtime handle retained by the adapter.
     native: Option<LiveSpan>,
 }
 
 /// Shared lease keeping a prepared native span and its metadata alive until the last owner retires.
-pub struct SpanOwner(#[doc = "Native span record retained while this owner or poll loan remains live."] Option<SharedSlot<'static, SpanRecord>>);
+pub struct SpanOwner(
+    #[doc = "Native span record retained while this owner or poll loan remains live."]
+    Option<SharedSlot<'static, SpanRecord>>,
+);
 
 impl SpanOwner {
+    /// Construct an empty open-addressed bucket marker without retaining a span slot.
+    const fn empty() -> Self {
+        Self(None)
+    }
+
     /// Retain another handle to the same backing, propagating refusal before publishing an alias.
     pub(super) fn try_clone(&self) -> Result<Self, MemoryError> {
         self.0
@@ -79,9 +88,9 @@ impl SpanOwner {
             .and_then(|slot| slot.native.as_ref().map(|span| &span.native))
     }
 
-    /// Borrow the Effect identifier retained in this prepared span record.
-    fn id(&self) -> Option<&SpanId> {
-        self.0.as_ref().and_then(|slot| slot.id.as_ref())
+    /// Borrow the native non-zero identifier retained in this prepared span record.
+    fn raw_id(&self) -> Option<NonZeroU64> {
+        self.0.as_ref().and_then(|slot| slot.id)
     }
 }
 
@@ -103,6 +112,8 @@ pub struct SpanVacancy {
     record: SlotLease<'static, SpanRecord>,
     /// Explicit capacity envelope controlling this record’s storage admission.
     capacity: PreparedTracingCapacity,
+    /// Number of redacted annotations successfully staged in `record.metadata`.
+    annotation_count: usize,
 }
 
 impl SpanVacancy {
@@ -112,6 +123,7 @@ impl SpanVacancy {
         info: &SpanStart,
         redact: impl FnOnce(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<T, Defect>,
     ) -> Result<T, Defect> {
+        self.annotation_count = 0;
         validate_source(info, self.capacity).map_err(capacity_defect)?;
         let name = info.name.as_bytes();
         self.record.metadata.clear();
@@ -128,27 +140,133 @@ impl SpanVacancy {
             failure: None,
         };
         let result = redact(&info.annotations, &mut output)?;
-        output
-            .failure
-            .map_or(Ok(result), |error| Err(capacity_defect(error)))
+        let count = output.count;
+        let failure = output.failure;
+        if let Some(error) = failure {
+            return Err(capacity_defect(error));
+        }
+        self.annotation_count = count;
+        Ok(result)
     }
 
     /// Borrow the staged redacted metadata together with the source parent and start time.
     pub(super) fn info<'a>(&'a self, info: &'a SpanStart) -> PreparedSpanStart<'a> {
-        let (name, annotations) = self.record.metadata.as_slice().split_at(info.name.len());
+        let annotations = self
+            .record
+            .metadata
+            .as_slice()
+            .get(info.name.len()..)
+            .unwrap_or_default();
         PreparedSpanStart {
-            name: str::from_utf8(name).unwrap_or_default(),
+            name: &info.name,
             parent: info.parent.as_ref(),
             time: info.time,
             annotations,
+            annotation_count: self.annotation_count,
         }
     }
 
     /// Initialize the reserved record and transfer it to its retained shared owner.
-    pub(super) fn publish(mut self, id: SpanId, native: LiveSpan) -> SpanOwner {
+    pub(super) fn publish(mut self, id: NonZeroU64, native: LiveSpan) -> SpanOwner {
         self.record.id = Some(id);
         self.record.native = Some(native);
         SpanOwner(Some(self.record.share()))
+    }
+}
+
+/// Fixed-capacity open-addressed span index using linear probing and backward-shift deletion.
+struct SpanIndex {
+    /// Pre-filled open-addressed buckets; `SpanOwner(None)` marks an empty bucket.
+    buckets: FixedVector<'static, SpanOwner>,
+    /// Number of live spans currently stored in the table.
+    active: usize,
+}
+
+impl SpanIndex {
+    /// Locate the bucket holding `key`, if present.
+    fn find_slot(&self, key: NonZeroU64) -> Option<usize> {
+        if self.active == 0 {
+            return None;
+        }
+        let buckets = self.buckets.as_slice();
+        let len = buckets.len();
+        let mut index = bucket_for(key, len);
+        for _ in 0..len {
+            let candidate = buckets.get(index)?.raw_id()?;
+            if candidate == key {
+                return Some(index);
+            }
+            index = next_bucket(index, len);
+        }
+        None
+    }
+
+    /// Insert or replace `entry` under `key`, returning any displaced owner for out-of-lock drop.
+    fn insert(
+        &mut self,
+        key: NonZeroU64,
+        entry: SpanOwner,
+    ) -> Result<Option<SpanOwner>, SpanOwner> {
+        let buckets = self.buckets.as_mut_slice();
+        let len = buckets.len();
+        let mut index = bucket_for(key, len);
+        for _ in 0..len {
+            let Some(slot) = buckets.get_mut(index) else {
+                return Err(entry);
+            };
+            match slot.raw_id() {
+                None => {
+                    *slot = entry;
+                    self.active += 1;
+                    return Ok(None);
+                }
+                Some(candidate) if candidate == key => {
+                    let previous = std::mem::replace(slot, entry);
+                    return Ok(Some(previous));
+                }
+                Some(_) => {
+                    index = next_bucket(index, len);
+                }
+            }
+        }
+        Err(entry)
+    }
+
+    /// Remove `key` using tombstone-free backward-shift deletion and return its owner.
+    fn remove(&mut self, key: NonZeroU64) -> Option<SpanOwner> {
+        if self.active == 0 {
+            return None;
+        }
+        let buckets = self.buckets.as_mut_slice();
+        let len = buckets.len();
+        let mut hole = bucket_for(key, len);
+        let mut found = false;
+        for _ in 0..len {
+            let candidate = buckets.get(hole)?.raw_id()?;
+            if candidate == key {
+                found = true;
+                break;
+            }
+            hole = next_bucket(hole, len);
+        }
+        if !found {
+            return None;
+        }
+        let removed = buckets
+            .get_mut(hole)
+            .map(|slot| std::mem::replace(slot, SpanOwner::empty()))?;
+        self.active -= 1;
+
+        let mut cursor = next_bucket(hole, len);
+        while let Some(candidate) = buckets.get(cursor).and_then(SpanOwner::raw_id) {
+            let natural = bucket_for(candidate, len);
+            if probe_distance(natural, hole, len) < probe_distance(natural, cursor, len) {
+                buckets.swap(hole, cursor);
+                hole = cursor;
+            }
+            cursor = next_bucket(cursor, len);
+        }
+        Some(removed)
     }
 }
 
@@ -156,8 +274,8 @@ impl SpanVacancy {
 pub struct PreparedSpans {
     /// Prepared record pool or retained ordered lifecycle report.
     records: SlotPool<'static, SpanRecord>,
-    /// Bounded index retaining admitted native records by identity.
-    index: MetadataLock<FixedVector<'static, SpanOwner>>,
+    /// Bounded open-addressed index retaining admitted native records by identity.
+    index: RwLock<SpanIndex>,
     /// Explicit capacity envelope controlling this record’s storage admission.
     capacity: PreparedTracingCapacity,
 }
@@ -171,73 +289,137 @@ impl PreparedSpans {
     ) -> Result<Self, MemoryError> {
         let _ = capacity.storage_bytes()?;
         let bytes = capacity.record_bytes()?;
+        let span_count = capacity.spans.get();
+        let records = memory.slots(region, span_count, |_| {
+            Ok(SpanRecord {
+                metadata: memory.buffer(region, bytes)?,
+                id: None,
+                native: None,
+            })
+        })?;
+        let mut buckets = FixedVector::prepare(memory.allocator(region)?, span_count)?;
+        for _ in 0..span_count {
+            buckets
+                .push(SpanOwner::empty())
+                .map_err(|_| MemoryError::CollectionReservationFailed)?;
+        }
         Ok(Self {
-            records: memory.slots(region, capacity.spans.get(), |_| {
-                Ok(SpanRecord {
-                    metadata: memory.buffer(region, bytes)?,
-                    id: None,
-                    native: None,
-                })
-            })?,
-            index: MetadataLock::new(FixedVector::prepare(
-                memory.allocator(region)?,
-                capacity.spans.get(),
-            )?),
+            records,
+            index: RwLock::new(SpanIndex { buckets, active: 0 }),
             capacity,
         })
     }
 
+    /// Acquire a shared read guard on the bounded span index, recovering from poisoning.
+    fn read_index(&self) -> RwLockReadGuard<'_, SpanIndex> {
+        self.index.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Acquire an exclusive write guard on the bounded span index, recovering from poisoning.
+    fn write_index(&self) -> RwLockWriteGuard<'_, SpanIndex> {
+        self.index.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Admit one operation’s backing before constructing or publishing its payload.
     pub(super) fn reserve(&self) -> Result<SpanVacancy, Defect> {
-        let record = self.records.try_checkout().map_err(capacity_defect)?;
+        let record = self.records.checkout().map_err(capacity_defect)?;
         Ok(SpanVacancy {
             record,
             capacity: self.capacity,
+            annotation_count: 0,
         })
     }
 
     /// Count currently admitted records retained by the adapter’s live index.
     pub(super) fn active(&self) -> usize {
-        self.index.with(|index| index.len())
+        self.read_index().active
     }
 
     /// Find a live span by identifier and retain a shared lease before releasing the index lock.
     pub(super) fn lookup(&self, id: &str) -> Result<Option<SpanOwner>, MemoryError> {
-        self.index.with(|index| {
-            index
-                .as_slice()
-                .iter()
-                .find(|entry| entry.id().is_some_and(|candidate| candidate.as_str() == id))
-                .map(SpanOwner::try_clone)
-                .transpose()
-        })
+        let Some(key) = parse_span_id(id.as_bytes()) else {
+            return Ok(None);
+        };
+        let index = self.read_index();
+        index
+            .find_slot(key)
+            .and_then(|slot| index.buckets.as_slice().get(slot))
+            .map(SpanOwner::try_clone)
+            .transpose()
     }
 
     /// Publish a retained span in the bounded identifier index or report capacity refusal.
-    pub(super) fn insert(&self, id: &SpanId, entry: SpanOwner) -> Result<(), Defect> {
-        let (previous, inserted) = self.index.with(|index| {
-            let previous = remove(index, id);
-            let inserted = index.push(entry);
-            (previous, inserted)
-        });
-        drop(previous);
-        inserted.map_err(|_| capacity_defect(MemoryError::NoSlot))
+    pub(super) fn insert(&self, id: NonZeroU64, entry: SpanOwner) -> Result<(), Defect> {
+        let outcome = self.write_index().insert(id, entry);
+        match outcome {
+            Ok(previous) => {
+                drop(previous);
+                Ok(())
+            }
+            Err(rejected) => {
+                drop(rejected);
+                Err(capacity_defect(MemoryError::NoSlot))
+            }
+        }
     }
 
     /// Remove the indexed span owner for this identifier, allowing existing poll loans to finish.
     pub(super) fn remove(&self, id: &SpanId) -> Option<SpanOwner> {
-        self.index.with(|index| remove(index, id))
+        let key = parse_span_id(id.as_str().as_bytes())?;
+        self.write_index().remove(key)
     }
 }
 
-/// Remove the indexed span owner for this identifier, allowing existing poll loans to finish.
-fn remove(index: &mut FixedVector<'static, SpanOwner>, id: &SpanId) -> Option<SpanOwner> {
-    let position = index
-        .as_slice()
-        .iter()
-        .position(|entry| entry.id() == Some(id))?;
-    index.as_mut_slice().split_at_mut(position).1.rotate_left(1);
-    index.pop()
+/// Parse a canonical non-zero decimal span identifier from raw bytes without UTF-8 validation.
+fn parse_span_id(bytes: &[u8]) -> Option<NonZeroU64> {
+    let (&first, rest) = bytes.split_first()?;
+    if !(b'1'..=b'9').contains(&first) {
+        return None;
+    }
+    let mut value = u64::from(first - b'0');
+    for &byte in rest {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+    }
+    NonZeroU64::new(value)
+}
+
+/// Mix a native span identifier using the `SplitMix64` finalizer for uniform bucket distribution.
+const fn mix_span_id(id: NonZeroU64) -> u64 {
+    let mut mixed = id.get();
+    mixed ^= mixed >> 30;
+    mixed = mixed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed ^= mixed >> 27;
+    mixed = mixed.wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^= mixed >> 31;
+    mixed
+}
+
+/// Map a span identifier to its home bucket in an open-addressed table of non-zero length `len`.
+fn bucket_for(id: NonZeroU64, len: usize) -> usize {
+    let mixed = mix_span_id(id);
+    u64::try_from(len)
+        .ok()
+        .and_then(NonZeroU64::new)
+        .and_then(|modulus| usize::try_from(mixed % modulus).ok())
+        .unwrap_or(0)
+}
+
+/// Advance one bucket clockwise in the circular open-addressed table.
+const fn next_bucket(index: usize, len: usize) -> usize {
+    let next = index + 1;
+    if next == len { 0 } else { next }
+}
+
+/// Compute the clockwise probe distance from `home` to `index` in a table of size `len`.
+const fn probe_distance(home: usize, index: usize, len: usize) -> usize {
+    if index >= home {
+        index - home
+    } else {
+        len - home + index
+    }
 }
 
 /// Reject source span metadata exceeding configured name, annotation-count, or byte bounds.
@@ -251,6 +433,9 @@ fn validate_source(info: &SpanStart, capacity: PreparedTracingCapacity) -> Resul
     }
     if info.annotations.len() > capacity.annotations {
         return Err(MemoryError::CollectionReservationFailed);
+    }
+    if info.annotations.is_empty() {
+        return Ok(());
     }
     let bytes = info
         .annotations
@@ -346,6 +531,8 @@ pub struct PreparedSpanStart<'a> {
     pub time: Duration,
     /// Packed redacted span annotations borrowed from retained metadata.
     annotations: &'a [u8],
+    /// Cached redacted annotation pair count for O(1) debug formatting.
+    annotation_count: usize,
 }
 
 impl PreparedSpanStart<'_> {
@@ -362,7 +549,7 @@ impl fmt::Debug for PreparedSpanStart<'_> {
         // As with ordinary SharedAnnotations, do not expose annotated values.
         formatter
             .debug_struct("PreparedSpanStart")
-            .field("annotations", &self.annotations().count())
+            .field("annotations", &self.annotation_count)
             .finish_non_exhaustive()
     }
 }

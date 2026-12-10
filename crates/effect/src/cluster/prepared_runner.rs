@@ -64,7 +64,7 @@ impl PreparedClusterRunnerMemory {
             Ok(Mutex::new(active))
         })?;
         Ok(Self {
-            active: storage.try_checkout()?.share(),
+            active: storage.checkout()?.share(),
             diagnostics: memory.frames(
                 region,
                 maximum_pending.get(),
@@ -80,21 +80,28 @@ impl PreparedClusterRunnerMemory {
             let mut records = active
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if records
-                .as_slice()
-                .iter()
-                .flatten()
-                .filter(|current| *current == address)
-                .count()
-                >= self.per_entity.get()
-            {
-                return Err(MemoryError::NoSlot);
+            let mut matching = 0usize;
+            let mut free_index = None;
+            for (index, slot) in records.as_slice().iter().enumerate() {
+                match slot {
+                    Some(current) if current == address => {
+                        matching += 1;
+                        if matching >= self.per_entity.get() {
+                            return Err(MemoryError::NoSlot);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        if free_index.is_none() {
+                            free_index = Some(index);
+                        }
+                    }
+                }
             }
-            let (index, slot) = records
+            let index = free_index.ok_or(MemoryError::NoSlot)?;
+            let slot = records
                 .as_mut_slice()
-                .iter_mut()
-                .enumerate()
-                .find(|(_, slot)| slot.is_none())
+                .get_mut(index)
                 .ok_or(MemoryError::NoSlot)?;
             *slot = Some(address.clone());
             drop(records);

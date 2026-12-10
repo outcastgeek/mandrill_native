@@ -69,7 +69,9 @@ pub struct PreparedProviderLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportConfigurationError {
     /// A native batch cannot be greater than its queue, and its cadence is positive.
-    Batch(#[doc = "Signal whose batch configuration violated the required finite envelope."] Signal),
+    Batch(
+        #[doc = "Signal whose batch configuration violated the required finite envelope."] Signal,
+    ),
     /// The selected reader interval or cardinality is unsupported by the SDK.
     Metrics,
 }
@@ -131,7 +133,10 @@ pub enum PreparedExportBatch<'a> {
         resource: &'a Resource,
     },
     /// Data collected by the configured native metric reader.
-    Metrics(#[doc = "Borrowed resource-metric batch passed to the configured native encoder."] &'a ResourceMetrics),
+    Metrics(
+        #[doc = "Borrowed resource-metric batch passed to the configured native encoder."]
+        &'a ResourceMetrics,
+    ),
 }
 
 /// Checked append-only byte destination for a selected telemetry encoder.
@@ -296,7 +301,7 @@ impl PreparedExport {
             self.discard_batch(signal);
             return Ok(());
         };
-        let Ok(mut bytes) = self.bytes.try_checkout() else {
+        let Ok(mut bytes) = self.bytes.checkout() else {
             self.discard_batch(signal);
             return Ok(());
         };

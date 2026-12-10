@@ -328,11 +328,18 @@ struct JsonArrayCodec[
             result = self.target.reserve(count, self.memory)
         except error:
             raise SchemaIssue.backing(error)
+        var cursor = value.view().first_child()
         for index in range(count):
             var selected = child_at(context, index)
             var decoded: Self.C.A
             try:
-                var child = value.child(index)
+                if not cursor:
+                    raise SchemaIssue(
+                        SchemaIssueKind.collection_limit, 0, count, index
+                    )
+                var item = cursor.value()
+                cursor = item.next_sibling()
+                var child = value._materialize(item)
                 decoded = self.element.decode_in_ref(
                     rebind_var[Self.C.Encoded](child^), selected
                 )

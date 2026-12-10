@@ -63,18 +63,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &GridProps) -> GridProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat-sm"]);
-    props
-}
-
-#[must_use]
 /// Renders `Grid` using the base markup with this family's styling applied.
 pub fn Grid(props: &GridProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Grid(&neo_props, children)
+    base::render_grid_with_extra_class(props, children, "neomorph-flat-sm")
 }
 
 #[must_use]

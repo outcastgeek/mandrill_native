@@ -264,21 +264,22 @@ pub fn buildDatastarAction(method: &str, url: &str, target: &str) -> String {
 /// Render form for the component's rendered output.
 fn render_form(
     props: &FormProps,
+    extra_class: &str,
     csrf: Option<(&str, &str)>,
     extra: &[(&str, &dyn maud::Render)],
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
     let attrs = props.build_attributes();
-    let slots = crate::html_spread::AttributeSlots::default();
-    let markup = crate::html! {
+    let class_parts = ["form", props.class.as_str(), extra_class];
+    crate::html! {
         form
             action=[if props.action.is_empty() { None } else { Some(props.action.as_str()) }]
             method=(&props.method)
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             novalidate[props.no_validate]
             autocomplete=(if props.autocomplete { "on" } else { "off" })
-                data-web-components-spread=(slots.spread_rendered(crate::html_spread::override_attributes(&attrs, extra)))
+            s=[crate::html_spread::spread_rendered_opt(crate::html_spread::override_attributes(&attrs, extra))]
         {
             @if let Some((token, field_name)) = csrf {
                 @if !token.is_empty() && !field_name.is_empty() {
@@ -287,14 +288,22 @@ fn render_form(
             }
             (children)
         }
-    };
-    slots.finish(markup)
+    }
+}
+
+/// Renders `Form` with an optional extra class appended without cloning props.
+pub(crate) fn render_form_with_extra_class(
+    props: &FormProps,
+    extra_class: &str,
+    children: Markup,
+) -> Markup {
+    render_form(props, extra_class, None, &[], children)
 }
 
 #[must_use]
 /// Renders form markup.
 pub fn Form(props: &FormProps, children: Markup) -> Markup {
-    render_form(props, None, &[], children)
+    render_form(props, "", None, &[], children)
 }
 
 /// Render borrowed attributes through the same form output writer.
@@ -304,7 +313,7 @@ pub fn FormWithAttributes(
     extra: &[(&str, &dyn maud::Render)],
     children: Markup,
 ) -> Markup {
-    render_form(props, None, extra, children)
+    render_form(props, "", None, extra, children)
 }
 
 #[must_use]
@@ -315,7 +324,13 @@ pub fn FormWithCSRF(
     csrf_field_name: &str,
     children: Markup,
 ) -> Markup {
-    render_form(props, Some((csrf_token, csrf_field_name)), &[], children)
+    render_form(
+        props,
+        "",
+        Some((csrf_token, csrf_field_name)),
+        &[],
+        children,
+    )
 }
 
 #[must_use]

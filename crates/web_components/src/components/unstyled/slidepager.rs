@@ -392,28 +392,73 @@ pub fn slideCounterExpression(props: &SlideCounterProps) -> String {
     )
 }
 
+/// Renders keyboard navigation handler expressions directly into Maud's buffer.
+struct KeydownHandlerExpr<'a>(&'a str);
+
+impl maud::Render for KeydownHandlerExpr<'_> {
+    fn render_to(&self, output: &mut String) {
+        maud::display(format_args!(
+            "if (evt.key === 'ArrowLeft') {{ evt.preventDefault(); ${0}Current = Math.max(0, ${0}Current - 1); }} if (evt.key === 'ArrowRight') {{ evt.preventDefault(); ${0}Current = Math.min(${0}Total - 1, ${0}Current + 1); }}",
+            self.0
+        ))
+        .render_to(output);
+    }
+}
+
 #[must_use]
-/// Renders slide pager markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
-pub fn SlidePager(props: &SlidePagerProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders slide counter markup from borrowed parts without intermediate props.
+fn render_slide_counter_parts(state_var: &str, class: &str, extra_class: &str) -> Markup {
+    html! {
+        div class=(shared::render_classes(&["flex items-center justify-between", class, extra_class])) {
+            span
+                class="text-sm text-muted-foreground"
+                data-text=(maud::display(format_args!(
+                    "`Slide ${{${state_var}Current + 1}} of ${{${state_var}Total}}`"
+                )))
+            {}
+        }
+    }
+}
+
+#[must_use]
+/// Renders slide pager markup with optional extra classes appended.
+pub(crate) fn render_slide_pager_with_extra_class(
+    props: &SlidePagerProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
     let children: &Markup = children.borrow();
+    let wrapper_base = if props.compact {
+        "slide-pager slide-pager-compact"
+    } else {
+        "slide-pager"
+    };
     html! {
         div
-            class=(buildWrapperClasses(props))
-            data-signals=(buildSignals(props))
-            data-on:keydown__window=[if props.enable_keyboard && !props.compact { Some(buildKeydownHandler(&props.state_var, props.total_slides)) } else { None }]
+            class=(shared::render_classes(&[wrapper_base, props.class.as_str(), extra_class]))
+            data-signals=(maud::display(format_args!(
+                "{{{}Current: 0, {}Total: {}}}",
+                props.state_var, props.state_var, props.total_slides
+            )))
+            data-on:keydown__window=[if props.enable_keyboard && !props.compact {
+                Some(KeydownHandlerExpr(&props.state_var))
+            } else {
+                None
+            }]
             tabindex=[if props.enable_keyboard && props.compact { Some("0") } else { None }]
-            data-on:keydown=[if props.enable_keyboard && props.compact { Some(buildKeydownHandler(&props.state_var, props.total_slides)) } else { None }]
+            data-on:keydown=[if props.enable_keyboard && props.compact {
+                Some(KeydownHandlerExpr(&props.state_var))
+            } else {
+                None
+            }]
             id=[shared::attr_value(&props.attributes, "id")]
             data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             @if props.indicators.show_counter {
-                (SlideCounter(&SlideCounterProps::default()
-                    .with_state_var(&props.state_var)
-                    .with_total_slides(props.total_slides)
-                    .with_class(counterClass(props.compact))))
+                (render_slide_counter_parts(&props.state_var, counterClass(props.compact), ""))
             }
-            div class=(shared::build_classes(&[contentAreaClass(props.compact), props.content_class.as_str()])) {
-                (children.clone())
+            div class=(shared::render_classes(&[contentAreaClass(props.compact), props.content_class.as_str()])) {
+                (children)
             }
             @if props.show_arrows {
                 (SlideNavigation(&props.state_var, props.total_slides, props.compact))
@@ -425,12 +470,18 @@ pub fn SlidePager(props: &SlidePagerProps, children: impl std::borrow::Borrow<Ma
                     .with_state_var(format!("{}Current", props.state_var))))
             }
             @if props.indicators.show_thumbnails {
-                div class="mt-2" id=(format!("{}-thumbnails", props.state_var)) {
+                div class="mt-2" id=(maud::display(format_args!("{}-thumbnails", props.state_var))) {
                     (children)
                 }
             }
         }
     }
+}
+
+#[must_use]
+/// Renders slide pager markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
+pub fn SlidePager(props: &SlidePagerProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_slide_pager_with_extra_class(props, children, "")
 }
 
 #[must_use]
@@ -441,11 +492,10 @@ pub fn SlidePanel(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children: &Markup = children.borrow();
-    let expression = format!("${state_var}Current === {index}");
     html! {
         div
-            data-show=(&expression)
-            data-class:slide-active=(&expression)
+            data-show=(maud::display(format_args!("${state_var}Current === {index}")))
+            data-class:slide-active=(maud::display(format_args!("${state_var}Current === {index}")))
             style="display: none"
             class="slide-panel"
         {
@@ -455,16 +505,18 @@ pub fn SlidePanel(
 }
 
 #[must_use]
+/// Renders slide counter markup with optional extra classes appended.
+pub(crate) fn render_slide_counter_with_extra_class(
+    props: &SlideCounterProps,
+    extra_class: &str,
+) -> Markup {
+    render_slide_counter_parts(&props.state_var, props.class.as_str(), extra_class)
+}
+
+#[must_use]
 /// Renders slide counter markup.
 pub fn SlideCounter(props: &SlideCounterProps) -> Markup {
-    html! {
-        div class=(shared::build_classes(&["flex items-center justify-between", props.class.as_str()])) {
-            span
-                class="text-sm text-muted-foreground"
-                data-text=(slideCounterExpression(props))
-            {}
-        }
-    }
+    render_slide_counter_with_extra_class(props, "")
 }
 
 /// Computes slide nav button for the component's markup or client-side bindings.
@@ -494,7 +546,7 @@ fn slide_nav_button(
     html! {
         button
             type="button"
-            class=(shared::build_classes(&[
+            class=(shared::render_classes(&[
                 "rounded-full flex items-center justify-center transition-transform cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
                 size_class,
             ]))
@@ -551,23 +603,46 @@ pub fn thumbnailAriaLabel(index: i32, label: &str) -> String {
 }
 
 #[must_use]
-/// Renders slide thumbnail strip markup. Emits client-side event bindings for its controls.
-pub fn SlideThumbnailStrip(props: &SlideThumbnailStripProps) -> Markup {
+/// Renders slide thumbnail strip markup with optional extra classes appended.
+pub(crate) fn render_slide_thumbnail_strip_with_extra_class(
+    props: &SlideThumbnailStripProps,
+    extra_class: &str,
+) -> Markup {
     html! {
-        div class=(shared::build_classes(&["flex gap-2 overflow-x-auto py-2 px-1 scrollbar-thin", props.class.as_str()])) {
+        div class=(shared::render_classes(&[
+            "flex gap-2 overflow-x-auto py-2 px-1 scrollbar-thin",
+            props.class.as_str(),
+            extra_class,
+        ])) {
             @for thumb in &props.thumbnails {
                 button
                     type="button"
                     class="flex-shrink-0 w-16 h-12 rounded border-2 transition-colors duration-150 text-xs truncate px-1"
-                    data-class=(thumbnailClassExpression(&props.state_var, thumb.index))
-                    data-on:click=(thumbnailClickExpression(&props.state_var, thumb.index))
-                    aria-label=(thumbnailAriaLabel(thumb.index, &thumb.label))
+                    data-class=(maud::display(format_args!(
+                        "${}Current === {} ? 'border-primary bg-primary/10 text-primary' : 'border-border bg-muted/50 text-muted-foreground hover:border-primary/50'",
+                        props.state_var, thumb.index
+                    )))
+                    data-on:click=(maud::display(format_args!(
+                        "${}Current = {}",
+                        props.state_var, thumb.index
+                    )))
+                    aria-label=(maud::display(format_args!(
+                        "Go to slide {}: {}",
+                        thumb.index + 1,
+                        thumb.label
+                    )))
                 {
                     (&thumb.label)
                 }
             }
         }
     }
+}
+
+#[must_use]
+/// Renders slide thumbnail strip markup. Emits client-side event bindings for its controls.
+pub fn SlideThumbnailStrip(props: &SlideThumbnailStripProps) -> Markup {
+    render_slide_thumbnail_strip_with_extra_class(props, "")
 }
 
 #[cfg(test)]

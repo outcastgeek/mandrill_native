@@ -103,13 +103,16 @@ impl DurationBadgeProps {
 #[must_use]
 /// Renders duration badge markup.
 pub fn DurationBadge(props: &DurationBadgeProps) -> Markup {
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         span
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
+            class=(shared::render_classes(&[
+                "inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded",
+                props.class.as_str(),
+            ]))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-show=[shared::attr_value(attrs, "data-show")]
         {
             @if props.show_icon {
                 svg class="w-3 h-3" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true" {

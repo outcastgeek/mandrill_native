@@ -140,7 +140,10 @@ where
 /// Typed errors for the takeover executor's store and workflow steps.
 enum ExecutionError {
     /// The workflow command failed.
-    Workflow(/** Error from the in-memory workflow engine or its cluster adapter. */ ClusterWorkflowError<WorkflowEngineError>),
+    Workflow(
+        /** Error from the in-memory workflow engine or its cluster adapter. */
+        ClusterWorkflowError<WorkflowEngineError>,
+    ),
     /// The activation update failed.
     Store(/** Error returned by the cluster message store. */ ClusterStoreError),
     /// The workflow start returned a reply other than a ready snapshot.

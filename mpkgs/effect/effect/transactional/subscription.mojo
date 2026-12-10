@@ -1,4 +1,5 @@
 """Committed-value subscriptions use the transaction domain's native wake list."""
+from std.atomic import Ordering
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from std.utils import Variant
 from ..core.capture import UnsafeAuditedCapture
@@ -141,27 +142,36 @@ struct TxSubscription[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         return Self(self._unsafe_owner.try_clone())
 
     def dispose(self) -> Bool:
+        comptime _NOTIFY_BATCH = 16
         var cursor = self._unsafe_owner._unsafe_mut_pointer()
         var domain = (
             cursor[].cell._unsafe_cell.value().domain._unsafe_mut_pointer()
         )
-        var first: Bool
-        with BlockingScopedLock(cursor[].gate):
-            first = not cursor[].disposed
-            cursor[].disposed = True
-        # Restart after every notification: a resumed operation may retire its
-        # waiter. No unpinned next address crosses a callback boundary.
+        var first = False
+        var wakes = Array[Optional[_RunWake], _NOTIFY_BATCH]()
+        var initialized = False
+        # Extract batches under locks and notify outside both gates so a
+        # resumed operation may retire its waiter safely.
         while True:
-            var wake: Optional[_RunWake] = None
-            var selected = False
+            var count = 0
+            var more = False
             with BlockingScopedLock(cursor[].gate):
-                var current = cursor[].waiters
-                while current:
-                    var waiter = current.value()
-                    if not waiter[].close_notified:
-                        selected = True
-                        waiter[].close_notified = True
-                        with BlockingScopedLock(domain[].gate):
+                if not initialized:
+                    first = not cursor[].disposed
+                    cursor[].disposed = True
+                    initialized = True
+                if cursor[].waiters:
+                    with BlockingScopedLock(domain[].gate):
+                        var current = cursor[].waiters
+                        while current:
+                            var waiter = current.value()
+                            current = waiter[].next
+                            if waiter[].close_notified:
+                                continue
+                            if count == _NOTIFY_BATCH:
+                                more = True
+                                break
+                            waiter[].close_notified = True
                             domain[].unlink(
                                 Pointer[_RetryRecord, MutUntrackedOrigin](
                                     unsafe_from_address=Int(
@@ -170,13 +180,14 @@ struct TxSubscription[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                                 )
                             )
                             if waiter[].retry.wake:
-                                wake = waiter[].retry.wake.take()
-                        break
-                    current = waiter[].next
-            if not selected:
-                break
-            if case .some(ready) = wake:
+                                wakes[count] = waiter[].retry.wake.take()
+                                count += 1
+            for index in range(count):
+                var ready = wakes[index].take()
                 ready.notify()
+                _ = ready^
+            if not more:
+                break
         _ = self._unsafe_owner.value().version
         return first
 
@@ -419,7 +430,9 @@ struct _Next[T: Movable & Deinitable](PendingOperation, UnsafeAuditedCapture):
                                 domain[].waiters.value()[].previous = record
                             domain[].waiters = record
                             record[].linked = True
-                            record[].notified_epoch = domain[].epoch
+                            record[].notified_epoch = domain[].epoch.load[
+                                ordering=Ordering.relaxed
+                            ]()
                         try:
                             context._arm_wake(waiter[].retry.wake)
                         except error:

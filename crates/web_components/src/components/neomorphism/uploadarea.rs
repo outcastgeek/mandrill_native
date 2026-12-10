@@ -4,7 +4,6 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::components::ComponentInfo;
-use crate::components::shared;
 use crate::components::unstyled::uploadarea as base;
 use maud::Markup;
 
@@ -35,18 +34,9 @@ pub const COMPONENTS: &[ComponentInfo] = &[
 ];
 
 #[must_use]
-/// Clones the base properties and merges component classes with the caller's classes.
-fn addNeomorphClasses(props: &UploadAreaProps) -> UploadAreaProps {
-    let mut props = props.clone();
-    props.class = shared::build_classes(&[props.class.as_str(), "neomorph-flat"]);
-    props
-}
-
-#[must_use]
 /// Renders `UploadArea` using the base markup with this family's styling applied.
 pub fn UploadArea(props: &UploadAreaProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::UploadArea(&neo_props, children)
+    base::render_upload_area_with_extra_class(props, children, "neomorph-flat")
 }
 
 #[cfg(test)]

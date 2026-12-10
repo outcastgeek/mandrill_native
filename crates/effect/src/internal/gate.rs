@@ -5,6 +5,7 @@ use super::waiting::{Position, Waiting};
 use crate::Cancellation;
 use event_listener::Event;
 use futures_util::future::{Either, select};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy)]
 /// Typed failure cases for internal gate.
@@ -14,20 +15,16 @@ pub enum GateError {
     /// Cancellation interrupted the pending admission or wait.
     Interrupted,
 }
-#[derive(Clone, Copy)]
-/// Variants of status used by internal gate.
-enum Status {
-    /// Registration is queued for later processing.
-    Queued,
-    /// The requested ownership or permission was granted.
-    Granted,
-    /// The owner has finished closing and no longer accepts work.
-    Closed,
-}
+/// Registration is queued for later processing.
+const STATUS_QUEUED: u8 = 0;
+/// The requested ownership or permission was granted.
+const STATUS_GRANTED: u8 = 1;
+/// The owner has finished closing and no longer accepts work.
+const STATUS_CLOSED: u8 = 2;
 /// Typed waiter used by internal gate.
 struct Waiter {
     /// Recorded status used to decide the next execution transition.
-    status: Mutex<Status>,
+    status: AtomicU8,
     /// Notification or flag recording a state change.
     changed: Event,
 }
@@ -83,11 +80,7 @@ impl Gate {
         if cancellation.is_requested() {
             return Err(GateError::Interrupted);
         }
-        let waiter = Arc::new(Waiter {
-            status: Mutex::new(Status::Queued),
-            changed: Event::new(),
-        });
-        let (position, retired) = {
+        {
             let mut state = self
                 .0
                 .state
@@ -96,22 +89,35 @@ impl Gate {
             if state.closed {
                 return Err(GateError::Closed);
             }
-            let position = state.waiting.push_back(Arc::clone(&waiter));
-            let retired = if state.busy {
-                None
-            } else {
+            if !state.busy {
                 state.busy = true;
-                let retired = state.waiting.pop_front();
-                *waiter
-                    .status
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Status::Granted;
-                retired
-            };
-            drop(state);
-            (position, retired)
+                drop(state);
+                return Ok(Permit { gate: self.clone() });
+            }
+        }
+        let waiter = Arc::new(Waiter {
+            status: AtomicU8::new(STATUS_QUEUED),
+            changed: Event::new(),
+        });
+        let position = {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed {
+                return Err(GateError::Closed);
+            }
+            if !state.busy {
+                if cancellation.is_requested() {
+                    return Err(GateError::Interrupted);
+                }
+                state.busy = true;
+                drop(state);
+                return Ok(Permit { gate: self.clone() });
+            }
+            state.waiting.push_back(Arc::clone(&waiter))
         };
-        drop(retired);
         let mut registration = Registration {
             gate: self.clone(),
             waiter: Some(Arc::clone(&waiter)),
@@ -119,20 +125,16 @@ impl Gate {
         };
         loop {
             let changed = waiter.changed.listen();
-            let status = *waiter
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match status {
-                Status::Granted if cancellation.is_requested() => {
+            let status = waiter.status.load(Ordering::Acquire);
+            if status == STATUS_GRANTED {
+                if cancellation.is_requested() {
                     return Err(GateError::Interrupted);
                 }
-                Status::Granted => {
-                    registration.waiter = None;
-                    return Ok(Permit { gate: self.clone() });
-                }
-                Status::Closed => return Err(GateError::Closed),
-                Status::Queued => {}
+                registration.waiter = None;
+                return Ok(Permit { gate: self.clone() });
+            }
+            if status == STATUS_CLOSED {
+                return Err(GateError::Closed);
             }
             match select(
                 std::pin::pin!(changed),
@@ -157,10 +159,7 @@ impl Gate {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let next = state.waiting.pop_front();
             if let Some(waiter) = &next {
-                *waiter
-                    .status
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Status::Granted;
+                waiter.status.store(STATUS_GRANTED, Ordering::Release);
             } else {
                 state.busy = false;
             }
@@ -185,10 +184,7 @@ impl Gate {
         };
         let mut waiting = waiting;
         while let Some(waiter) = waiting.pop_front() {
-            *waiter
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Status::Closed;
+            waiter.status.store(STATUS_CLOSED, Ordering::Release);
             notify_all(&waiter.changed);
         }
     }
@@ -217,13 +213,7 @@ impl Drop for Registration {
                 let retired = state
                     .waiting
                     .remove_where(self.position, |candidate| Arc::ptr_eq(candidate, &waiter));
-                let granted = matches!(
-                    *waiter
-                        .status
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    Status::Granted
-                );
+                let granted = waiter.status.load(Ordering::Acquire) == STATUS_GRANTED;
                 drop(state);
                 (granted, retired)
             };

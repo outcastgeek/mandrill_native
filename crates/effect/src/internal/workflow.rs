@@ -366,6 +366,9 @@ pub trait Bindable<E: Send + 'static, R: Send + Sync + 'static>: sealed::Sealed 
         self,
         next: impl FnOnce(Self::Value) -> Workflow<B, E, R> + Send + 'static,
     ) -> Workflow<B, E, R>;
+    /// Convert this bindable directly into a tail workflow without adding a redundant continuation.
+    #[must_use]
+    fn into_workflow(self) -> Workflow<Self::Value, E, R>;
 }
 
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Bindable<E, R>
@@ -392,6 +395,15 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Bindable<E,
     ) -> Workflow<B, E, R> {
         bind_effect(self, next)
     }
+    /// Execute this effect directly as a single-step workflow.
+    fn into_workflow(self) -> Workflow<A, E, R> {
+        Workflow {
+            operation: Recipe::Ordinary(Once::system(move |(env, context, finish)| {
+                self.execute(env, context, finish)
+            })),
+            check_cancellation: true,
+        }
+    }
 }
 
 impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Bindable<E, R>
@@ -417,6 +429,13 @@ impl<T: Send + Sync + 'static, E: Send + 'static, R: Send + Sync + 'static> Bind
         next: impl FnOnce(ResourceValue<T>) -> Workflow<B, E, R> + Send + 'static,
     ) -> Workflow<B, E, R> {
         self.bind_run(next)
+    }
+    /// Preserve lexical resource acquisition and release by binding directly to success.
+    fn into_workflow(self) -> Workflow<ResourceValue<T>, E, R> {
+        self.bind_run(|value| Workflow {
+            operation: Recipe::Exit(Exit::Success(value)),
+            check_cancellation: false,
+        })
     }
 }
 
@@ -446,6 +465,10 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Bindable<E,
             move |env, context, finish| self.execute(env, context, finish),
             next,
         )
+    }
+    /// Return this workflow unchanged without wrapping in an additional bind.
+    fn into_workflow(self) -> Self {
+        self
     }
 }
 
@@ -631,6 +654,12 @@ pub trait StoredBindable<E: Send + 'static, R: Send + Sync + 'static>: sealed::S
         storage: &EffectConstruction<R, E>,
         next: impl FnOnce(Self::Value) -> Workflow<B, E, R> + Send + 'static,
     ) -> Workflow<B, E, R>;
+    /// Convert this stored bindable directly into a tail workflow using the supplied construction storage.
+    #[must_use]
+    fn into_stored_workflow(
+        self,
+        storage: &EffectConstruction<R, E>,
+    ) -> Workflow<Self::Value, E, R>;
 }
 
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> StoredBindable<E, R>
@@ -650,6 +679,12 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> StoredBinda
             next,
         )
     }
+    /// Execute this effect directly as a single stored workflow step.
+    fn into_stored_workflow(self, storage: &EffectConstruction<R, E>) -> Workflow<A, E, R> {
+        Workflow::new_in(storage, move |environment, context, finish| {
+            self.execute(environment, context, finish)
+        })
+    }
 }
 impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> StoredBindable<E, R>
     for Workflow<A, E, R>
@@ -667,6 +702,10 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> StoredBinda
             move |environment, context, finish| self.execute(environment, context, finish),
             next,
         )
+    }
+    /// Return this stored workflow unchanged without wrapping in an additional bind.
+    fn into_stored_workflow(self, _storage: &EffectConstruction<R, E>) -> Self {
+        self
     }
 }
 /// Bind the selected workflow value using explicit construction storage.

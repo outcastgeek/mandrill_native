@@ -15,6 +15,27 @@ from ..memory.buffer import PreparedValues
 from .entry import IndexEntry
 
 
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T], memory: PreparedMemory, required: Int
+) raises MemoryError:
+    if required < 0:
+        raise MemoryError(MemoryError.InvalidRange)
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var doubled = cap * 2 if cap <= Int.max // 2 else required
+    var target = max(required, doubled)
+    if target > required:
+        try:
+            values.reserve_capacity(memory, target)
+            return
+        except:
+            pass
+    values.reserve_capacity(memory, required)
+
+
 struct CacheRevision(ImplicitlyCopyable):
     var version: UInt128
     var exhausted: Bool
@@ -107,7 +128,7 @@ struct CacheList[T: Movable & Deinitable](Movable, Sized, UnsafeAuditedCapture):
             if required > self.ordinary.capacity():
                 if not self.memory:
                     raise MemoryError(MemoryError.NoSlot)
-                self.ordinary.reserve_capacity(self.memory.value(), required)
+                _reserve_geometric(self.ordinary, self.memory.value(), required)
 
     def push_reserved(mut self, var value: Self.T):
         if self.prepared:
@@ -148,18 +169,50 @@ struct CacheList[T: Movable & Deinitable](Movable, Sized, UnsafeAuditedCapture):
             self.push_reserved(owner^)
 
     def clear(mut self):
-        while len(self):
-            var removed = self.pop_front()
+        if not self.prepared:
+            Self._clear(self.ordinary)
+        else:
+            Self._clear(self.prepared.value().value())
+
+    @staticmethod
+    def _clear(mut values: PreparedValues[Self.T]):
+        var length = len(values)
+        if length == 0:
+            return
+        var pointer = values._unsafe_ptr()
+        for index in range(length):
+            var removed = pointer.unsafe_offset(index).unsafe_take_pointee()
             _ = removed^
+        values._unsafe_length = 0
 
     def retain[F: def(Self.T) -> Bool](mut self, choose: F):
-        var index = 0
-        while index < len(self):
-            if choose(self.get(index)):
-                index += 1
+        if not self.prepared:
+            Self._retain[F](self.ordinary, choose)
+        else:
+            Self._retain[F](self.prepared.value().value(), choose)
+
+    @staticmethod
+    def _retain[
+        F: def(Self.T) -> Bool
+    ](mut values: PreparedValues[Self.T], choose: F):
+        var length = len(values)
+        if length == 0:
+            return
+        var pointer = values._unsafe_ptr()
+        var write_index = 0
+        for read_index in range(length):
+            if choose(pointer.unsafe_offset(read_index)[]):
+                if write_index != read_index:
+                    pointer.unsafe_offset(write_index).unsafe_write(
+                        pointer.unsafe_offset(read_index).unsafe_take_pointee()
+                    )
+                write_index += 1
             else:
-                var retired = self.remove(index)
+                var retired = pointer.unsafe_offset(
+                    read_index
+                ).unsafe_take_pointee()
                 _ = retired^
+        values._unsafe_length = write_index
 
 
 comptime CacheIndex[T: Movable & Deinitable] = CacheList[IndexEntry[T]]
@@ -400,21 +453,44 @@ struct PreparedCacheIndex[T: Movable & Deinitable, D: Movable & Deinitable](
         return self.diagnostic_permits.try_checkout()
 
 
+def _retain_selected_values[
+    T: Movable & Deinitable, F: def(IndexEntry[T]) -> Bool
+](mut values: PreparedValues[IndexEntry[T]], choose: F):
+    var length = len(values)
+    if length == 0:
+        return
+    var pointer = values._unsafe_ptr()
+    var write_index = 0
+    for read_index in range(length):
+        var keep = choose(pointer.unsafe_offset(read_index)[])
+        if keep:
+            for earlier in range(write_index):
+                if pointer.unsafe_offset(earlier)[].same_entry(
+                    pointer.unsafe_offset(read_index)[]
+                ):
+                    keep = False
+                    break
+        if keep:
+            if write_index != read_index:
+                pointer.unsafe_offset(write_index).unsafe_write(
+                    pointer.unsafe_offset(read_index).unsafe_take_pointee()
+                )
+            write_index += 1
+        else:
+            var removed = pointer.unsafe_offset(
+                read_index
+            ).unsafe_take_pointee()
+            _ = removed^
+    values._unsafe_length = write_index
+
+
 def retain_selected[
     T: Movable & Deinitable, F: def(IndexEntry[T]) -> Bool
 ](mut entries: CacheIndex[T], choose: F):
-    var index = 0
-    while index < len(entries):
-        var keep = choose(entries.get(index))
-        for earlier in range(index):
-            if entries.get(earlier).same_entry(entries.get(index)):
-                keep = False
-                break
-        if keep:
-            index += 1
-        else:
-            var removed = entries.remove(index)
-            _ = removed^
+    if not entries.prepared:
+        _retain_selected_values[T, F](entries.ordinary, choose)
+    else:
+        _retain_selected_values[T, F](entries.prepared.value().value(), choose)
 
 
 def settlement_discard_position[

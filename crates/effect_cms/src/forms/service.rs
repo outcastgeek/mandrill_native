@@ -26,7 +26,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use effect::{Effect, effect, effect_map_error, effect_try_sync};
+use effect::{Effect, effect_try_sync};
 use effect_server::Request;
 
 use crate::commands::CommandService;
@@ -270,81 +270,133 @@ where
         mode: &ResourceViewMode,
         result: ValidationResult,
     ) -> Effect<ResourceFormPageVM, FormPageError<E>, R> {
-        let resources = Arc::clone(&self.resources);
-        let commands = self.commands.clone();
-        let options = self.options.clone();
+        let service = self.clone();
         let request = match request.try_clone() {
             Ok(request) => request,
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
         };
         let kind = kind.clone();
         let mode = mode.clone();
-        effect! {
-            let kind = kind.clone();
-            let mode = mode.clone();
-            let result = result.clone();
-            let context = Arc::clone(&context);
-            let resources = Arc::clone(&resources);
-            let commands = commands.clone();
-            let options = options.clone();
-            let kind_for_definition = kind.clone();
-            let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
-            let definition = effect_try_sync! {
-                once;
-                body: move || {
-                    resources.definition(&kind_for_definition).map_err(FormPageError::Definition)
-                },
-            }?;
-            let actions_effect = commands.actions(&request, &kind);
-            let actions = effect_map_error! {
-                program: actions_effect,
-                map |error| { FormPageError::Definition(error) },
-            }?;
-            let page = effect_try_sync! {
-                once;
-                body: move || {
-                    let lookup = LookupOptions {
-                        resource: kind.clone(),
-                        action: result.action.clone(),
-                    };
-                    let mut effective = result;
-                    effective.issues = options
-                        .validation_path_catalog
-                        .apply_all(&effective.issues, &lookup);
-                    let title = options.resource_mode_title.as_ref().map_or_else(String::new, |resolve| resolve(&request, &definition, &mode));
-                    let breadcrumb = options.breadcrumb.as_ref().map_or_else(ManagementBreadcrumbVM::default, |resolve| resolve(&request, &definition, &mode));
-                    let routes = options.route_set_for_request.as_ref().map_or_else(ResourceRouteSet::default, |resolve| resolve(&request, &definition));
-                    let widgets = definition.widgets.to_vec();
-                    let status = localized_form_status(
-                        &*context,
-                        &effective,
-                        &definition.form,
-                        options.translate_key.clone(),
-                    );
-                    let actions = filter_submit_actions(actions, &mode);
-                    let mut page = ResourceFormPageVM {
-                        kind,
-                        mode,
-                        title,
-                        breadcrumb,
-                        routes,
-                        form_id: crate::commands::InputBytes::default(),
-                        action_href: String::new(),
-                        cancel_href: String::new(),
-                        actions,
-                        widgets,
-                        status,
-                        sections: Vec::new(),
-                    };
-                    if let Some(validate) = options.validate_page.as_ref() {
-                        validate(&mut page).map_err(FormPageError::Consumer)?;
-                    }
-                    Ok::<ResourceFormPageVM, FormPageError<E>>(page)
-                },
-            }?;
-            page
+        effect_try_sync! {
+            body: move || service.build_page_sync(&context, &request, &kind, &mode, &result),
         }
     }
+
+    fn build_page_sync(
+        &self,
+        context: &C,
+        request: &Request,
+        kind: &ResourceKind,
+        mode: &ResourceViewMode,
+        result: &ValidationResult,
+    ) -> Result<ResourceFormPageVM, FormPageError<E>> {
+        let input = FormPageBuildInput {
+            context,
+            request,
+            kind,
+            mode,
+            result,
+        };
+        let mut page = None;
+        if self.commands.shares_registry(&self.resources) {
+            self.resources
+                .visit_definition(kind, &mut |definition| {
+                    let actions = self
+                        .commands
+                        .actions_for_definition(request, kind, definition);
+                    page = Some(self.project_page(&input, definition, actions));
+                })
+                .map_err(FormPageError::Definition)?;
+        } else {
+            self.resources
+                .visit_definition(kind, &mut |_| {})
+                .map_err(FormPageError::Definition)?;
+            let actions = self
+                .commands
+                .actions_sync(request, kind)
+                .map_err(FormPageError::Definition)?;
+            let mut actions = Some(actions);
+            self.resources
+                .visit_definition(kind, &mut |definition| {
+                    if let Some(actions) = actions.take() {
+                        page = Some(self.project_page(&input, definition, actions));
+                    }
+                })
+                .map_err(FormPageError::Definition)?;
+        }
+        let mut page = page.unwrap_or_default();
+        if let Some(validate) = self.options.validate_page.as_ref() {
+            validate(&mut page).map_err(FormPageError::Consumer)?;
+        }
+        Ok(page)
+    }
+
+    fn project_page(
+        &self,
+        input: &FormPageBuildInput<'_, C>,
+        definition: &ResourceDefinition,
+        actions: Vec<crate::commands::SubmitActionVM>,
+    ) -> ResourceFormPageVM {
+        let lookup = LookupOptions {
+            resource: input.kind.clone(),
+            action: input.result.action.clone(),
+        };
+        let mut effective = input.result.clone();
+        effective.issues = self
+            .options
+            .validation_path_catalog
+            .apply_all(&effective.issues, &lookup);
+        let title = self
+            .options
+            .resource_mode_title
+            .as_ref()
+            .map_or_else(String::new, |resolve| {
+                resolve(input.request, definition, input.mode)
+            });
+        let breadcrumb = self
+            .options
+            .breadcrumb
+            .as_ref()
+            .map_or_else(ManagementBreadcrumbVM::default, |resolve| {
+                resolve(input.request, definition, input.mode)
+            });
+        let routes = self
+            .options
+            .route_set_for_request
+            .as_ref()
+            .map_or_else(ResourceRouteSet::default, |resolve| {
+                resolve(input.request, definition)
+            });
+        let widgets = definition.widgets.to_vec();
+        let status = localized_form_status(
+            input.context,
+            &effective,
+            &definition.form,
+            self.options.translate_key.clone(),
+        );
+        ResourceFormPageVM {
+            kind: input.kind.clone(),
+            mode: input.mode.clone(),
+            title,
+            breadcrumb,
+            routes,
+            form_id: crate::commands::InputBytes::default(),
+            action_href: String::new(),
+            cancel_href: String::new(),
+            actions: filter_submit_actions(actions, input.mode),
+            widgets,
+            status,
+            sections: Vec::new(),
+        }
+    }
+}
+
+struct FormPageBuildInput<'a, C> {
+    context: &'a C,
+    request: &'a Request,
+    kind: &'a ResourceKind,
+    mode: &'a ResourceViewMode,
+    result: &'a ValidationResult,
 }
 
 /// Build the localized form status projection.

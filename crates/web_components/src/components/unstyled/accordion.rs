@@ -287,19 +287,54 @@ impl AccordionContentProps {
     }
 }
 
+/// Renders accordion markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_accordion_with_extra_class(
+    props: &AccordionProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children = children.borrow();
+    let class_parts = ["w-full", props.class.as_str(), extra_class];
+    html! {
+        div
+            class=(shared::render_classes(&class_parts))
+            data-type=[shared::optional_attr(props.accordion_type)]
+            data-collapsible=(if props.collapsible { "true" } else { "false" })
+            data-value=[shared::attr_or(&props.attributes, "data-value", &props.default_value)]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+        {
+            (children)
+        }
+    }
+}
+
 #[must_use]
 /// Renders accordion markup.
 pub fn Accordion(props: &AccordionProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_accordion_with_extra_class(props, "", children)
+}
+
+/// Renders accordion item markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_accordion_item_with_extra_class(
+    props: &AccordionItemProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "border-b accordion-item-accent",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         div
-            class=(props.build_classes())
-            data-type=[shared::attr_value(&attrs, "data-type")]
-            data-collapsible=[shared::attr_value(&attrs, "data-collapsible")]
-            data-value=[shared::attr_value(&attrs, "data-value")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            data-value=[shared::attr_or(&props.attributes, "data-value", &props.value)]
+            data-state="closed"
+            data-disabled=[if props.disabled { Some("true") } else { shared::attr_value(&props.attributes, "data-disabled") }]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             (children)
         }
@@ -312,38 +347,29 @@ pub fn AccordionItem(
     props: &AccordionItemProps,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
-    let children = children.borrow();
-    let attrs = props.build_attributes();
-    html! {
-        div
-            class=(props.build_classes())
-            data-value=[shared::attr_value(&attrs, "data-value")]
-            data-state=[shared::attr_value(&attrs, "data-state")]
-            data-disabled=[shared::attr_value(&attrs, "data-disabled")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-        {
-            (children)
-        }
-    }
+    render_accordion_item_with_extra_class(props, "", children)
 }
 
-#[must_use]
-/// Renders accordion trigger markup.
-pub fn AccordionTrigger(
+/// Renders accordion trigger markup with an extra trailing class appended without cloning `props`.
+pub(crate) fn render_accordion_trigger_with_extra_class(
     props: &AccordionTriggerProps,
+    extra_class: &str,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let class_parts = [
+        "flex flex-1 items-center justify-between py-4 px-3 font-medium transition-all duration-200 accordion-trigger-hover [&[data-state=open]>svg]:rotate-180 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 focus-visible:rounded-sm",
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         button
             type="button"
-            class=(props.build_classes())
-            aria-expanded=[shared::attr_value(&attrs, "aria-expanded")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&class_parts))
+            aria-expanded="false"
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             (children)
             svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="shrink-0 transition-transform duration-200" {
@@ -354,23 +380,32 @@ pub fn AccordionTrigger(
 }
 
 #[must_use]
+/// Renders accordion trigger markup.
+pub fn AccordionTrigger(
+    props: &AccordionTriggerProps,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    render_accordion_trigger_with_extra_class(props, "", children)
+}
+
+#[must_use]
 /// Renders accordion content markup.
 pub fn AccordionContent(
     props: &AccordionContentProps,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let content_classes = ["text-sm", props.class.as_str(), "pb-4 pt-0 px-3"];
     html! {
         div
-            data-state=[shared::attr_value(&attrs, "data-state")]
-            role=[shared::attr_value(&attrs, "role")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            data-state="closed"
+            role="region"
+            id=[shared::attr_value(&props.attributes, "id")]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
         {
             div class=(props.build_grid_classes()) {
                 div class=(props.build_inner_classes()) {
-                    div class=(format!("{} pb-4 pt-0 px-3", props.build_classes())) {
+                    div class=(shared::render_classes(&content_classes)) {
                         (children)
                     }
                 }

@@ -69,30 +69,34 @@ pub const COMPONENTS: &[ComponentInfo] = &[
     },
 ];
 
+/// Returns the neomorphic class prefix for the badge variant.
+fn neomorph_badge_class(variant: &str) -> &'static str {
+    match variant {
+        shared::VARIANT_PRIMARY | shared::VARIANT_SECONDARY => "neomorph-badge",
+        _ => "neomorph-flat-sm",
+    }
+}
+
+#[cfg(test)]
 #[must_use]
 /// Clones the base properties and merges component classes with the caller's classes.
 fn addNeomorphClasses(props: &BadgeProps) -> BadgeProps {
     let mut props = props.clone();
-    let neomorph_class = match props.variant {
-        shared::VARIANT_PRIMARY | shared::VARIANT_SECONDARY => "neomorph-badge",
-        _ => "neomorph-flat-sm",
-    };
-    props.class = shared::build_classes(&[neomorph_class, props.class.as_str()]);
+    props.class =
+        shared::build_classes(&[neomorph_badge_class(props.variant), props.class.as_str()]);
     props
 }
 
 #[must_use]
 /// Renders `Badge` using the base markup with this family's styling applied.
 pub fn Badge(props: &BadgeProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::Badge(&neo_props, children)
+    base::render_badge_with_prefix(props, neomorph_badge_class(props.variant), children)
 }
 
 #[must_use]
 /// Renders `BadgeWithIcon` using the base markup with this family's styling applied.
 pub fn BadgeWithIcon(props: &BadgeProps, children: Markup) -> Markup {
-    let neo_props = addNeomorphClasses(props);
-    base::BadgeWithIcon(&neo_props, children)
+    base::render_badge_with_icon_and_prefix(props, neomorph_badge_class(props.variant), children)
 }
 
 #[must_use]

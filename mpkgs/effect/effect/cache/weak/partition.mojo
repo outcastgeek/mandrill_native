@@ -1,5 +1,6 @@
 """Default or exact named weak-cache partition with immutable R-owned bytes."""
 from std.collections.string import StringSpan
+from std.memory import unsafe_memcpy
 from std.utils import Variant
 from ...core.capture import UnsafeAuditedCapture
 from ...memory.storage import (
@@ -42,8 +43,11 @@ struct CachePartition(Equatable, Movable, UnsafeAuditedCapture):
         var source = name.as_bytes()
         var owner = memory.reserve[BufferLease]()
         var bytes = memory.allocate_bytes(len(source), alignment=1)
-        for index in range(len(source)):
-            bytes.set(index, source[index])
+        if len(source) > 0:
+            var dest = Pointer[UInt8, MutUntrackedOrigin](
+                unsafe_from_address=bytes.address()
+            )
+            unsafe_memcpy(dest=dest, src=source.unsafe_ptr(), count=len(source))
         var retained = owner^.initialize(bytes^).share()
         return Self(
             unsafe_arm=Variant[NoneType, SharedSlot[BufferLease]](retained^)

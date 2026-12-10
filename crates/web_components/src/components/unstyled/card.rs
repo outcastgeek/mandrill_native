@@ -406,29 +406,53 @@ impl CardFooterProps {
     }
 }
 
-#[must_use]
-/// Renders card markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
-pub fn Card(props: &CardProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders `Card` with an optional extra class appended without cloning props or attributes.
+pub(crate) fn render_card_with_extra_class(
+    props: &CardProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let class_parts = [
+        "rounded-lg border bg-card text-card-foreground shadow-sm transition-all duration-200 ease-out",
+        if props.interactive {
+            "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 hover:border-primary/20 hover:scale-[1.005] hover:shadow-md active:scale-[0.995]"
+        } else {
+            ""
+        },
+        if props.hoverable && !props.interactive {
+            "hover:shadow-md hover:border-primary/20"
+        } else {
+            ""
+        },
+        props.class.as_str(),
+        extra_class,
+    ];
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            role=[shared::attr_value(&attrs, "role")]
-            tabindex=[shared::attr_value(&attrs, "tabindex")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-            onclick=[shared::attr_value(&attrs, "onclick")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
-            data-signals=[shared::attr_value(&attrs, "data-signals")]
+            class=(shared::render_classes(&class_parts))
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            role=[shared::attr_or(attrs, "role", &props.role)]
+            tabindex=[shared::attr_or_default(attrs, "tabindex", props.interactive.then_some("0"))]
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            aria-describedby=[shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)]
+            onclick=[shared::attr_value(attrs, "onclick")]
+            data-on:click=[shared::attr_value(attrs, "data-on:click")]
+            data-show=[shared::attr_value(attrs, "data-show")]
+            data-bind=[shared::attr_value(attrs, "data-bind")]
+            data-signals=[shared::attr_value(attrs, "data-signals")]
         {
             (children)
         }
     }
+}
+
+#[must_use]
+/// Renders card markup. Initializes the client-side signals used by its bindings. Emits client-side event bindings for its controls.
+pub fn Card(props: &CardProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_card_with_extra_class(props, "", children)
 }
 
 #[must_use]

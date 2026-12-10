@@ -5,11 +5,11 @@
 //! rather than cloning the whole row or retaining a borrowed cell in a static Effect.
 
 use crate::RowError;
-use crate::{codec, effect_from_result, effect_provide_some, effect_sync, effect_try_sync};
 #[cfg(test)]
-use crate::{effect_future, effect_scope};
+use crate::{codec, effect_future, effect_scope};
+use crate::{effect_provide_some, effect_sync, effect_try_sync};
 use effect::{Codec, Effect, Exit, NativeContext, PureCodec};
-use sqlx::{Decode, Row, Turso, TursoRow, Type, ValueRef};
+use sqlx::{Decode, Row, Turso, TursoRow, TursoValueRef, Type, TypeInfo, ValueRef};
 use std::{future::Future, marker::PhantomData, ops::ControlFlow, pin::Pin, sync::Arc};
 
 /// Prepared ownership and invocation for effectful row programs.
@@ -19,36 +19,112 @@ use prepared::{RegionalProgram, RegionalRun};
 
 pub use crate::column_identity::ColumnKey;
 
+/// Pure synchronous cell encoder distinguishing infallible and fallible built-ins.
+enum PureEncode<A, T> {
+    /// Infallible domain-to-cell conversion.
+    Infallible(
+        /// Pure total conversion function.
+        fn(A) -> T,
+    ),
+    /// Fallible domain-to-cell conversion returning a structured schema issue on rejection.
+    Fallible(
+        /// Pure fallible conversion function.
+        fn(A) -> Result<T, effect::SchemaIssue>,
+    ),
+}
+impl<A, T> Copy for PureEncode<A, T> {}
+impl<A, T> Clone for PureEncode<A, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Internal cell codec dispatch keeping pure codecs off the Effect interpreter.
+enum CellCodecInner<A: Send + 'static, T: Send + 'static, R: Send + Sync + 'static> {
+    /// Effectful schema codec requiring Effect interpreter execution.
+    Effectful(
+        /// Effectful schema codec retaining validation and environment access.
+        Codec<A, T, R, ()>,
+    ),
+    /// Pure borrowed schema codec decoded synchronously without Effect VM overhead.
+    Pure(
+        /// Pure bidirectional schema codec.
+        PureCodec<A, T>,
+    ),
+    /// Stateless synchronous cell codec for built-in native conversions.
+    PureFn {
+        /// Synchronous decode function moving the native cell into the domain type.
+        decode: fn(T) -> Result<A, effect::SchemaIssue>,
+        /// Synchronous encode function moving the domain value into the native cell type.
+        encode: PureEncode<A, T>,
+    },
+}
+
 /// Native cell codec retaining Effect's existing structured validation and environment.
 /// T is a `SQLx` Type/Decode representation, never a JSON DOM conversion.
 #[must_use]
 pub struct CellCodec<A: Send + 'static, T: Send + 'static, R: Send + Sync + 'static = ()> {
-    /// Decode the one moved native Rust cell through the existing schema engine.
-    codec: Codec<A, T, R, ()>,
+    /// Decode the one moved native Rust cell through the existing schema engine or pure path.
+    inner: CellCodecInner<A, T, R>,
 }
 impl<A: Send + 'static, T: Send + 'static, R: Send + Sync + 'static> Clone for CellCodec<A, T, R> {
     /// Share codec configuration while native cells and domain values still move once.
     fn clone(&self) -> Self {
         Self {
-            codec: self.codec.clone(),
+            inner: match &self.inner {
+                CellCodecInner::Effectful(codec) => CellCodecInner::Effectful(codec.clone()),
+                CellCodecInner::Pure(codec) => CellCodecInner::Pure(codec.clone()),
+                CellCodecInner::PureFn { decode, encode } => CellCodecInner::PureFn {
+                    decode: *decode,
+                    encode: *encode,
+                },
+            },
         }
     }
 }
 impl<A: Send + 'static, T: Send + 'static, R: Send + Sync + 'static> CellCodec<A, T, R> {
     /// Adapt an existing effectful native representation codec; validation may select services in R.
     pub const fn new(codec: Codec<A, T, R, ()>) -> Self {
-        Self { codec }
+        Self {
+            inner: CellCodecInner::Effectful(codec),
+        }
     }
     /// Adapt a pure native-cell codec to the selected R without adding an environment requirement.
     pub fn pure(codec: impl std::borrow::Borrow<PureCodec<A, T>>) -> Self {
         let codec: &PureCodec<A, T> = std::borrow::Borrow::borrow(&codec);
-        Self::new(codec.into_effect())
+        Self {
+            inner: CellCodecInner::Pure(codec.clone()),
+        }
     }
     /// Encode one moved domain value to its native binding representation lazily.
     /// Bind this Effect explicitly before `param`/`value`/`set`; construction never
     /// invokes the codec or invents a `SQLx` Type implementation for a foreign type.
     pub fn encode_once(&self, value: A) -> Effect<T, effect::SchemaIssue, R> {
-        effect_provide_some! { program: self.codec.encode_once(value), project: |_: &R| (), }
+        match &self.inner {
+            CellCodecInner::Effectful(codec) => {
+                effect_provide_some! { program: codec.encode_once(value), project: |_: &R| (), }
+            }
+            CellCodecInner::Pure(codec) => {
+                let codec = codec.clone();
+                effect_try_sync! {
+                    once;
+                    body: move || codec.encode_ref(&value),
+                    on_error: std::convert::identity,
+                }
+            }
+            CellCodecInner::PureFn { encode, .. } => match *encode {
+                PureEncode::Infallible(encode) => {
+                    effect_sync! { once; body: move || encode(value), }
+                }
+                PureEncode::Fallible(encode) => {
+                    effect_try_sync! {
+                        once;
+                        body: move || encode(value),
+                        on_error: std::convert::identity,
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -61,6 +137,245 @@ pub struct RowRead<A: Send + 'static, R: Send + Sync + 'static, F> {
     /// Generic environment/output relationship carried without storing an extra payload.
     marker: PhantomData<fn() -> (A, R)>,
 }
+
+/// Concrete lazy row step decoding a required cell through a pure or effectful `CellCodec`.
+struct ColumnStep<A: Send + 'static, T: Send + 'static, R: Send + Sync + 'static> {
+    /// Requested column identity retained for diagnostics.
+    key: ColumnKey,
+    /// Native cell codec with pure inline fast-path and effectful fallback.
+    codec: CellCodec<A, T, R>,
+}
+impl<A, T, R> RowStep<R> for ColumnStep<A, T, R>
+where
+    A: Send + 'static,
+    T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+    R: Send + Sync + 'static,
+{
+    type Output = A;
+    async fn evaluate(self, context: &RowContext<R>) -> Exit<A, RowError> {
+        let (value, key) = {
+            let row = context.row.value();
+            let (index, key) = match self.key.index(row) {
+                Ok(index) => index,
+                Err(key) => return Exit::Fail(RowError::MissingColumn(key)),
+            };
+            let raw = match row.try_get_raw(index) {
+                Ok(value) if value.is_null() => return Exit::Fail(RowError::NullColumn(key)),
+                Ok(value) => value,
+                Err(source) => {
+                    return Exit::Fail(RowError::Native {
+                        column: key,
+                        source,
+                    });
+                }
+            };
+            match decode_present::<T>(row, index, key, raw) {
+                Ok(decoded) => decoded,
+                Err(error) => return Exit::Fail(error),
+            }
+        };
+        match self.codec.inner {
+            CellCodecInner::PureFn { decode, .. } => match decode(value) {
+                Ok(decoded) => Exit::Success(decoded),
+                Err(issue) => Exit::Fail(RowError::Schema { column: key, issue }),
+            },
+            CellCodecInner::Pure(codec) => {
+                context
+                    .context
+                    .run_sync_exit(move || match codec.decode_ref(&value) {
+                        Ok(decoded) => Exit::Success(decoded),
+                        Err(issue) => Exit::Fail(RowError::Schema { column: key, issue }),
+                    })
+            }
+            CellCodecInner::Effectful(codec) => {
+                let result = effect::effect! {
+                    run_in_context; context: context.context,
+                    program: codec.decode_once(value), environment: context.env.clone(),
+                }
+                .await;
+                result.map_error(|issue| match key.try_clone() {
+                    Ok(column) => RowError::Schema { column, issue },
+                    Err(error) => RowError::Memory(error),
+                })
+            }
+        }
+    }
+}
+
+/// Concrete lazy row step decoding an optional cell (`NULL` -> `None`) through a pure or effectful `CellCodec`.
+struct OptionalColumnStep<A: Send + 'static, T: Send + 'static, R: Send + Sync + 'static> {
+    /// Requested column identity retained for diagnostics.
+    key: ColumnKey,
+    /// Native cell codec with pure inline fast-path and effectful fallback.
+    codec: CellCodec<A, T, R>,
+}
+impl<A, T, R> RowStep<R> for OptionalColumnStep<A, T, R>
+where
+    A: Send + 'static,
+    T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+    R: Send + Sync + 'static,
+{
+    type Output = Option<A>;
+    async fn evaluate(self, context: &RowContext<R>) -> Exit<Option<A>, RowError> {
+        let (value, key) = {
+            let row = context.row.value();
+            let (index, key) = match self.key.index(row) {
+                Ok(index) => index,
+                Err(key) => return Exit::Fail(RowError::MissingColumn(key)),
+            };
+            let raw = match row.try_get_raw(index) {
+                Ok(value) if value.is_null() => return Exit::Success(None),
+                Ok(value) => value,
+                Err(source) => {
+                    return Exit::Fail(RowError::Native {
+                        column: key,
+                        source,
+                    });
+                }
+            };
+            match decode_present::<T>(row, index, key, raw) {
+                Ok(decoded) => decoded,
+                Err(error) => return Exit::Fail(error),
+            }
+        };
+        match self.codec.inner {
+            CellCodecInner::PureFn { decode, .. } => match decode(value) {
+                Ok(decoded) => Exit::Success(Some(decoded)),
+                Err(issue) => Exit::Fail(RowError::Schema { column: key, issue }),
+            },
+            CellCodecInner::Pure(codec) => {
+                context
+                    .context
+                    .run_sync_exit(move || match codec.decode_ref(&value) {
+                        Ok(decoded) => Exit::Success(Some(decoded)),
+                        Err(issue) => Exit::Fail(RowError::Schema { column: key, issue }),
+                    })
+            }
+            CellCodecInner::Effectful(codec) => {
+                let result = effect::effect! {
+                    run_in_context; context: context.context,
+                    program: codec.decode_once(value), environment: context.env.clone(),
+                }
+                .await;
+                match result
+                    .map_error(|issue| match key.try_clone() {
+                        Ok(column) => RowError::Schema { column, issue },
+                        Err(error) => RowError::Memory(error),
+                    })
+                    .into_failure()
+                {
+                    Ok(decoded) => Exit::Success(Some(decoded)),
+                    Err(exit) => exit,
+                }
+            }
+        }
+    }
+}
+
+/// Concrete lazy row step decoding a required native cell directly from the borrowed row.
+struct NativeColumnStep<T, R> {
+    /// Requested column identity retained for diagnostics.
+    key: ColumnKey,
+    /// Output and environment type relationship.
+    marker: PhantomData<fn() -> (T, R)>,
+}
+/// Poll-once lazy future borrowing the native row directly without cloning handles.
+struct NativeColumnFuture<'a, T> {
+    /// Requested column identity consumed on first poll.
+    key: Option<ColumnKey>,
+    /// Borrowed native row owned by the enclosing `RowContext`.
+    row: &'a TursoRow,
+    /// Output type marker.
+    marker: PhantomData<fn() -> T>,
+}
+impl<T> Unpin for NativeColumnFuture<'_, T> {}
+impl<T> Future for NativeColumnFuture<'_, T>
+where
+    T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+{
+    type Output = Exit<T, RowError>;
+    fn poll(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(key) = this.key.take() else {
+            return std::task::Poll::Ready(Exit::Fail(RowError::InvalidDecoder));
+        };
+        let (index, key) = match key.index(this.row) {
+            Ok(index) => index,
+            Err(key) => return std::task::Poll::Ready(Exit::Fail(RowError::MissingColumn(key))),
+        };
+        let outcome = match decode_native(this.row, index, key) {
+            Ok(value) => Exit::Success(value),
+            Err(error) => Exit::Fail(error),
+        };
+        std::task::Poll::Ready(outcome)
+    }
+}
+impl<T, R> RowStep<R> for NativeColumnStep<T, R>
+where
+    T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+    R: Send + Sync + 'static,
+{
+    type Output = T;
+    fn evaluate(
+        self,
+        context: &RowContext<R>,
+    ) -> impl Future<Output = Exit<Self::Output, RowError>> + Send + '_ {
+        NativeColumnFuture {
+            key: Some(self.key),
+            row: context.row.value(),
+            marker: PhantomData,
+        }
+    }
+}
+
+/// Lazy synchronous row step needing no row, environment, or context handle clones.
+struct PureSyncStep<A: Send + 'static, R: Send + Sync + 'static, F> {
+    /// Deferred callback invoked once on first poll.
+    run: F,
+    /// Output and environment type relationship.
+    marker: PhantomData<fn() -> (A, R)>,
+}
+/// Poll-once lazy future for pure synchronous row steps.
+struct PureSyncFuture<A: Send + 'static, F> {
+    /// Deferred callback consumed on first poll.
+    run: Option<F>,
+    /// Output type marker.
+    marker: PhantomData<fn() -> A>,
+}
+impl<A: Send + 'static, F> Unpin for PureSyncFuture<A, F> {}
+impl<A, F> Future for PureSyncFuture<A, F>
+where
+    A: Send + 'static,
+    F: FnOnce() -> Exit<A, RowError> + Send,
+{
+    type Output = Exit<A, RowError>;
+    fn poll(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let outcome = self
+            .get_mut()
+            .run
+            .take()
+            .map_or_else(|| Exit::Fail(RowError::InvalidDecoder), |run| run());
+        std::task::Poll::Ready(outcome)
+    }
+}
+impl<A, R, F> RowStep<R> for PureSyncStep<A, R, F>
+where
+    A: Send + 'static,
+    R: Send + Sync + 'static,
+    F: FnOnce() -> Exit<A, RowError> + Send + 'static,
+{
+    type Output = A;
+    fn evaluate(
+        self,
+        _: &RowContext<R>,
+    ) -> impl Future<Output = Exit<Self::Output, RowError>> + Send + '_ {
+        PureSyncFuture {
+            run: Some(self.run),
+            marker: PhantomData,
+        }
+    }
+}
+
 /// Read a required named or ordinal cell through a native schema codec.
 pub fn column<A, T, R>(
     key: impl Into<ColumnKey>,
@@ -71,44 +386,9 @@ where
     T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
     R: Send + Sync + 'static,
 {
-    let key = key.into();
-    RowRead {
-        read: move |row: SharedFrameValue<TursoRow>, env: Arc<R>, context: NativeContext| async move {
-            let (index, key) = match key.index(row.value()) {
-                Ok(index) => index,
-                Err(key) => return Exit::Fail(RowError::MissingColumn(key)),
-            };
-            match row.value().try_get_raw(index) {
-                Ok(value) if value.is_null() => {
-                    return Exit::Fail(RowError::NullColumn(key));
-                }
-                Err(source) => {
-                    return Exit::Fail(RowError::Native {
-                        column: key,
-                        source,
-                    });
-                }
-                Ok(_) => {}
-            }
-            match row.value().try_get::<T, _>(index) {
-                Ok(value) => {
-                    let result = effect::effect! {
-                        run_in_context; context: context,
-                        program: codec.codec.decode_once(value), environment: env,
-                    }
-                    .await;
-                    result.map_error(|issue| match key.try_clone() {
-                        Ok(column) => RowError::Schema { column, issue },
-                        Err(error) => RowError::Memory(error),
-                    })
-                }
-                Err(source) => Exit::Fail(RowError::Native {
-                    column: key,
-                    source,
-                }),
-            }
-        },
-        marker: PhantomData::<fn() -> (A, R)>,
+    ColumnStep {
+        key: key.into(),
+        codec,
     }
 }
 /// Read SQL `NULL` as `None`; missing rows/columns and native type errors still fail.
@@ -121,73 +401,63 @@ where
     T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
     R: Send + Sync + 'static,
 {
-    let key = key.into();
-    RowRead {
-        read: move |row: SharedFrameValue<TursoRow>, env: Arc<R>, context: NativeContext| async move {
-            let (index, key) = match key.index(row.value()) {
-                Ok(index) => index,
-                Err(key) => return Exit::Fail(RowError::MissingColumn(key)),
-            };
-            match row.value().try_get_raw(index) {
-                Ok(value) if value.is_null() => return Exit::Success(None),
-                Err(source) => {
-                    return Exit::Fail(RowError::Native {
-                        column: key,
-                        source,
-                    });
-                }
-                Ok(_) => {}
-            }
-            match row.value().try_get::<T, _>(index) {
-                Ok(value) => {
-                    let result = effect::effect! {
-                        run_in_context; context: context,
-                        program: codec.codec.decode_once(value), environment: env,
-                    }
-                    .await;
-                    match result
-                        .map_error(|issue| match key.try_clone() {
-                            Ok(column) => RowError::Schema { column, issue },
-                            Err(error) => RowError::Memory(error),
-                        })
-                        .into_failure()
-                    {
-                        Ok(value) => Exit::Success(Some(value)),
-                        Err(exit) => exit,
-                    }
-                }
-                Err(source) => Exit::Fail(RowError::Native {
-                    column: key,
-                    source,
-                }),
-            }
-        },
-        marker: PhantomData::<fn() -> (Option<A>, R)>,
+    OptionalColumnStep {
+        key: key.into(),
+        codec,
     }
 }
 #[expect(clippy::result_large_err, reason = "retains the native SQL row error")]
-/// Reject nulls before native decoding and retain the original column identity on failure.
+/// Decode a non-null native cell from an already fetched raw reference, preserving `SQLx` type checks.
+fn decode_present<T>(
+    row: &TursoRow,
+    index: usize,
+    key: ColumnKey,
+    value: TursoValueRef<'_>,
+) -> Result<(T, ColumnKey), RowError>
+where
+    T: Type<Turso> + for<'a> Decode<'a, Turso>,
+{
+    let compatible = {
+        let ty = value.type_info();
+        ty.is_null() || T::compatible(&ty)
+    };
+    if !compatible {
+        return match row.try_get(index) {
+            Ok(decoded) => Ok((decoded, key)),
+            Err(source) => Err(RowError::Native {
+                column: key,
+                source,
+            }),
+        };
+    }
+    match T::decode(value) {
+        Ok(decoded) => Ok((decoded, key)),
+        Err(source) => Err(RowError::Native {
+            column: key,
+            source: sqlx::Error::ColumnDecode {
+                index: index.to_string(),
+                source,
+            },
+        }),
+    }
+}
+#[expect(clippy::result_large_err, reason = "retains the native SQL row error")]
+/// Reject nulls before native decoding with one raw lookup and retain the original column identity on failure.
 fn decode_native<T>(row: &TursoRow, index: usize, key: ColumnKey) -> Result<T, RowError>
 where
     T: Type<Turso> + for<'a> Decode<'a, Turso>,
 {
-    match row.try_get_raw(index) {
+    let value = match row.try_get_raw(index) {
         Ok(value) if value.is_null() => return Err(RowError::NullColumn(key)),
+        Ok(value) => value,
         Err(source) => {
             return Err(RowError::Native {
                 column: key,
                 source,
             });
         }
-        Ok(_) => {}
-    }
-    match row.try_get(index) {
-        Ok(value) => Ok(value),
-        Err(source) => Err(RowError::Native {
-            column: key,
-            source,
-        }),
-    }
+    };
+    decode_present(row, index, key, value).map(|(decoded, _)| decoded)
 }
 
 /// Decode a required named cell directly from the admitted native row.
@@ -210,18 +480,8 @@ where
     T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
     R: Send + Sync + 'static,
 {
-    let key = key.into();
-    RowRead {
-        read: move |row: SharedFrameValue<TursoRow>, _: Arc<R>, _: NativeContext| async move {
-            let (index, key) = match key.index(row.value()) {
-                Ok(index) => index,
-                Err(key) => return Exit::Fail(RowError::MissingColumn(key)),
-            };
-            match decode_native(row.value(), index, key) {
-                Ok(value) => Exit::Success(value),
-                Err(error) => Exit::Fail(error),
-            }
-        },
+    NativeColumnStep {
+        key: key.into(),
         marker: PhantomData::<fn() -> (T, R)>,
     }
 }
@@ -771,78 +1031,92 @@ pub fn refine<A: Send + 'static, R: Send + Sync + 'static>(
     column: impl Into<ColumnKey>,
 ) -> impl RowStep<R, Output = A> {
     let column = column.into();
-    RowRead {
-        read: move |_: SharedFrameValue<TursoRow>, _: Arc<R>, _: NativeContext| async move {
-            match check(&value) {
-                Ok(()) => Exit::Success(value),
-                Err(issue) => Exit::Fail(RowError::Schema { column, issue }),
-            }
+    PureSyncStep {
+        run: move || match check(&value) {
+            Ok(()) => Exit::Success(value),
+            Err(issue) => Exit::Fail(RowError::Schema { column, issue }),
         },
         marker: PhantomData::<fn() -> (A, R)>,
     }
 }
 
+/// Decode strict `SQLite`/Turso boolean-domain integers 0 and 1.
+const fn decode_boolean(value: i64) -> Result<bool, effect::SchemaIssue> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(effect::SchemaIssue::new(
+            effect::SchemaIssueKind::OutOfRange,
+        )),
+    }
+}
+/// Reject non-finite native floating-point cells.
+const fn check_finite_real(value: f64) -> Result<f64, effect::SchemaIssue> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(effect::SchemaIssue::new(effect::SchemaIssueKind::NonFinite))
+    }
+}
+/// Decode invariant exact decimal text through the core `Decimal` parser.
+#[allow(clippy::needless_pass_by_value)]
+fn decode_decimal_text(value: String) -> Result<effect::Decimal, effect::SchemaIssue> {
+    effect::Decimal::parse(&value).map_err(|_| {
+        effect::SchemaIssue::new(effect::SchemaIssueKind::InvalidValue {
+            code: "sql.decimal_text".into(),
+        })
+    })
+}
+/// Encode an owned `Decimal` to its canonical UTF-8 text representation.
+#[allow(clippy::needless_pass_by_value)]
+fn encode_decimal_text(value: effect::Decimal) -> String {
+    value.as_str().to_owned()
+}
+
 impl<V: Send + 'static, R: Send + Sync + 'static> CellCodec<V, V, R> {
     /// Keep a native `SQLx` value in its Rust representation, moving both codec directions without Clone.
-    pub fn identity() -> Self {
-        Self::new(
-            codec! { decode: |value| effect_sync! { once; body: move || value, }, encode: |value| effect_sync! { once; body: move || value, }, },
-        )
+    pub const fn identity() -> Self {
+        Self {
+            inner: CellCodecInner::PureFn {
+                decode: Ok,
+                encode: PureEncode::Infallible(std::convert::identity),
+            },
+        }
     }
 }
 impl<R: Send + Sync + 'static> CellCodec<bool, i64, R> {
     /// Decode only `SQLite`/Turso boolean-domain integers 0 and 1; arbitrary nonzero integers fail.
     /// This stricter domain codec coexists with `SQLx`'s native permissive bool interoperability.
-    pub fn boolean() -> Self {
-        Self::new(codec! {
-            decode: |value| effect_from_result! {
-                once;
-                result: match value {
-                    0 => Ok(false),
-                    1 => Ok(true),
-                    _ => Err(effect::SchemaIssue::new(effect::SchemaIssueKind::OutOfRange)),
-                },
+    pub const fn boolean() -> Self {
+        Self {
+            inner: CellCodecInner::PureFn {
+                decode: decode_boolean,
+                encode: PureEncode::Infallible(i64::from),
             },
-            encode: |value| effect_sync! { once; body: move || i64::from(value), },
-        })
+        }
     }
 }
 impl<R: Send + Sync + 'static> CellCodec<f64, f64, R> {
     /// Reject non-finite native reals in both directions without accepting a string/JSON detour.
-    pub fn finite_real() -> Self {
-        Self::new(codec! {
-            decode: |value: f64| effect_from_result! {
-                once;
-                result: if value.is_finite() {
-                    Ok(value)
-                } else {
-                    Err(effect::SchemaIssue::new(effect::SchemaIssueKind::NonFinite))
-                },
+    pub const fn finite_real() -> Self {
+        Self {
+            inner: CellCodecInner::PureFn {
+                decode: check_finite_real,
+                encode: PureEncode::Fallible(check_finite_real),
             },
-            encode: |value: f64| effect_from_result! {
-                once;
-                result: if value.is_finite() {
-                    Ok(value)
-                } else {
-                    Err(effect::SchemaIssue::new(effect::SchemaIssueKind::NonFinite))
-                },
-            },
-        })
+        }
     }
 }
 impl<R: Send + Sync + 'static> CellCodec<effect::Decimal, String, R> {
     /// Decode invariant exact decimal text through the existing core Decimal representation.
     /// Grouping, exponent notation and non-finite text remain invalid; no numeric precision is lost.
-    pub fn decimal_text() -> Self {
-        Self::new(codec! {
-        decode: |value: String| {
-            effect_try_sync! {
-                once; body: move || effect::Decimal::parse(&value), on_error: |_| {
-                    effect::SchemaIssue::new(effect::SchemaIssueKind::InvalidValue {
-                        code: "sql.decimal_text".into(),
-                    })
-                }, }
-        }, encode: |value: effect::Decimal| effect_sync! { once; body: move || value.as_str().to_owned(), }, })
+    pub const fn decimal_text() -> Self {
+        Self {
+            inner: CellCodecInner::PureFn {
+                decode: decode_decimal_text,
+                encode: PureEncode::Infallible(encode_decimal_text),
+            },
+        }
     }
 }
 
@@ -852,12 +1126,10 @@ pub fn validate<A: Send + 'static, B: Send + 'static, R: Send + Sync + 'static>(
     value: A,
     validator: impl FnOnce(A) -> Result<B, RowError> + Send + 'static,
 ) -> impl RowStep<R, Output = B> {
-    RowRead {
-        read: move |_: SharedFrameValue<TursoRow>, _: Arc<R>, _: NativeContext| async move {
-            match validator(value) {
-                Ok(value) => Exit::Success(value),
-                Err(error) => Exit::Fail(error),
-            }
+    PureSyncStep {
+        run: move || match validator(value) {
+            Ok(value) => Exit::Success(value),
+            Err(error) => Exit::Fail(error),
         },
         marker: PhantomData::<fn() -> (B, R)>,
     }
@@ -871,8 +1143,8 @@ pub fn choice_text<A: Send + 'static, R: Send + Sync + 'static>(
     value: String,
 ) -> impl RowStep<R, Output = A> {
     let column = column.into();
-    RowRead {
-        read: move |_: SharedFrameValue<TursoRow>, _: Arc<R>, _: NativeContext| async move {
+    PureSyncStep {
+        run: move || {
             if choices.is_empty()
                 || choices.iter().enumerate().any(|(index, (name, _))| {
                     choices

@@ -229,19 +229,32 @@ impl IconBoxProps {
     }
 }
 
+/// Formats an optional `animation-delay` style declaration without allocating.
+struct AnimationDelayStyle<'a>(&'a str);
+
+impl maud::Render for AnimationDelayStyle<'_> {
+    fn render_to(&self, output: &mut String) {
+        maud::display(format_args!("animation-delay: {};", self.0)).render_to(output);
+    }
+}
+
 #[must_use]
 /// Renders icon box markup.
 pub fn IconBox(props: &IconBoxProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
-    let style = props.build_styles();
+    let attrs = &props.attributes;
+    let style = if props.animated && !props.animation_delay.is_empty() {
+        Some(AnimationDelayStyle(props.animation_delay.as_str()))
+    } else {
+        None
+    };
     html! {
         div
             class=(props.build_classes())
-            style=[shared::optional_attr(&style)]
-            id=[shared::attr_value(&attrs, "id")]
-            title=[shared::attr_value(&attrs, "title")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            style=[style]
+            id=[shared::attr_value(attrs, "id")]
+            title=[shared::attr_value(attrs, "title")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             @if props.icon_type == "emoji" && !props.image_url.is_empty() {
                 span class="text-2xl" { (&props.image_url) }

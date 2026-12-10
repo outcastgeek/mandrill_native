@@ -12,7 +12,7 @@ use crate::capabilities::{NativeBackend, StoreSelection};
 use crate::definition::{IdentityComponents, IdentityDefinition, PreparedIdentityInvocation};
 use crate::{IdentityError, identity};
 use effect::memory::{BufferLease, BufferView};
-use effect::{Effect, Exit, effect, effect_future, effect_try_future, effect_try_sync};
+use effect::{Effect, Exit, effect, effect_sync, effect_try_future, effect_try_sync};
 use effect_server::{BodyLimit, HasRequest, HttpMethodSet, Reply, Request, Router, ServerError};
 use effect_server::{endpoint, registered, reply, route, router};
 use std::sync::Arc;
@@ -374,16 +374,11 @@ where
             let errors = identity.clone();
             let body = effect::effect_from_result! { once; result: request.try_clone().map_err(move |error| errors.map_error(IdentityError::Input(ServerError::Memory(error)))), }?;
             let admit = identity.clone();
-            let invocation = effect_future! {
-                exit_with_context;
-                body: move |_: Arc<R>, _| {
-                    let admit = admit.clone();
-                    async move {
-                        match identity! { identity: &admit, reserve_prepared_invocation(), } {
-                            Ok(token) => Exit::Success(token),
-                            Err(error) => error.into_exit().map_error(|error| admit.map_error(error)),
-                        }
-                    }
+            let invocation = effect_sync! {
+                exit_once;
+                body: move || match identity! { identity: &admit, reserve_prepared_invocation(), } {
+                    Ok(token) => Exit::Success(token),
+                    Err(error) => error.into_exit().map_error(|error| admit.map_error(error)),
                 },
             }?;
             let errors = identity.clone();

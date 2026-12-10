@@ -465,13 +465,13 @@ struct _HubGuard[T: Movable & Deinitable, origin: ImmOrigin](Movable):
         if self.acquired:
             _ = self.state[].gate.unlock(self.token)
         # This tracked borrow retains the actual owner through the raw unlock.
-        _ = self.owner[].value().gate.counter.load()
+        _ = self.owner[]._unsafe_index
 
     def release(deinit self):
         """End the gate explicitly before transferring owners to retirement."""
         if self.acquired:
             _ = self.state[].gate.unlock(self.token)
-        _ = self.owner[].value().gate.counter.load()
+        _ = self.owner[]._unsafe_index
 
 
 def _first[
@@ -932,6 +932,7 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         var hub = self._unsafe_hub._unsafe_mut_pointer()
         var lock = _HubGuard(hub, Pointer(to=self._unsafe_hub).as_imm())
         if hub[].closed or not hub[].current:
+            lock^.release()
             raise _error(PubSubError.shutdown)
         var value: PayloadView[Self.T]
         try:
@@ -939,8 +940,16 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                 unsafe_owner=hub[].current.value().try_clone()
             )
         except error:
+            lock^.release()
             raise PubSubError(PubSubError.memory_refused, error^)
-        var subscription = self._unsafe_subscribe_locked(hub, False)
+        var subscription: PreparedSubscription[Self.T]
+        try:
+            subscription = self._unsafe_subscribe_locked(hub, False)
+        except error:
+            lock^.release()
+            _ = value^
+            raise error^
+        lock^.release()
         return (value^, subscription^)
 
     def subscribe(self) raises PubSubError -> PreparedSubscription[Self.T]:

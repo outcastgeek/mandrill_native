@@ -3,30 +3,63 @@
 from std.collections import Array
 from std.ffi import c_size_t
 from effect.core.capture import UnsafeAuditedCapture
+from .bytes import _load_u16_unaligned, _load_u32_unaligned, _load_u64_unaligned
 from .ffi import CAsgiSlice
 from .static_http import _is_valid_method
 from .types import AsgiScope
 
 
-@always_inline
+@inline(.always)
 def _slice_equals_comptime[expected: StaticString](slice: CAsgiSlice) -> Bool:
-    """Length-first compile-time specialized byte equality (1-cycle length reject, 0 FFI calls).
+    """Length-first compile-time specialized word-sized byte equality (1-cycle length reject, 0 FFI calls).
     """
-    comptime raw = expected.as_bytes()
-    comptime expected_len = len(raw)
+    comptime expected_len = len(expected.as_bytes())
     if Int(slice.len) != expected_len:
         return False
     comptime if expected_len == 0:
         return True
-    if slice.data == c_size_t(0):
-        return False
-    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
-        unsafe_from_address=Int(slice.data)
-    )
-    for i in range(expected_len):
-        if ptr[unsafe_offset=i] != raw[i]:
+    else:
+        if slice.data == c_size_t(0):
             return False
-    return True
+        var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+            unsafe_from_address=Int(slice.data)
+        )
+        var raw = expected.as_bytes()
+        var raw_ptr = raw.unsafe_ptr()
+        comptime if expected_len >= 8:
+            comptime full_words = expected_len // 8
+            comptime for k in range(full_words):
+                comptime off = k * 8
+                if _load_u64_unaligned(
+                    ptr.unsafe_offset(off)
+                ) != _load_u64_unaligned(raw_ptr.unsafe_offset(off)):
+                    return False
+            comptime if expected_len % 8 != 0:
+                comptime tail = expected_len - 8
+                if _load_u64_unaligned(
+                    ptr.unsafe_offset(tail)
+                ) != _load_u64_unaligned(raw_ptr.unsafe_offset(tail)):
+                    return False
+            return True
+        elif expected_len >= 4:
+            if _load_u32_unaligned(ptr) != _load_u32_unaligned(raw_ptr):
+                return False
+            comptime if expected_len > 4:
+                comptime tail = expected_len - 4
+                if _load_u32_unaligned(
+                    ptr.unsafe_offset(tail)
+                ) != _load_u32_unaligned(raw_ptr.unsafe_offset(tail)):
+                    return False
+            return True
+        elif expected_len >= 2:
+            if _load_u16_unaligned(ptr) != _load_u16_unaligned(raw_ptr):
+                return False
+            comptime if expected_len == 3:
+                if ptr[unsafe_offset=2] != raw_ptr[unsafe_offset=2]:
+                    return False
+            return True
+        else:
+            return ptr[unsafe_offset=0] == raw_ptr[unsafe_offset=0]
 
 
 @fieldwise_init
@@ -110,15 +143,15 @@ struct StaticRouteTable[N: Int, routes: Array[RouteEntry, N]](
         """Unrolled compile-time length-first route matcher on cached `scope._view` (0 FFI calls).
         """
         _ = Self()
-        var view = scope.header_view()
+        ref view = scope._view
         comptime for i in range(Self.N):
             comptime entry = Self.routes[i]
             comptime if entry.method == "*":
                 if _slice_equals_comptime[entry.path](view.path):
                     return entry.id
             else:
-                if _slice_equals_comptime[entry.method](
-                    view.method
-                ) and _slice_equals_comptime[entry.path](view.path):
+                if _slice_equals_comptime[entry.path](
+                    view.path
+                ) and _slice_equals_comptime[entry.method](view.method):
                     return entry.id
         return -1

@@ -441,21 +441,139 @@ pub fn resolveTabListAriaLabel(props: &TabListProps) -> String {
     }
 }
 
+/// Renders Datastar tab expressions directly into Maud's buffer without intermediate allocations.
+enum TabExpr<'a> {
+    /// `{activeTab: "value"}` signal initializer.
+    Signals(&'a str),
+    /// `$activeTab = "value"` click expression.
+    Click(&'a str),
+    /// `$activeTab === "value"` selection/visibility expression.
+    Selected(&'a str),
+    /// `$activeTab === "value" ? 'active' : 'inactive'` state expression.
+    State(&'a str),
+    /// `$activeTab === "value" ? '0' : '-1'` tabindex expression.
+    TabIndex(&'a str),
+    /// Borrowed raw custom attribute value.
+    Raw(&'a str),
+}
+
+impl maud::Render for TabExpr<'_> {
+    fn render_to(&self, output: &mut String) {
+        match *self {
+            Self::Signals(value) => {
+                maud::display(format_args!("{{{TABS_SIGNAL_NAME}: {value:?}}}")).render_to(output);
+            }
+            Self::Click(value) => {
+                maud::display(format_args!("${TABS_SIGNAL_NAME} = {value:?}")).render_to(output);
+            }
+            Self::Selected(value) => {
+                maud::display(format_args!("${TABS_SIGNAL_NAME} === {value:?}")).render_to(output);
+            }
+            Self::State(value) => {
+                maud::display(format_args!(
+                    "${TABS_SIGNAL_NAME} === {value:?} ? 'active' : 'inactive'"
+                ))
+                .render_to(output);
+            }
+            Self::TabIndex(value) => {
+                maud::display(format_args!(
+                    "${TABS_SIGNAL_NAME} === {value:?} ? '0' : '-1'"
+                ))
+                .render_to(output);
+            }
+            Self::Raw(value) => value.render_to(output),
+        }
+    }
+}
+
+/// Resolves a `data-*` attribute for `Tabs` respecting `data_attributes` overrides, explicit prop, and `attributes`.
+fn resolve_tabs_data_attr<'a>(
+    data_attrs: &'a BTreeMap<String, String>,
+    data_key: &str,
+    attrs: &'a BTreeMap<String, String>,
+    attr_key: &str,
+    explicit: &'a str,
+) -> Option<&'a str> {
+    data_attrs.get(data_key).map_or_else(
+        || shared::attr_or(attrs, attr_key, explicit),
+        |value| shared::optional_attr(value),
+    )
+}
+
 #[must_use]
 /// Renders tabs markup. Initializes the client-side signals used by its bindings.
 pub fn Tabs(props: &TabsProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let data_attrs = &props.data_attributes;
+    let orientation_classes = if props.orientation == "vertical" {
+        "flex flex-row gap-4"
+    } else {
+        "flex flex-col gap-2"
+    };
+    let data_signals = data_attrs.get("signals").map_or_else(
+        || {
+            attrs.get("data-signals").map_or(
+                Some(TabExpr::Signals(props.default_value.as_str())),
+                |value| shared::optional_attr(value).map(TabExpr::Raw),
+            )
+        },
+        |value| shared::optional_attr(value).map(TabExpr::Raw),
+    );
     html! {
         div
-            class=(props.build_classes())
+            class=(shared::render_classes(&["tabs", orientation_classes, props.class.as_str()]))
             data-component="tabs"
-            data-default-value=[shared::attr_value(&attrs, "data-default-value")]
-            data-signals=[shared::attr_value(&attrs, "data-signals")]
-            data-orientation=[shared::attr_value(&attrs, "data-orientation")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            data-track=[shared::attr_value(&attrs, "data-track")]
+            data-default-value=[resolve_tabs_data_attr(
+                data_attrs,
+                "default-value",
+                attrs,
+                "data-default-value",
+                &props.default_value,
+            )]
+            data-signals=[data_signals]
+            data-orientation=[resolve_tabs_data_attr(
+                data_attrs,
+                "orientation",
+                attrs,
+                "data-orientation",
+                &props.orientation,
+            )]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[resolve_tabs_data_attr(data_attrs, "testid", attrs, "data-testid", "")]
+            data-track=[resolve_tabs_data_attr(data_attrs, "track", attrs, "data-track", "")]
+        {
+            (children)
+        }
+    }
+}
+
+/// Renders `TabList` with an optional extra class appended without cloning props or attributes.
+pub(crate) fn render_tab_list_with_extra_class(
+    props: &TabListProps,
+    extra_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
+    let children: &Markup = children.borrow();
+    let attrs = &props.attributes;
+    let base_class = if props.variant == TAB_LIST_VARIANT_UNDERLINE {
+        "tabs-underlined-list"
+    } else {
+        "tabs-pill-list"
+    };
+    let class_parts = [base_class, props.class.as_str(), extra_class];
+    let aria_label = if props.aria_label.is_empty() {
+        "Tabs"
+    } else {
+        props.aria_label.as_str()
+    };
+    html! {
+        div
+            role="tablist"
+            class=(shared::render_classes(&class_parts))
+            aria-label=(aria_label)
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -465,15 +583,74 @@ pub fn Tabs(props: &TabsProps, children: impl std::borrow::Borrow<Markup>) -> Ma
 #[must_use]
 /// Renders tab list markup.
 pub fn TabList(props: &TabListProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_tab_list_with_extra_class(props, "", children)
+}
+
+/// Renders `TabTrigger` with an optional prefix class before `props.class` without cloning props.
+pub(crate) fn render_tab_trigger_with_prefix(
+    props: &TabTriggerProps,
+    prefix_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let disabled_classes = if props.disabled {
+        "pointer-events-none opacity-50"
+    } else {
+        ""
+    };
+    let base_class = if props.list_variant == TAB_LIST_VARIANT_UNDERLINE {
+        "tab-trigger-underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2 focus-visible:rounded-sm"
+    } else {
+        "tab-trigger-pill focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
+    };
+    let class_parts = [
+        base_class,
+        disabled_classes,
+        prefix_class,
+        props.class.as_str(),
+    ];
+    let has_value = !props.value.is_empty();
+    let on_click = if has_value && !props.disabled {
+        Some(TabExpr::Click(props.value.as_str()))
+    } else {
+        shared::attr_value(attrs, "data-on:click").map(TabExpr::Raw)
+    };
+    let data_state = if has_value {
+        Some(TabExpr::State(props.value.as_str()))
+    } else {
+        shared::attr_value(attrs, "data-attr:data-state").map(TabExpr::Raw)
+    };
+    let aria_selected = if has_value {
+        Some(TabExpr::Selected(props.value.as_str()))
+    } else {
+        shared::attr_value(attrs, "data-attr:aria-selected").map(TabExpr::Raw)
+    };
+    let tabindex = if has_value {
+        Some(TabExpr::TabIndex(props.value.as_str()))
+    } else {
+        shared::attr_value(attrs, "data-attr:tabindex").map(TabExpr::Raw)
+    };
+    let aria_disabled = if props.disabled {
+        Some("true")
+    } else {
+        shared::attr_value(attrs, "aria-disabled")
+    };
     html! {
-        div
-            role="tablist"
-            class=(props.build_classes())
-            aria-label=(resolveTabListAriaLabel(props))
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+        button
+            type="button"
+            role="tab"
+            class=(shared::render_classes(&class_parts))
+            disabled[props.disabled]
+            data-value=[shared::attr_or(attrs, "data-value", &props.value)]
+            data-on:click=[on_click]
+            data-attr:data-state=[data_state]
+            data-attr:aria-selected=[aria_selected]
+            data-attr:tabindex=[tabindex]
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            aria-disabled=[aria_disabled]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -483,45 +660,39 @@ pub fn TabList(props: &TabListProps, children: impl std::borrow::Borrow<Markup>)
 #[must_use]
 /// Renders tab trigger markup. Emits client-side event bindings for its controls.
 pub fn TabTrigger(props: &TabTriggerProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
-    let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
-    html! {
-        button
-            type="button"
-            role="tab"
-            class=(props.build_classes())
-            disabled[props.disabled]
-            data-value=[shared::attr_value(&attrs, "data-value")]
-            data-on:click=[shared::attr_value(&attrs, "data-on:click")]
-            data-attr:data-state=[shared::attr_value(&attrs, "data-attr:data-state")]
-            data-attr:aria-selected=[shared::attr_value(&attrs, "data-attr:aria-selected")]
-            data-attr:tabindex=[shared::attr_value(&attrs, "data-attr:tabindex")]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-disabled=[shared::attr_value(&attrs, "aria-disabled")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-        {
-            (children)
-        }
-    }
+    render_tab_trigger_with_prefix(props, "", children)
 }
 
 #[must_use]
 /// Renders tab content markup.
 pub fn TabContent(props: &TabContentProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let has_value = !props.value.is_empty();
+    let data_show = if has_value {
+        Some(TabExpr::Selected(props.value.as_str()))
+    } else {
+        shared::attr_value(attrs, "data-show").map(TabExpr::Raw)
+    };
+    let data_state = if has_value {
+        Some(TabExpr::State(props.value.as_str()))
+    } else {
+        shared::attr_value(attrs, "data-attr:data-state").map(TabExpr::Raw)
+    };
     html! {
         div
             role="tabpanel"
-            class=(props.build_classes())
+            class=(shared::render_classes(&[
+                "mt-2 ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 data-[state=active]:animate-tab-content-in",
+                props.class.as_str(),
+            ]))
             tabindex="0"
-            data-value=[shared::attr_value(&attrs, "data-value")]
-            data-show=[shared::attr_value(&attrs, "data-show")]
-            data-attr:data-state=[shared::attr_value(&attrs, "data-attr:data-state")]
-            style=[shared::attr_value(&attrs, "style")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            data-value=[shared::attr_or(attrs, "data-value", &props.value)]
+            data-show=[data_show]
+            data-attr:data-state=[data_state]
+            style=[shared::attr_or_default(attrs, "style", Some("display: none;"))]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }

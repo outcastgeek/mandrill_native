@@ -9,7 +9,7 @@ use crate::{
     capabilities::{NativeBackend, StoreSelection},
     components::PreparedPasswordWork,
 };
-use crate::{effect_future, effect_uninterruptible, identity};
+use crate::{effect_future, effect_sync, effect_try_sync, effect_uninterruptible, identity};
 use effect::{Effect, Exit, PreparedAdmissionPermit, PreparedProviderAdmission};
 use std::{
     future::Future,
@@ -60,7 +60,7 @@ pub trait IdentityComponents<B: NativeBackend, P>: Send + Sync + 'static {
         policies: Arc<P>,
         work: Option<PreparedPasswordWork>,
     ) -> Result<Self::Native, IdentityError> {
-        if work.is_some() {
+        if work.as_ref().is_some_and(PreparedPasswordWork::is_admitted) {
             return Err(IdentityError::WrongConfiguration);
         }
         self.construct(backend, clock, policies)
@@ -175,7 +175,9 @@ enum WorkflowAdmission {
     /// Awaited ordinary workflow semaphore.
     Ordinary(#[doc = "Selected shared ordinary workflow gate."] Arc<tokio::sync::Semaphore>),
     /// Immediate prepared workflow gate.
-    Prepared(#[doc = "Selected fixed-capacity workflow admission owner."] Arc<PreparedProviderAdmission>),
+    Prepared(
+        #[doc = "Selected fixed-capacity workflow admission owner."] Arc<PreparedProviderAdmission>,
+    ),
 }
 
 /// Owned workflow permit retained until the complete native invocation settles.
@@ -190,6 +192,25 @@ enum WorkflowPermit {
         /// Workflow admission retained until native invocation settlement.
         _permit: PreparedAdmissionPermit,
     },
+}
+
+/// Invocation-scoped backend and workflow permit without reserving password-crypto capacity.
+struct ScopedInvocation<B: NativeBackend> {
+    /// Fresh invocation-scoped backend retaining diagnostic and storage identity.
+    backend: B,
+    /// Workflow admission retained until invocation settlement.
+    _permit: WorkflowPermit,
+}
+
+/// One affine, definition-bound admission for an internal non-password Identity invocation.
+/// Owns workflow and invocation-store controls without claiming password-crypto permits.
+pub(crate) struct PreparedNonPasswordInvocation<B: NativeBackend> {
+    /// Admitted backend and workflow permit awaiting owned input.
+    invocation: ScopedInvocation<B>,
+    /// Exact definition identity used to reject cross-definition token use.
+    identity: Arc<AuthorityIdentity>,
+    /// Exact prepared gate identity used to reject unrelated workflow tokens.
+    admission: Arc<PreparedProviderAdmission>,
 }
 
 /// Invocation-scoped backend, selected password-work token and workflow permit.
@@ -346,12 +367,105 @@ impl<
         })
     }
 
+    /// Reserve prepared workflow and scoped-store admission without claiming password-crypto permits.
+    pub(crate) fn reserve_prepared_non_password_invocation(
+        &self,
+    ) -> Result<PreparedNonPasswordInvocation<S::Backend>, IdentityError> {
+        let WorkflowAdmission::Prepared(owner) = &self.admission else {
+            return Err(IdentityError::Configuration(
+                "prepared identity admission required",
+            ));
+        };
+        let permit = owner.admit().map_err(IdentityError::Admission)?;
+        Ok(PreparedNonPasswordInvocation {
+            invocation: self.scoped_invocation(WorkflowPermit::Prepared { _permit: permit })?,
+            identity: Arc::clone(&self.authority.identity),
+            admission: Arc::clone(owner),
+        })
+    }
+
+    /// Report whether this definition was configured with prepared workflow admission.
+    pub(crate) const fn is_prepared(&self) -> bool {
+        matches!(self.admission, WorkflowAdmission::Prepared(_))
+    }
+
     /// Apply the definition's selected pure mapper to an expected Identity error.
     pub(crate) fn map_error<E>(&self, error: IdentityError) -> E
     where
         M: Fn(IdentityError) -> E,
     {
         (self.errors)(error)
+    }
+
+    /// Obtain a fresh invocation-scoped backend under a workflow permit without password work.
+    fn scoped_invocation(
+        &self,
+        permit: WorkflowPermit,
+    ) -> Result<ScopedInvocation<S::Backend>, IdentityError> {
+        let backend = self.storage.backend().try_scoped()?;
+        Ok(ScopedInvocation {
+            backend,
+            _permit: permit,
+        })
+    }
+
+    /// Accept only a non-password prepared admission minted by this exact definition and gate.
+    fn accept_prepared_non_password(
+        &self,
+        admitted: PreparedNonPasswordInvocation<S::Backend>,
+    ) -> Result<ScopedInvocation<S::Backend>, IdentityError> {
+        if !Arc::ptr_eq(&admitted.identity, &self.authority.identity)
+            || !matches!(&self.admission, WorkflowAdmission::Prepared(owner) if Arc::ptr_eq(owner, &admitted.admission))
+        {
+            return Err(IdentityError::WrongConfiguration);
+        }
+        Ok(admitted.invocation)
+    }
+
+    /// Run a scoped authority/storage callback without constructing `C::Native` or reserving password permits.
+    async fn run_scoped_invocation<A, F, Fut>(
+        &self,
+        invocation: ScopedInvocation<S::Backend>,
+        operation: F,
+    ) -> Result<A, IdentityError>
+    where
+        F: FnOnce(IdentityAuthority<S::Backend>, Arc<P>) -> Fut,
+        Fut: Future<Output = Result<A, IdentityError>>,
+    {
+        let ScopedInvocation { backend, _permit } = invocation;
+        let result = operation(
+            self.authority.with_backend(backend.clone()),
+            Arc::clone(&self.policies),
+        )
+        .await;
+        backend.capture_outcome(result)
+    }
+
+    /// Construct native components for a non-password workflow without reserving password-crypto permits.
+    async fn run_non_password_invocation<A, F, Fut>(
+        &self,
+        invocation: ScopedInvocation<S::Backend>,
+        operation: F,
+    ) -> Result<A, IdentityError>
+    where
+        C: IdentityComponents<S::Backend, P>,
+        F: FnOnce(C::Native, IdentityAuthority<S::Backend>, Arc<P>) -> Fut,
+        Fut: Future<Output = Result<A, IdentityError>>,
+    {
+        let ScopedInvocation { backend, _permit } = invocation;
+        let native = self.components.construct_with_password_work(
+            backend.clone(),
+            self.authority.clock(),
+            Arc::clone(&self.policies),
+            Some(PreparedPasswordWork::non_password()),
+        )?;
+        let result = operation(
+            native,
+            self.authority.with_backend(backend.clone()),
+            Arc::clone(&self.policies),
+        )
+        .await;
+        backend.capture_outcome(result)
     }
 
     /// Reserve optional password capacity and obtain a fresh invocation-scoped backend.
@@ -473,11 +587,172 @@ impl<
         F: Fn(I, IdentityAuthority<S::Backend>, Arc<P>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
     {
-        identity! {
-            identity: self, invoke_once(input),
-            native: move |_, input, authority, policies| {
-                authorize(input, authority, policies)
-            },
+        self.invoke_scoped_once(input, authorize)
+    }
+    /// Run a one-shot scoped authority/policy operation without constructing `C::Native`
+    /// or reserving password-crypto permits.
+    pub(crate) fn invoke_scoped_once<I, A, E, R, F, Fut>(
+        &self,
+        input: I,
+        operation: F,
+    ) -> Effect<A, E, R>
+    where
+        I: Send + 'static,
+        A: Send + 'static,
+        E: Send + 'static,
+        R: Send + Sync + 'static,
+        M: Fn(IdentityError) -> E,
+        F: Fn(I, IdentityAuthority<S::Backend>, Arc<P>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
+    {
+        let definition = self.clone();
+        let pending = Mutex::new(Some((input, operation)));
+        effect_uninterruptible! {
+            program: effect_future! { exit_with_context; body: move |_: Arc<R>, _| {
+                let candidate = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let definition = definition.clone();
+                async move {
+                    let Some((input, operation)) = candidate else {
+                        return Exit::Die(effect::Defect::from(
+                            effect::LibraryDefect::FutureFactoryConsumed,
+                        ));
+                    };
+                    let result = async {
+                        let invocation = definition
+                            .scoped_invocation(definition.admission.acquire().await?)?;
+                        definition
+                            .run_scoped_invocation(invocation, |authority, policies| {
+                                operation(input, authority, policies)
+                            })
+                            .await
+                    }
+                    .await;
+                    match result {
+                        Ok(value) => Exit::Success(value),
+                        Err(error) => error
+                            .into_exit()
+                            .map_error(|error| (definition.errors)(error)),
+                    }
+                }
+            }, },
+        }
+    }
+    /// Run a one-shot capability workflow without constructing `C::Native` or reserving password permits.
+    pub(crate) fn invoke_scoped_capability_once<I, A, E, R, F, Fut>(
+        &self,
+        input: I,
+        operation: F,
+    ) -> Effect<A, E, R>
+    where
+        I: Send + 'static,
+        A: Send + 'static,
+        E: Send + 'static,
+        R: Send + Sync + 'static,
+        M: Fn(IdentityError) -> E,
+        F: Fn(Arc<S>, I, IdentityAuthority<S::Backend>, Arc<P>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
+    {
+        let storage = self.storage.clone();
+        self.invoke_scoped_once(input, move |input, authority, policies| {
+            operation(storage.clone(), input, authority, policies)
+        })
+    }
+    /// Run a one-shot non-password native workflow without reserving password-crypto permits.
+    pub(crate) fn invoke_non_password_once<I, A, E, R, F, Fut>(
+        &self,
+        input: I,
+        operation: F,
+    ) -> Effect<A, E, R>
+    where
+        I: Send + 'static,
+        A: Send + 'static,
+        E: Send + 'static,
+        R: Send + Sync + 'static,
+        C: IdentityComponents<S::Backend, P>,
+        M: Fn(IdentityError) -> E,
+        F: Fn(C::Native, I, IdentityAuthority<S::Backend>, Arc<P>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
+    {
+        self.invoke_non_password_once_with(None, input, operation)
+    }
+    /// Consume a prepared non-password invocation without reserving password-crypto permits.
+    pub(crate) fn invoke_non_password_prepared_once<I, A, E, R, F, Fut>(
+        &self,
+        admission: PreparedNonPasswordInvocation<S::Backend>,
+        input: I,
+        operation: F,
+    ) -> Effect<A, E, R>
+    where
+        I: Send + 'static,
+        A: Send + 'static,
+        E: Send + 'static,
+        R: Send + Sync + 'static,
+        C: IdentityComponents<S::Backend, P>,
+        M: Fn(IdentityError) -> E,
+        F: Fn(C::Native, I, IdentityAuthority<S::Backend>, Arc<P>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
+    {
+        self.invoke_non_password_once_with(Some(admission), input, operation)
+    }
+    /// Move owned input, callback and optional non-password prepared admission into one lazy run.
+    fn invoke_non_password_once_with<I, A, E, R, F, Fut>(
+        &self,
+        admission: Option<PreparedNonPasswordInvocation<S::Backend>>,
+        input: I,
+        operation: F,
+    ) -> Effect<A, E, R>
+    where
+        I: Send + 'static,
+        A: Send + 'static,
+        E: Send + 'static,
+        R: Send + Sync + 'static,
+        C: IdentityComponents<S::Backend, P>,
+        M: Fn(IdentityError) -> E,
+        F: Fn(C::Native, I, IdentityAuthority<S::Backend>, Arc<P>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
+    {
+        let definition = self.clone();
+        let pending = Mutex::new(Some((input, admission, operation)));
+        effect_uninterruptible! {
+            program: effect_future! { exit_with_context; body: move |_: Arc<R>, _| {
+                let candidate = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let definition = definition.clone();
+                async move {
+                    let Some((input, admission, operation)) = candidate else {
+                        return Exit::Die(effect::Defect::from(
+                            effect::LibraryDefect::FutureFactoryConsumed,
+                        ));
+                    };
+                    let result = async {
+                        let invocation = match admission {
+                            Some(admitted) => definition.accept_prepared_non_password(admitted)?,
+                            None => definition
+                                .scoped_invocation(definition.admission.acquire().await?)?,
+                        };
+                        definition
+                            .run_non_password_invocation(
+                                invocation,
+                                |native, authority, policies| {
+                                    operation(native, input, authority, policies)
+                                },
+                            )
+                            .await
+                    }
+                    .await;
+                    match result {
+                        Ok(value) => Exit::Success(value),
+                        Err(error) => error
+                            .into_exit()
+                            .map_error(|error| (definition.errors)(error)),
+                    }
+                }
+            }, },
         }
     }
     /// Move one owned credential/request/grant into its single native execution;
@@ -677,6 +952,24 @@ impl<
         let definition = self.clone();
         let provider = Arc::new(provider);
         move |request: effect_server::Request| {
+            match bearer_header_preflight(&request) {
+                BearerHeaderPreflight::Ignore => return effect_sync! { body: || false, },
+                BearerHeaderPreflight::Duplicate => {
+                    let definition = definition.clone();
+                    return effect_try_sync! {
+                        body: move || Err(IdentityError::Policy(http::StatusCode::BAD_REQUEST)),
+                        on_error: move |error| definition.map_error(error),
+                    };
+                }
+                BearerHeaderPreflight::InvalidUtf8 => {
+                    let definition = definition.clone();
+                    return effect_try_sync! {
+                        body: move || Err(IdentityError::Unauthorized),
+                        on_error: move |error| definition.map_error(error),
+                    };
+                }
+                BearerHeaderPreflight::Bearer => {}
+            }
             let definition = definition.clone();
             let provider = provider.clone();
             effect_uninterruptible! {
@@ -693,12 +986,7 @@ impl<
                         ))),
                     };
                     let result = async {
-                        let headers = request.headers();
-                        let values = headers.get_all(http::header::AUTHORIZATION);
-                        if values.iter().count() > 1 {
-                            return Err(IdentityError::Policy(http::StatusCode::BAD_REQUEST));
-                        }
-                        let Some(header) = values.iter().next() else {
+                        let Some(header) = request.headers().get(http::header::AUTHORIZATION) else {
                             return Ok(false);
                         };
                         let text = header.to_str().map_err(|_| IdentityError::Unauthorized)?;
@@ -708,14 +996,21 @@ impl<
                         if !scheme.eq_ignore_ascii_case("Bearer") {
                             return Ok(false);
                         }
-                        let grant =
-                            match definition.authority.bearer(provider.as_ref(), token).await {
-                                Ok(Some(grant)) => grant,
-                                Ok(None) | Err(IdentityError::Bearer(
-                                    identity_rs::identity::tokens::BearerTokenError::InvalidToken,
-                                )) => return Ok(false),
-                                Err(error) => return Err(error),
-                            };
+                        let (grant, user, epoch_before) = match definition
+                            .authority
+                            .bearer_with_user(provider.as_ref(), token)
+                            .await
+                        {
+                            Ok(Some(verified)) => verified,
+                            Ok(None)
+                            | Err(IdentityError::Bearer(
+                                identity_rs::identity::tokens::BearerTokenError::InvalidToken,
+                            )) => return Ok(false),
+                            Err(error) => return Err(error),
+                        };
+                        definition
+                            .authority
+                            .cache_request_user(&request, user, epoch_before, false);
                         request.insert_extension(grant);
                         Ok(true)
                     }
@@ -745,6 +1040,12 @@ impl<
         let definition = self.clone();
         let browser = Arc::new(browser);
         move |request: effect_server::Request| {
+            if matches!(
+                *request.method(),
+                http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+            ) {
+                return effect_sync! { body: || true, };
+            }
             let definition = definition.clone();
             let browser = browser.clone();
             effect_uninterruptible! {
@@ -760,19 +1061,13 @@ impl<
                             effect_server::ServerError::Memory(error),
                         ))),
                     };
-                    if request.method() == http::Method::GET
-                        || request.method() == http::Method::HEAD
-                        || request.method() == http::Method::OPTIONS
-                    {
-                        return Exit::Success(true);
-                    }
                     let result: Result<bool, IdentityError> = async {
                         let actor = request
                             .with_extensions(|extensions| extensions.get::<SelfGrant>().cloned())
                             .ok_or(IdentityError::Unauthorized)?;
                         let proof = definition
                             .authority
-                            .protect_request(&actor, &request, browser.as_ref())
+                            .protect_request_cached(&actor, &request, browser.as_ref())
                             .await?;
                         request.insert_extension(proof);
                         Ok(true)
@@ -788,6 +1083,42 @@ impl<
             }, }, }
         }
     }
+}
+
+/// Synchronous header preflight outcome for `IdentityDefinition::bearer_stage`.
+enum BearerHeaderPreflight {
+    /// Missing header, missing space, or non-Bearer scheme; bypass without boxing.
+    Ignore,
+    /// Repeated `Authorization` header values.
+    Duplicate,
+    /// Non-UTF-8 `Authorization` header value.
+    InvalidUtf8,
+    /// Single UTF-8 `Bearer ...` header ready for async token verification.
+    Bearer,
+}
+
+/// Inspect `Authorization` header presence and scheme synchronously before boxing.
+fn bearer_header_preflight(request: &effect_server::Request) -> BearerHeaderPreflight {
+    let mut values = request
+        .headers()
+        .get_all(http::header::AUTHORIZATION)
+        .iter();
+    let Some(header) = values.next() else {
+        return BearerHeaderPreflight::Ignore;
+    };
+    if values.next().is_some() {
+        return BearerHeaderPreflight::Duplicate;
+    }
+    let Ok(text) = header.to_str() else {
+        return BearerHeaderPreflight::InvalidUtf8;
+    };
+    let Some((scheme, _)) = text.split_once(' ') else {
+        return BearerHeaderPreflight::Ignore;
+    };
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return BearerHeaderPreflight::Ignore;
+    }
+    BearerHeaderPreflight::Bearer
 }
 
 /// Owned registration input; password and prepared native credential state are never Debug/Clone.
@@ -811,9 +1142,15 @@ pub struct LoginInput {
 /// Native authentication result with privately minted, version-bound workflow authority.
 pub enum LoginOutcome {
     /// Native rejected result preserved as the original session value.
-    Rejected(#[doc = "Original rejected native sign-in session."] Arc<identity_rs::identity::SignInSession>),
+    Rejected(
+        #[doc = "Original rejected native sign-in session."]
+        Arc<identity_rs::identity::SignInSession>,
+    ),
     /// Owned primary evidence, never accepted as completed self authority.
-    Pending(#[doc = "Primary verification evidence awaiting native second-factor completion."] PendingLoginGrant),
+    Pending(
+        #[doc = "Primary verification evidence awaiting native second-factor completion."]
+        PendingLoginGrant,
+    ),
     /// Verified completion, current self authority and tighter sensitive freshness.
     Completed {
         /// Original native completion/ticket result retained without payload cloning.
@@ -832,7 +1169,7 @@ pub(crate) async fn complete_login<B: NativeBackend>(
     let session = Arc::new(session);
     if let Some(completed) = session.completed() {
         let actor = authority.from_completed(completed).await?;
-        let recent = authority.recent_completion(completed).await?;
+        let recent = authority.recent_from_actor(completed, actor.clone())?;
         return Ok(LoginOutcome::Completed {
             session,
             actor,

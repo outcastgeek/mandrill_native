@@ -9,7 +9,9 @@ use std::sync::Arc;
 /// Precision is bounded by the input and the caller's parse limits, not by a
 /// floating-point conversion or an implicit fixed scale.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Decimal(/** Borrowed or shared original text retained for this value or diagnostic. */ Arc<str>);
+pub struct Decimal(
+    /** Borrowed or shared original text retained for this value or diagnostic. */ Arc<str>,
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// A typed failure to construct or convert an exact decimal value.

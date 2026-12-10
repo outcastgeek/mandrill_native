@@ -385,6 +385,7 @@ impl TextareaProps {
     }
 }
 
+#[cfg(test)]
 /// Computes textarea described by for the component's markup or client-side bindings.
 fn textarea_described_by(
     props: &TextareaProps,
@@ -399,39 +400,79 @@ fn textarea_described_by(
     }
 }
 
+/// Resolves `aria-describedby` without cloning `props.attributes`.
+fn resolve_textarea_described_by(props: &TextareaProps) -> Option<std::borrow::Cow<'_, str>> {
+    if props.show_char_count && !props.id.is_empty() {
+        Some(std::borrow::Cow::Owned(format!("{}-char-count", props.id)))
+    } else if props.validation.error && !props.id.is_empty() {
+        Some(std::borrow::Cow::Owned(format!("{}-error", props.id)))
+    } else {
+        shared::attr_or(
+            &props.attributes,
+            "aria-describedby",
+            &props.aria_described_by,
+        )
+        .map(std::borrow::Cow::Borrowed)
+    }
+}
+
 /// Computes textarea element for the component's markup or client-side bindings.
-fn textarea_element(props: &TextareaProps, auto_grow_style: bool) -> Markup {
-    let attrs = props.build_attributes();
+fn textarea_element(
+    props: &TextareaProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    auto_grow_style: bool,
+) -> Markup {
+    let class_parts = [
+        "w-full border-0 bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150",
+        shared::textarea_size_classes(props.size),
+        props.get_resize_classes(),
+        if props.validation.error {
+            "border-destructive focus-visible:ring-destructive"
+        } else {
+            ""
+        },
+        if props.full_width { "w-full" } else { "" },
+        if props.auto_grow { "min-h-[80px]" } else { "" },
+        prefix_a,
+        prefix_b,
+        props.class.as_str(),
+    ];
+    let described_by = resolve_textarea_described_by(props);
     html! {
         textarea
             name=[shared::optional_attr(&props.name)]
             id=[shared::optional_attr(&props.id)]
             placeholder=[if props.placeholder.is_empty() { None } else { Some(props.placeholder.as_str()) }]
-            class=(props.build_classes())
+            class=(shared::render_classes(&class_parts))
             disabled[props.input.disabled]
             readonly[props.input.read_only]
             required[props.input.required]
-            rows=[if props.rows > 0 { Some(props.rows.to_string()) } else { None }]
-            cols=[if props.cols > 0 { Some(props.cols.to_string()) } else { None }]
-            maxlength=[if props.max_length > 0 { Some(props.max_length.to_string()) } else { None }]
-            aria-describedby=[textarea_described_by(props, &attrs)]
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-invalid=[shared::attr_value(&attrs, "aria-invalid")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-            data-bind=[shared::attr_value(&attrs, "data-bind")]
-            style=[if auto_grow_style { Some("field-sizing: content; min-height: 80px;") } else { shared::attr_value(&attrs, "style") }]
+            rows=[if props.rows > 0 { Some(props.rows) } else { None }]
+            cols=[if props.cols > 0 { Some(props.cols) } else { None }]
+            maxlength=[if props.max_length > 0 { Some(props.max_length) } else { None }]
+            aria-describedby=[described_by.as_deref()]
+            aria-label=[shared::attr_or(&props.attributes, "aria-label", &props.aria_label)]
+            aria-invalid=[if props.validation.aria_invalid { Some("true") } else { shared::attr_value(&props.attributes, "aria-invalid") }]
+            data-testid=[shared::attr_value(&props.attributes, "data-testid")]
+            data-bind=[shared::attr_value(&props.attributes, "data-bind")]
+            style=[if auto_grow_style { Some("field-sizing: content; min-height: 80px;") } else { shared::attr_value(&props.attributes, "style") }]
         {
             (&props.value)
         }
     }
 }
 
-#[must_use]
-/// Renders textarea markup.
-pub fn Textarea(props: &TextareaProps) -> Markup {
+/// Renders textarea markup with extra prefix classes inserted before `props.class` without cloning `props`.
+pub(crate) fn render_textarea_with_prefix_classes(
+    props: &TextareaProps,
+    prefix_a: &str,
+    prefix_b: &str,
+) -> Markup {
+    let wrapper_classes = ["relative", if props.full_width { "w-full" } else { "" }];
     html! {
-        div class=(props.build_wrapper_classes()) {
-            (textarea_element(props, false))
+        div class=(shared::render_classes(&wrapper_classes)) {
+            (textarea_element(props, prefix_a, prefix_b, false))
             @if props.show_char_count && props.max_length > 0 {
                 div id=(props.get_char_count_id()) class="absolute bottom-2 right-2 text-xs text-muted-foreground pointer-events-none" {
                     span class=[if props.is_at_max_length() { Some("text-destructive") } else { None }] {
@@ -451,14 +492,19 @@ pub fn Textarea(props: &TextareaProps) -> Markup {
 }
 
 #[must_use]
-/// Renders textarea with label markup.
-pub fn TextareaWithLabel(
+/// Renders textarea markup.
+pub fn Textarea(props: &TextareaProps) -> Markup {
+    render_textarea_with_prefix_classes(props, "", "")
+}
+
+/// Renders textarea-with-label markup using extra prefix classes without cloning `props`.
+pub(crate) fn render_textarea_with_label_with_prefix_classes(
     props: &TextareaProps,
-    label: impl Into<String>,
-    helper_text: impl Into<String>,
+    prefix_a: &str,
+    prefix_b: &str,
+    label: &str,
+    helper_text: &str,
 ) -> Markup {
-    let label = label.into();
-    let helper_text = helper_text.into();
     html! {
         div class="space-y-2" {
             @if !label.is_empty() {
@@ -466,7 +512,7 @@ pub fn TextareaWithLabel(
                     for=[shared::optional_attr(&props.id)]
                     class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
                 {
-                    (&label)
+                    (label)
                     @if props.input.required {
                         span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
@@ -479,20 +525,36 @@ pub fn TextareaWithLabel(
                     }
                 }
             }
-            (Textarea(props))
+            (render_textarea_with_prefix_classes(props, prefix_a, prefix_b))
             @if !helper_text.is_empty() && !props.validation.error {
-                p class="text-sm text-muted-foreground" { (&helper_text) }
+                p class="text-sm text-muted-foreground" { (helper_text) }
             }
         }
     }
 }
 
 #[must_use]
-/// Renders auto grow textarea markup.
-pub fn AutoGrowTextarea(props: &TextareaProps) -> Markup {
+/// Renders textarea with label markup.
+pub fn TextareaWithLabel(
+    props: &TextareaProps,
+    label: impl Into<String>,
+    helper_text: impl Into<String>,
+) -> Markup {
+    let label = label.into();
+    let helper_text = helper_text.into();
+    render_textarea_with_label_with_prefix_classes(props, "", "", &label, &helper_text)
+}
+
+/// Renders auto-grow textarea markup using extra prefix classes without cloning `props`.
+pub(crate) fn render_auto_grow_textarea_with_prefix_classes(
+    props: &TextareaProps,
+    prefix_a: &str,
+    prefix_b: &str,
+) -> Markup {
+    let wrapper_classes = ["relative", if props.full_width { "w-full" } else { "" }];
     html! {
-        div class=(props.build_wrapper_classes()) data-auto-grow="true" {
-            (textarea_element(props, true))
+        div class=(shared::render_classes(&wrapper_classes)) data-auto-grow="true" {
+            (textarea_element(props, prefix_a, prefix_b, true))
         }
         @if props.validation.error && props.validation.show_error && !props.error_message.is_empty() {
             p id=(props.get_error_id()) class="mt-1 text-sm text-destructive" role="alert" {
@@ -503,9 +565,18 @@ pub fn AutoGrowTextarea(props: &TextareaProps) -> Markup {
 }
 
 #[must_use]
-/// Renders textarea with char count markup.
-pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) -> Markup {
-    let label = label.into();
+/// Renders auto grow textarea markup.
+pub fn AutoGrowTextarea(props: &TextareaProps) -> Markup {
+    render_auto_grow_textarea_with_prefix_classes(props, "", "")
+}
+
+/// Renders textarea-with-char-count markup using extra prefix classes without cloning `props`.
+pub(crate) fn render_textarea_with_char_count_with_prefix_classes(
+    props: &TextareaProps,
+    prefix_a: &str,
+    prefix_b: &str,
+    label: &str,
+) -> Markup {
     html! {
         div class="space-y-2" {
             @if !label.is_empty() {
@@ -514,7 +585,7 @@ pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) ->
                         for=[shared::optional_attr(&props.id)]
                         class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
                     {
-                        (&label)
+                        (label)
                         @if props.input.required {
                             span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                                 (shared::default_strings().input_required_symbol)
@@ -522,7 +593,7 @@ pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) ->
                         }
                     }
                     @if props.max_length > 0 {
-                        span class=(shared::build_classes(&[
+                        span class=(shared::render_classes(&[
                             if props.is_at_max_length() { "text-destructive" } else { "" },
                             "text-xs text-muted-foreground",
                         ])) {
@@ -531,19 +602,26 @@ pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) ->
                     }
                 }
             }
-            (Textarea(props))
+            (render_textarea_with_prefix_classes(props, prefix_a, prefix_b))
         }
     }
 }
 
 #[must_use]
-/// Renders rich textarea markup.
-pub fn RichTextarea(
+/// Renders textarea with char count markup.
+pub fn TextareaWithCharCount(props: &TextareaProps, label: impl Into<String>) -> Markup {
+    let label = label.into();
+    render_textarea_with_char_count_with_prefix_classes(props, "", "", &label)
+}
+
+/// Renders rich textarea markup using extra prefix classes without cloning `props`.
+pub(crate) fn render_rich_textarea_with_prefix_classes(
     props: &TextareaProps,
-    label: impl Into<String>,
+    prefix_a: &str,
+    prefix_b: &str,
+    label: &str,
     toolbar_actions: Option<Markup>,
 ) -> Markup {
-    let label = label.into();
     html! {
         div class="space-y-2" {
             @if !label.is_empty() {
@@ -551,7 +629,7 @@ pub fn RichTextarea(
                     for=[shared::optional_attr(&props.id)]
                     class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
                 {
-                    (&label)
+                    (label)
                     @if props.input.required {
                         span class="text-destructive ml-1" aria-label=(shared::default_strings().input_required_aria_label) {
                             (shared::default_strings().input_required_symbol)
@@ -566,11 +644,22 @@ pub fn RichTextarea(
                     }
                 }
                 div class="p-2" {
-                    (Textarea(props))
+                    (render_textarea_with_prefix_classes(props, prefix_a, prefix_b))
                 }
             }
         }
     }
+}
+
+#[must_use]
+/// Renders rich textarea markup.
+pub fn RichTextarea(
+    props: &TextareaProps,
+    label: impl Into<String>,
+    toolbar_actions: Option<Markup>,
+) -> Markup {
+    let label = label.into();
+    render_rich_textarea_with_prefix_classes(props, "", "", &label, toolbar_actions)
 }
 
 #[cfg(test)]

@@ -302,16 +302,33 @@ impl TooltipContentProps {
     }
 }
 
+/// Renders either a numeric tooltip delay or a borrowed fallback attribute value without allocating.
+enum TooltipDelayAttr<'a> {
+    /// Positive millisecond delay.
+    Int(i32),
+    /// Borrowed custom attribute value.
+    Str(&'a str),
+}
+
+impl maud::Render for TooltipDelayAttr<'_> {
+    fn render_to(&self, output: &mut String) {
+        match *self {
+            Self::Int(value) => value.render_to(output),
+            Self::Str(value) => value.render_to(output),
+        }
+    }
+}
+
 #[must_use]
 /// Renders tooltip markup.
 pub fn Tooltip(props: &TooltipProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
     html! {
         div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&["relative inline-flex", props.class.as_str()]))
+            id=[shared::attr_or(attrs, "id", &props.id)]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
         }
@@ -325,17 +342,61 @@ pub fn TooltipTrigger(
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
     let children: &Markup = children.borrow();
-    let attrs = props.build_trigger_attributes();
+    let attrs = &props.attributes;
+    let aria_describedby = if props.tooltip_id.is_empty() {
+        shared::attr_or(attrs, "aria-describedby", &props.aria_described_by)
+    } else {
+        Some(props.tooltip_id.as_str())
+    };
     html! {
         div
-            class=(props.build_classes())
-            aria-label=[shared::attr_value(&attrs, "aria-label")]
-            aria-describedby=[shared::attr_value(&attrs, "aria-describedby")]
-            data-tooltip-trigger=[shared::attr_value(&attrs, "data-tooltip-trigger")]
-            id=[shared::attr_value(&attrs, "id")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
+            class=(shared::render_classes(&["cursor-help", props.class.as_str()]))
+            aria-label=[shared::attr_or(attrs, "aria-label", &props.aria_label)]
+            aria-describedby=[aria_describedby]
+            data-tooltip-trigger=[shared::attr_or(attrs, "data-tooltip-trigger", &props.tooltip_id)]
+            id=[shared::attr_value(attrs, "id")]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
         {
             (children)
+        }
+    }
+}
+
+#[must_use]
+/// Renders tooltip content markup with optional extra classes appended.
+pub(crate) fn render_tooltip_content_with_extra_class(
+    props: &TooltipContentProps,
+    children: impl std::borrow::Borrow<Markup>,
+    extra_class: &str,
+) -> Markup {
+    let children: &Markup = children.borrow();
+    let attrs = &props.attributes;
+    let delay = if props.delay > 0 {
+        Some(TooltipDelayAttr::Int(props.delay))
+    } else {
+        shared::attr_value(attrs, "data-tooltip-delay").map(TooltipDelayAttr::Str)
+    };
+    html! {
+        div
+            class=(shared::render_classes(&[
+                "absolute z-50 hidden px-3 py-2 text-sm text-popover-foreground bg-popover rounded-md shadow-sm whitespace-nowrap pointer-events-none",
+                shared::tooltip_position_classes(props.position),
+                shared::tooltip_animation_classes(props.position),
+                props.class.as_str(),
+                extra_class,
+            ]))
+            id=[shared::attr_or(attrs, "id", &props.tooltip_id)]
+            role=[shared::attr_or(attrs, "role", &props.role)]
+            data-tooltip-content=[shared::optional_attr(&props.tooltip_id)]
+            data-tooltip-position=[shared::attr_or(attrs, "data-tooltip-position", props.position)]
+            data-tooltip-delay=[delay]
+            data-testid=[shared::attr_value(attrs, "data-testid")]
+        {
+            @if props.content.is_empty() {
+                (children)
+            } @else {
+                (&props.content)
+            }
         }
     }
 }
@@ -346,25 +407,7 @@ pub fn TooltipContent(
     props: &TooltipContentProps,
     children: impl std::borrow::Borrow<Markup>,
 ) -> Markup {
-    let children: &Markup = children.borrow();
-    let attrs = props.build_content_attributes();
-    html! {
-        div
-            class=(props.build_classes())
-            id=[shared::attr_value(&attrs, "id")]
-            role=[shared::attr_value(&attrs, "role")]
-            data-tooltip-content=[shared::attr_value(&attrs, "data-tooltip-content")]
-            data-tooltip-position=[shared::attr_value(&attrs, "data-tooltip-position")]
-            data-tooltip-delay=[shared::attr_value(&attrs, "data-tooltip-delay")]
-            data-testid=[shared::attr_value(&attrs, "data-testid")]
-        {
-            @if props.content.is_empty() {
-                (children)
-            } @else {
-                (&props.content)
-            }
-        }
-    }
+    render_tooltip_content_with_extra_class(props, children, "")
 }
 
 #[must_use]

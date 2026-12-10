@@ -23,7 +23,9 @@ pub enum ClusterClientError<Backend> {
     /// The request failed its declared schema validation. Retains the `SchemaIssue` detail.
     RequestSchema(/** Diagnostic for the request that failed schema validation. */ SchemaIssue),
     /// The reply failed its declared schema validation. Retains the `SchemaIssue` detail.
-    ReplySchema(/** Diagnostic for the recorded reply that failed schema validation. */ SchemaIssue),
+    ReplySchema(
+        /** Diagnostic for the recorded reply that failed schema validation. */ SchemaIssue,
+    ),
     /// RPC framing or envelope validation failed. Retains the `RpcWireError` detail.
     Wire(/** Framing or envelope failure detected before typed handling. */ RpcWireError),
     /// The provider may have accepted the request before acknowledgement was

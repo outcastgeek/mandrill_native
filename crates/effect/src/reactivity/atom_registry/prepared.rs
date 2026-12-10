@@ -183,19 +183,19 @@ impl PreparedGraph {
         proposed: &[AtomId],
         walk: &mut FixedVector<'static, AtomId>,
     ) -> Result<(), PreparedAtomRegistryError> {
-        for dependency in proposed {
-            if self.node(dependency).is_none() {
-                return Err(AtomRegistryError::Missing(dependency.clone()).into());
-            }
-            if dependency != id {
-                self.walk(dependency, WalkDirection::Dependencies, walk);
-            }
-            if dependency == id || walk.as_slice().contains(id) {
-                return Err(AtomRegistryError::DependencyCycle {
-                    atom: id.clone(),
-                    through: dependency.clone(),
+        if !proposed.is_empty() {
+            self.walk_dependents(id, walk);
+            for dependency in proposed {
+                if self.node(dependency).is_none() {
+                    return Err(AtomRegistryError::Missing(dependency.clone()).into());
                 }
-                .into());
+                if walk.as_slice().binary_search(dependency).is_ok() {
+                    return Err(AtomRegistryError::DependencyCycle {
+                        atom: id.clone(),
+                        through: dependency.clone(),
+                    }
+                    .into());
+                }
             }
         }
         let retained = self
@@ -222,23 +222,14 @@ impl PreparedGraph {
 
     // Every traversed endpoint is a live node. A key is added only once, so
     // the node-width workspace never needs to allocate or reject mid-walk.
-    fn walk(
-        &self,
-        start: &AtomId,
-        direction: WalkDirection,
-        work: &mut FixedVector<'static, AtomId>,
-    ) {
+    fn walk_dependents(&self, start: &AtomId, work: &mut FixedVector<'static, AtomId>) {
         work.clear();
         work.push_reserved(start.clone());
         let mut position = 0;
         while let Some(current) = work.as_slice().get(position).cloned() {
             for edge in self.edges.as_slice() {
-                let (from, to) = match direction {
-                    WalkDirection::Dependencies => (&edge.dependent, &edge.dependency),
-                    WalkDirection::Dependents => (&edge.dependency, &edge.dependent),
-                };
-                if from == &current && !work.as_slice().contains(to) {
-                    work.push_reserved(to.clone());
+                if edge.dependency == current && !work.as_slice().contains(&edge.dependent) {
+                    work.push_reserved(edge.dependent.clone());
                 }
             }
             position += 1;
@@ -253,12 +244,6 @@ impl PreparedGraph {
             }
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum WalkDirection {
-    Dependencies,
-    Dependents,
 }
 
 fn remember<T>(values: &mut FixedVector<'static, T>, value: T) -> Result<(), MemoryError> {
@@ -426,7 +411,7 @@ impl PreparedAtomRegistry {
         dependencies: impl IntoIterator<Item = AtomId>,
     ) -> Result<(), PreparedAtomRegistryError> {
         self.check_owner(owner)?;
-        let mut work = Workspace(self.operations.try_checkout()?);
+        let mut work = Workspace(self.operations.checkout()?);
         for dependency in dependencies {
             self.check_identity(&dependency)?;
             if !work.0.proposed.as_slice().contains(&dependency) {
@@ -490,7 +475,7 @@ impl PreparedAtomRegistry {
             return Err(AtomRegistryError::NotDerived(owner.id.clone()).into());
         }
         let generation = graph.stamp(&owner.id)?;
-        let observed = self.evaluations.try_checkout()?;
+        let observed = self.evaluations.checkout()?;
         let node = graph
             .node_mut(&owner.id)
             .ok_or_else(|| AtomRegistryError::Missing(owner.id.clone()))?;
@@ -603,7 +588,7 @@ impl PreparedAtomRegistry {
         {
             return Ok(false);
         }
-        let mut work = Workspace(self.operations.try_checkout()?);
+        let mut work = Workspace(self.operations.checkout()?);
         let work = &mut *work.0;
         if install_dependencies {
             for (dependency, _) in evaluation.observed.as_slice() {
@@ -637,7 +622,9 @@ impl PreparedAtomRegistry {
             return Ok(false);
         }
         let stamp = graph.stamp(id)?;
-        graph.walk(id, WalkDirection::Dependents, &mut work.walk);
+        if !install_dependencies || proposed.is_empty() {
+            graph.walk_dependents(id, &mut work.walk);
+        }
         let affected = work.walk.as_slice();
         self.invalidations.publish_guarded(
             affected.iter().map(AtomId::invalidation_key),
@@ -673,8 +660,8 @@ impl PreparedAtomRegistry {
         let id = &owner.id;
         graph.owned(owner)?;
         let stamp = graph.stamp(id)?;
-        let mut work = Workspace(self.operations.try_checkout()?);
-        graph.walk(id, WalkDirection::Dependents, &mut work.0.walk);
+        let mut work = Workspace(self.operations.checkout()?);
+        graph.walk_dependents(id, &mut work.0.walk);
         let affected = work.0.walk.as_slice();
         self.invalidations.publish_guarded(
             affected.iter().map(AtomId::invalidation_key),
@@ -709,11 +696,16 @@ impl PreparedAtomRegistry {
         let Ok(position) = graph.position(id) else {
             return Ok(false);
         };
-        if graph.node(id).is_none_or(|node| node.owner != owner.stamp) {
+        if graph
+            .nodes
+            .as_slice()
+            .get(position)
+            .is_none_or(|(_, node)| node.owner != owner.stamp)
+        {
             return Ok(false);
         }
-        let mut work = Workspace(self.operations.try_checkout()?);
-        graph.walk(id, WalkDirection::Dependents, &mut work.0.walk);
+        let mut work = Workspace(self.operations.checkout()?);
+        graph.walk_dependents(id, &mut work.0.walk);
         let affected = work.0.walk.as_slice();
         self.invalidations.publish_guarded(
             affected.iter().map(AtomId::invalidation_key),

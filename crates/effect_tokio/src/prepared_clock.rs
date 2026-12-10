@@ -173,15 +173,24 @@ enum WaitDeadline {
     /// Establish a deadline this duration after the timer’s first poll.
     Relative(#[doc = "Delay measured from the reserved timer’s first poll."] Duration),
     /// Use an already observed native deadline without resetting its elapsed budget.
-    Absolute(#[doc = "Previously observed deadline in the supplying runtime’s time domain."] TokioInstant),
+    Absolute(
+        #[doc = "Previously observed deadline in the supplying runtime’s time domain."]
+        TokioInstant,
+    ),
 }
 
 /// Lifecycle of a native timer frame from reservation through pinned execution to retirement.
 enum Timer {
     /// Own an unused timer frame that has not registered native work.
-    Reserved(#[doc = "Exclusive unused frame retained until initialization or reservation rollback."] FrameReservation<'static, Sleep>),
+    Reserved(
+        #[doc = "Exclusive unused frame retained until initialization or reservation rollback."]
+        FrameReservation<'static, Sleep>,
+    ),
     /// Own a pinned native timer registered with the supplied runtime.
-    Running(#[doc = "Pinned native Sleep retained until completion or withdrawal."] PinnedValue<'static, Sleep>),
+    Running(
+        #[doc = "Pinned native Sleep retained until completion or withdrawal."]
+        PinnedValue<'static, Sleep>,
+    ),
     /// Timer backing has retired and no native wait remains.
     Complete,
 }

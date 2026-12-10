@@ -103,6 +103,20 @@ struct RunFrames(HasMemory, Movable, UnsafeAuditedCapture):
         context._work_frames = work^
         context._cleanup_frames = cleanup^
 
+    def _into_context(deinit self, mut context: RunContext) raises MemoryError:
+        """Transfer retained authorities directly without clone+drop locks."""
+        var cancellation: Optional[Cancellation] = None
+        if self._cancellations:
+            cancellation = self._cancellations.value().reserve_detached()
+        if self._child_cancellations:
+            if not cancellation:
+                cancellation = Cancellation.prepare(self._work)
+        context._cancellation = cancellation^
+        context._root_cancellations = self._cancellations^
+        context._child_cancellations = self._child_cancellations^
+        context._work_frames = self._work^
+        context._cleanup_frames = self._cleanup^
+
     def with_cancellation(
         deinit self, plan: MemoryPlan, runs: Int, listeners_per_run: Int
     ) raises MemoryError -> Self:

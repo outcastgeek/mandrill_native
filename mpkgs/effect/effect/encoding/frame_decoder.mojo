@@ -30,7 +30,13 @@ def _append[
         var grown = max(required, 4)
         if values.capacity() <= Int.max // 2:
             grown = max(grown, values.capacity() * 2)
-        values.reserve_capacity(memory, grown)
+        try:
+            values.reserve_capacity(memory, grown)
+        except error:
+            if grown > required:
+                values.reserve_capacity(memory, required)
+            else:
+                raise error^
     values.append(value^)
 
 

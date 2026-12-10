@@ -174,7 +174,7 @@ impl DomainInner {
         let Some(prepared) = &self.prepared else {
             return Ok(None);
         };
-        let mut control = ReleaseJournal(prepared.cleanup.try_checkout()?);
+        let mut control = ReleaseJournal(prepared.cleanup.checkout()?);
         let records = self.reserve_journals()?;
         *control
             .0

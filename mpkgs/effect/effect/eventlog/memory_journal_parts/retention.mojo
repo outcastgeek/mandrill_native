@@ -7,6 +7,27 @@ from ...core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..types import JournalStream, JournalCursor, RetentionConsumerId
 
 
+def _reserve_geometric[
+    T: Movable & Deinitable
+](
+    mut values: PreparedValues[T], memory: PreparedMemory, required: Int
+) raises MemoryError:
+    if required < 0:
+        raise MemoryError(MemoryError.InvalidRange)
+    var cap = values.capacity()
+    if required <= cap:
+        return
+    var doubled = cap * 2 if cap <= Int.max // 2 else required
+    var target = max(required, doubled)
+    if target > required:
+        try:
+            values.reserve_capacity(memory, target)
+            return
+        except:
+            pass
+    values.reserve_capacity(memory, required)
+
+
 @fieldwise_init
 struct _Tag[code: Int](ImplicitlyCopyable):
     pass
@@ -181,8 +202,8 @@ struct MemoryRetentionAuthority(Movable, UnsafeAuditedCapture):
         if index < 0:
             var consumers = PreparedValues[_Consumer](state.memory, 1)
             consumers.append(_Consumer(consumer^, checkpoint))
-            state.policies.reserve_capacity(
-                state.memory, len(state.policies) + 1
+            _reserve_geometric(
+                state.policies, state.memory, len(state.policies) + 1
             )
             state.policies.append(_Policy(stream^, consumers^, None))
             return
@@ -194,8 +215,8 @@ struct MemoryRetentionAuthority(Movable, UnsafeAuditedCapture):
                     raise RetentionError.consumer_regression()
                 prior.checkpoint = checkpoint
                 return
-        policy.consumers.reserve_capacity(
-            state.memory, len(policy.consumers) + 1
+        _reserve_geometric(
+            policy.consumers, state.memory, len(policy.consumers) + 1
         )
         policy.consumers.append(_Consumer(consumer^, checkpoint))
 
@@ -215,8 +236,8 @@ struct MemoryRetentionAuthority(Movable, UnsafeAuditedCapture):
         var index = state.find(stream)
         if index < 0:
             var consumers = PreparedValues[_Consumer](state.memory, 0)
-            state.policies.reserve_capacity(
-                state.memory, len(state.policies) + 1
+            _reserve_geometric(
+                state.policies, state.memory, len(state.policies) + 1
             )
             state.policies.append(_Policy(stream^, consumers^, replay))
             return

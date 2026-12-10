@@ -118,7 +118,10 @@ pub unsafe extern "C" fn asgi_activate_rust_global_allocator(
             capacity: Bytes::new(total_bytes),
         }];
         let prepared = MemoryPlan::new(Bytes::new(total_bytes), &partitions)
-            .and_then(|plan| plan.policy(MemoryPolicy::BoundedAllocation).alignment(alignment))
+            .and_then(|plan| {
+                plan.policy(MemoryPolicy::BoundedAllocation)
+                    .alignment(alignment)
+            })
             .and_then(|plan| plan.metadata(PROCESS_REGION))
             .and_then(|plan| plan.prepare_in(allocator));
         let memory = match prepared {

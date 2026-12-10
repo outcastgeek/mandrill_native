@@ -684,7 +684,7 @@ enum PreparedGeneration {
     /// The normalized field set was empty and needs no provider request.
     Empty(
         /// Trimmed target language returned with the empty translation.
-        InputBytes
+        InputBytes,
     ),
     /// The normalized fields and request body are ready for the transport.
     Ready {
@@ -700,7 +700,7 @@ enum PreparedGeneration {
 /// Owns checked-out storage for normalized authoring fields.
 struct NormalizedFields(
     /// Lease of the bounded vector retaining normalized fields for response matching.
-    SlotLease<'static, FixedVector<'static, AuthoringTranslationField>>
+    SlotLease<'static, FixedVector<'static, AuthoringTranslationField>>,
 );
 /// Owns the pair of response decode and repair buffers checked out for a single call.
 struct ResponseScratch {
@@ -712,8 +712,8 @@ struct ResponseScratch {
 impl ResponseScratch {
     /// Check out and clear both working buffers before starting the request.
     fn reserve(workspace: &PreparedGeminiWorkspace) -> Result<Self, MemoryError> {
-        let mut text = workspace.response_text.try_checkout()?;
-        let mut repair = workspace.response_repair.try_checkout()?;
+        let mut text = workspace.response_text.checkout()?;
+        let mut repair = workspace.response_repair.checkout()?;
         text.clear();
         repair.clear();
         Ok(Self { text, repair })
@@ -752,20 +752,20 @@ fn prepare_generation(
 ) -> Result<PreparedGeneration, GeminiTranslatorError> {
     let mut body = workspace
         .requests
-        .try_checkout()
+        .checkout()
         .map_err(GeminiTranslatorError::Memory)?;
     let mut field_json = workspace
         .field_json
-        .try_checkout()
+        .checkout()
         .map_err(GeminiTranslatorError::Memory)?;
     let mut prompt = workspace
         .prompts
-        .try_checkout()
+        .checkout()
         .map_err(GeminiTranslatorError::Memory)?;
     let mut fields = NormalizedFields(
         workspace
             .fields
-            .try_checkout()
+            .checkout()
             .map_err(GeminiTranslatorError::Memory)?,
     );
 

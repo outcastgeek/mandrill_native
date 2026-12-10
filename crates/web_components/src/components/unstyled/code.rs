@@ -244,22 +244,42 @@ fn copy_button(class: &'static str) -> Markup {
     }
 }
 
-#[must_use]
-/// Renders code markup.
-pub fn Code(props: &CodeProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+/// Renders `Code` with an optional prefix class before `props.class` without cloning props or attributes.
+pub(crate) fn render_code_with_prefix(
+    props: &CodeProps,
+    prefix_class: &str,
+    children: impl std::borrow::Borrow<Markup>,
+) -> Markup {
     let children = children.borrow();
-    let attrs = props.build_attributes();
+    let attrs = &props.attributes;
+    let start_line_str = (props.start_line > 1).then(|| props.start_line.to_string());
+    let data_start = start_line_str
+        .as_deref()
+        .or_else(|| shared::attr_value(attrs, "data-start"));
+    let data_highlight = shared::attr_or(attrs, "data-highlight-lines", &props.highlight_lines);
     if props.inline {
+        let size_class = match props.size {
+            shared::SIZE_XS => "text-xs",
+            shared::SIZE_MD => "text-base",
+            shared::SIZE_LG => "text-lg",
+            _ => "text-sm",
+        };
+        let class_parts = [
+            "font-mono bg-muted px-1.5 py-0.5 rounded",
+            size_class,
+            prefix_class,
+            props.class.as_str(),
+        ];
         html! {
             code
-                class=(props.build_classes())
-                id=[shared::attr_value(&attrs, "id")]
-                title=[shared::attr_value(&attrs, "title")]
-                role=[shared::attr_value(&attrs, "role")]
-                aria-label=[shared::attr_value(&attrs, "aria-label")]
-                data-testid=[shared::attr_value(&attrs, "data-testid")]
-                data-highlight-lines=[shared::attr_value(&attrs, "data-highlight-lines")]
-                data-start=[shared::attr_value(&attrs, "data-start")]
+                class=(shared::render_classes(&class_parts))
+                id=[shared::attr_value(attrs, "id")]
+                title=[shared::attr_value(attrs, "title")]
+                role=[shared::attr_value(attrs, "role")]
+                aria-label=[shared::attr_value(attrs, "aria-label")]
+                data-testid=[shared::attr_value(attrs, "data-testid")]
+                data-highlight-lines=[data_highlight]
+                data-start=[data_start]
             {
                 (children)
             }
@@ -282,11 +302,11 @@ pub fn Code(props: &CodeProps, children: impl std::borrow::Borrow<Markup>) -> Ma
                     code
                         id="code-content"
                         class=[if language_class.is_empty() { None } else { Some(language_class.as_str()) }]
-                        data-language=[shared::attr_value(&attrs, "data-language")]
-                        data-highlight-lines=[shared::attr_value(&attrs, "data-highlight-lines")]
-                        data-start=[shared::attr_value(&attrs, "data-start")]
-                        title=[shared::attr_value(&attrs, "title")]
-                        aria-label=[shared::attr_value(&attrs, "aria-label")]
+                        data-language=[shared::attr_or(attrs, "data-language", &props.language)]
+                        data-highlight-lines=[data_highlight]
+                        data-start=[data_start]
+                        title=[shared::attr_value(attrs, "title")]
+                        aria-label=[shared::attr_value(attrs, "aria-label")]
                     {
                         (children)
                     }
@@ -294,6 +314,12 @@ pub fn Code(props: &CodeProps, children: impl std::borrow::Borrow<Markup>) -> Ma
             }
         }
     }
+}
+
+#[must_use]
+/// Renders code markup.
+pub fn Code(props: &CodeProps, children: impl std::borrow::Borrow<Markup>) -> Markup {
+    render_code_with_prefix(props, "", children)
 }
 
 #[must_use]
