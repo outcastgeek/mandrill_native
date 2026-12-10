@@ -149,14 +149,6 @@ impl<E: Send + 'static> FinalizerBatch<E> {
             Self::Prepared(values) => Some(values.capacity() - values.len()),
         }
     }
-    /// Returns the physical registration capacity of this adapter; the empty batch has capacity zero.
-    pub(super) fn capacity(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::System { live, .. } => live.capacity(),
-            Self::Prepared(values) => values.capacity(),
-        }
-    }
     /// Removes the newest registration so cleanup runs in reverse registration order.
     pub(crate) fn pop(&mut self) -> Option<Registered<E>> {
         match self {

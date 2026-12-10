@@ -4,7 +4,6 @@ use effect::memory::{
     Admission, AdmissionBundle, Bytes, CapacityUnit, FixedVector, MemoryError, PreparedMemory,
     RegionAllocator, RegionId, RegionalOwner, SharedSlot, SlotPool,
 };
-use futures_util::lock::Mutex;
 use std::cell::UnsafeCell;
 use std::ops::Deref;
 #[cfg(test)]
@@ -26,11 +25,14 @@ unsafe impl<T: Send + Sync> Sync for Payload<T> {}
 struct Control<T> {
     payload: SharedSlot<'static, Payload<T>>,
 }
-/// Fixed regional control registry scanned under a nonblocking reservation lock.
-type Registry<T> = Mutex<FixedVector<'static, RegionalOwner<Control<T>, RegionAllocator<'static>>>>;
+/// Per-slot nonblocking cell holding one regional control owner.
+type Cell<T> = crate::TryCell<RegionalOwner<Control<T>, RegionAllocator<'static>>>;
+/// Fixed regional control registry scanned per-slot without a global lock.
+type Registry<T> = FixedVector<'static, Cell<T>>;
 /// Reusable prepared immutable-value storage with separately retained regional controls.
 pub struct Pool<T: Send + Sync + 'static> {
     registry: SharedSlot<'static, Registry<T>>,
+    cursor: AtomicUsize,
 }
 /// Affine reservation holding exclusive publication authority and any selected quota.
 pub struct Vacancy<T: Send + Sync + 'static> {
@@ -44,9 +46,8 @@ pub struct Loan<T: Send + Sync + 'static> {
 impl<T: Send + Sync + 'static> Pool<T> {
     /// Compute payload, registry and complete regional-control backing with checked arithmetic.
     pub(crate) fn storage_bytes(count: usize) -> Result<Bytes, MemoryError> {
-        let vector =
-            std::alloc::Layout::array::<RegionalOwner<Control<T>, RegionAllocator<'static>>>(count)
-                .map_err(|_| MemoryError::InvalidLayout)?;
+        let vector = std::alloc::Layout::array::<Cell<T>>(count)
+            .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<Payload<T>>::storage_bytes(count)?
             .checked_add(SlotPool::<Registry<T>>::storage_bytes(1)?)?
             .checked_add(Bytes::new(vector.size()))?
@@ -76,38 +77,51 @@ impl<T: Send + Sync + 'static> Pool<T> {
                 },
                 memory.allocator(region)?,
             )?;
-            if let Err(control) = controls.push(control) {
-                drop(control);
+            if let Err(cell) = controls.push(crate::TryCell::new(control)) {
+                drop(cell);
                 return Err(MemoryError::NoSlot);
             }
         }
         let mut controls = Some(controls);
-        let registry = memory.slots(region, 1, |_| {
-            Ok(Mutex::new(controls.take().ok_or(MemoryError::NoSlot)?))
-        })?;
+        let registry =
+            memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
             registry: registry.checkout()?.share(),
+            cursor: AtomicUsize::new(0),
         })
     }
     /// Reserve a control with no external owner and then its optional slot quota.
-    /// Refuse immediately on registry contention, control exhaustion or quota failure.
+    /// Skips concurrently scanned slots without blocking; refuses on exhaustion or quota failure.
     pub(crate) fn reserve(
         &self,
         admission: Option<&Admission<'static, 1>>,
     ) -> Result<Vacancy<T>, MemoryError> {
         let control = {
-            let mut registry = self.registry.try_lock().ok_or(MemoryError::Busy)?;
+            let slice = self.registry.as_slice();
+            if slice.is_empty() {
+                return Err(MemoryError::NoSlot);
+            }
+            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
+            let mut busy = false;
             let mut selected = None;
-            for control in registry.as_mut_slice() {
-                if RegionalOwner::get_mut(control).is_some() {
-                    selected = Some(control.try_clone()?);
-                    break;
+            if let Some((head, tail)) = slice.split_at_checked(start) {
+                for slot in tail.iter().chain(head.iter()) {
+                    let Some(mut cell) = slot.try_lock() else {
+                        busy = true;
+                        continue;
+                    };
+                    if RegionalOwner::get_mut(&mut *cell).is_some() {
+                        selected = Some(cell.try_clone()?);
+                        break;
+                    }
                 }
             }
-            drop(registry);
-            selected
-        }
-        .ok_or(MemoryError::NoSlot)?;
+            selected.ok_or(if busy {
+                MemoryError::Busy
+            } else {
+                MemoryError::NoSlot
+            })?
+        };
         let quota = admission
             .map(|admission| admission.reserve([1], [0]))
             .transpose()?;

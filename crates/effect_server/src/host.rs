@@ -19,6 +19,7 @@ use effect::{
 };
 use futures_util::StreamExt;
 use http::{HeaderValue, Method, StatusCode};
+use http_body::Body as _;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -176,6 +177,19 @@ impl PreparedRequestQueue {
     async fn admit(&self, stop: &Cancellation) -> Result<PreparedSemaphorePermit, MemoryError> {
         if stop.is_requested() {
             return Err(MemoryError::NoSlot);
+        }
+        if let Some(permit) = self
+            .gate
+            .try_acquire_now(NonZeroUsize::MIN)
+            .map_err(|error| match error {
+                PreparedSemaphoreError::Memory(error) => error,
+                PreparedSemaphoreError::Semaphore(_) => MemoryError::NoSlot,
+            })?
+        {
+            if stop.is_requested() {
+                return Err(MemoryError::NoSlot);
+            }
+            return Ok(permit);
         }
         let deadline = tokio::time::Instant::now()
             .checked_add(self.wait)
@@ -979,6 +993,10 @@ struct Boundary<E: Send + 'static, R: Send + Sync + 'static> {
     decorators: Vec<RequestDecorator<E, R>>,
     /// Root-R outer context begins before native authentication and request selection.
     selection_decorators: Arc<[RequestDecorator<E, R>]>,
+    /// True when every registered route/fallback is an unscoped direct `Effect` without prepared-graph hooks.
+    fast_direct_routes: bool,
+    /// True when the root router installs an Effect fallback covering unmatched paths/methods.
+    has_effect_fallback: bool,
 }
 /// Native route classification is installed by Server before post-route policy selection.
 /// It carries no authentication authority; native layers retain their own ordered policy.
@@ -1213,6 +1231,98 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Iterator for ObserverEffects<E
 }
 /// Complete front-phase request bundle. Failed acquisition drops all earlier
 /// owners before returning, without mutating the incoming request.
+/// Minimal request admission for hookless fast-dispatch requests that skip control channels.
+struct FastRequestAdmission<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Optional prepared response headers slot.
+    response_headers: Option<ResponseHeaders>,
+    /// Optional prepared request base + initial snapshot slot.
+    request_storage: Option<crate::prepared_request_storage::PreparedRequestStorageReservation>,
+    /// Optional request-scoped endpoint byte leases.
+    endpoint_bytes: Option<crate::prepared_endpoint::EndpointByteLeases>,
+    /// Connection request retention released once response transmission ends.
+    retention: crate::prepared_connection_retention::RequestRetention<E, R>,
+    /// Optional slot quota from `request_controls` released before the queue permit.
+    quota: Option<effect::memory::AdmissionBundle<'static, 1>>,
+    /// Optional queue permit released strictly last once response transmission ends.
+    queue_permit: Option<PreparedSemaphorePermit>,
+}
+impl<E: Send + 'static, R: Send + Sync + 'static> FastRequestAdmission<E, R> {
+    fn reserve(
+        tracking: &crate::prepared_connection_retention::TrackedExecutor<E, R>,
+        boundary: &Boundary<E, R>,
+        queue_permit: Option<PreparedSemaphorePermit>,
+    ) -> Result<Self, effect::memory::MemoryError> {
+        let response_headers = boundary
+            .response_headers
+            .as_deref()
+            .map(crate::PreparedResponseHeadersPool::reserve)
+            .transpose()?;
+        let request_storage = boundary
+            .request_storage
+            .as_ref()
+            .map(crate::PreparedRequestStorageOwner::reserve_request)
+            .transpose()?;
+        let endpoint_bytes = boundary
+            .request_byte_pools
+            .as_deref()
+            .map(|pools| pools.reserve(None))
+            .transpose()?;
+        let retention = tracking.try_handle()?.reserve_request()?;
+        let quota = boundary
+            .request_controls
+            .as_deref()
+            .and_then(crate::prepared_request_control::RequestControlPool::reserve_quota_only)
+            .transpose()?;
+        Ok(Self {
+            response_headers,
+            request_storage,
+            endpoint_bytes,
+            retention,
+            quota,
+            queue_permit,
+        })
+    }
+}
+
+/// Owned per-request handoff state moved once into `Boundary::dispatch_fast`.
+struct FastDispatchPayload {
+    /// Request cancellation token linked to the host cancellation tree.
+    cancellation: Cancellation,
+    /// Optional pre-reserved prepared request storage.
+    request_storage: Option<crate::prepared_request_storage::PreparedRequestStorageReservation>,
+    /// Optional pre-reserved prepared response headers handle.
+    response_headers: Option<ResponseHeaders>,
+    /// Optional request-scoped endpoint byte leases.
+    endpoint_bytes: Option<crate::prepared_endpoint::EndpointByteLeases>,
+}
+
+/// Request-local handoff installed on `http::Request` extensions during hookless fast dispatch.
+#[derive(Clone)]
+struct FastDispatchSlot(Arc<MetadataLock<Option<FastDispatchPayload>>>);
+
+impl FastDispatchSlot {
+    fn new(payload: FastDispatchPayload) -> Self {
+        Self(Arc::new(MetadataLock::new(Some(payload))))
+    }
+    fn take(&self) -> Option<FastDispatchPayload> {
+        self.0.with(Option::take)
+    }
+}
+
+/// Zero-sized response marker indicating `Boundary::dispatch_fast` already applied response hooks/limits.
+#[derive(Clone, Copy)]
+struct FastEndpointHandled;
+
+/// Selected admission bundle for tracked connections (lightweight fast-dispatch or full bridge).
+#[allow(clippy::large_enum_variant)] // Keep prepared admission inline with zero extra heap allocation.
+enum TrackedAdmission<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Full prepared request admission supporting outer hooks, decorators, observers, and prepared graphs.
+    Full(PreparedRequestAdmission<E, R>),
+    /// Minimal fast-dispatch admission skipping bridge channels, watches, slots, and observer batches.
+    Fast(FastRequestAdmission<E, R>),
+}
+
+/// Prepared request owner and admission resources handed into native routing.
 struct PreparedRequestAdmission<E: Send + 'static, R: Send + Sync + 'static> {
     /// Response headers admitted before installing the request state.
     response_headers: Option<ResponseHeaders>,
@@ -2274,6 +2384,97 @@ where
         }
     }
 
+    fn can_fast_dispatch(&self) -> bool {
+        self.routing_hooks.is_empty()
+            && self.selection_decorators.is_empty()
+            && self.decorators.is_empty()
+            && self.policy.observers.is_empty()
+            && self.middleware.is_empty()
+            && self.body_pool.is_none()
+            && self.fast_direct_routes
+            && (self.response_hooks.is_empty() || self.has_effect_fallback)
+    }
+
+    fn apply_fast_response_limits(
+        &self,
+        response: &mut http::Response<Body>,
+    ) -> Result<(), crate::OutputLimit> {
+        let Some(limits) = self.response_limits else {
+            return Ok(());
+        };
+        crate::body::check_output_headers(
+            response.headers(),
+            limits.head_fields,
+            limits.head_bytes,
+            crate::OutputLimit::HeadFields,
+            crate::OutputLimit::HeadBytes,
+        )?;
+        if limits.data_frame_bytes < usize::MAX || !response.body().is_end_stream() {
+            let body = std::mem::replace(response.body_mut(), Body::empty());
+            *response.body_mut() = Body::new(crate::body::LimitedBody {
+                body,
+                limits,
+                failed: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Hookless fast-dispatch path: routes inline on the connection task with zero bridge fibers,
+    /// zero watch channels, and zero oneshot gates while preserving cancellation, drain, hooks, and limits.
+    async fn dispatch_native_fast(
+        self: Arc<Self>,
+        mut native: http::Request<Body>,
+        router: axum::Router,
+        admission: Option<FastRequestAdmission<E, R>>,
+    ) -> NativeResponse<E, R> {
+        let cancellation = match self.child_request_cancellation() {
+            Ok(child) => child,
+            Err(error) => return (admission_refusal(error, self.overload_reply), None),
+        };
+        let (request_storage, response_headers, endpoint_bytes, origin_parts) = match admission {
+            Some(admission) => (
+                admission.request_storage,
+                admission.response_headers,
+                admission.endpoint_bytes,
+                Some((admission.retention, admission.quota, admission.queue_permit)),
+            ),
+            None => (None, None, None, None),
+        };
+        native
+            .extensions_mut()
+            .insert(FastDispatchSlot::new(FastDispatchPayload {
+                cancellation,
+                request_storage,
+                response_headers,
+                endpoint_bytes,
+            }));
+        let mut response = match tower::ServiceExt::oneshot(router, native).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
+        let handled = response
+            .extensions_mut()
+            .remove::<FastEndpointHandled>()
+            .is_some();
+        if !handled && self.apply_fast_response_limits(&mut response).is_err() {
+            response = terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let origin = match origin_parts {
+            Some((retention, quota, queue_permit)) if !response.body().is_end_stream() => Some(
+                crate::prepared_transport_body::TransportOrigin::Fast(Arc::new(
+                    crate::prepared_transport_body::FastTransportOrigin {
+                        _retention: retention,
+                        _quota: quota,
+                        _queue_permit: queue_permit,
+                    },
+                )),
+            ),
+            Some(_) | None => None,
+        };
+        (response, origin)
+    }
+
     /// Retain one outer owner before native route selection and across every response body.
     async fn dispatch_native(
         self: Arc<Self>,
@@ -2281,6 +2482,9 @@ where
         router: axum::Router,
         admission: Option<PreparedRequestAdmission<E, R>>,
     ) -> NativeResponse<E, R> {
+        if admission.is_none() && self.can_fast_dispatch() {
+            return self.dispatch_native_fast(native, router, None).await;
+        }
         let NativeDispatchPreparation {
             _queue_permit,
             routing,
@@ -2916,7 +3120,7 @@ where
         &self,
         owner: Arc<Self>,
         work: NativeSelectionWork<E, R>,
-        decorated_request: &Request,
+        decorated_request: Option<&Request>,
     ) -> Exit<Effect<(), E, R>, E> {
         let NativeSelectionWork {
             request,
@@ -2957,7 +3161,9 @@ where
                     )
                     .await
             });
-        if capacity.is_none() {
+        if capacity.is_none()
+            && let Some(decorated_request) = decorated_request
+        {
             for decorate in self.selection_decorators.iter().rev() {
                 selection_program = decorate(
                     match decorated_request.try_clone() {
@@ -3038,6 +3244,7 @@ where
 
     /// Run native transforms once before matching; select R after native auth/culture,
     /// then let outer decorators own routing/body work and typed cleanup settlement.
+    #[allow(clippy::too_many_lines)]
     async fn execute_native(
         self: Arc<Self>,
         mut routing: crate::RoutingRequest,
@@ -3114,10 +3321,14 @@ where
         };
         Self::reconcile_native_classification(&mut progress, &output, matched);
         let owner = self.clone();
-        let decorated_request = match request.try_clone() {
-            Ok(request) => request,
-            Err(error) => {
-                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+        let decorated_request = if self.selection_decorators.is_empty() {
+            None
+        } else {
+            match request.try_clone() {
+                Ok(request) => Some(request),
+                Err(error) => {
+                    return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                }
             }
         };
         let selection_program = match self
@@ -3137,7 +3348,7 @@ where
                     selection_start,
                     matched,
                 },
-                &decorated_request,
+                decorated_request.as_ref(),
             )
             .into_failure()
         {
@@ -3819,15 +4030,739 @@ where
         })
     }
 
-    /// Admit managed request work before returning its native response observer.
-    async fn dispatch(
+    /// Inline execution for direct unscoped endpoints on hookless servers.
+    #[allow(clippy::too_many_lines)]
+    async fn dispatch_fast(
         self: Arc<Self>,
         native: http::Request<Body>,
+        fast: FastDispatchPayload,
+        select: impl FnOnce(crate::Captures) -> (crate::Captures, Result<Endpoint<E, R>, ServerError>),
+        metadata: crate::Registration,
+        captures: crate::Captures,
+        resources: EndpointDispatchResources,
+    ) -> http::Response<Body> {
+        let refuse = |error| admission_refusal(error, resources.on_capacity);
+        let request = match (&self.request_storage, fast.request_storage) {
+            (Some(_), Some(reservation)) => {
+                Request::from_reserved_native(native, fast.cancellation, reservation)
+            }
+            (Some(pool), None) => Request::try_from_native_in(native, fast.cancellation, pool),
+            (None, _) => Request::from_native(native, fast.cancellation),
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => return refuse(error),
+        };
+        if let Some(leases) = fast.endpoint_bytes
+            && let Err(error) = request.install_shared_endpoint_bytes(leases)
+        {
+            return refuse(error);
+        }
+        if let Some(leases) = resources.bytes {
+            request.install_endpoint_bytes(leases);
+        }
+        request.insert_extension(fast.response_headers.unwrap_or_default());
+        let mut disconnected = RequestDisconnect {
+            request: match request.try_clone() {
+                Ok(request) => request,
+                Err(error) => return refuse(error),
+            },
+            armed: true,
+        };
+        let (captures, selected) = select(captures);
+        classify_endpoint_request(&request, metadata, captures);
+        let (endpoint, pre_error) = match selected {
+            Ok(endpoint) => (Some(endpoint), None),
+            Err(error) => (None, Some((self.policy.native_error)(error))),
+        };
+        let on_error = endpoint
+            .as_ref()
+            .and_then(|endpoint| endpoint.on_error.clone())
+            .unwrap_or_else(|| self.policy.on_error.clone());
+        let mut selected_env = self.environment.clone();
+        let mut selected_request = false;
+        let mut failure = pre_error.map(Exit::Fail);
+        if failure.is_none() {
+            for hook in &self.hooks {
+                let hook_request = match request.try_clone() {
+                    Ok(request) => request,
+                    Err(error) => return refuse(error),
+                };
+                let exit = effect::effect! {
+                    run_in_context;
+                    context: self.context,
+                    program: hook(hook_request),
+                    environment: self.environment.clone(),
+                }
+                .await;
+                if !matches!(exit, Exit::Success(())) {
+                    failure = Some(exit);
+                    break;
+                }
+            }
+        }
+        if failure.is_none() {
+            let bind_request = match request.try_clone() {
+                Ok(request) => request,
+                Err(error) => return refuse(error),
+            };
+            match effect::effect! {
+                run_in_context;
+                context: self.context,
+                program: (self.binding.resolve)(bind_request),
+                environment: self.environment.clone(),
+            }
+            .await
+            {
+                Exit::Success(environment) => {
+                    selected_env = environment;
+                    selected_request = true;
+                }
+                Exit::Fail(error) => failure = Some(Exit::Fail(error)),
+                Exit::Die(defect) => failure = Some(Exit::Die(defect)),
+                Exit::Interrupted => failure = Some(Exit::Interrupted),
+                Exit::FinalizationFailed(failed) => {
+                    failure = Some(Exit::FinalizationFailed(failed));
+                }
+            }
+        }
+        if failure.is_none() {
+            let accepts = request.with_extensions(|extensions| {
+                extensions
+                    .get::<crate::Registration>()
+                    .map_or_default(|meta| meta.accepts.clone())
+            });
+            if !accepts.is_empty() {
+                match request.validated_content_type() {
+                    Ok(Some(actual))
+                        if accepts
+                            .iter()
+                            .any(|expected| media_matches(expected, actual)) => {}
+                    Ok(_) => {
+                        failure = Some(Exit::Fail((self.policy.native_error)(
+                            ServerError::Invalid(
+                                "request content type not registered in accepts".into(),
+                            ),
+                        )));
+                    }
+                    Err(error) => {
+                        failure = Some(Exit::Fail((self.policy.native_error)(error)));
+                    }
+                }
+            }
+        }
+        let outcome: Exit<Reply<E, R>, E> = match failure {
+            Some(Exit::Fail(error)) => Exit::Fail(error),
+            Some(Exit::Die(defect)) => Exit::Die(defect),
+            Some(Exit::Interrupted) => Exit::Interrupted,
+            Some(Exit::FinalizationFailed(failed)) => Exit::FinalizationFailed(failed),
+            Some(Exit::Success(())) | None => {
+                let Some(direct_effect) = endpoint.and_then(|endpoint| endpoint.direct_effect)
+                else {
+                    return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+                };
+                self.run_fast_effect(
+                    direct_effect,
+                    &request,
+                    selected_env.clone(),
+                    selected_request,
+                )
+                .await
+            }
+        };
+        let outcome = match outcome {
+            Exit::Fail(error) => {
+                self.run_fast_effect(
+                    on_error(error),
+                    &request,
+                    selected_env.clone(),
+                    selected_request,
+                )
+                .await
+            }
+            Exit::Success(reply) => Exit::Success(reply),
+            Exit::Die(defect) => Exit::Die(defect),
+            Exit::Interrupted => Exit::Interrupted,
+            Exit::FinalizationFailed(failed) => Exit::FinalizationFailed(failed),
+        };
+        let Exit::Success(reply) = outcome else {
+            return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        match reply.try_into_immediate_native() {
+            Ok(mut response) => {
+                if let Err(limit) =
+                    apply_request_response_headers(&request, response.headers_mut())
+                {
+                    let err = (self.policy.native_error)(ServerError::OutputLimit(limit));
+                    let recovered = self
+                        .run_fast_effect(
+                            on_error(err),
+                            &request,
+                            selected_env.clone(),
+                            selected_request,
+                        )
+                        .await;
+                    let Exit::Success(reply) = recovered else {
+                        return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+                    };
+                    return match reply.try_into_immediate_native() {
+                        Ok(mut recovered_resp) => {
+                            if self.apply_fast_response_limits(&mut recovered_resp).is_err() {
+                                return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+                            }
+                            disconnected.armed = false;
+                            recovered_resp.extensions_mut().insert(FastEndpointHandled);
+                            recovered_resp
+                        }
+                        Err(reply) => {
+                            self.dispatch_fast_deferred_reply(
+                                reply,
+                                request,
+                                selected_env,
+                                on_error,
+                                &mut disconnected,
+                            )
+                            .await
+                        }
+                    };
+                }
+                let produces = request.with_extensions(|extensions| {
+                    extensions
+                        .get::<crate::Registration>()
+                        .map_or_default(|meta| meta.produces.clone())
+                });
+                if let Some(actual) = response.headers().get(http::header::CONTENT_TYPE)
+                    && !produces.is_empty()
+                    && !produces
+                        .iter()
+                        .any(|expected| media_matches(expected, actual))
+                {
+                    let err = (self.policy.native_error)(ServerError::Invalid(
+                        "response content type not registered in produces".into(),
+                    ));
+                    let recovered = self
+                        .run_fast_effect(
+                            on_error(err),
+                            &request,
+                            selected_env.clone(),
+                            selected_request,
+                        )
+                        .await;
+                    let Exit::Success(reply) = recovered else {
+                        return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+                    };
+                    return match reply.try_into_immediate_native() {
+                        Ok(mut recovered_resp) => {
+                            if self.apply_fast_response_limits(&mut recovered_resp).is_err() {
+                                return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+                            }
+                            disconnected.armed = false;
+                            recovered_resp.extensions_mut().insert(FastEndpointHandled);
+                            recovered_resp
+                        }
+                        Err(reply) => {
+                            self.dispatch_fast_deferred_reply(
+                                reply,
+                                request,
+                                selected_env,
+                                on_error,
+                                &mut disconnected,
+                            )
+                            .await
+                        }
+                    };
+                }
+                for hook in self.response_hooks.iter() {
+                    let hook_request = match request.try_clone() {
+                        Ok(request) => request,
+                        Err(error) => return refuse(error),
+                    };
+                    match effect::effect! {
+                        run_in_context;
+                        context: self.context,
+                        program: hook(hook_request, response),
+                        environment: selected_env.clone(),
+                    }
+                    .await
+                    {
+                        Exit::Success(next) => response = next,
+                        Exit::Fail(error) => {
+                            let recovered = self
+                                .run_fast_effect(
+                                    on_error(error),
+                                    &request,
+                                    selected_env.clone(),
+                                    selected_request,
+                                )
+                                .await;
+                            let Exit::Success(reply) = recovered else {
+                                return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+                            };
+                            return match reply.try_into_immediate_native() {
+                                Ok(mut recovered_resp) => {
+                                    if self
+                                        .apply_fast_response_limits(&mut recovered_resp)
+                                        .is_err()
+                                    {
+                                        return terminal_response(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                        );
+                                    }
+                                    disconnected.armed = false;
+                                    recovered_resp
+                                        .extensions_mut()
+                                        .insert(FastEndpointHandled);
+                                    recovered_resp
+                                }
+                                Err(reply) => {
+                                    self.dispatch_fast_deferred_reply(
+                                        reply,
+                                        request,
+                                        selected_env,
+                                        on_error,
+                                        &mut disconnected,
+                                    )
+                                    .await
+                                }
+                            };
+                        }
+                        Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => {
+                            return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+                        }
+                    }
+                }
+                if self.apply_fast_response_limits(&mut response).is_err() {
+                    return terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                disconnected.armed = false;
+                response.extensions_mut().insert(FastEndpointHandled);
+                response
+            }
+            Err(reply) => {
+                self.dispatch_fast_deferred_reply(
+                    reply,
+                    request,
+                    selected_env,
+                    on_error,
+                    &mut disconnected,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn run_fast_effect<A: Send + 'static>(
+        &self,
+        program: Effect<A, E, R>,
+        request: &Request,
+        environment: Arc<R>,
+        selected_request: bool,
+    ) -> Exit<A, E> {
+        let selected_cancel = match environment.cancellation().try_clone() {
+            Ok(token) => token,
+            Err(error) => return Exit::Fail((self.policy.native_error)(ServerError::Memory(error))),
+        };
+        let request_cancel = match request.cancellation().try_clone() {
+            Ok(token) => token,
+            Err(error) => return Exit::Fail((self.policy.native_error)(ServerError::Memory(error))),
+        };
+        if selected_request && request_cancel.is_requested() {
+            let _ = selected_cancel.request();
+        }
+        let reactor = environment.tokio().clone();
+        let run = native_io(reactor, async {
+            if selected_request {
+                effect::effect! {
+                    run_cancellable_in_context;
+                    context: self.context,
+                    program: program,
+                    environment: environment,
+                }
+                .await
+            } else {
+                effect::effect! {
+                    run_in_context;
+                    context: self.context,
+                    program: program,
+                    environment: environment,
+                }
+                .await
+            }
+        });
+        pin!(run);
+        select! {
+            biased;
+            exit = &mut run => exit,
+            () = request_cancel.cancelled() => {
+                if selected_request {
+                    let _ = selected_cancel.request();
+                }
+                run.await
+            }
+        }
+    }
+
+    /// Hand a non-immediate reply (streaming body, `Reply::native_owned`, WebSocket upgrade,
+    /// trailers, or file) to one forked host-scope task so producers survive response commitment.
+    #[allow(clippy::too_many_lines)]
+    async fn dispatch_fast_deferred_reply(
+        self: Arc<Self>,
+        reply: Reply<E, R>,
+        request: Request,
+        selected_env: Arc<R>,
+        on_error: Arc<ErrorRenderer<E, R>>,
+        disconnected: &mut RequestDisconnect,
+    ) -> http::Response<Body> {
+        let (send, receive) = oneshot::channel::<http::Response<Body>>();
+        let sender = Arc::new(Mutex::new(Some(send)));
+        let reply_slot = Arc::new(Mutex::new(Some(reply)));
+        let owner = self.clone();
+        let response_hooks = self.response_hooks.clone();
+        let policy = self.policy.clone();
+        let task = effect_scope! {
+            storage: &self.scopes.value().storage,
+            execution: &self.scopes.value().execution,
+            body: move |scope| {
+                let reply_slot = Arc::clone(&reply_slot);
+                let sender = Arc::clone(&sender);
+                let request = request.try_clone();
+                let policy = policy.clone();
+                let response_hooks = response_hooks.clone();
+                let on_error = on_error.clone();
+                let owner = owner.clone();
+                crate::endpoint::native_once(move |env: Arc<R>, context| async move {
+                    let request = match request {
+                        Ok(request) => request,
+                        Err(error) => {
+                            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+                        }
+                    };
+                    let Some(mut reply) = reply_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    else {
+                        return Exit::Die(Defect::static_message("fast deferred reply consumed"));
+                    };
+                    if let Err(limit) =
+                        apply_request_response_headers(&request, &mut reply.headers)
+                    {
+                        let err = (policy.native_error)(ServerError::OutputLimit(limit));
+                        let recovered = effect::effect! {
+                            run_in_context;
+                            context: context,
+                            program: on_error(err),
+                            environment: env.clone(),
+                        }
+                        .await;
+                        match recovered {
+                            Exit::Success(next) => reply = next,
+                            Exit::Fail(e) => return Exit::Fail(e),
+                            Exit::Die(d) => return Exit::Die(d),
+                            Exit::Interrupted => return Exit::Interrupted,
+                            Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
+                        }
+                    }
+                    let prepare_request = match request.try_clone() {
+                        Ok(request) => request,
+                        Err(error) => {
+                            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+                        }
+                    };
+                    let prepare_scope = match scope.try_clone() {
+                        Ok(scope) => scope,
+                        Err(error) => {
+                            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+                        }
+                    };
+                    let prepared = effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: reply.prepare(
+                            prepare_request,
+                            prepare_scope,
+                            policy.body,
+                            policy.native_error.clone(),
+                            None,
+                        ),
+                        environment: env.clone(),
+                    }
+                    .await;
+                    let mut prepared = match prepared {
+                        Exit::Success(prepared) => prepared,
+                        Exit::Fail(error) => {
+                            let recovered = effect::effect! {
+                                run_in_context;
+                                context: context,
+                                program: on_error(error),
+                                environment: env.clone(),
+                            }
+                            .await;
+                            let Exit::Success(fallback_reply) = recovered else {
+                                return Exit::Success(());
+                            };
+                            let req2 = match request.try_clone() {
+                                Ok(req) => req,
+                                Err(err) => {
+                                    return Exit::Fail((policy.native_error)(ServerError::Memory(
+                                        err,
+                                    )));
+                                }
+                            };
+                            let scope2 = match scope.try_clone() {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    return Exit::Fail((policy.native_error)(ServerError::Memory(
+                                        err,
+                                    )));
+                                }
+                            };
+                            match effect::effect! {
+                                run_in_context;
+                                context: context,
+                                program: fallback_reply.prepare(
+                                    req2,
+                                    scope2,
+                                    policy.body,
+                                    policy.native_error.clone(),
+                                    None,
+                                ),
+                                environment: env.clone(),
+                            }
+                            .await
+                            {
+                                Exit::Success(prepared) => prepared,
+                                Exit::Fail(e) => return Exit::Fail(e),
+                                Exit::Die(d) => return Exit::Die(d),
+                                Exit::Interrupted => return Exit::Interrupted,
+                                Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
+                            }
+                        }
+                        Exit::Die(d) => return Exit::Die(d),
+                        Exit::Interrupted => return Exit::Interrupted,
+                        Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
+                    };
+                    let produces = request.with_extensions(|extensions| {
+                        extensions
+                            .get::<crate::Registration>()
+                            .map_or_default(|meta| meta.produces.clone())
+                    });
+                    if let Some(actual) = prepared.response.headers().get(http::header::CONTENT_TYPE)
+                        && !produces.is_empty()
+                        && !produces
+                            .iter()
+                            .any(|expected| media_matches(expected, actual))
+                    {
+                        return Exit::Fail((policy.native_error)(ServerError::Invalid(
+                            "response content type not registered in produces".into(),
+                        )));
+                    }
+                    #[cfg(feature = "websocket")]
+                    let pending_upgrade = match retain_pending_upgrade(&prepared.response) {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+                        }
+                    };
+                    #[cfg(feature = "websocket")]
+                    let pending_upgrade =
+                        std::mem::DropGuard::new(pending_upgrade, cancel_unstarted_upgrade);
+                    let mut response = Some(prepared.response);
+                    let mut finish = Some(prepared.finish);
+                    let mut replaced_producer = false;
+                    for hook in response_hooks.iter() {
+                        let hook_request = match request.try_clone() {
+                            Ok(request) => request,
+                            Err(error) => {
+                                return Exit::Fail((policy.native_error)(ServerError::Memory(
+                                    error,
+                                )));
+                            }
+                        };
+                        let Some(current) = response.take() else {
+                            return Exit::Die(Defect::static_message(
+                                "fast deferred response missing",
+                            ));
+                        };
+                        match effect::effect! {
+                            run_in_context;
+                            context: context,
+                            program: hook(hook_request, current),
+                            environment: env.clone(),
+                        }
+                        .await
+                        {
+                            Exit::Success(next) => response = Some(next),
+                            Exit::Fail(error) => {
+                                let recovered = effect::effect! {
+                                    run_in_context;
+                                    context: context,
+                                    program: on_error(error),
+                                    environment: env.clone(),
+                                }
+                                .await;
+                                let Exit::Success(fallback_reply) = recovered else {
+                                    return Exit::Success(());
+                                };
+                                let req2 = match request.try_clone() {
+                                    Ok(req) => req,
+                                    Err(err) => {
+                                        return Exit::Fail((policy.native_error)(
+                                            ServerError::Memory(err),
+                                        ));
+                                    }
+                                };
+                                let scope2 = match scope.try_clone() {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        return Exit::Fail((policy.native_error)(
+                                            ServerError::Memory(err),
+                                        ));
+                                    }
+                                };
+                                match effect::effect! {
+                                    run_in_context;
+                                    context: context,
+                                    program: fallback_reply.prepare(
+                                        req2,
+                                        scope2,
+                                        policy.body,
+                                        policy.native_error.clone(),
+                                        None,
+                                    ),
+                                    environment: env.clone(),
+                                }
+                                .await
+                                {
+                                    Exit::Success(next_prepared) => {
+                                        response = Some(next_prepared.response);
+                                        finish = Some(next_prepared.finish);
+                                        prepared.completion = next_prepared.completion;
+                                        replaced_producer = true;
+                                    }
+                                    Exit::Fail(e) => return Exit::Fail(e),
+                                    Exit::Die(d) => return Exit::Die(d),
+                                    Exit::Interrupted => return Exit::Interrupted,
+                                    Exit::FinalizationFailed(f) => {
+                                        return Exit::FinalizationFailed(f);
+                                    }
+                                }
+                                break;
+                            }
+                            Exit::Die(d) => return Exit::Die(d),
+                            Exit::Interrupted => return Exit::Interrupted,
+                            Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
+                        }
+                    }
+                    let _ = replaced_producer;
+                    let Some(mut response) = response.take() else {
+                        return Exit::Die(Defect::static_message("fast deferred response missing"));
+                    };
+                    #[cfg(feature = "websocket")]
+                    let publishes_upgrade = reconcile_pending_upgrade(
+                        pending_upgrade.as_ref(),
+                        &response,
+                        replaced_producer,
+                        &mut finish,
+                    );
+                    if owner.apply_fast_response_limits(&mut response).is_err() {
+                        #[cfg(feature = "websocket")]
+                        if publishes_upgrade && let Some(pending) = &*pending_upgrade {
+                            pending.cancel_unstarted();
+                        }
+                        drop(finish);
+                        drop(response);
+                        return Exit::Success(());
+                    }
+                    prepared.completion.arm();
+                    let tx = sender
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(tx) = tx
+                        && tx.send(response).is_err()
+                    {
+                        #[cfg(feature = "websocket")]
+                        if publishes_upgrade && let Some(pending) = &*pending_upgrade {
+                            pending.cancel_unstarted();
+                            finish = None;
+                        }
+                        let _ = request.cancellation().request();
+                    }
+                    match finish {
+                        Some(work) => {
+                            effect::effect! {
+                                run_in_context;
+                                context: context,
+                                program: work,
+                                environment: env,
+                            }
+                            .await
+                        }
+                        None => Exit::Success(()),
+                    }
+                })
+            },
+        };
+        let fork = effect::effect_scope! {
+            fork_unit_with_task_guard;
+            scope: self.scope,
+            program: effect_uninterruptible! { program: task, },
+            owner: (),
+            guard: (),
+        };
+        let admitted = effect::effect! {
+            run_in_context;
+            context: self.context,
+            program: fork,
+            environment: selected_env,
+        }
+        .await;
+        if !matches!(admitted, Exit::Success(_)) {
+            return terminal_response(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        match receive.await {
+            Ok(mut response) => {
+                #[cfg(feature = "websocket")]
+                if let Some(pending) = response
+                    .extensions_mut()
+                    .remove::<PendingUpgradeExtension>()
+                {
+                    match pending
+                        .0
+                        .and_then(crate::websocket::PendingUpgrade::activate)
+                    {
+                        Ok(()) => {}
+                        Err(error) => return admission_refusal(error, self.overload_reply),
+                    }
+                }
+                disconnected.armed = false;
+                response.extensions_mut().insert(FastEndpointHandled);
+                response
+            }
+            Err(_) => terminal_response(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    /// Admit managed request work before returning its native response observer.
+    #[allow(clippy::too_many_lines)]
+    async fn dispatch(
+        self: Arc<Self>,
+        mut native: http::Request<Body>,
         select: impl FnOnce(crate::Captures) -> (crate::Captures, Result<Endpoint<E, R>, ServerError>),
         metadata: crate::Registration,
         captures: crate::Captures,
         mut resources: EndpointDispatchResources,
     ) -> http::Response<Body> {
+        if let Some(fast) = native
+            .extensions_mut()
+            .remove::<FastDispatchSlot>()
+            .and_then(|slot| slot.take())
+        {
+            return self
+                .dispatch_fast(native, fast, select, metadata, captures, resources)
+                .await;
+        }
         let InnerDispatch {
             slot,
             output,
@@ -6246,6 +7181,7 @@ where
         Exit::Success(native)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_host_invocation<A: Send + 'static>(
         self,
         scope: Scope<E>,
@@ -6265,6 +7201,8 @@ where
             Ok(readiness) => readiness,
             Err(failure) => return failure,
         };
+        let fast_direct_routes = server.routes.has_only_direct_endpoints();
+        let has_effect_fallback = server.routes.fallback.is_some();
         let boundary = Arc::new(Boundary {
             scopes,
             request_cancellations: readiness.request_cancellations,
@@ -6300,6 +7238,8 @@ where
             middleware: server.middleware,
             decorators: server.decorators,
             selection_decorators: server.selection_decorators.into(),
+            fast_direct_routes,
+            has_effect_fallback,
         });
         let router = match Self::configured_host_router(
             server.routes,
@@ -7458,8 +8398,16 @@ where
         let late = prepared_http_timeouts.is_some_and(|timeouts| {
             service_tracking.first_head(timeouts.first_head, timeouts.idle)
         });
-        let immediate = (!late && queue_stop.is_none())
-            .then(|| PreparedRequestAdmission::reserve(&service_tracking, &boundary, None));
+        let fast_dispatch = boundary.can_fast_dispatch();
+        let immediate = (!late && queue_stop.is_none()).then(|| {
+            if fast_dispatch {
+                FastRequestAdmission::reserve(&service_tracking, &boundary, None)
+                    .map(TrackedAdmission::Fast)
+            } else {
+                PreparedRequestAdmission::reserve(&service_tracking, &boundary, None)
+                    .map(TrackedAdmission::Full)
+            }
+        });
         let tracking = service_tracking.clone();
         let boundary = boundary.clone();
         let queue_stop = queue_stop.as_ref().map(Cancellation::try_clone).transpose();
@@ -7470,16 +8418,33 @@ where
             let admission = match queue_stop {
                 Err(error) => Some(Err(error)),
                 Ok(queue_stop) => match (&boundary.request_queue, queue_stop.as_ref()) {
-                    (Some(queue), Some(stop)) if !late => {
-                        Some(queue.admit(stop).await.and_then(|permit| {
-                            PreparedRequestAdmission::reserve(&tracking, &boundary, Some(permit))
-                        }))
-                    }
+                    (Some(queue), Some(stop)) if !late => Some(queue.admit(stop).await.and_then(
+                        |permit| {
+                            if fast_dispatch {
+                                FastRequestAdmission::reserve(&tracking, &boundary, Some(permit))
+                                    .map(TrackedAdmission::Fast)
+                            } else {
+                                PreparedRequestAdmission::reserve(
+                                    &tracking,
+                                    &boundary,
+                                    Some(permit),
+                                )
+                                .map(TrackedAdmission::Full)
+                            }
+                        },
+                    )),
                     _ => immediate,
                 },
             };
             let (response, origin) = match admission {
-                Some(Ok(admission)) => {
+                Some(Ok(TrackedAdmission::Fast(admission))) => {
+                    request.extensions_mut().insert(tracking);
+                    request.extensions_mut().insert(peer);
+                    boundary
+                        .dispatch_native_fast(request.map(Body::new), router, Some(admission))
+                        .await
+                }
+                Some(Ok(TrackedAdmission::Full(admission))) => {
                     request.extensions_mut().insert(tracking);
                     request.extensions_mut().insert(peer);
                     boundary

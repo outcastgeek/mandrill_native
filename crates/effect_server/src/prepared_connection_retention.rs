@@ -632,7 +632,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ConnectionHandle<E, R> {
     /// Reserve physical request record and list position before endpoint admission.
     pub(crate) fn reserve_request(&self) -> Result<RequestRetention<E, R>, MemoryError> {
         let group = &self.group;
-        let mut state = crate::try_admission_lock(&group.state)?;
+        let mut state = group
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed {
             return Err(MemoryError::Closed);
         }
@@ -641,7 +644,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ConnectionHandle<E, R> {
             .checked_add(1)
             .ok_or(MemoryError::OwnerLimit)?;
         let owner = group.try_clone()?;
-        let record = match group.requests.try_checkout() {
+        let record = match group.requests.checkout() {
             Ok(record) => record.share(),
             Err(error) => {
                 drop(state);
@@ -693,7 +696,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ConnectionHandle<E, R> {
             group.refusal_notify.notify_one();
             return Err(error);
         };
-        let child = match group.children.try_checkout() {
+        let child = match group.children.checkout() {
             Ok(child) => child,
             Err(error) => {
                 state.closed = true;

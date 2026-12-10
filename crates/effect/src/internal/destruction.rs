@@ -1,5 +1,5 @@
 //! Recipe and continuation links are destroyed iteratively, including abandoned runs.
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
@@ -127,11 +127,21 @@ impl<T> Drop for MetadataGuard<'_, T> {
         self.lock.held.store(false, Ordering::Release);
     }
 }
-/// Registry of ordinary per-thread drains and prepared root links.
+/// Registry of ordinary per-thread drains and prepared root links (TLS-teardown fallback).
 static QUEUES: MetadataLock<Queues> = MetadataLock::new(Queues {
     system: None,
     prepared: None,
 });
+
+thread_local! {
+    /// Lock-free per-thread ordinary destruction queue; falls back to `QUEUES` during TLS teardown.
+    static LOCAL_SYSTEM: RefCell<Queue> = const {
+        RefCell::new(Queue {
+            draining: false,
+            pending: Vec::new(),
+        })
+    };
+}
 
 /// Private ownership wrapper. No payload erasure/downcasts occur during interpretation.
 ///
@@ -185,7 +195,29 @@ impl<T: Send + 'static> FlatDrop<T> {
     }
 }
 
-/// Typed drain guard used by internal destruction.
+/// Typed drain guard used by internal destruction on the TLS fast path.
+struct LocalDrainGuard;
+
+impl Drop for LocalDrainGuard {
+    /// Reset TLS drain state and release any remaining pending entries cleanly outside borrow.
+    fn drop(&mut self) {
+        let pending = LOCAL_SYSTEM
+            .try_with(|cell| {
+                let mut queue = cell.borrow_mut();
+                queue.draining = false;
+                std::mem::take(&mut queue.pending)
+            })
+            .unwrap_or_default();
+        let mut failures = crate::defect::CleanupUnwinds::new();
+        let mut pending = pending;
+        while let Some(value) = pending.pop() {
+            failures.capture(move || drop(value));
+        }
+        failures.finish();
+    }
+}
+
+/// Typed drain guard used by internal destruction on the global fallback path.
 struct DrainGuard(#[doc = "Thread owning the drain registration."] ThreadId);
 
 impl Drop for DrainGuard {
@@ -218,6 +250,44 @@ impl<T: Send + 'static> Drop for FlatDrop<T> {
     /// Type: `()`.
     fn drop(&mut self) {
         let Some(value) = self.value.take() else {
+            return;
+        };
+        let mut slot = Some(value);
+        if let Ok(enqueued) = LOCAL_SYSTEM.try_with(|cell| {
+            let mut queue = cell.borrow_mut();
+            if queue.draining {
+                if let Some(value) = slot.take() {
+                    queue.pending.push(Box::new(value));
+                }
+                true
+            } else {
+                queue.draining = true;
+                false
+            }
+        }) {
+            if enqueued {
+                return;
+            }
+            let guard = LocalDrainGuard;
+            let mut failures = crate::defect::CleanupUnwinds::new();
+            if let Some(value) = slot.take() {
+                failures.capture(move || drop(value));
+            }
+            loop {
+                let next = LOCAL_SYSTEM
+                    .try_with(|cell| cell.borrow_mut().pending.pop())
+                    .ok()
+                    .flatten();
+                match next {
+                    Some(value) => failures.capture(move || drop(value)),
+                    None => break,
+                }
+            }
+            failures.capture(move || drop(guard));
+            failures.finish();
+            return;
+        }
+        let Some(value) = slot.take() else {
             return;
         };
         let id = std::thread::current().id();

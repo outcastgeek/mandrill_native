@@ -4,7 +4,6 @@ use effect::memory::{
     Bytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId, RegionalOwner,
     SharedSlot, SlotPool,
 };
-use futures_util::lock::Mutex;
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ops::Deref;
@@ -29,9 +28,10 @@ unsafe impl<E: Send + 'static, R: Send + Sync + 'static> Sync for Payload<E, R> 
 struct Control<E: Send + 'static, R: Send + Sync + 'static> {
     payload: SharedSlot<'static, Payload<E, R>>,
 }
-/// Fixed registry of regional controls serialized only during reservation scans.
-type Controls<E, R> =
-    Mutex<FixedVector<'static, RegionalOwner<Control<E, R>, RegionAllocator<'static>>>>;
+/// Per-slot nonblocking cell holding one regional control owner.
+type Cell<E, R> = crate::TryCell<RegionalOwner<Control<E, R>, RegionAllocator<'static>>>;
+/// Fixed registry of regional controls claimed per-slot without a global lock.
+type Controls<E, R> = FixedVector<'static, Cell<E, R>>;
 
 /// Regional strong owner of the startup native-extension registry.
 pub type NativeSlotRegistryOwner<E, R> =
@@ -40,6 +40,7 @@ pub type NativeSlotRegistryOwner<E, R> =
 /// Startup registry whose controls cannot be reused while external strong owners remain.
 pub struct NativeSlotRegistry<E: Send + 'static, R: Send + Sync + 'static> {
     controls: SharedSlot<'static, Controls<E, R>>,
+    cursor: AtomicUsize,
 }
 /// Counted immutable native-slot loan; the last loan destroys the installed slot.
 pub struct NativeSlotRef<E: Send + 'static, R: Send + Sync + 'static> {
@@ -59,10 +60,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> NativeSlotRegistry<E, R> {
     }
     /// Region payload, index and complete allocator-owned control/header demand.
     pub(crate) fn storage_bytes(count: usize) -> Result<Bytes, MemoryError> {
-        let entries = std::alloc::Layout::array::<
-            RegionalOwner<Control<E, R>, RegionAllocator<'static>>,
-        >(count)
-        .map_err(|_| MemoryError::InvalidLayout)?;
+        let entries = std::alloc::Layout::array::<Cell<E, R>>(count)
+            .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<Payload<E, R>>::storage_bytes(count)?
             .checked_add(SlotPool::<Controls<E, R>>::storage_bytes(1)?)?
             .checked_add(Bytes::new(entries.size()))?
@@ -92,35 +91,48 @@ impl<E: Send + 'static, R: Send + Sync + 'static> NativeSlotRegistry<E, R> {
                 },
                 memory.allocator(region)?,
             )?;
-            if let Err(control) = controls.push(control) {
-                drop(control);
+            if let Err(cell) = controls.push(crate::TryCell::new(control)) {
+                drop(cell);
                 return Err(MemoryError::NoSlot);
             }
         }
         let mut controls = Some(controls);
-        let registry = memory.slots(region, 1, |_| {
-            Ok(Mutex::new(controls.take().ok_or(MemoryError::NoSlot)?))
-        })?;
+        let registry =
+            memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
             controls: registry.checkout()?.share(),
+            cursor: AtomicUsize::new(0),
         })
     }
-    /// Scan without waiting for a control with no external strong owners.
+    /// Scan per-slot without waiting for a control with no external strong owners.
     ///
-    /// A contended registry returns `Busy`; exhausted controls return `NoSlot`.
+    /// Skips concurrently claimed slots; returns `Busy` only if all slots are mid-claim,
+    /// and `NoSlot` when all controls are occupied.
     pub(crate) fn reserve(&self) -> Result<NativeSlotVacancy<E, R>, MemoryError> {
-        let mut controls = self.controls.try_lock().ok_or(MemoryError::Busy)?;
-        let control = controls
-            .as_mut_slice()
-            .iter_mut()
-            .find_map(|control| {
-                RegionalOwner::get_mut(control)
-                    .is_some()
-                    .then(|| control.try_clone())
-            })
-            .transpose()?
-            .ok_or(MemoryError::NoSlot)?;
-        drop(controls);
+        let slice = self.controls.as_slice();
+        if slice.is_empty() {
+            return Err(MemoryError::NoSlot);
+        }
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
+        let mut busy = false;
+        let mut selected = None;
+        if let Some((head, tail)) = slice.split_at_checked(start) {
+            for slot in tail.iter().chain(head.iter()) {
+                let Some(mut cell) = slot.try_lock() else {
+                    busy = true;
+                    continue;
+                };
+                if RegionalOwner::get_mut(&mut *cell).is_some() {
+                    selected = Some(cell.try_clone()?);
+                    break;
+                }
+            }
+        }
+        let control = selected.ok_or(if busy {
+            MemoryError::Busy
+        } else {
+            MemoryError::NoSlot
+        })?;
         Ok(NativeSlotVacancy { control })
     }
 }

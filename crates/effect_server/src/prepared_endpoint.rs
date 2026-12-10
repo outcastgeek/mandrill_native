@@ -110,7 +110,7 @@ fn reserve_endpoint_bytes(
     if shared.is_some_and(|shared| selected.same_pool(shared)) {
         return Ok(None);
     }
-    let mut lease = selected.try_checkout()?;
+    let mut lease = selected.checkout()?;
     lease.clear();
     Ok(Some(AdmittedByteLease(Some(lease))))
 }

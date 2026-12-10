@@ -2,8 +2,14 @@
 //! descendants, footer, footer descendants and physical owner retire in order.
 //! All traversal storage is in prepared nodes; no user Drop runs under QUEUES.
 use super::QUEUES;
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::thread::ThreadId;
+
+thread_local! {
+    /// Lock-free thread-local prepared destruction root; falls back to global `QUEUES` during TLS teardown.
+    static LOCAL_PREPARED: Cell<Option<NonNull<DestructionNode>>> = const { Cell::new(None) };
+}
 
 /// Lifecycle phase governing valid transitions for this owner.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,13 +126,16 @@ struct ReleaseChildren {
     root: NonNull<DestructionNode>,
     /// Parent identity or owner linked to this operation.
     parent: NonNull<DestructionNode>,
+    /// Whether this root is registered on the global `QUEUES` fallback instead of TLS.
+    global: bool,
 }
 impl Drop for ReleaseChildren {
     /// Retire any resources or registrations still held by this owner.
     fn drop(&mut self) {
-        let _lock = QUEUES.lock();
+        let _lock = self.global.then(|| QUEUES.lock());
         // SAFETY: root and parent remain retained through this release callback,
-        // including unwind. No link to the potentially freed descendant is read.
+        // including unwind. When `!self.global`, this root is exclusively owned by
+        // the current thread; when `self.global`, `_lock` serializes access.
         unsafe {
             let root = self.root.as_ptr();
             let parent = self.parent.as_ptr();
@@ -149,6 +158,8 @@ struct Drain {
     root: NonNull<DestructionNode>,
     /// Whether this entry is still registered with its owner.
     registered: bool,
+    /// Whether this root is registered on the global `QUEUES` fallback instead of TLS.
+    global: bool,
 }
 /// Next destruction phase selected by the prepared drain.
 enum Action {
@@ -169,9 +180,9 @@ enum Action {
 impl Drain {
     /// Advance to the next retained item or transition.
     fn next(&self) -> Action {
-        let _lock = QUEUES.lock();
-        // SAFETY: registered root retains every active ancestor. All links and
-        // phase changes are serialized; phase advances BEFORE invoking user Drop.
+        let _lock = self.global.then(|| QUEUES.lock());
+        // SAFETY: registered root retains every active ancestor. When `!self.global`,
+        // this thread exclusively owns the TLS root; phase advances BEFORE invoking user Drop.
         unsafe {
             let root = self.root.as_ptr();
             loop {
@@ -222,6 +233,7 @@ impl Drain {
                     let children = ReleaseChildren {
                         root: self.root,
                         parent,
+                        global: self.global,
                     };
                     // SAFETY: callbacks are copied before releasing possibly all
                     // backing; no later access to node occurs, including on unwind.
@@ -239,7 +251,7 @@ impl Drain {
     }
     /// Complete this phase and transfer its outcome or backing.
     fn finish(&mut self) {
-        {
+        if self.global {
             let mut queues = QUEUES.lock();
             let mut current = queues.prepared;
             let mut previous: Option<NonNull<DestructionNode>> = None;
@@ -259,6 +271,12 @@ impl Drain {
                     current = (*node.as_ptr()).root_next;
                 }
             }
+        } else {
+            let _ = LOCAL_PREPARED.try_with(|slot| {
+                if slot.get() == Some(self.root) {
+                    slot.set(None);
+                }
+            });
         }
         self.registered = false;
         // SAFETY: whole root tree is finished. Unlink before releasing backing,
@@ -288,16 +306,66 @@ impl Drop for Drain {
 /// including any deferred descendant retirement. Only the release callback may
 /// relinquish the retained owner, after payload and footer retirement completes.
 pub unsafe fn enqueue_prepared(node: NonNull<DestructionNode>) {
+    // SAFETY: caller exclusively owns unlinked `node`.
+    unsafe {
+        (*node.as_ptr()).phase = Phase::Payload;
+        (*node.as_ptr()).parent = None;
+        (*node.as_ptr()).children = None;
+        (*node.as_ptr()).last_child = None;
+    }
+    if let Ok(enqueued) = LOCAL_PREPARED.try_with(|slot| {
+        // SAFETY: `LOCAL_PREPARED` is exclusively accessed by the current thread;
+        // any installed root retains its node and active descendants until `finish()`.
+        unsafe {
+            slot.get().map_or_else(
+                || {
+                    (*node.as_ptr()).thread = None;
+                    (*node.as_ptr()).active = Some(node);
+                    (*node.as_ptr()).releasing = false;
+                    (*node.as_ptr()).released_children = None;
+                    (*node.as_ptr()).last_released_child = None;
+                    (*node.as_ptr()).root_next = None;
+                    slot.set(Some(node));
+                    false
+                },
+                |root| {
+                    let pointer = root.as_ptr();
+                    if (*pointer).releasing {
+                        append(
+                            std::ptr::addr_of_mut!((*pointer).released_children),
+                            std::ptr::addr_of_mut!((*pointer).last_released_child),
+                            node,
+                        );
+                    } else {
+                        let active = (*pointer).active.unwrap_or(root).as_ptr();
+                        append(
+                            std::ptr::addr_of_mut!((*active).children),
+                            std::ptr::addr_of_mut!((*active).last_child),
+                            node,
+                        );
+                    }
+                    true
+                },
+            )
+        }
+    }) {
+        if enqueued {
+            return;
+        }
+        let mut drain = Drain {
+            root: node,
+            registered: true,
+            global: false,
+        };
+        drain.drain();
+        return;
+    }
     let thread = std::thread::current().id();
     {
         let mut queues = QUEUES.lock();
         let mut current = queues.prepared;
         // SAFETY: caller owns unlinked node; all queue writes under QUEUES.
         unsafe {
-            (*node.as_ptr()).phase = Phase::Payload;
-            (*node.as_ptr()).parent = None;
-            (*node.as_ptr()).children = None;
-            (*node.as_ptr()).last_child = None;
             while let Some(root) = current {
                 let pointer = root.as_ptr();
                 if (*pointer).thread == Some(thread) {
@@ -331,6 +399,7 @@ pub unsafe fn enqueue_prepared(node: NonNull<DestructionNode>) {
     let mut drain = Drain {
         root: node,
         registered: true,
+        global: true,
     };
     drain.drain();
 }

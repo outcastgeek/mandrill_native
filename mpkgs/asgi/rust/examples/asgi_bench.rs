@@ -971,7 +971,7 @@ fn write_markdown_report(
     );
     let _ = writeln!(
         md,
-        "- **CPU Attribution:** macOS `sample` profiling of `gateway-release` confirms our Mojo + Rust ASGI bridge (`fast_sync`, `BorrowedScope`, `AsgiQuickReply`) consumes `< 2%` of active server CPU. The remaining HTTP per-request floor (~225 µs p50 at concurrency 1) and transient `503`/`500` bursts under multi-worker contention occur inside the untouched workspace crate `crates/effect_server::PreparedServer` (`try_lock()` admission and host-scope cleanup accounting), whereas upgraded WebSocket sessions (running directly across `WsInvocation` <-> Mojo `Effect`) sustain >13,000–14,000 msg/s at ~71 µs p50 with `0` errors."
+        "- **Architecture Notes:** HTTP workloads execute through `crates/effect_server::PreparedServer`'s hookless direct fast-dispatch path (zero per-request bridge fibers/watch channels), O(1) rotating-cursor per-slot nonblocking prepared registries (zero global registry locks), and `crates/effect`'s O(1) ping-pong scope drain and thread-local destruction queues, bridged into Mojo via 1-FFI `fast_sync` (`BorrowedScope` + `AsgiQuickReply`) for synchronous routes and full `Effect[A, E, R]` streaming/off-loop primitives for `/echo`, `/cpu`, and WebSocket `/ws`."
     );
     let _ = writeln!(
         md,

@@ -13,6 +13,7 @@ use effect::{
     NativeContext, PreparedOneshotPool, PreparedReceiver, PreparedSender, PreparedWatchPool,
     PreparedWatchPublication, PreparedWatchReceiver, PreparedWatchSender,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Default)]
@@ -384,8 +385,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> WeakPreparedReplyContinuation<
 }
 /// Startup inner-control slots and separately reserved pipeline storage.
 struct InnerPool<E: Send + 'static, R: Send + Sync + 'static> {
-    /// Registry of counted slots, each reusable only without outside owners.
-    controls: Mutex<FixedVector<'static, Arc<InnerControl<E, R>>>>,
+    /// Registry of counted slots claimed per-slot without a global lock.
+    controls: FixedVector<'static, crate::TryCell<Arc<InnerControl<E, R>>>>,
+    /// Rotating start index for O(1) amortized free-slot lookup.
+    cursor: AtomicUsize,
     /// Pool that admits storage for the inner pipeline run.
     pipelines: Pool<PipelineRun<E, R>>,
 }
@@ -618,7 +621,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerReservation<E, R> {
 impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
     /// Calculate the startup memory needed for the inner control registry and slots.
     fn storage_bytes(count: usize) -> Result<Bytes, MemoryError> {
-        let vector = std::alloc::Layout::array::<Arc<InnerControl<E, R>>>(count)
+        let vector = std::alloc::Layout::array::<crate::TryCell<Arc<InnerControl<E, R>>>>(count)
             .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<InnerRecord<E, R>>::storage_bytes(count)?
             .checked_add(Bytes::new(vector.size()))?
@@ -658,13 +661,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
             let control = Arc::new(InnerControl {
                 record: records.checkout()?.share(),
             });
-            if let Err(control) = controls.push(control) {
-                drop(control);
+            if let Err(cell) = controls.push(crate::TryCell::new(control)) {
+                drop(cell);
                 return Err(MemoryError::NoSlot);
             }
         }
         Ok(Self {
-            controls: Mutex::new(controls),
+            controls,
+            cursor: AtomicUsize::new(0),
             pipelines: Pool::prepare(memory, region, count)?,
         })
     }
@@ -675,18 +679,31 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
     /// Reserve a free control, response channel, and pipeline vacancy before publication.
     fn reserve_vacancy(&self) -> Result<InnerReservation<E, R>, MemoryError> {
         let inner = {
-            let mut controls = crate::try_admission_lock(&self.controls)?;
+            let slice = self.controls.as_slice();
+            if slice.is_empty() {
+                return Err(MemoryError::NoSlot);
+            }
+            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
+            let mut busy = false;
             let mut selected = None;
-            for control in controls.as_mut_slice() {
-                if Arc::get_mut(control).is_some() {
-                    selected = Some(Arc::clone(control));
-                    break;
+            if let Some((head, tail)) = slice.split_at_checked(start) {
+                for slot in tail.iter().chain(head.iter()) {
+                    let Some(mut cell) = slot.try_lock() else {
+                        busy = true;
+                        continue;
+                    };
+                    if Arc::get_mut(&mut *cell).is_some() {
+                        selected = Some(Arc::clone(&*cell));
+                        break;
+                    }
                 }
             }
-            drop(controls);
-            selected
-        }
-        .ok_or(MemoryError::NoSlot)?;
+            selected.ok_or(if busy {
+                MemoryError::Busy
+            } else {
+                MemoryError::NoSlot
+            })?
+        };
         let (sender, receiver) = inner.record.channel.try_channel()?;
         let pipeline = self.pipelines.reserve(None)?;
         Ok(InnerReservation {
@@ -918,12 +935,14 @@ struct Control<E: Send + 'static, R: Send + Sync + 'static> {
     /// Shared slot containing the reusable outer request record.
     record: SharedSlot<'static, Record<E, R>>,
 }
-/// Startup registry of outer control owners, protected during checkout.
-type Controls<E, R> = Mutex<FixedVector<'static, Arc<Control<E, R>>>>;
+/// Startup registry of outer control owners, claimed per-slot without a global lock.
+type Controls<E, R> = FixedVector<'static, crate::TryCell<Arc<Control<E, R>>>>;
 /// Fixed startup registry of reusable request channels, watches and inner-run resources.
 pub struct RequestControlPool<E: Send + 'static, R: Send + Sync + 'static> {
     /// Registry whose entries are reused only after all external loans retire.
     controls: SharedSlot<'static, Controls<E, R>>,
+    /// Rotating start index for O(1) amortized free-slot lookup.
+    cursor: AtomicUsize,
     /// Optional slot quota layered over the fixed backing registry.
     admission: Option<Admission<'static, 1>>,
 }
@@ -1121,7 +1140,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
         count: usize,
         config: Option<PreparedRequestControlCapacity>,
     ) -> Result<Bytes, MemoryError> {
-        let entries = std::alloc::Layout::array::<Arc<Control<E, R>>>(count)
+        let entries = std::alloc::Layout::array::<crate::TryCell<Arc<Control<E, R>>>>(count)
             .map_err(|_| MemoryError::InvalidLayout)?;
         let mut bytes = SlotPool::<Record<E, R>>::storage_bytes(count)?
             .checked_add(SlotPool::<Controls<E, R>>::storage_bytes(1)?)?
@@ -1218,17 +1237,17 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
             let control = Arc::new(Control {
                 record: records.checkout()?.share(),
             });
-            if let Err(control) = controls.push(control) {
-                drop(control);
+            if let Err(cell) = controls.push(crate::TryCell::new(control)) {
+                drop(cell);
                 return Err(MemoryError::NoSlot);
             }
         }
         let mut controls = Some(controls);
-        let registry = memory.slots(region, 1, |_| {
-            Ok(Mutex::new(controls.take().ok_or(MemoryError::NoSlot)?))
-        })?;
+        let registry =
+            memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
             controls: registry.checkout()?.share(),
+            cursor: AtomicUsize::new(0),
             admission: None,
         })
     }
@@ -1243,6 +1262,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
         }
         self.admission = Some(admission);
         Ok(())
+    }
+    /// Reserve only the optional slot quota for fast-dispatch requests that skip control channels.
+    pub(crate) fn reserve_quota_only(
+        &self,
+    ) -> Option<Result<AdmissionBundle<'static, 1>, MemoryError>> {
+        self.admission
+            .as_ref()
+            .map(|admission| admission.reserve([1], [0]))
     }
     /// Reserve one quota slot and retain it in this request control.
     pub(crate) fn admit_quota(&self, control: &RequestControlRef<E, R>) -> Result<(), MemoryError> {
@@ -1267,12 +1294,21 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
     }
     /// Loan a free outer control without reusing a slot held by a live alias.
     fn reserve_control(&self) -> Result<RequestControlRef<E, R>, MemoryError> {
-        {
-            let mut controls = crate::try_admission_lock(&self.controls)?;
-            let mut selected = None;
-            for control in controls.as_mut_slice() {
-                if Arc::get_mut(control).is_some() {
-                    let mut loans = control
+        let slice = self.controls.as_slice();
+        if slice.is_empty() {
+            return Err(MemoryError::NoSlot);
+        }
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
+        let mut busy = false;
+        let mut selected = None;
+        if let Some((head, tail)) = slice.split_at_checked(start) {
+            for slot in tail.iter().chain(head.iter()) {
+                let Some(mut cell) = slot.try_lock() else {
+                    busy = true;
+                    continue;
+                };
+                if Arc::get_mut(&mut *cell).is_some() {
+                    let mut loans = cell
                         .record
                         .loans
                         .lock()
@@ -1280,15 +1316,17 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
                     *loans = 1;
                     drop(loans);
                     selected = Some(RequestControlRef {
-                        control: ControlOwner::new(Arc::clone(control)),
+                        control: ControlOwner::new(Arc::clone(&*cell)),
                     });
                     break;
                 }
             }
-            drop(controls);
-            selected
         }
-        .ok_or(MemoryError::NoSlot)
+        selected.ok_or(if busy {
+            MemoryError::Busy
+        } else {
+            MemoryError::NoSlot
+        })
     }
     /// Admit the outer control and its initial response and observation resources.
     pub(crate) fn reserve(&self) -> Result<RequestChannels<E, R>, MemoryError> {

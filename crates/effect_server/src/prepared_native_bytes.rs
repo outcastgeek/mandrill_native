@@ -154,9 +154,36 @@ impl PreparedNativeBytesPool {
     /// `Busy` if candidate metadata is locked, or `NoSlot` if retained views
     /// prevent enough backing from being reclaimed.
     pub fn try_copy(&self, input: &[u8]) -> Result<Bytes, MemoryError> {
-        self.try_fill(input.len(), |output| {
-            output.copy_from_slice(input);
-            Ok(())
+        let len = input.len();
+        if len > self.capacity.bytes_per_buffer {
+            return Err(MemoryError::ValueTooLarge {
+                requested: MemoryBytes::new(len),
+                capacity: MemoryBytes::new(self.capacity.bytes_per_buffer),
+            });
+        }
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let cells = self.state.cells.as_slice();
+        if cells.is_empty() {
+            return Err(MemoryError::NoSlot);
+        }
+        let start = self.state.cursor.fetch_add(1, Ordering::Relaxed) % cells.len();
+        let mut busy = false;
+        for candidate in cells.iter().cycle().skip(start).take(cells.len()) {
+            let Some(mut cell) = candidate.try_lock() else {
+                busy = true;
+                continue;
+            };
+            if cell.try_reclaim(len) {
+                cell.extend_from_slice(input);
+                return Ok(cell.split_to(len).freeze());
+            }
+        }
+        Err(if busy {
+            MemoryError::Busy
+        } else {
+            MemoryError::NoSlot
         })
     }
     /// Copy into prepared backing and retain that backing in a typed DATA frame.

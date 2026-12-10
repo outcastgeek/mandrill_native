@@ -381,13 +381,13 @@ impl State {
                     .ordinary
                     .iter()
                     .position(|link| link.address == address)
-                    .map(|index| children.ordinary.remove(index));
+                    .map(|index| children.ordinary.swap_remove(index));
                 let prepared = children.prepared.as_mut().and_then(|links| {
                     links
                         .as_slice()
                         .iter()
                         .position(|link| link.address == address)
-                        .and_then(|index| links.remove_at(index))
+                        .and_then(|index| links.swap_remove(index))
                 });
                 let empty = if children.return_when_empty
                     && children
@@ -880,7 +880,7 @@ impl PreparedCancellationBank {
             .links
             .as_ref()
             .ok_or(MemoryError::UnsupportedRunContract)?
-            .try_checkout()?;
+            .checkout()?;
         Ok(LoaderCancellation {
             children: LoaderChildren::Provisioned(children),
             root: parent.ordinary_child(Some(links))?,
@@ -899,6 +899,7 @@ impl PreparedCancellationBank {
     /// Link one selected state directly to its parent. The first direct child
     /// leases a link list and the last one returns it when the parent has no
     /// supplied list of its own.
+    #[cfg(test)]
     pub(crate) fn reserve_linked(
         &self,
         parent: &Cancellation,
@@ -1017,7 +1018,7 @@ impl LoaderCancellation {
         bank: &PreparedCancellationBank,
     ) -> Result<Self, MemoryError> {
         let children = LoaderChildren::Linked(bank.try_clone()?);
-        let root = bank.reserve_linked(parent)?;
+        let root = bank.reserve_linked_ordinary(parent)?;
         Ok(Self { children, root })
     }
 
@@ -1025,10 +1026,10 @@ impl LoaderCancellation {
     pub(crate) fn child(&self) -> Result<Cancellation, MemoryError> {
         let bank = match &self.children {
             LoaderChildren::Ordinary => return self.root.try_child(),
-            LoaderChildren::Linked(bank) => return bank.reserve_linked(&self.root),
+            LoaderChildren::Linked(bank) => return bank.reserve_linked_ordinary(&self.root),
             LoaderChildren::Provisioned(bank) => bank,
         };
-        let state = bank.try_checkout()?.share();
+        let state = bank.checkout()?.share();
         let link = Link {
             address: state.address(),
             child: Child::Prepared(state.downgrade()?),

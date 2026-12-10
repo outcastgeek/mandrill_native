@@ -5,11 +5,25 @@ use axum::body::{Body, Bytes};
 use bytes::Buf;
 use effect::{LeasedRunResult, memory::MemoryError};
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use std::sync::Arc;
 use std::{
     fmt,
     pin::Pin,
     task::{Context, Poll},
 };
+
+/// Lightweight connection/queue retention carried across wire delivery on fast-dispatch responses.
+///
+/// Field drop order releases retention and quota before the queue permit so a newly
+/// admitted queued request never races an in-flight quota drop.
+pub struct FastTransportOrigin<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Connection request retention released once response frames finish.
+    pub(crate) _retention: crate::prepared_connection_retention::RequestRetention<E, R>,
+    /// Optional request-control slot quota released before the queue permit.
+    pub(crate) _quota: Option<effect::memory::AdmissionBundle<'static, 1>>,
+    /// Optional request-queue permit released last once response frames finish.
+    pub(crate) _queue_permit: Option<effect::PreparedSemaphorePermit>,
+}
 
 /// Prepared graph ownership or the selected host's native request reservation.
 pub enum TransportOrigin<E: Send + 'static, R: Send + Sync + 'static> {
@@ -25,6 +39,11 @@ pub enum TransportOrigin<E: Send + 'static, R: Send + Sync + 'static> {
         /// Owner of the outstanding native response state.
         NativeOutput<E, R>,
     ),
+    /// Lightweight fast-dispatch connection/queue retention without control channels.
+    Fast(
+        /// Shared fast-dispatch retention released when the final frame retires.
+        Arc<FastTransportOrigin<E, R>>,
+    ),
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> TransportOrigin<E, R> {
@@ -37,6 +56,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TransportOrigin<E, R> {
                 queue: queue.clone(),
             }),
             Self::Native(owner) => Ok(Self::Native(owner.clone())),
+            Self::Fast(owner) => Ok(Self::Fast(Arc::clone(owner))),
         }
     }
 }

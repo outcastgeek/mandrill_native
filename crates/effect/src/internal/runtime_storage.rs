@@ -25,6 +25,12 @@ pub trait Consume<A, B> {
     fn consume(self, input: A) -> B;
 }
 
+/// Typed one-shot handoff that also receives its own emptied physical frame for O(1) reuse.
+pub trait ConsumeWithFrame<A, B>: Sized + Send + 'static {
+    /// Consume the owned callback state together with its emptied frame reservation.
+    fn consume_with_frame(self, frame: FrameReservation<'static, Self>, input: A) -> B;
+}
+
 /// Reserved-only one-shot handoff used by generated native adapters. Its
 /// storage and typed callback are paired at construction; there is no System
 /// or heap fallback.
@@ -189,6 +195,45 @@ impl<A: 'static, B: 'static> Once<A, B> {
         value: T,
     ) -> Self {
         Self::prepare(reservation, value, false)
+    }
+
+    /// Construct a prepared callback that recycles its own emptied physical frame on invocation.
+    pub(crate) fn prepared_recycling<T: ConsumeWithFrame<A, B>>(
+        reservation: FrameReservation<'static, T>,
+        value: T,
+    ) -> Self {
+        /// Extract `T`, reclaim its emptied frame without touching the pool, and invoke `consume_with_frame`.
+        ///
+        /// # Safety
+        /// The frame must contain the exact initialized, never-pinned payload `T`.
+        unsafe fn invoke<A, B, T: ConsumeWithFrame<A, B>>(mut frame: RuntimeFrame, input: A) -> B {
+            // SAFETY: constructor paired this exact never-pinned T with the frame.
+            let value = unsafe { frame.take::<T>() };
+            // SAFETY: frame was just emptied via take::<T>(), never pinned, and validated for T.
+            let recycled = unsafe { frame.into_empty_reservation::<T>() };
+            value.consume_with_frame(recycled, input)
+        }
+        /// Build the input and invoke `consume_with_frame` while keeping the recycled frame.
+        ///
+        /// # Safety
+        /// The frame must contain the exact initialized, never-pinned payload `T`.
+        unsafe fn invoke_retained<A, B, T: ConsumeWithFrame<A, B>>(
+            mut frame: RuntimeFrame,
+            build: InputBuilder<'_, A>,
+        ) -> Option<B> {
+            // SAFETY: constructor paired this exact never-pinned T with the frame.
+            let value = unsafe { frame.take::<T>() };
+            // SAFETY: frame was just emptied via take::<T>(), never pinned, and validated for T.
+            let recycled = unsafe { frame.into_empty_reservation::<T>() };
+            let input = build(None)?;
+            Some(value.consume_with_frame(recycled, input))
+        }
+        Self::Reserved {
+            frame: reservation.erase(value),
+            call: invoke::<A, B, T>,
+            retained_call: invoke_retained::<A, B, T>,
+            yields: false,
+        }
     }
 
     /// Prepare a continuation that transfers its frame to the input builder.

@@ -170,7 +170,7 @@ pub fn compute_rust_demand(
         .saturating_mul(16)
         .saturating_add(reqs.saturating_mul(32))
         .max(768);
-    let cleanup_frame_slots = reqs.saturating_mul(800).max(8192);
+    let cleanup_frame_slots = reqs.saturating_mul(32).max(512);
     let callback_slots = scopes_count.saturating_mul(2).max(128);
     let run_frames_bytes = work_slots
         .saturating_mul(4096 + 256)

@@ -112,6 +112,10 @@ impl<'a, T> FixedVector<'a, T> {
     pub(crate) fn remove_at(&mut self, index: usize) -> Option<T> {
         (index < self.values.len()).then(|| self.values.remove(index))
     }
+    /// Remove one indexed value in O(1) by swapping with the last element.
+    pub(crate) fn swap_remove(&mut self, index: usize) -> Option<T> {
+        (index < self.values.len()).then(|| self.values.swap_remove(index))
+    }
     /// Caller has proved a free slot and a final marker entry.
     pub(crate) fn insert_before_last_reserved(&mut self, value: T) {
         let index = self.values.len().saturating_sub(1);

@@ -820,7 +820,7 @@ impl Request {
     }
 
     /// Publishes a native request into its admitted base and snapshot reservations.
-    fn from_reserved_native(
+    pub(crate) fn from_reserved_native(
         request: http::Request<Body>,
         cancellation: Cancellation,
         reservation: crate::prepared_request_storage::PreparedRequestStorageReservation,

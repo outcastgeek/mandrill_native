@@ -221,7 +221,7 @@ fn fifo_grant_cancellation_refunds_once_and_future_retains_instance()
     let held = handle
         .owner
         .try_acquire_now(NonZeroUsize::MIN)
-        .map_err(error)?
+        .map_err(|failure| error(&failure))?
         .ok_or(SemaphoreError::PermitAccountingViolation)?;
     let program: Effect<SemaphorePermit, SemaphoreError, Environment> =
         crate::effect_permit! { acquire; semaphore: &semaphore, count: NonZeroUsize::MIN, };
@@ -245,7 +245,7 @@ fn fifo_grant_cancellation_refunds_once_and_future_retains_instance()
         let follower = handle
             .owner
             .acquire(NonZeroUsize::MIN)
-            .map_err(|failure| RaceStage::Failure("follower admission", error(failure)))?;
+            .map_err(|failure| RaceStage::Failure("follower admission", error(&failure)))?;
         let mut follower = pin!(follower);
         assert!(
             follower

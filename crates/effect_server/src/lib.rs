@@ -17,13 +17,69 @@
 //! requests the same route as HTML and JSON.
 extern crate self as effect_server;
 
-fn try_admission_lock<T>(
-    mutex: &std::sync::Mutex<T>,
-) -> Result<std::sync::MutexGuard<'_, T>, effect::memory::MemoryError> {
-    match mutex.try_lock() {
-        Ok(guard) => Ok(guard),
-        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => Err(effect::memory::MemoryError::Busy),
+/// Lightweight per-slot nonblocking claim cell for prepared registries.
+///
+/// Only single-shot `try_lock()` is provided: callers scan a rotating slice of
+/// cells and skip any cell currently claimed by another thread instead of
+/// blocking, spinning, or yielding.
+struct TryCell<T> {
+    busy: std::sync::atomic::AtomicBool,
+    value: std::cell::UnsafeCell<T>,
+}
+
+// SAFETY: `TryCellGuard` grants exclusive `&mut T` access only after a
+// successful `Acquire` CAS on `busy`, and releases it with `Release` on drop.
+// No concurrent shared or mutable references can coexist.
+unsafe impl<T: Send> Sync for TryCell<T> {}
+
+/// Exclusive guard for a single claimed [`TryCell`] slot, released on drop.
+struct TryCellGuard<'a, T> {
+    cell: &'a TryCell<T>,
+}
+
+impl<T> TryCell<T> {
+    /// Wrap a prepared registry slot value in an unclaimed nonblocking cell.
+    const fn new(value: T) -> Self {
+        Self {
+            busy: std::sync::atomic::AtomicBool::new(false),
+            value: std::cell::UnsafeCell::new(value),
+        }
+    }
+
+    /// Attempt to claim exclusive access to this slot once without blocking.
+    fn try_lock(&self) -> Option<TryCellGuard<'_, T>> {
+        self.busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .ok()
+            .map(|_| TryCellGuard { cell: self })
+    }
+}
+
+impl<T> std::ops::Deref for TryCellGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: this guard holds exclusive ownership via `busy`.
+        unsafe { &*self.cell.value.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for TryCellGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: this guard holds exclusive ownership via `busy`.
+        unsafe { &mut *self.cell.value.get() }
+    }
+}
+
+impl<T> Drop for TryCellGuard<'_, T> {
+    fn drop(&mut self) {
+        self.cell
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 

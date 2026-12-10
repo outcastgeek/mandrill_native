@@ -1,9 +1,11 @@
 //! Explicit startup controls for the existing public response-header handle.
-use effect::memory::{Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SlotPool};
+use effect::memory::{Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool};
 use http::HeaderMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-type Registry = FixedVector<'static, Arc<Mutex<HeaderMap>>>;
+type Cell = crate::TryCell<Arc<Mutex<HeaderMap>>>;
+type Registry = FixedVector<'static, Cell>;
 
 /// Physical registry and startup native control demand, excluding Arc headers,
 /// allocator rounding, and mutable `HeaderMap` buckets or values.
@@ -26,7 +28,8 @@ pub struct PreparedResponseHeadersDemand {
 /// Arc uniqueness and `try_unwrap` observe that owner, and old Weak handles
 /// remain upgradeable and prevent reuse. No mutable `HeaderMap` growth is bounded.
 pub struct PreparedResponseHeadersPool {
-    registry: SlotPool<'static, Registry>,
+    registry: SharedSlot<'static, Registry>,
+    cursor: AtomicUsize,
 }
 impl PreparedResponseHeadersPool {
     /// Calculate actual region/index and startup native payload demand.
@@ -36,7 +39,7 @@ impl PreparedResponseHeadersPool {
     /// Returns arithmetic overflow or invalid layout when the selected registry
     /// and native-control demand cannot be represented.
     pub fn demand(controls: usize) -> Result<PreparedResponseHeadersDemand, MemoryError> {
-        let index = std::alloc::Layout::array::<Arc<Mutex<HeaderMap>>>(controls)
+        let index = std::alloc::Layout::array::<Cell>(controls)
             .map_err(|_| MemoryError::InvalidLayout)?;
         Ok(PreparedResponseHeadersDemand {
             region_bytes: SlotPool::<Registry>::storage_bytes(1)?
@@ -61,40 +64,47 @@ impl PreparedResponseHeadersPool {
         controls: usize,
     ) -> Result<Self, MemoryError> {
         let _ = Self::demand(controls)?;
-        let registry = memory.slots(region, 1, |_| {
-            let mut registry = FixedVector::prepare(memory.allocator(region)?, controls)?;
-            for _ in 0..controls {
-                registry
-                    .push(Arc::new(Mutex::new(HeaderMap::new())))
-                    .map_err(|_| MemoryError::NoSlot)?;
-            }
-            Ok(registry)
-        })?;
-        Ok(Self { registry })
+        let mut cells = FixedVector::prepare(memory.allocator(region)?, controls)?;
+        for _ in 0..controls {
+            cells
+                .push(crate::TryCell::new(Arc::new(Mutex::new(HeaderMap::new()))))
+                .map_err(|_| MemoryError::NoSlot)?;
+        }
+        let mut cells = Some(cells);
+        let registry = memory.slots(region, 1, |_| cells.take().ok_or(MemoryError::NoSlot))?;
+        Ok(Self {
+            registry: registry.checkout()?.share(),
+            cursor: AtomicUsize::new(0),
+        })
     }
 
     /// Claim a control only after all previous strong and Weak aliases retire.
     pub(crate) fn reserve(&self) -> Result<crate::ResponseHeaders, MemoryError> {
         let control = {
-            let mut registry = self.registry.try_checkout().map_err(|error| {
-                // The single registry cell is leased only during the scan.
-                if matches!(error, MemoryError::NoSlot) {
-                    MemoryError::Busy
-                } else {
-                    error
-                }
-            })?;
-            registry
-                .as_mut_slice()
-                .iter_mut()
-                .find_map(|cell| {
-                    if Arc::get_mut(cell).is_some() {
-                        Some(Arc::clone(cell))
-                    } else {
-                        None
+            let slice = self.registry.as_slice();
+            if slice.is_empty() {
+                return Err(MemoryError::NoSlot);
+            }
+            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
+            let mut busy = false;
+            let mut selected = None;
+            if let Some((head, tail)) = slice.split_at_checked(start) {
+                for slot in tail.iter().chain(head.iter()) {
+                    let Some(mut cell) = slot.try_lock() else {
+                        busy = true;
+                        continue;
+                    };
+                    if Arc::get_mut(&mut *cell).is_some() {
+                        selected = Some(Arc::clone(&*cell));
+                        break;
                     }
-                })
-                .ok_or(MemoryError::NoSlot)?
+                }
+            }
+            selected.ok_or(if busy {
+                MemoryError::Busy
+            } else {
+                MemoryError::NoSlot
+            })?
         };
         let previous = {
             let mut map = control
@@ -148,7 +158,13 @@ mod tests {
         let pool = PreparedResponseHeadersPool::prepare(&memory, region, 1)?;
         let _sealed = memory.seal();
 
-        let scanning = pool.registry.checkout()?;
+        let scanning = pool
+            .registry
+            .as_slice()
+            .first()
+            .ok_or(MemoryError::NoSlot)?
+            .try_lock()
+            .ok_or(MemoryError::Busy)?;
         assert!(matches!(pool.reserve(), Err(MemoryError::Busy)));
         drop(scanning);
         let headers = pool.reserve()?.0;

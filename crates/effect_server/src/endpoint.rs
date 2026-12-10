@@ -121,6 +121,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedNext<E, R> {
 pub struct Endpoint<E: Send + 'static, R: Send + Sync + 'static> {
     /// Callback binds endpoint resources directly into the enclosing request scope.
     pub(crate) body: Arc<EndpointBody<E, R>>,
+    /// Direct unscoped effect preserved for `Endpoint::from_effect` fast dispatch.
+    pub(crate) direct_effect: Option<Effect<Reply<E, R>, E, R>>,
     /// Outer-to-inner stages applied around full body delivery, not Reply construction.
     pub(crate) pipeline: Pipeline<E, R>,
     /// Scoped expected-error handler; failure never recursively invokes itself.
@@ -131,6 +133,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Endpoint<E, R> {
     fn clone(&self) -> Self {
         Self {
             body: self.body.clone(),
+            direct_effect: self.direct_effect.clone(),
             pipeline: self.pipeline.clone(),
             on_error: self.on_error.clone(),
         }
@@ -140,8 +143,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Endpoint<E, R> {
     /// Lift an extracted typed Effect; ownership inside that Effect remains explicit.
     #[must_use]
     pub fn from_effect(effect: Effect<Reply<E, R>, E, R>) -> Self {
+        let direct = effect.clone();
         Self {
             body: Arc::new(move |_| effect.clone()),
+            direct_effect: Some(direct),
             pipeline: Pipeline::new(),
             on_error: None,
         }
@@ -157,9 +162,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Endpoint<E, R> {
         let body = effect::__private::ScopedBody::from_body(factory);
         Self {
             body: Arc::new(move |scope| body.evaluate(scope)),
+            direct_effect: None,
             pipeline: Pipeline::new(),
             on_error: None,
         }
+    }
+    /// Report whether this endpoint is an unscoped direct `Effect` with no endpoint middleware.
+    pub(crate) fn is_direct_unpiped(&self) -> bool {
+        self.direct_effect.is_some() && self.pipeline.is_empty()
     }
     /// Install middleware around this endpoint's complete awaited body lifecycle.
     #[must_use]
@@ -225,6 +235,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Endpoint<E, R> {
         });
         Self {
             body: checked,
+            direct_effect: None,
             pipeline: self.pipeline,
             on_error: self.on_error,
         }
@@ -254,6 +265,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Pipeline<E, R> {
     #[must_use]
     pub const fn new() -> Self {
         Self { stages: None }
+    }
+    /// Report whether no middleware stages are installed in this pipeline.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stages.as_deref().is_none_or(Vec::is_empty)
     }
     /// Append extracted middleware whose continuation must remain owned and awaited.
     #[must_use]

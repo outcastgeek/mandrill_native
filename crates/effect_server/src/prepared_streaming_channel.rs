@@ -559,7 +559,10 @@ impl BodyChannelPool {
     /// Reserve an unshared control only after its previous channel has retired.
     fn reserve_control(&self) -> Result<(usize, Arc<Control>), MemoryError> {
         {
-            let mut registry = crate::try_admission_lock(&self.registry)?;
+            let mut registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut chosen = None;
             for (index, entry) in registry.as_mut_slice().iter_mut().enumerate() {
                 if let Some(control) = entry.as_mut()

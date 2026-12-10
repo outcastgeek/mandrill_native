@@ -56,6 +56,7 @@ pub use configuration::MemoryConfiguration;
 pub(crate) use frame::FrameAlternatives;
 pub(crate) use frame::FrameReturnSubscription;
 pub(crate) use frame::FrameVacancy;
+pub(crate) use frame::RecycledFrame;
 pub use frame::{
     ErasedSharedFrame, FramePool, FrameReservation, PinnedValue,
     PreparedScopedUnitFutureReservation, PreparedUnitFuture, RetainedValue,

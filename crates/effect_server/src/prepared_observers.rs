@@ -58,7 +58,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatchPool<E, R> {
     /// Reserve one list and, when configured, one quota slot.
     /// Quota refusal drops the checked-out list before returning the memory error.
     pub(crate) fn reserve(&self) -> Result<ObserverBatch<E, R>, MemoryError> {
-        let slot = self.slots.try_checkout()?;
+        let slot = self.slots.checkout()?;
         let quota = self
             .admission
             .as_ref()

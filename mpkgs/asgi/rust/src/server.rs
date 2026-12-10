@@ -109,7 +109,7 @@ impl HostExecutionStorage {
             .max(64);
         let recipe_slots = conns.saturating_add(reqs.saturating_mul(8)).max(128);
         let work_slots = conns.saturating_mul(16).saturating_add(reqs.saturating_mul(32)).max(768);
-        let cleanup_frame_slots = reqs.saturating_mul(800).max(8192);
+        let cleanup_frame_slots = reqs.saturating_mul(32).max(512);
         let callback_slots = scopes_count.saturating_mul(2).max(128);
         let cleanup_slots = scopes_count.saturating_mul(4).max(256);
         let cancel_slots = scopes_count.saturating_mul(4).max(256);

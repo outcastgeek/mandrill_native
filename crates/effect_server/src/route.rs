@@ -435,6 +435,8 @@ pub struct RouteEntry<E: Send + 'static, R: Send + Sync + 'static> {
     pub(crate) byte_pools: Option<Arc<crate::PreparedEndpointBytePools>>,
     /// Registration metadata is installed before environment resolution.
     pub(crate) metadata: Registration,
+    /// True when this entry always returns an unscoped direct `Effect` with no middleware.
+    pub(crate) direct_unpiped: bool,
 }
 type PreparedInputAdmission<E, R> = dyn Fn() -> Result<crate::prepared_endpoint::CaptureOnce<E, R>, effect::memory::MemoryError>
     + Send
@@ -473,6 +475,25 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Router<E, R> {
             on_error: None,
         }
     }
+    /// Report whether every registered route and fallback is an unscoped direct `Effect`
+    /// with no prepared-graph admission hooks and no router-level middleware.
+    pub(crate) fn has_only_direct_endpoints(&self) -> bool {
+        self.pipeline.is_empty()
+            && self.entries.iter().all(|entry| {
+                entry.prepared.is_none()
+                    && entry.prepared_input.is_none()
+                    && entry.byte_pools.is_none()
+                    && entry.direct_unpiped
+            })
+            && self
+                .fallback
+                .as_ref()
+                .is_none_or(Endpoint::is_direct_unpiped)
+            && self
+                .groups
+                .iter()
+                .all(|group| group.child.has_only_direct_endpoints())
+    }
     /// Register a typed route and handler whose input shape must match its codecs.
     #[must_use]
     pub fn methods<A: Send + 'static>(
@@ -492,6 +513,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Router<E, R> {
             on_capacity: None,
             byte_pools: None,
             metadata,
+            direct_unpiped: false,
         });
         self
     }
@@ -529,6 +551,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Router<E, R> {
             prepared: Some(Arc::new(endpoint)),
             prepared_input: None,
             metadata,
+            direct_unpiped: false,
         });
         self
     }
@@ -567,6 +590,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Router<E, R> {
             on_capacity,
             byte_pools,
             metadata,
+            direct_unpiped: false,
         });
         self
     }
@@ -584,6 +608,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Router<E, R> {
     ) -> Result<Self, ServerError> {
         Route::validate_literal(path)?;
         let endpoint = registration.endpoint;
+        let direct_unpiped = endpoint.is_direct_unpiped();
         self.entries.push(RouteEntry {
             methods,
             patterns: vec![path.to_owned()],
@@ -593,6 +618,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Router<E, R> {
             on_capacity: None,
             byte_pools: None,
             metadata: registration.metadata,
+            direct_unpiped,
         });
         Ok(self)
     }
@@ -602,6 +628,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Router<E, R> {
         let pipeline = routes.pipeline.clone();
         let policy = routes.on_error.clone();
         for entry in &mut routes.entries {
+            if !pipeline.is_empty() {
+                entry.direct_unpiped = false;
+            }
             let handler = entry.endpoint.clone();
             let pipeline = pipeline.clone();
             let policy = policy.clone();
@@ -704,6 +733,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RouteEntry<E, R> {
             on_capacity: self.on_capacity,
             byte_pools: self.byte_pools.clone(),
             metadata: self.metadata.clone(),
+            direct_unpiped: self.direct_unpiped,
         }
     }
 }

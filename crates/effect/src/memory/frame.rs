@@ -487,12 +487,34 @@ impl RunFrames {
 }
 
 /// A checked physical reservation for one concrete T. No payload exists yet;
-/// dropping it returns the empty slot. Placement itself cannot exhaust storage.
+/// dropping it returns the empty slot. Placement itself cannot fail later.
 pub struct FrameReservation<'a, T: Send> {
     /// Retained physical slot lease or generation-aware cell owner.
     cell: SlotLease<'a, Cell<'a>>,
     /// Payload ownership marker, initialized native value, or test value retained by this record.
     value: PhantomData<T>,
+}
+
+/// An empty physical frame slot whose backing layout has already been checked
+/// against its target type at reservation time. Dropping it returns the slot.
+pub struct RecycledFrame<'a> {
+    /// Retained physical slot lease or generation-aware cell owner.
+    cell: SlotLease<'a, Cell<'a>>,
+}
+impl<'a> RecycledFrame<'a> {
+    /// Re-type an already layout-validated empty slot without another pool checkout.
+    ///
+    /// # Safety
+    /// The underlying pool's layout must already have been validated for `T`,
+    /// and the slot must contain no initialized payload or live footer.
+    pub(crate) unsafe fn into_reservation_unchecked<T: Send>(self) -> FrameReservation<'a, T> {
+        debug_assert!(!unsafe { *self.cell.initialized.get() });
+        debug_assert!(!unsafe { *self.cell.footer_live.get() });
+        FrameReservation {
+            cell: self.cell,
+            value: PhantomData,
+        }
+    }
 }
 
 /// One vacant frame checked for either of two eventual payloads. Both layout
@@ -546,10 +568,18 @@ impl<'a, T: Send> FrameReservation<'a, T> {
         // SAFETY: reserve checked T size/alignment against this private cell;
         // no other lease/view can access it. T is moved once before any pin exists.
         unsafe { pointer.cast::<T>().as_ptr().write(value) };
-        self.cell.destroy = destroy::<T>;
+        self.cell.destroy = if std::mem::needs_drop::<T>() {
+            destroy::<T>
+        } else {
+            empty
+        };
         self.cell.footer = empty;
         *self.cell.footer_live.get_mut() = false;
         *self.cell.initialized.get_mut() = true;
+    }
+    /// Erase the static type marker on an empty reservation for non-recursive reuse.
+    pub(crate) fn into_recycled(self) -> RecycledFrame<'a> {
+        RecycledFrame { cell: self.cell }
     }
     /// Initialize the concrete payload at its final address and transfer ownership to an erased frame.
     fn place(mut self, value: T) -> ErasedFrame<'a> {
@@ -1079,7 +1109,11 @@ impl RuntimeFrame {
         // SAFETY: caller's typed enclosing-payload proof provides capacity and
         // alignment. The original payload was moved out once, never pinned.
         unsafe { self.pointer().cast::<T>().as_ptr().write(value) };
-        self.cell.destroy = destroy::<T>;
+        self.cell.destroy = if std::mem::needs_drop::<T>() {
+            destroy::<T>
+        } else {
+            empty
+        };
         *self.cell.initialized.get_mut() = true;
     }
     /// Move out the exact never-pinned callback payload and clear its initialized flag before returning it.
@@ -1090,6 +1124,24 @@ impl RuntimeFrame {
         *self.cell.initialized.get_mut() = false;
         // SAFETY: caller proves exact T and that the callback was never pinned.
         unsafe { self.pointer().cast::<T>().as_ptr().read() }
+    }
+    /// Reclaim an already-emptied, never-pinned frame as a typed reservation without returning it to the pool.
+    ///
+    /// # Safety
+    /// The frame must have no initialized payload or live footer, must never have been pinned,
+    /// and its backing pool's layout must already have been validated for `T`.
+    pub(crate) unsafe fn into_empty_reservation<T: Send + 'static>(
+        self,
+    ) -> FrameReservation<'static, T> {
+        debug_assert!(!unsafe { *self.cell.initialized.get() });
+        debug_assert!(!unsafe { *self.cell.footer_live.get() });
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: ManuallyDrop suppresses RuntimeFrame::drop so cell is moved out exactly once.
+        let cell = unsafe { ManuallyDrop::take(&mut this.cell) };
+        FrameReservation {
+            cell,
+            value: PhantomData,
+        }
     }
 }
 impl Drop for RuntimeFrame {
@@ -1104,6 +1156,20 @@ impl Drop for RuntimeFrame {
         // before that physical lease returns to the pool.
         unsafe {
             let owner = ManuallyDrop::take(&mut self.cell);
+            let cell = &*owner;
+            let footer_live = *cell.footer_live.get();
+            if !footer_live {
+                let initialized = *cell.initialized.get();
+                if !initialized
+                    || std::ptr::fn_addr_eq(cell.destroy, empty as unsafe fn(NonNull<u8>))
+                {
+                    if initialized {
+                        *cell.initialized.get() = false;
+                    }
+                    drop(owner);
+                    return;
+                }
+            }
             owner.mark_retained();
             let cell = &*owner;
             let context = std::ptr::from_ref(cell).cast_mut().cast::<()>();

@@ -850,6 +850,67 @@ impl std::error::Error for ObservedBodyError {
         }
     }
 }
+/// Lightweight response-limit wrapper for immediate fast-dispatch replies without completion signals.
+#[allow(clippy::redundant_pub_crate)] // Keep excluded from lib.rs's `pub use body::*;`.
+pub(crate) struct LimitedBody {
+    /// Underlying native response body.
+    pub(crate) body: Body,
+    /// Selected data-frame and trailer limits checked on each yielded frame.
+    pub(crate) limits: PreparedResponseLimits,
+    /// Whether a limit violation has already terminated delivery.
+    pub(crate) failed: bool,
+}
+impl HttpBody for LimitedBody {
+    type Data = Bytes;
+    type Error = ObservedBodyError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut self.body).poll_frame(cx) {
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(ObservedBodyError::Native(error)))),
+            Poll::Ready(Some(Ok(frame))) => {
+                let error = if frame
+                    .data_ref()
+                    .is_some_and(|data| data.len() > self.limits.data_frame_bytes)
+                {
+                    Some(OutputLimit::DataFrameBytes)
+                } else {
+                    frame.trailers_ref().and_then(|headers| {
+                        check_output_headers(
+                            headers,
+                            self.limits.trailer_fields,
+                            self.limits.trailer_bytes,
+                            OutputLimit::TrailerFields,
+                            OutputLimit::TrailerBytes,
+                        )
+                        .err()
+                    })
+                };
+                if let Some(error) = error {
+                    self.failed = true;
+                    drop(frame);
+                    let body = std::mem::replace(&mut self.body, Body::empty());
+                    drop(body);
+                    Poll::Ready(Some(Err(ObservedBodyError::Limit(error))))
+                } else {
+                    Poll::Ready(Some(Ok(frame)))
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn is_end_stream(&self) -> bool {
+        self.failed || self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
 /// Wrap any native body so response construction cannot prematurely finalize its resources.
 pub struct ObservedBody {
     /// Native body remains the authoritative data/trailer producer.

@@ -254,7 +254,7 @@ impl<'a, const N: usize> Admission<'a, N> {
         control_only: bool,
     ) -> Result<AdmissionBundle<'a, N>, MemoryError> {
         let state = self.state.try_clone()?;
-        let mut guard = self.state.try_lock()?;
+        let mut guard = self.state.lock();
         let counters = guard.counters();
         if counters.closed && !control_only {
             return Err(MemoryError::Closed);

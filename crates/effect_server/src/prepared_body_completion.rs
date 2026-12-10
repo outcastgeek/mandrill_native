@@ -52,12 +52,16 @@ struct Control {
 type ControlRef = RegionalOwner<Control, RegionAllocator<'static>>;
 /// Regional strong owner of the startup completion pool and its control registry.
 pub type BodyPoolOwner = RegionalOwner<BodyPool, RegionAllocator<'static>>;
-/// Fixed completion-control registry guarded during short admission scans.
-type Registry = Mutex<FixedVector<'static, ControlRef>>;
+/// Per-slot nonblocking cell holding one regional completion control.
+type Cell = crate::TryCell<ControlRef>;
+/// Fixed completion-control registry claimed per-slot without a global lock.
+type Registry = FixedVector<'static, Cell>;
 /// Prepared reusable body completion controls, optional channels and admission quota.
 pub struct BodyPool {
     /// Fixed registry scanned for exclusively owned reusable controls.
     registry: SharedSlot<'static, Registry>,
+    /// Rotating start index for O(1) amortized free-control lookup.
+    cursor: AtomicUsize,
     /// Optional prepared streaming channels reserved alongside completion records.
     channels: Option<Arc<crate::prepared_streaming_channel::BodyChannelPool>>,
     /// Optional slot quota acquired before a body reservation reaches a caller.
@@ -131,8 +135,8 @@ impl BodyPool {
     }
     /// Compute record, registry, latch-listener and regional strong-control payload demand.
     pub(crate) fn storage_bytes(records: usize, listeners: usize) -> Result<Bytes, MemoryError> {
-        let vector = std::alloc::Layout::array::<ControlRef>(records)
-            .map_err(|_| MemoryError::InvalidLayout)?;
+        let vector =
+            std::alloc::Layout::array::<Cell>(records).map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<Record>::storage_bytes(records)?
             .checked_add(SlotPool::<Registry>::storage_bytes(1)?)?
             .checked_add(Bytes::new(vector.size()))?
@@ -173,17 +177,17 @@ impl BodyPool {
                 },
                 memory.allocator(region)?,
             )?;
-            if let Err(control) = controls.push(control) {
-                drop(control);
+            if let Err(cell) = controls.push(crate::TryCell::new(control)) {
+                drop(cell);
                 return Err(MemoryError::NoSlot);
             }
         }
         let mut controls = Some(controls);
-        let registry = memory.slots(region, 1, |_| {
-            Ok(Mutex::new(controls.take().ok_or(MemoryError::NoSlot)?))
-        })?;
+        let registry =
+            memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
             registry: registry.checkout()?.share(),
+            cursor: AtomicUsize::new(0),
             channels: None,
             admission: None,
         })
@@ -282,25 +286,38 @@ impl BodyPool {
     /// Reserve both a body record and its first physical wait before callbacks.
     pub(crate) fn reserve(&self) -> Result<BodyVacancy, MemoryError> {
         let owner = {
-            let mut registry = self.registry.try_lock().ok_or(MemoryError::Busy)?;
-            let mut owner = None;
-            for control in registry.as_mut_slice() {
-                let Some(unique) = RegionalOwner::get_mut(control) else {
-                    continue;
-                };
-                unique.latch.reset()?;
-                unique.record.outcome.store(OPEN, Ordering::Release);
-                unique.record.armed.store(false, Ordering::Release);
-                unique.record.loans.store(1, Ordering::Release);
-                owner = Some(BodyRef {
-                    control: ControlOwner::new(control.try_clone()?),
-                });
-                break;
+            let slice = self.registry.as_slice();
+            if slice.is_empty() {
+                return Err(MemoryError::NoSlot);
             }
-            drop(registry);
-            owner
-        }
-        .ok_or(MemoryError::NoSlot)?;
+            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
+            let mut busy = false;
+            let mut owner = None;
+            if let Some((head, tail)) = slice.split_at_checked(start) {
+                for slot in tail.iter().chain(head.iter()) {
+                    let Some(mut cell) = slot.try_lock() else {
+                        busy = true;
+                        continue;
+                    };
+                    let Some(unique) = RegionalOwner::get_mut(&mut *cell) else {
+                        continue;
+                    };
+                    unique.latch.reset()?;
+                    unique.record.outcome.store(OPEN, Ordering::Release);
+                    unique.record.armed.store(false, Ordering::Release);
+                    unique.record.loans.store(1, Ordering::Release);
+                    owner = Some(BodyRef {
+                        control: ControlOwner::new(cell.try_clone()?),
+                    });
+                    break;
+                }
+            }
+            owner.ok_or(if busy {
+                MemoryError::Busy
+            } else {
+                MemoryError::NoSlot
+            })?
+        };
         let wait_owner = owner.try_clone()?;
         let waiter = owner.control.latch.wait()?;
         if let Some(admission) = &self.admission {

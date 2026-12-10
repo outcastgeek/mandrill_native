@@ -1202,6 +1202,46 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
     }
 
     /// Prepare one reply under its existing owner. The returned producer still waits for delivery.
+    /// Extract a plain in-memory `http::Response<Body>` with zero background producer,
+    /// zero conditional validators, zero staged header operations, and zero trailers.
+    /// Returns `Err(self)` unchanged for any reply that needs the full `Reply::prepare` path.
+    #[allow(clippy::result_large_err)] // Returns original owned Reply without allocating when deferred.
+    pub(crate) fn try_into_immediate_native(mut self) -> Result<http::Response<Body>, Self> {
+        if !self.fields.is_empty()
+            || self.validators.is_some()
+            || !self.trailers.is_empty()
+            || self.trailers_exhausted
+        {
+            return Err(self);
+        }
+        match self.body {
+            ReplyBody::Native(body) => {
+                let mut response = http::Response::new(body);
+                *response.status_mut() = self.status;
+                *response.headers_mut() = self.headers;
+                Ok(response)
+            }
+            ReplyBody::Finite(bytes) => {
+                let body = if bytes.is_empty() {
+                    Body::empty()
+                } else {
+                    Body::from(bytes)
+                };
+                let mut response = http::Response::new(body);
+                *response.status_mut() = self.status;
+                *response.headers_mut() = self.headers;
+                Ok(response)
+            }
+            other @ (ReplyBody::NativeOwned(..)
+            | ReplyBody::Program(_)
+            | ReplyBody::Choose(_)
+            | ReplyBody::Render(_)
+            | ReplyBody::File(_)) => {
+                self.body = other;
+                Err(self)
+            }
+        }
+    }
     pub(crate) fn prepare(
         self,
         request: Request,

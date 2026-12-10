@@ -5,8 +5,8 @@ use super::closed::CloseContext;
 use super::{PreparedCloseWait, PreparedScopeOwner, Scope, ScopeCloseStatus, ScopeLink};
 use crate::internal::runtime::prepared_graph::{Continuation, Transition};
 use crate::internal::runtime::{Finish, Step};
-use crate::internal::runtime_storage::{Consume, FutureReservation, Once};
-use crate::memory::{FramePool, FrameReservation, MemoryError, RuntimeFrame};
+use crate::internal::runtime_storage::{Consume, ConsumeWithFrame, FutureReservation, Once};
+use crate::memory::{FramePool, FrameReservation, MemoryError, RecycledFrame, RuntimeFrame};
 use crate::scope::DrainGuard;
 use crate::{CleanupFailures, Exit, PreparedCleanupAccumulator, PreparedRunContext};
 use std::alloc::Layout;
@@ -30,8 +30,10 @@ pub struct PreparedScopeCloseDemand {
 }
 /// Canonical close authority with drain, join, and terminal ownership admitted before body entry.
 pub struct PreparedScopeClose<A: Send + 'static, E: Send + 'static, V: Send + 'static> {
-    /// Pre-admitted transition chain retained until dispatch or abandonment.
-    controls: Option<RuntimeFrame>,
+    /// Reusable dispatch frame for sequential LIFO finalizer execution.
+    drain: FrameReservation<'static, Drain<A, E, V>>,
+    /// Reusable continuation frame receiving each completed finalizer's outcome.
+    resume: FrameReservation<'static, Resume<A, E, V>>,
     /// Pre-held close observer or waiter state retained until readiness or abandonment.
     waiter: PreparedCloseWait<E>,
     /// Pre-reserved future storage used to join canonical close already in progress.
@@ -75,15 +77,6 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> Consume<(), Step>
         self.finish.call(self.outcome).unwrap_or(Step::Done)
     }
 }
-/// One pre-admitted link containing the dispatch/resume reservations for a cleanup step.
-struct Control<A: Send + 'static, E: Send + 'static, V: Send + 'static> {
-    /// Pre-reserved transition frame for the next finalizer dispatch.
-    more: FrameReservation<'static, Drain<A, E, V>>,
-    /// Pre-reserved continuation storage used after the current finalizer settles.
-    resume: FrameReservation<'static, Resume<A, E, V>>,
-    /// Next pre-admitted control link retained until the current finalizer settles.
-    next: Option<RuntimeFrame>,
-}
 /// One reverse-order canonical finalizer dispatch with its retained scope guard.
 struct Drain<A: Send + 'static, E: Send + 'static, V: Send + 'static> {
     /// Original operation outcome preserved while cleanup failures are appended.
@@ -92,8 +85,6 @@ struct Drain<A: Send + 'static, E: Send + 'static, V: Send + 'static> {
     cleanup: PreparedCleanupAccumulator<(), E>,
     /// Pre-reserved continuation storage used after the current finalizer settles.
     resume: FrameReservation<'static, Resume<A, E, V>>,
-    /// Next pre-admitted control link retained until the current finalizer settles.
-    next: Option<RuntimeFrame>,
     /// One-shot continuation invoked after this operation's settlement work completes.
     finish: Finish<A, E>,
     /// Exclusive canonical drain ownership retaining the scope and remaining finalizers.
@@ -107,8 +98,8 @@ struct Resume<A: Send + 'static, E: Send + 'static, V: Send + 'static> {
     primary: Exit<A, E>,
     /// Pre-admitted cleanup configuration or accumulator retained for this operation.
     cleanup: PreparedCleanupAccumulator<(), E>,
-    /// Next pre-admitted control link retained until the current finalizer settles.
-    next: Option<RuntimeFrame>,
+    /// Recycled dispatch frame previously validated for `Drain<A, E, V>`.
+    drain: RecycledFrame<'static>,
     /// One-shot continuation invoked after this operation's settlement work completes.
     finish: Finish<A, E>,
     /// Exclusive canonical drain ownership retaining the scope and remaining finalizers.
@@ -116,7 +107,7 @@ struct Resume<A: Send + 'static, E: Send + 'static, V: Send + 'static> {
     /// Canonical owner and terminal controls retained until final close settlement.
     done: Done<A, E, V>,
     /// Consumed callback frame kept alive through the terminal continuation or abandonment.
-    _retained: Option<RuntimeFrame>,
+    retained: Option<RuntimeFrame>,
 }
 /// Pre-admitted continuation resuming after another owner's canonical close completes.
 struct Join<A: Send + 'static, E: Send + 'static, V: Send + 'static> {
@@ -191,50 +182,33 @@ fn finish_drain<A: Send + 'static, E: Send + 'static, V: Send + 'static>(
     drop(guard);
     settled(done, primary, finish)
 }
-/// Consumes the next physical control link and dispatches the drain without a new frame claim.
-fn next<A: Send + 'static, E: Send + 'static, V: Send + 'static>(
-    mut control: RuntimeFrame,
-    guard: DrainGuard<E>,
-    done: Done<A, E, V>,
-    primary: Exit<A, E>,
-    cleanup: PreparedCleanupAccumulator<(), E>,
-    finish: Finish<A, E>,
-) -> Step {
-    // SAFETY: only reserve_close creates this metadata chain with exact Control;
-    // it is never pinned/projected. Empty-cell retirement remains intrusive.
-    let Control { more, resume, next } = unsafe { control.take::<Control<A, E, V>>() };
-    drop(control);
-    Step::More(Once::prepared(
-        more,
-        Drain {
-            primary,
-            cleanup,
-            resume,
-            next,
-            finish,
-            guard,
-            done,
-        },
-    ))
-}
-impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> Consume<(), Step> for Drain<A, E, V> {
-    /// Appends the completed cleanup outcome while preserving primary failure and retained ownership through the continuation.
-    fn consume(mut self, (): ()) -> Step {
+impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> ConsumeWithFrame<(), Step>
+    for Drain<A, E, V>
+{
+    /// Dispatches the next LIFO finalizer while recycling this `Drain` slot into `Resume`.
+    fn consume_with_frame(
+        mut self,
+        drain_frame: FrameReservation<'static, Self>,
+        (): (),
+    ) -> Step {
         match self.guard.work.pop() {
-            Some(finalizer) => finalizer.execute_prepared_with(move |frame| {
-                Once::prepared(
-                    self.resume,
-                    Resume {
-                        primary: self.primary,
-                        cleanup: self.cleanup,
-                        next: self.next,
-                        finish: self.finish,
-                        guard: self.guard,
-                        done: self.done,
-                        _retained: frame,
-                    },
-                )
-            }),
+            Some(finalizer) => {
+                let drain = drain_frame.into_recycled();
+                finalizer.execute_prepared_with(move |frame| {
+                    Once::prepared_recycling(
+                        self.resume,
+                        Resume {
+                            primary: self.primary,
+                            cleanup: self.cleanup,
+                            drain,
+                            finish: self.finish,
+                            guard: self.guard,
+                            done: self.done,
+                            retained: frame,
+                        },
+                    )
+                })
+            }
             None => finish_drain(
                 self.guard,
                 self.done,
@@ -245,27 +219,42 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> Consume<(), Step> 
         }
     }
 }
-impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> Consume<Exit<(), E>, Step>
-    for Resume<A, E, V>
+impl<A: Send + 'static, E: Send + 'static, V: Send + 'static>
+    ConsumeWithFrame<Exit<(), E>, Step> for Resume<A, E, V>
 {
-    /// Appends the completed cleanup outcome while preserving primary failure and retained ownership through the continuation.
-    fn consume(self, result: Exit<(), E>) -> Step {
-        let mut cleanup = self.cleanup;
-        cleanup.append_cleanup(result);
-        match self.next {
-            Some(control) => next(
-                control,
+    /// Appends the completed cleanup outcome and recycles this `Resume` slot back into `Drain`.
+    fn consume_with_frame(
+        mut self,
+        resume: FrameReservation<'static, Self>,
+        result: Exit<(), E>,
+    ) -> Step {
+        self.cleanup.append_cleanup(result);
+        let step = if self.guard.work.is_empty() {
+            finish_drain(
                 self.guard,
                 self.done,
                 self.primary,
-                cleanup,
+                self.cleanup,
                 self.finish,
-            ),
-            // reserve_close derives capacity from this finite prepared batch and
-            // builds capacity+1 controls. No caller-supplied counter can reduce it.
-            // The final empty-work transition is therefore always pre-held.
-            None => finish_drain(self.guard, self.done, self.primary, cleanup, self.finish),
-        }
+            )
+        } else {
+            // SAFETY: `self.drain` originated from `frames.reserve::<Drain<A, E, V>>()?`
+            // in `reserve_close_context` and was emptied before conversion into `RecycledFrame`.
+            let drain = unsafe { self.drain.into_reservation_unchecked::<Drain<A, E, V>>() };
+            Step::More(Once::prepared_recycling(
+                drain,
+                Drain {
+                    primary: self.primary,
+                    cleanup: self.cleanup,
+                    resume,
+                    finish: self.finish,
+                    guard: self.guard,
+                    done: self.done,
+                },
+            ))
+        };
+        drop(self.retained);
+        step
     }
 }
 impl<A: Send + 'static, E: Send + 'static, V: Send + 'static>
@@ -293,11 +282,10 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> PreparedScopeClose
     ///
     /// Returns layout or arithmetic errors when typed close controls or
     /// finalizer demand cannot be represented.
-    pub fn demand(finalizers: usize) -> Result<PreparedScopeCloseDemand, MemoryError> {
+    pub fn demand(_finalizers: usize) -> Result<PreparedScopeCloseDemand, MemoryError> {
         let (pending, complete) =
             FutureReservation::<WaitOutcome<E>, ScopeCloseStatus, E>::layouts();
         let layouts = [
-            Layout::new::<Control<A, E, V>>(),
             Layout::new::<Drain<A, E, V>>(),
             Layout::new::<Resume<A, E, V>>(),
             Layout::new::<Terminal<A, E, V>>(),
@@ -311,11 +299,9 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> PreparedScopeClose
         let frame_layout = Layout::from_size_align(size, align)
             .map_err(|_| MemoryError::InvalidLayout)?
             .pad_to_align();
-        let frames = finalizers
-            .checked_add(1)
-            .and_then(|count| count.checked_mul(3))
-            .and_then(|count| count.checked_add(5))
-            .ok_or(MemoryError::ArithmeticOverflow)?;
+        // O(1) physical frames: 1 Drain + 1 Resume (reused across all sequential LIFO
+        // finalizers) + 1 waiter + 2 waiting (pending/complete) + 1 joined + 1 terminal.
+        let frames = 7;
         Ok(PreparedScopeCloseDemand {
             frame_layout,
             frames,
@@ -330,11 +316,23 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> PreparedScopeClose
         let primary = self.done.context.publish(primary);
         let finish = continuation.0;
         let step = match self.closing.begin_close() {
-            Ok(guard) => match self.controls {
-                Some(control) => next(control, guard, self.done, primary, self.cleanup, finish),
-                // A zero-capacity batch still owns its one empty transition.
-                None => finish_drain(guard, self.done, primary, self.cleanup, finish),
-            },
+            Ok(guard) => {
+                if guard.work.is_empty() {
+                    finish_drain(guard, self.done, primary, self.cleanup, finish)
+                } else {
+                    Step::More(Once::prepared_recycling(
+                        self.drain,
+                        Drain {
+                            primary,
+                            cleanup: self.cleanup,
+                            resume: self.resume,
+                            finish,
+                            guard,
+                            done: self.done,
+                        },
+                    ))
+                }
+            }
             Err(_scope) => self.waiting.start(
                 move || WaitOutcome {
                     waiter: self.waiter,
@@ -395,21 +393,8 @@ impl<E: Send + 'static> PreparedScopeOwner<E> {
             .reserve(Exit::Success(()))
             .map_err(|(error, _)| error)?;
         let terminal_buffer = cleanup_config.pool.reserve(&cleanup_config.frames)?;
-        let capacity = self.scope.inner.state.lock().finalizers.capacity();
-        let count = capacity
-            .checked_add(1)
-            .ok_or(MemoryError::ArithmeticOverflow)?;
-        let mut controls = None;
-        for _ in 0..count {
-            let record = frames.reserve::<Control<A, E, V>>()?;
-            let more = frames.reserve::<Drain<A, E, V>>()?;
-            let resume = frames.reserve::<Resume<A, E, V>>()?;
-            controls = Some(record.erase(Control {
-                more,
-                resume,
-                next: controls,
-            }));
-        }
+        let drain = frames.reserve::<Drain<A, E, V>>()?;
+        let resume = frames.reserve::<Resume<A, E, V>>()?;
         let closing = ScopeLink::Prepared(self.scope.inner.try_clone()?);
         let waiter = PreparedCloseWait::prepare_context(
             ScopeLink::Prepared(self.scope.inner.try_clone()?),
@@ -421,7 +406,8 @@ impl<E: Send + 'static> PreparedScopeOwner<E> {
         let joined = frames.reserve::<Join<A, E, V>>()?;
         let terminal = frames.reserve::<Terminal<A, E, V>>()?;
         Ok(PreparedScopeClose {
-            controls,
+            drain,
+            resume,
             waiter,
             waiting,
             joined,
@@ -452,5 +438,152 @@ impl<E: Send + 'static> super::PreparedScope<E> {
             settled: true,
         };
         observer.reserve_close_context(frames, CloseContext::Ordinary(context.try_capture()?), true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+    use crate::{
+        Effect, EffectConstruction, PreparedCleanupConfig, PreparedCleanupPool, PreparedScopeLimits,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn prepared_scope_close_reuses_o1_frames_across_many_lifo_finalizers()
+    -> Result<(), MemoryError> {
+        let demand_zero = PreparedScopeClose::<(), MemoryError, ()>::demand(0)?;
+        let demand_many = PreparedScopeClose::<(), MemoryError, ()>::demand(64)?;
+        assert_eq!(demand_zero.frames, 7);
+        assert_eq!(demand_many.frames, 7);
+
+        let region = RegionId::named("o1-scope-close");
+        let bytes = Bytes::new(4 * 1024 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let layout = Layout::from_size_align(4096, 64).map_err(|_| MemoryError::InvalidLayout)?;
+        let recipes = memory.frames(region, 64, layout)?;
+        let storage: EffectConstruction<(), MemoryError> =
+            crate::effect! { construction; pool: &recipes, on_capacity: std::convert::identity, }?;
+        let cleanup = PreparedCleanupConfig::new(
+            PreparedCleanupPool::prepare(&memory, region, 32, 16)?,
+            memory.frames(
+                region,
+                32,
+                PreparedCleanupPool::<MemoryError>::frame_layout(),
+            )?,
+        );
+        let callbacks = memory.frames(region, 80, layout)?;
+        let panic_pool = crate::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            crate::PreparedPanicConfig {
+                slots: 64,
+                bytes_per_message: Bytes::new(128),
+                overflow: crate::PanicMessageOverflow::Utf8Prefix,
+            },
+        )?;
+        let callbacks_diag = callbacks.try_clone()?;
+        let scopes = crate::effect_scope! {
+            prepare_pool;
+            memory: &memory,
+            metadata: region,
+            scopes: 2,
+            limits: PreparedScopeLimits {
+                finalizers: 16,
+                segments: 1,
+            },
+            panic_diagnostics: panic_pool,
+            callbacks: callbacks,
+            cleanup: cleanup,
+        }?;
+        // Only 30 cleanup frames total: enough for 7 O(1) PreparedScopeClose frames +
+        // 16 live finalizer operation frames + scratch, and far below the old 56 + 16 = 72+ demand!
+        let frames = RunFrames::new(
+            memory.frames(region, 256, layout)?,
+            memory.frames(region, 30, layout)?,
+        )?
+        .with_cancellation(&memory, region, 64, 16)?;
+        let execution = crate::effect_scope! {
+            prepare_execution;
+            scopes: &scopes,
+            frames: &frames,
+        }?;
+
+        // Case 1: 0 finalizers (fast path skips Drain/Resume initialization completely)
+        let zero: Effect<usize, MemoryError> = crate::effect_scope! {
+            storage: &storage,
+            execution: &execution,
+            body: |_scope| crate::effect_sync! { body: || 7usize, },
+        };
+        let exit = futures_executor::block_on(zero.run_with_frames(Arc::new(()), frames.try_clone()?));
+        assert_eq!(exit, Exit::Success(7));
+        assert_eq!(scopes.active(), 0);
+        assert_eq!(frames.usage().cleanup.active, 0);
+
+        // Case 2: 16 LIFO finalizers ping-ponging across the 2 reusable Drain/Resume frames
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&order);
+        let many: Effect<usize, MemoryError> = crate::effect_scope! {
+            storage: &storage,
+            execution: &execution,
+            body: move |scope| {
+                let recorded = Arc::clone(&recorded);
+                let mut program: Effect<usize, MemoryError> = crate::effect_sync! { body: || 16usize, };
+                for idx in (0..16usize).rev() {
+                    let log = Arc::clone(&recorded);
+                    let Ok(handle) = scope.try_clone() else {
+                        return crate::effect_fail! { error: MemoryError::OwnerLimit, };
+                    };
+                    let reg = crate::effect_finalizer! {
+                        release;
+                        scope: handle,
+                        release: move || {
+                            log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(idx);
+                            crate::effect_resource! { release_sync; body: || (), }
+                        },
+                    };
+                    let next = program;
+                    program = crate::effect! {
+                        bind;
+                        program: reg,
+                        body: move |()| next.clone(),
+                    };
+                }
+                program
+            },
+        };
+        let exit = futures_executor::block_on(many.run_with_frames(Arc::new(()), frames.try_clone()?));
+        assert_eq!(
+            exit,
+            Exit::Success(16),
+            "frames={:?} recipes={:?} callbacks={:?} order={:?}",
+            frames.usage(),
+            recipes.usage(),
+            callbacks_diag.usage(),
+            order.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        );
+        let expected: Vec<usize> = (0..16).rev().collect();
+        assert_eq!(
+            *order.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            expected
+        );
+        assert_eq!(scopes.active(), 0);
+        assert_eq!(frames.usage().cleanup.active, 0);
+        assert!(
+            frames.usage().cleanup.high_water_active <= 24,
+            "high water exceeded 24: {:?}",
+            frames.usage().cleanup
+        );
+        Ok(())
     }
 }

@@ -300,7 +300,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalPool<E, R> {
             .as_ref()
             .map(Admission::try_clone)
             .transpose()?;
-        let group = self.hosts.try_checkout()?.share();
+        let group = self.hosts.checkout()?.share();
         let handle = group.try_clone()?;
         {
             let mut inner = group
@@ -338,7 +338,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalHandle<E, R> {
     }
     /// Reserve the physical record and list position before any request work.
     pub(crate) fn reserve_request(&self) -> Result<TerminalRequest<E, R>, MemoryError> {
-        let mut inner = crate::try_admission_lock(&self.group.inner)?;
+        let mut inner = self
+            .group
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if inner.sealed {
             return Err(MemoryError::Closed);
         }
@@ -347,7 +351,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalHandle<E, R> {
             .checked_add(1)
             .ok_or(MemoryError::OwnerLimit)?;
         let group = self.group.try_clone()?;
-        let entry = match self.group.records.try_checkout() {
+        let entry = match self.group.records.checkout() {
             Ok(slot) => Entry::new(slot.share()),
             Err(error) => {
                 drop(inner);
