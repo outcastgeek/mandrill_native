@@ -24,7 +24,7 @@ use std::ffi::c_void;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
@@ -57,7 +57,11 @@ impl SharedHostState {
         }
     }
 
+    #[allow(clippy::print_stderr)]
     fn record_error(&self, msg: String) {
+        if std::env::var_os("ASGI_LOG_ERRORS").is_some() {
+            eprintln!("[asgi_host] {msg}");
+        }
         let mut slot = self
             .last_error
             .lock()
@@ -126,12 +130,13 @@ impl AsgiRustHost {
     /// # Errors
     /// Returns `AsgiStatus` synchronously for invalid bind address, invalid capacities,
     /// or insufficient consumer `AsgiRustSegmentBudget`.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub fn start(
         rt: &AsgiRustRuntime,
         capacities: AsgiHostCapacities,
         app: AsgiAppVTable,
         bind_addr: SocketAddr,
+        root_path: Arc<[u8]>,
         extensions: &AsgiExtensionList,
         mojo_wake_ctx: *mut c_void,
         mojo_wake_fn: AsgiWakeFn,
@@ -143,7 +148,7 @@ impl AsgiRustHost {
             .map_err(AsgiStatus::from_memory)?;
         let frames_diag = storage.frames.try_clone().map_err(AsgiStatus::from_memory)?;
 
-        let bound_addr_slot = Arc::new(Mutex::new(bind_addr));
+        let bound_addr_slot = Arc::new(OnceLock::new());
         let ws_max = usize::try_from(capacities.max_ws_connections).unwrap_or(0);
         let ws_counter = Arc::new(WsConnectionCounter::new(ws_max));
 
@@ -156,6 +161,7 @@ impl AsgiRustHost {
             &rt.memory,
             &storage,
             bind_addr,
+            root_path,
             capacities,
             app,
             extensions,
@@ -174,14 +180,13 @@ impl AsgiRustHost {
         let root_cancel = Cancellation::try_new().map_err(AsgiStatus::from_memory)?;
         let placeholder_req = Request::from_native(
             http::Request::new(Body::empty()),
-            root_cancel.try_clone().map_err(AsgiStatus::from_memory)?,
+            root_cancel,
         )
         .map_err(AsgiStatus::from_memory)?;
 
         let root_env = Arc::new(AsgiBridgeEnv {
-            runtime: rt.runtime.try_clone().map_err(AsgiStatus::from_memory)?,
+            runtime: Arc::new(rt.runtime.try_clone().map_err(AsgiStatus::from_memory)?),
             providers: Arc::clone(&rt.providers),
-            cancellation: root_cancel,
             request: placeholder_req,
             memory: Arc::clone(&rt.memory),
         });
@@ -268,9 +273,7 @@ impl AsgiRustHost {
                     let stop_inner = stop_use.try_clone();
                     let bound_slot_inner = Arc::clone(&bound_slot_use);
                     native_once(move |_env: Arc<AsgiBridgeEnv>, _ctx| async move {
-                        *bound_slot_inner
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = host.address;
+                        let _ = bound_slot_inner.set(host.address);
                         shared_inner.set_ready(host.address);
 
                         // Park at 0% idle CPU until Mojo calls `asgi_host_request_shutdown`

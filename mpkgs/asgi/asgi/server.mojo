@@ -1,5 +1,6 @@
 """Inert reusable AsgiServer[E, R] descriptor with non-blocking with_host & run Effects."""
 
+from std.ffi import c_size_t
 from effect import (
     Effect,
     EffectConstruction,
@@ -14,7 +15,9 @@ from .capabilities import (
     HasAsgiRequestBinding,
 )
 from .config import AsgiHostCapacities
+from .driver import make_fast_sync_addr
 from .errors import AsgiError
+from .ffi import CAsgiQuickReply
 from .host_ops import (
     _HostStartCapture,
     _HostStartOp,
@@ -25,7 +28,7 @@ from .host_ops import (
 )
 from .policy import AsgiPolicy
 from .runtime import HasTokioRuntime
-from .types import AsgiExtensions, AsgiHost
+from .types import AsgiExtensions, AsgiHost, AsgiScope
 
 
 @fieldwise_init
@@ -112,10 +115,12 @@ struct AsgiServer[
     """
 
     var bind_address: String
+    var root_path: String
     var capacities: AsgiHostCapacities
     var policy: AsgiPolicy[Self.E, Self.R]
     var application: Effect[NoneType, Self.E, Self.R]
     var extensions: Optional[AsgiExtensions]
+    var fast_sync_addr: c_size_t
 
     @staticmethod
     def audit_capture():
@@ -129,12 +134,16 @@ struct AsgiServer[
         policy: AsgiPolicy[Self.E, Self.R],
         var application: Effect[NoneType, Self.E, Self.R],
         var extensions: Optional[AsgiExtensions] = None,
+        root_path: String = String(""),
+        fast_sync_addr: c_size_t = c_size_t(0),
     ):
         self.bind_address = bind_address.copy()
+        self.root_path = root_path.copy()
         self.capacities = capacities
         self.policy = policy
         self.application = application^
         self.extensions = extensions^
+        self.fast_sync_addr = fast_sync_addr
 
     def with_extensions(deinit self, var extensions: AsgiExtensions) -> Self:
         """Attach Rust `AsgiExtensionHook`s without modifying `mpkgs/asgi` or `crates/*`.
@@ -145,6 +154,42 @@ struct AsgiServer[
             self.policy,
             self.application^,
             extensions^,
+            self.root_path.copy(),
+            self.fast_sync_addr,
+        )
+
+    def with_root_path(deinit self, root_path: String) -> Self:
+        """Configure ASGI 3.0 `scope["root_path"]` projected into every HTTP/WebSocket scope.
+        """
+        return Self(
+            self.bind_address.copy(),
+            self.capacities,
+            self.policy,
+            self.application^,
+            self.extensions^,
+            root_path.copy(),
+            self.fast_sync_addr,
+        )
+
+    def with_fast_sync[
+        fast_sync_fn: def(
+            AsgiScope, Self.R.SharedServices, mut CAsgiQuickReply
+        ) thin -> Int32
+    ](deinit self) -> Self:
+        """Attach a comptime-monomorphized 1-FFI synchronous fast-path handler for single-shot HTTP replies.
+
+        Requests handled by `fast_sync_fn` returning `ASGI_DONE_QUICK_REPLY` settle in 1 FFI crossing
+        with zero `BlockingSpinLock` acquisitions and zero bridge heap allocations; returning `ASGI_PENDING`
+        falls through seamlessly into the full `Effect[NoneType, E, R]` application.
+        """
+        return Self(
+            self.bind_address.copy(),
+            self.capacities,
+            self.policy,
+            self.application^,
+            self.extensions^,
+            self.root_path.copy(),
+            make_fast_sync_addr[Self.E, Self.R, fast_sync_fn](),
         )
 
     def with_host[
@@ -175,10 +220,12 @@ struct AsgiServer[
             construction,
             _HostStartCapture[Self.E, Self.R](
                 self.bind_address.copy(),
+                self.root_path.copy(),
                 self.capacities,
                 self.policy,
                 self.application^,
                 self.extensions^,
+                self.fast_sync_addr,
                 on_memory,
             ),
         )

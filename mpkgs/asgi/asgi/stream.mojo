@@ -124,10 +124,11 @@ struct _EchoStartCapture[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
+    MaxTrailers: Int = 16,
 ](Copyable, Movable, UnsafeAuditedCapture):
     var native_error: def(AsgiError) thin -> Self.E
     var has_trailers: Bool
-    var trailers: HeaderBuf
+    var trailers: HeaderBuf[Self.MaxTrailers]
 
     @staticmethod
     def audit_capture():
@@ -144,8 +145,9 @@ def _finish_echo_with_trailers[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
+    MaxTrailers: Int = 16,
 ](
-    cap: _EchoStartCapture[E, R, on_memory],
+    cap: _EchoStartCapture[E, R, on_memory, MaxTrailers],
     var state: _HttpEchoState[E],
     mut env: R,
 ) -> Effect[NoneType, E, R]:
@@ -157,7 +159,7 @@ def _finish_echo_with_trailers[
     except err:
         return Effect[NoneType, E, R].refused(err^, on_memory)
     if cap.has_trailers:
-        return asgi_send_http_trailers[E, R](
+        return asgi_send_http_trailers[E, R, MaxTrailers](
             construction, cap.native_error, cap.trailers, False
         )
     return Effect[NoneType, E, R].succeed[on_memory](
@@ -169,8 +171,9 @@ def _run_echo_loop[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
+    MaxTrailers: Int = 16,
 ](
-    cap: _EchoStartCapture[E, R, on_memory],
+    cap: _EchoStartCapture[E, R, on_memory, MaxTrailers],
     var ignored: NoneType,
     mut env: R,
 ) -> Effect[NoneType, E, R]:
@@ -194,9 +197,9 @@ def _run_echo_loop[
     ](init^, construction.memory())
     if cap.has_trailers:
         return looped^.flat_map_with_storage[
-            _EchoStartCapture[E, R, on_memory],
+            _EchoStartCapture[E, R, on_memory, MaxTrailers],
             NoneType,
-            _finish_echo_with_trailers[E, R, on_memory],
+            _finish_echo_with_trailers[E, R, on_memory, MaxTrailers],
         ](construction, cap.copy())
     return looped^.map_with_storage[Int, NoneType, _drop_echo_state[E]](
         construction, 0
@@ -207,25 +210,27 @@ def asgi_echo_http[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
+    MaxHeaders: Int = 16,
+    MaxTrailers: Int = 16,
 ](
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
     status: UInt16 = UInt16(200),
-    headers: HeaderBuf = HeaderBuf(),
+    headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
     has_trailers: Bool = False,
-    trailers: HeaderBuf = HeaderBuf(),
+    trailers: HeaderBuf[MaxTrailers] = HeaderBuf[MaxTrailers](),
 ) -> Effect[NoneType, E, R]:
     """Full-duplex zero-copy HTTP streaming echo built on constant-frame `iterate`.
     """
-    return asgi_send_http_start[E, R](
+    return asgi_send_http_start[E, R, MaxHeaders](
         construction, native_error, status, headers, has_trailers
     ).flat_map_with_storage[
-        _EchoStartCapture[E, R, on_memory],
+        _EchoStartCapture[E, R, on_memory, MaxTrailers],
         NoneType,
-        _run_echo_loop[E, R, on_memory],
+        _run_echo_loop[E, R, on_memory, MaxTrailers],
     ](
         construction,
-        _EchoStartCapture[E, R, on_memory](
+        _EchoStartCapture[E, R, on_memory, MaxTrailers](
             native_error, has_trailers, trailers.copy()
         ),
     )
@@ -332,10 +337,11 @@ struct _WsAcceptAndLoopCapture[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
+    MaxHeaders: Int = 16,
 ](Copyable, Movable, UnsafeAuditedCapture):
     var native_error: def(AsgiError) thin -> Self.E
     var subprotocol: StaticString
-    var headers: HeaderBuf
+    var headers: HeaderBuf[Self.MaxHeaders]
 
     @staticmethod
     def audit_capture():
@@ -346,8 +352,9 @@ def _ws_after_accept[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
+    MaxHeaders: Int = 16,
 ](
-    cap: _WsAcceptAndLoopCapture[E, R, on_memory],
+    cap: _WsAcceptAndLoopCapture[E, R, on_memory, MaxHeaders],
     var ignored: NoneType,
     mut env: R,
 ) -> Effect[NoneType, E, R]:
@@ -379,8 +386,9 @@ def _ws_after_connect[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
+    MaxHeaders: Int = 16,
 ](
-    cap: _WsAcceptAndLoopCapture[E, R, on_memory],
+    cap: _WsAcceptAndLoopCapture[E, R, on_memory, MaxHeaders],
     var event: AsgiEvent,
     mut env: R,
 ) -> Effect[NoneType, E, R]:
@@ -395,12 +403,12 @@ def _ws_after_connect[
         return Effect[NoneType, E, R].succeed[on_memory](
             NoneType(), construction.memory()
         )
-    return asgi_send_ws_accept[E, R](
+    return asgi_send_ws_accept[E, R, MaxHeaders](
         construction, cap.native_error, cap.subprotocol, cap.headers
     ).flat_map_with_storage[
-        _WsAcceptAndLoopCapture[E, R, on_memory],
+        _WsAcceptAndLoopCapture[E, R, on_memory, MaxHeaders],
         NoneType,
-        _ws_after_accept[E, R, on_memory],
+        _ws_after_accept[E, R, on_memory, MaxHeaders],
     ](
         construction, cap.copy()
     )
@@ -410,21 +418,22 @@ def asgi_echo_ws[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
+    MaxHeaders: Int = 16,
 ](
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
     subprotocol: StaticString = "",
-    headers: HeaderBuf = HeaderBuf(),
+    headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
 ) -> Effect[NoneType, E, R]:
     """Receive `websocket.connect`, accept, and echo text/binary frames zero-copy until close.
     """
     return asgi_receive[E, R](construction, native_error).flat_map_with_storage[
-        _WsAcceptAndLoopCapture[E, R, on_memory],
+        _WsAcceptAndLoopCapture[E, R, on_memory, MaxHeaders],
         NoneType,
-        _ws_after_connect[E, R, on_memory],
+        _ws_after_connect[E, R, on_memory, MaxHeaders],
     ](
         construction,
-        _WsAcceptAndLoopCapture[E, R, on_memory](
+        _WsAcceptAndLoopCapture[E, R, on_memory, MaxHeaders](
             native_error, subprotocol, headers.copy()
         ),
     )

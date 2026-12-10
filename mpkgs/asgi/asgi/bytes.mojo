@@ -151,6 +151,18 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
                 return False
         return True
 
+    def to_utf8_string(self) -> String:
+        """Decode UTF-8 payload bytes losslessly into an owned `String`."""
+        if self._len <= 0 or self._data == c_size_t(0):
+            return String("")
+        var span = Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+                unsafe_from_address=Int(self._data)
+            ),
+            length=self._len,
+        )
+        return String(StringSpan(unsafe_from_utf8=span))
+
     def copy_to(
         self, allocator: RegionAllocator
     ) raises MemoryError -> RegionAllocation:

@@ -71,16 +71,60 @@ def _slice_starts_with_static(slice: CAsgiSlice, prefix: StaticString) -> Bool:
 
 
 def _slice_to_string(slice: CAsgiSlice) -> String:
+    """Copy raw UTF-8 bytes from `CAsgiSlice` into an owned Mojo `String` losslessly.
+    """
     var n = Int(slice.len)
     if n <= 0 or slice.data == c_size_t(0):
         return String("")
+    var span = Span[UInt8, ImmUntrackedOrigin](
+        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+            unsafe_from_address=Int(slice.data)
+        ),
+        length=n,
+    )
+    return String(StringSpan(unsafe_from_utf8=span))
+
+
+def _is_ws_token_space(b: UInt8) -> Bool:
+    return b == UInt8(32) or b == UInt8(9)
+
+
+def _subprotocol_token_bounds(
+    slice: CAsgiSlice, target_idx: Int, mut out_start: Int, mut out_end: Int
+) -> Int:
+    """Scan comma-separated RFC 6455 `Sec-WebSocket-Protocol` tokens inside `slice`.
+
+    Returns total non-empty token count; if `target_idx` is matched, writes `[out_start, out_end)`.
+    """
+    var n = Int(slice.len)
+    if n <= 0 or slice.data == c_size_t(0):
+        return 0
     var ptr = Pointer[UInt8, ImmUntrackedOrigin](
         unsafe_from_address=Int(slice.data)
     )
-    var out = String()
-    for i in range(n):
-        out += chr(Int(ptr[unsafe_offset=i]))
-    return out^
+    var count = 0
+    var pos = 0
+    while pos < n:
+        var seg_start = pos
+        while pos < n and ptr[unsafe_offset=pos] != UInt8(ord(",")):
+            pos += 1
+        var seg_end = pos
+        if pos < n and ptr[unsafe_offset=pos] == UInt8(ord(",")):
+            pos += 1
+        while seg_start < seg_end and _is_ws_token_space(
+            ptr[unsafe_offset=seg_start]
+        ):
+            seg_start += 1
+        while seg_end > seg_start and _is_ws_token_space(
+            ptr[unsafe_offset=seg_end - 1]
+        ):
+            seg_end -= 1
+        if seg_end > seg_start:
+            if count == target_idx:
+                out_start = seg_start
+                out_end = seg_end
+            count += 1
+    return count
 
 
 # ---------------------------------------------------------------------------
@@ -196,18 +240,43 @@ struct AsgiExtensionView(
         return _slice_to_string(self.data)
 
 
-@fieldwise_init
 struct AsgiScope(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
-    """Capture-safe invocation-scoped handle reading immutable Rust `ScopeMetadata` zero-copy.
+    """Capture-safe invocation-scoped handle reading cached immutable Rust `ScopeMetadata` with 0 FFI calls.
     """
 
     var _invocation: c_size_t
     var _kind: UInt8
+    var _view: CAsgiScopeHeaderView
 
     @staticmethod
     def audit_capture():
         # Handle is valid strictly while the enclosing Mojo invocation driver lives.
         pass
+
+    def __init__(out self, invocation: c_size_t, kind: UInt8):
+        self._invocation = invocation
+        self._kind = kind
+        var view = CAsgiScopeHeaderView.zeroed()
+        view.kind = kind
+        if invocation != c_size_t(0):
+            _ = ffi_invocation_scope_info(invocation, view)
+        self._view = view
+
+    def __init__(
+        out self,
+        invocation: c_size_t,
+        kind: UInt8,
+        view: CAsgiScopeHeaderView,
+    ):
+        self._invocation = invocation
+        self._kind = kind
+        self._view = view
+
+    @staticmethod
+    def from_view(invocation: c_size_t, view: CAsgiScopeHeaderView) -> Self:
+        """Construct directly from the pre-populated Rust `CAsgiScopeHeaderView` (0 FFI calls).
+        """
+        return Self(invocation, view.kind, view)
 
     def invocation_handle(self) -> c_size_t:
         return self._invocation
@@ -224,49 +293,79 @@ struct AsgiScope(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     def is_lifespan(self) -> Bool:
         return self._kind == ASGI_SCOPE_LIFESPAN
 
-    def _header_view(self) -> CAsgiScopeHeaderView:
-        var info = CAsgiScopeHeaderView.zeroed()
-        _ = ffi_invocation_scope_info(self._invocation, info)
-        return info
+    def asgi_version(self) -> StaticString:
+        return "3.0"
+
+    def asgi_spec_version(self) -> StaticString:
+        if self._kind == ASGI_SCOPE_LIFESPAN:
+            return "2.0"
+        return "2.4"
+
+    def header_view(self) -> CAsgiScopeHeaderView:
+        return self._view
 
     def http_version_code(self) -> UInt8:
-        return self._header_view().http_version_code
+        return self._view.http_version_code
 
     def is_tls(self) -> Bool:
-        return self._header_view().is_tls != UInt8(0)
+        return self._view.is_tls != UInt8(0)
 
     def client_port(self) -> UInt16:
-        return self._header_view().client_port
+        return self._view.client_port
 
     def server_port(self) -> UInt16:
-        return self._header_view().server_port
+        return self._view.server_port
 
     def method_equals(self, expected: StaticString) -> Bool:
-        return _slice_equals_static(self._header_view().method, expected)
+        return _slice_equals_static(self._view.method, expected)
+
+    def scheme_equals(self, expected: StaticString) -> Bool:
+        return _slice_equals_static(self._view.scheme, expected)
 
     def path_equals(self, expected: StaticString) -> Bool:
-        return _slice_equals_static(self._header_view().path, expected)
+        return _slice_equals_static(self._view.path, expected)
 
     def path_starts_with(self, prefix: StaticString) -> Bool:
-        return _slice_starts_with_static(self._header_view().path, prefix)
+        return _slice_starts_with_static(self._view.path, prefix)
+
+    def raw_path_equals(self, expected: StaticString) -> Bool:
+        return _slice_equals_static(self._view.raw_path, expected)
+
+    def root_path_equals(self, expected: StaticString) -> Bool:
+        return _slice_equals_static(self._view.root_path, expected)
 
     def query_equals(self, expected: StaticString) -> Bool:
-        return _slice_equals_static(self._header_view().query_string, expected)
+        return _slice_equals_static(self._view.query_string, expected)
 
     def method_string(self) -> String:
-        return _slice_to_string(self._header_view().method)
+        return _slice_to_string(self._view.method)
+
+    def scheme_string(self) -> String:
+        return _slice_to_string(self._view.scheme)
 
     def path_string(self) -> String:
-        return _slice_to_string(self._header_view().path)
+        return _slice_to_string(self._view.path)
+
+    def raw_path_string(self) -> String:
+        return _slice_to_string(self._view.raw_path)
+
+    def root_path_string(self) -> String:
+        return _slice_to_string(self._view.root_path)
 
     def query_string(self) -> String:
-        return _slice_to_string(self._header_view().query_string)
+        return _slice_to_string(self._view.query_string)
+
+    def client_host_string(self) -> String:
+        return _slice_to_string(self._view.client_host)
+
+    def server_host_string(self) -> String:
+        return _slice_to_string(self._view.server_host)
 
     def header_count(self) -> Int:
-        return Int(self._header_view().header_count)
+        return Int(self._view.header_count)
 
     def extension_count(self) -> Int:
-        return Int(self._header_view().extension_count)
+        return Int(self._view.extension_count)
 
     def header_at(self, idx: Int) -> Optional[AsgiHeaderView]:
         if idx < 0:
@@ -287,6 +386,73 @@ struct AsgiScope(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
                 if hdr.name_equals(name):
                     return hdr
         return None
+
+    def subprotocol_count(self) -> Int:
+        """Count RFC 6455 `sec-websocket-protocol` tokens across all matching request headers.
+        """
+        var total = 0
+        var dummy_s = 0
+        var dummy_e = 0
+        var n = self.header_count()
+        for i in range(n):
+            var maybe = self.header_at(i)
+            if case .some(hdr) = maybe:
+                if hdr.name_equals("sec-websocket-protocol"):
+                    total += _subprotocol_token_bounds(
+                        hdr.value, -1, dummy_s, dummy_e
+                    )
+        return total
+
+    def subprotocol_at(self, idx: Int) -> Optional[String]:
+        """Return the `idx`-th RFC 6455 WebSocket subprotocol token, if present.
+        """
+        if idx < 0:
+            return None
+        var remaining = idx
+        var n = self.header_count()
+        for i in range(n):
+            var maybe = self.header_at(i)
+            if case .some(hdr) = maybe:
+                if hdr.name_equals("sec-websocket-protocol"):
+                    var start = -1
+                    var end = -1
+                    var c = _subprotocol_token_bounds(
+                        hdr.value, remaining, start, end
+                    )
+                    if start >= 0 and end > start:
+                        var tok = CAsgiSlice(
+                            c_size_t(Int(hdr.value.data) + start),
+                            c_size_t(end - start),
+                        )
+                        return _slice_to_string(tok)
+                    remaining -= c
+        return None
+
+    def has_subprotocol(self, expected: StaticString) -> Bool:
+        """Return `True` if `expected` appears among requested `sec-websocket-protocol` tokens.
+        """
+        var n = self.header_count()
+        for i in range(n):
+            var maybe = self.header_at(i)
+            if case .some(hdr) = maybe:
+                if hdr.name_equals("sec-websocket-protocol"):
+                    var dummy_s = 0
+                    var dummy_e = 0
+                    var c = _subprotocol_token_bounds(
+                        hdr.value, -1, dummy_s, dummy_e
+                    )
+                    for j in range(c):
+                        var s = -1
+                        var e = -1
+                        _ = _subprotocol_token_bounds(hdr.value, j, s, e)
+                        if s >= 0 and e > s:
+                            var tok = CAsgiSlice(
+                                c_size_t(Int(hdr.value.data) + s),
+                                c_size_t(e - s),
+                            )
+                            if _slice_equals_static(tok, expected):
+                                return True
+        return False
 
     def find_extension(
         self, extension_id: UInt64
@@ -367,6 +533,13 @@ struct AsgiEvent(Movable, UnsafeAuditedCapture):
     def is_lifespan_shutdown(self) -> Bool:
         return self.kind == ASGI_EVENT_LIFESPAN_SHUTDOWN
 
+    def disconnect_reason(self) -> String:
+        """Decode peer WebSocket close reason bytes on `ASGI_EVENT_WS_DISCONNECT` (empty otherwise).
+        """
+        if self.kind != ASGI_EVENT_WS_DISCONNECT:
+            return String("")
+        return self.payload.to_utf8_string()
+
     def take_payload(deinit self) -> AsgiBytes:
         return self.payload^
 
@@ -387,6 +560,10 @@ struct AsgiConnection(
     @staticmethod
     def from_raw(invocation: c_size_t, scope_kind: UInt8) -> Self:
         return Self(AsgiScope(invocation, scope_kind))
+
+    @staticmethod
+    def from_view(invocation: c_size_t, view: CAsgiScopeHeaderView) -> Self:
+        return Self(AsgiScope.from_view(invocation, view))
 
     def scope(self) -> AsgiScope:
         return self._scope

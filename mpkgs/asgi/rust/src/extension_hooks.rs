@@ -3,7 +3,7 @@
 //! `mpkgs/asgi` or mutating `crates/*`.
 
 use crate::abi::{AsgiExtensionEntry, AsgiSlice};
-use effect::Cancellation;
+use bytes::Bytes;
 use effect::memory::PreparedMemory;
 use effect_server::{EffectEnvironment, Request, Server, ServerError};
 use effect_tokio::{RuntimeOwner, TokioProviders};
@@ -42,40 +42,29 @@ impl From<ServerError> for AsgiBridgeError {
     request = request,
     tokio = self.runtime.handle(),
     server_error(error = AsgiBridgeError, map = AsgiBridgeError::Server),
-    cancellation = cancellation,
+    cancellation = self.request.cancellation(),
     clock(provider = effect_tokio::TokioClock, get = &self.providers.clock),
     task_spawner(provider = effect_tokio::TokioTasks, get = &self.providers.tasks),
     blocking_executor(provider = effect_tokio::TokioBlocking, get = &self.providers.blocking),
 )]
 pub struct AsgiBridgeEnv {
-    pub runtime: RuntimeOwner,
+    pub runtime: Arc<RuntimeOwner>,
     pub providers: Arc<TokioProviders>,
-    pub cancellation: Cancellation,
     pub request: Request,
     pub memory: Arc<PreparedMemory<'static>>,
 }
 
 impl AsgiBridgeEnv {
-    /// Derive a per-request environment referencing the exact incoming `Request` and its `Cancellation`.
-    ///
-    /// # Errors
-    /// Returns `AsgiBridgeError::Server` if cloning checked regional runtime or cancellation owners fails.
-    pub fn for_request(&self, request: Request) -> Result<Arc<Self>, AsgiBridgeError> {
-        let runtime = self
-            .runtime
-            .try_clone()
-            .map_err(|err| AsgiBridgeError::Server(ServerError::Memory(err)))?;
-        let cancellation = request
-            .cancellation()
-            .try_clone()
-            .map_err(|err| AsgiBridgeError::Server(ServerError::Memory(err)))?;
-        Ok(Arc::new(Self {
-            runtime,
+    /// Derive a per-request environment referencing the exact incoming `Request` with zero
+    /// `PreparedMemory` mutex/slot clones on the hot path.
+    #[must_use]
+    pub fn for_request(&self, request: Request) -> Arc<Self> {
+        Arc::new(Self {
+            runtime: Arc::clone(&self.runtime),
             providers: Arc::clone(&self.providers),
-            cancellation,
             request,
             memory: Arc::clone(&self.memory),
-        }))
+        })
     }
 }
 
@@ -83,7 +72,7 @@ impl AsgiBridgeEnv {
 #[derive(Clone, Debug)]
 pub struct OwnedExtensionEntry {
     pub extension_id: u64,
-    pub data: Vec<u8>,
+    pub data: Bytes,
     pub opaque_handle: *mut c_void,
 }
 
@@ -146,6 +135,11 @@ impl AsgiExtensionList {
         &self.hooks
     }
 
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.hooks.is_empty()
+    }
+
     /// Apply every hook in registration order to the `effect_server::Server`.
     ///
     /// # Errors
@@ -187,7 +181,8 @@ impl AsgiExtensionList {
 pub struct DemoHeaderTagHook {
     extension_id: u64,
     header_name: http::HeaderName,
-    static_tag: Vec<u8>,
+    header_value: Option<http::HeaderValue>,
+    static_tag: Bytes,
 }
 
 impl DemoHeaderTagHook {
@@ -195,10 +190,12 @@ impl DemoHeaderTagHook {
     #[must_use]
     pub fn new(extension_id: u64, header_name: &[u8], static_tag: &[u8]) -> Option<Self> {
         let name = http::HeaderName::from_bytes(header_name).ok()?;
+        let header_value = http::HeaderValue::from_bytes(static_tag).ok();
         Some(Self {
             extension_id,
             header_name: name,
-            static_tag: static_tag.to_vec(),
+            header_value,
+            static_tag: Bytes::copy_from_slice(static_tag),
         })
     }
 }
@@ -209,14 +206,12 @@ impl AsgiExtensionHook for DemoHeaderTagHook {
         server: Server<AsgiBridgeError, AsgiBridgeEnv>,
     ) -> Result<Server<AsgiBridgeError, AsgiBridgeEnv>, AsgiBridgeError> {
         let name = self.header_name.clone();
-        let value_bytes = self.static_tag.clone();
+        let header_value = self.header_value.clone();
         Ok(effect_server::server! {
             source: server,
             after_response: move |_req, mut resp| {
-                let name = name.clone();
-                let value_bytes = value_bytes.clone();
-                if let Ok(val) = http::HeaderValue::from_bytes(&value_bytes) {
-                    resp.headers_mut().insert(name, val);
+                if let Some(val) = header_value.clone() {
+                    resp.headers_mut().insert(name.clone(), val);
                 }
                 effect::effect_from_result! { once; result: Ok(resp), }
             },
@@ -226,7 +221,7 @@ impl AsgiExtensionHook for DemoHeaderTagHook {
     fn project_scope_extensions(&self, request: &Request, out: &mut Vec<OwnedExtensionEntry>) {
         let payload = request.headers().get(&self.header_name).map_or_else(
             || self.static_tag.clone(),
-            |incoming| incoming.as_bytes().to_vec(),
+            |incoming| Bytes::copy_from_slice(incoming.as_bytes()),
         );
         out.push(OwnedExtensionEntry {
             extension_id: self.extension_id,

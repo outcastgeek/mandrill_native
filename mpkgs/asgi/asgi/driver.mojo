@@ -30,8 +30,11 @@ from .ffi import (
     ASGI_SCOPE_WEBSOCKET,
     CAsgiAppVTable,
     CAsgiHeaderPair,
+    CAsgiQuickReply,
+    CAsgiScopeHeaderView,
     CAsgiSlice,
     CAsgiWakeFn,
+    fast_sync_fn_to_addr,
     ffi_bridge_send_http_complete_static,
     ffi_bridge_send_ws_close,
     ffi_invocation_is_committed,
@@ -87,6 +90,7 @@ struct _MojoInvocationDriver[
     var app_ctx: c_size_t
     var rust_invocation: c_size_t
     var scope_kind: UInt8
+    var scope_view: CAsgiScopeHeaderView
     var phase: UInt8
     var driver: Optional[
         RunDriver[RawEffectOperation[NoneType, Self.E, Self.R]]
@@ -100,6 +104,8 @@ struct _MojoInvocationDriver[
         app_ctx: c_size_t,
         rust_invocation: c_size_t,
         scope_kind: UInt8,
+        scope_view: CAsgiScopeHeaderView,
+        phase: UInt8,
         var driver: RunDriver[RawEffectOperation[NoneType, Self.E, Self.R]],
         var observer: RunObserver[NoneType, FailureReason[Self.E]],
         var wake_slot: SharedSlot[_RustWakeSlot],
@@ -108,7 +114,8 @@ struct _MojoInvocationDriver[
         self.app_ctx = app_ctx
         self.rust_invocation = rust_invocation
         self.scope_kind = scope_kind
-        self.phase = _PHASE_APP
+        self.scope_view = scope_view
+        self.phase = phase
         self.driver = driver^
         self.observer = observer^
         self.wake_slot = wake_slot^
@@ -157,16 +164,22 @@ def _trampoline_start[
     app_ctx: c_size_t,
     rust_invocation: c_size_t,
     scope_kind: UInt8,
+    scope_view_ptr: Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
     rust_wake_ctx: c_size_t,
     rust_wake_fn: CAsgiWakeFn,
+    _out_quick_reply: Pointer[CAsgiQuickReply, MutUntrackedOrigin],
     out_driver: Pointer[c_size_t, MutUntrackedOrigin],
 ) abi("C") -> Int32:
     if app_ctx == c_size_t(0) or Int(out_driver) == 0:
         return ASGI_ERR_DEFECT
     ref ctx = pinned_ptr[_MojoAppContext[E, R]](app_ctx)[]
+    var view = CAsgiScopeHeaderView.zeroed()
+    view.kind = scope_kind
+    if Int(scope_view_ptr) != 0:
+        view = scope_view_ptr[]
     try:
         var cancel = RunCancellation.prepare(ctx.driver_memory)
-        var conn = AsgiConnection.from_raw(rust_invocation, scope_kind)
+        var conn = AsgiConnection.from_view(rust_invocation, view)
         var req_env = R.bind_request(
             ctx.shared_services.value(), conn, cancel.try_clone()
         )
@@ -184,6 +197,55 @@ def _trampoline_start[
         except reason:
             _ = reason^
             return ASGI_ERR_MEMORY_NO_SLOT
+
+        # Stack-polled fast path for ordinary Effect apps: if the Effect (and any synchronous
+        # `on_error` recovery) settles immediately, avoid pinning `_MojoInvocationDriver`,
+        # `_RustWakeSlot`, `ReturnWaker`, `vtable.poll`, and `vtable.destroy` altogether!
+        var cur_phase = _PHASE_APP
+        var cur_driver: Optional[
+            RunDriver[RawEffectOperation[NoneType, E, R]]
+        ] = driver^
+        var cur_observer: Optional[RunObserver[NoneType, FailureReason[E]]] = (
+            observer^
+        )
+        for _ in range(32):
+            if not cur_driver:
+                out_driver[] = c_size_t(0)
+                return ASGI_OK
+            var settled = cur_driver.value().poll()
+            if settled:
+                cur_driver = None
+                var exit = Exit[NoneType, E].success(None)
+                if cur_observer:
+                    var obs = cur_observer.take()
+                    var maybe_exit = obs.poll()
+                    if maybe_exit:
+                        exit = maybe_exit.take()
+                var finished = _handle_stack_settlement(
+                    rust_invocation,
+                    scope_kind,
+                    view,
+                    cur_phase,
+                    cur_driver,
+                    cur_observer,
+                    cancel,
+                    ctx,
+                    exit^,
+                )
+                if finished:
+                    out_driver[] = c_size_t(0)
+                    return ASGI_OK
+                continue
+            if (
+                cur_driver.value().wake_armed()
+                or cur_driver.value().native_suspended()
+            ):
+                break
+
+        if not cur_driver or not cur_observer:
+            out_driver[] = c_size_t(0)
+            return ASGI_OK
+
         var wake_slot = (
             ctx.driver_memory.reserve[_RustWakeSlot]()
             .initialize(_RustWakeSlot(rust_wake_ctx, rust_wake_fn))
@@ -192,25 +254,178 @@ def _trampoline_start[
         var waker = ReturnWaker.from_shared[
             _RustWakeSlot, _notify_rust_wake_slot
         ](wake_slot.try_clone())
-        _ = driver.register_waker(waker^)
+        var final_driver = cur_driver.take()
+        var final_observer = cur_observer.take()
+        _ = final_driver.register_waker(waker^)
         var raw_drv = pin_in_memory[_MojoInvocationDriver[E, R]](
             ctx.driver_memory,
             _MojoInvocationDriver[E, R](
                 app_ctx,
                 rust_invocation,
                 scope_kind,
-                driver^,
-                observer^,
+                view,
+                cur_phase,
+                final_driver^,
+                final_observer^,
                 wake_slot^,
                 cancel^,
             ),
         )
         out_driver[] = raw_drv
-        return ASGI_OK
+        return ASGI_PENDING
     except error:
         if error.code == MemoryError.NoSlot:
             return ASGI_ERR_MEMORY_NO_SLOT
         return ASGI_ERR_MEMORY_BUDGET
+
+
+def _handle_stack_settlement[
+    E: Movable & Deinitable,
+    R: HasAsgiRequestBinding & Deinitable,
+](
+    rust_invocation: c_size_t,
+    scope_kind: UInt8,
+    view: CAsgiScopeHeaderView,
+    mut phase: UInt8,
+    mut driver_slot: Optional[RunDriver[RawEffectOperation[NoneType, E, R]]],
+    mut observer_slot: Optional[RunObserver[NoneType, FailureReason[E]]],
+    cancel: RunCancellation,
+    ref ctx: _MojoAppContext[E, R],
+    var exit: Exit[NoneType, E],
+) -> Bool:
+    """Apply `AsgiPolicy[E, R]` on the stack inside `_trampoline_start` without pinning a driver.
+    """
+    var scope = AsgiScope.from_view(rust_invocation, view)
+    if exit.is_success():
+        _notify_on_exit(ctx.policy, exit^, scope)
+        return True
+
+    var reason: FailureReason[E]
+    try:
+        _ = exit^.take()
+        return True
+    except err_reason:
+        reason = err_reason^
+
+    if reason.is_expected():
+        if (
+            phase == _PHASE_APP
+            and scope_kind == ASGI_SCOPE_HTTP
+            and not ffi_invocation_is_committed(rust_invocation)
+        ):
+            var domain_err: E
+            try:
+                domain_err = reason^.take_expected()
+            except other_reason:
+                _notify_on_exit(
+                    ctx.policy,
+                    Exit[NoneType, E].failure(other_reason^),
+                    scope,
+                )
+                return True
+            try:
+                var err_construction = EffectConstruction[E, R](
+                    ctx.driver_memory.try_clone(), ctx.on_memory
+                )
+                var recovery = ctx.policy.on_error(
+                    domain_err^, err_construction
+                )
+                var err_env = R.bind_request(
+                    ctx.shared_services.value(),
+                    AsgiConnection.from_view(rust_invocation, view),
+                    cancel.try_clone(),
+                )
+                var frames = RunFrames.new(
+                    ctx.driver_memory.try_clone(),
+                    ctx.cleanup_memory.try_clone(),
+                )
+                var started = start_raw_effect(
+                    recovery^, err_env^, wake=True, frames=frames^
+                )
+                var err_drv: RunDriver[RawEffectOperation[NoneType, E, R]]
+                var err_obs: RunObserver[NoneType, FailureReason[E]]
+                try:
+                    err_drv, err_obs = started^.take()
+                except start_reason:
+                    _notify_on_exit(
+                        ctx.policy,
+                        Exit[NoneType, E].failure(start_reason^),
+                        scope,
+                    )
+                    return True
+                phase = _PHASE_ON_ERROR
+                driver_slot = err_drv^
+                observer_slot = err_obs^
+                return False
+            except err:
+                _ = err^
+                if (
+                    ctx.policy.host.send_default_500_on_defect
+                    and not ffi_invocation_is_committed(rust_invocation)
+                ):
+                    _send_default_http_error(
+                        rust_invocation, UInt16(500), "Internal Server Error"
+                    )
+                return True
+        _notify_on_exit(ctx.policy, Exit[NoneType, E].failure(reason^), scope)
+        return True
+
+    if reason.is_interrupted():
+        _notify_on_exit(ctx.policy, Exit[NoneType, E].failure(reason^), scope)
+        return True
+
+    var is_defect = False
+    var is_finalization = False
+    var is_refusal = False
+    try:
+        var d = reason^.take_defect()
+        is_defect = True
+        reason = FailureReason[E].defected(d^)
+    except other:
+        try:
+            var f = other^.take_finalization()
+            is_finalization = True
+            if (
+                f.primary.is_defect()
+                and scope_kind == ASGI_SCOPE_HTTP
+                and ctx.policy.host.send_default_500_on_defect
+                and not ffi_invocation_is_committed(rust_invocation)
+            ):
+                _send_default_http_error(
+                    rust_invocation, UInt16(500), "Internal Server Error"
+                )
+            reason = FailureReason[E].finalization_failed(f^)
+        except rem:
+            is_refusal = True
+            reason = rem^
+
+    if is_defect:
+        if (
+            scope_kind == ASGI_SCOPE_HTTP
+            and ctx.policy.host.send_default_500_on_defect
+            and not ffi_invocation_is_committed(rust_invocation)
+        ):
+            _send_default_http_error(
+                rust_invocation, UInt16(500), "Internal Server Error"
+            )
+        elif scope_kind == ASGI_SCOPE_WEBSOCKET:
+            _ = ffi_bridge_send_ws_close(
+                rust_invocation,
+                UInt16(1011),
+                CAsgiSlice.from_static("internal error"),
+            )
+    elif is_refusal and not is_finalization:
+        if (
+            scope_kind == ASGI_SCOPE_HTTP
+            and ctx.policy.host.send_default_503_on_refusal
+            and not ffi_invocation_is_committed(rust_invocation)
+        ):
+            _send_default_http_error(
+                rust_invocation, UInt16(503), "Service Unavailable"
+            )
+
+    _notify_on_exit(ctx.policy, Exit[NoneType, E].failure(reason^), scope)
+    return True
 
 
 def _notify_on_exit[
@@ -236,7 +451,7 @@ def _handle_app_settlement[
     Returns `True` if invocation is completely finished, `False` if transitioned to
     `on_error` recovery driver (which is never entered recursively).
     """
-    var scope = AsgiScope(drv.rust_invocation, drv.scope_kind)
+    var scope = AsgiScope.from_view(drv.rust_invocation, drv.scope_view)
     if exit.is_success():
         _notify_on_exit(ctx.policy, exit^, scope)
         return True
@@ -274,8 +489,8 @@ def _handle_app_settlement[
                 )
                 var err_env = R.bind_request(
                     ctx.shared_services.value(),
-                    AsgiConnection.from_raw(
-                        drv.rust_invocation, drv.scope_kind
+                    AsgiConnection.from_view(
+                        drv.rust_invocation, drv.scope_view
                     ),
                     drv.cancel.try_clone(),
                 )
@@ -438,10 +653,45 @@ def _trampoline_destroy[
     unpin_and_drop[_MojoInvocationDriver[E, R]](raw_drv)
 
 
+def _trampoline_fast_sync[
+    E: Movable & Deinitable,
+    R: HasAsgiRequestBinding & Deinitable,
+    fast_sync_fn: def(
+        AsgiScope, R.SharedServices, mut CAsgiQuickReply
+    ) thin -> Int32,
+](
+    app_ctx: c_size_t,
+    rust_invocation: c_size_t,
+    scope_view_ptr: Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
+    out_quick_reply: Pointer[CAsgiQuickReply, MutUntrackedOrigin],
+) abi("C") -> Int32:
+    if (
+        app_ctx == c_size_t(0)
+        or Int(scope_view_ptr) == 0
+        or Int(out_quick_reply) == 0
+    ):
+        return ASGI_PENDING
+    ref ctx = pinned_ptr[_MojoAppContext[E, R]](app_ctx)[]
+    var scope = AsgiScope.from_view(rust_invocation, scope_view_ptr[])
+    return fast_sync_fn(scope, ctx.shared_services.value(), out_quick_reply[])
+
+
+def make_fast_sync_addr[
+    E: Movable & Deinitable,
+    R: HasAsgiRequestBinding & Deinitable,
+    fast_sync_fn: def(
+        AsgiScope, R.SharedServices, mut CAsgiQuickReply
+    ) thin -> Int32,
+]() -> c_size_t:
+    """Monomorphize a zero-lock 1-FFI synchronous fast-path trampoline address at compile time.
+    """
+    return fast_sync_fn_to_addr(_trampoline_fast_sync[E, R, fast_sync_fn])
+
+
 def make_app_vtable[
     E: Movable & Deinitable,
     R: HasAsgiRequestBinding & Deinitable,
-](app_ctx: c_size_t) -> CAsgiAppVTable:
+](app_ctx: c_size_t, fast_sync_addr: c_size_t = c_size_t(0)) -> CAsgiAppVTable:
     """Generate the monomorphized C-ABI `AsgiAppVTable` at compile time."""
     return CAsgiAppVTable(
         app_ctx,
@@ -449,4 +699,5 @@ def make_app_vtable[
         _trampoline_poll[E, R],
         _trampoline_cancel[E, R],
         _trampoline_destroy[E, R],
+        fast_sync_addr,
     )

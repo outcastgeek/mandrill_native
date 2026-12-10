@@ -2,11 +2,15 @@
 //! `PreparedServer` completely funded by the consumer's dedicated Rust segment.
 
 use crate::abi::{
-    ASGI_SCOPE_HTTP, ASGI_SCOPE_WEBSOCKET, AsgiAppVTable, AsgiHostCapacities, AsgiStatus,
+    ASGI_SCOPE_HTTP, ASGI_SCOPE_WEBSOCKET, AsgiAppVTable, AsgiHostCapacities, AsgiQuickReply,
+    AsgiStatus,
 };
 use crate::driver_future::MojoEffectFuture;
 use crate::extension_hooks::{AsgiBridgeEnv, AsgiBridgeError, AsgiExtensionList};
-use crate::http_bridge::{AsgiInvocation, HttpInvocation, ScopeMetadata};
+use crate::http_bridge::{
+    AsgiInvocation, BorrowedScope, HttpInvocation, ScopeMetadata, SyncFastInvocation,
+    build_quick_reply_response, drop_unused_quick_reply,
+};
 use crate::memory_bridge::{REGION_HOST_META, REGION_REQUESTS};
 use crate::wake_bridge::WakeBridge;
 use crate::ws_bridge::{
@@ -18,21 +22,20 @@ use effect::memory::{Bytes as MemBytes, MemoryError, PreparedMemory, RunFrames};
 use effect::{
     Cancellation, Effect, EffectConstruction, Exit, PanicMessageOverflow, PreparedCleanupConfig,
     PreparedCleanupPool, PreparedPanicConfig, PreparedPanicPool, PreparedScopeLimits,
-    PreparedScopedExecution, PreparedSemaphore, effect, effect_from_result, effect_future,
-    effect_scope, effect_sync,
+    PreparedScopedExecution, PreparedSemaphore, effect, effect_future, effect_scope, effect_sync,
 };
 use effect_server::{
     BodyPolicy, BodyStatus, Endpoint, HostPolicy, HttpProtocols, PreparedHostCapacity,
     PreparedHttp1Limits, PreparedHttp2Limits, PreparedHttpLimits, PreparedHttpTimeouts,
     PreparedRequestStorageCapacity, PreparedRequestStoragePool, PreparedResponseHeadersPool,
-    PreparedServer, Request, ServerError, StaticOverloadReply, endpoint, native_once, reply,
-    router, server,
+    PreparedResponseLimits, PreparedServer, Request, ServerError, StaticOverloadReply, endpoint,
+    native_once, reply, router, server,
 };
 use http::StatusCode;
 use std::alloc::Layout;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -257,7 +260,9 @@ fn build_asgi_fallback_endpoint(
     capacities: AsgiHostCapacities,
     app: AsgiAppVTable,
     extensions: AsgiExtensionList,
-    bound_addr: Arc<Mutex<SocketAddr>>,
+    bound_addr: Arc<OnceLock<SocketAddr>>,
+    fallback_addr: SocketAddr,
+    root_path: Arc<[u8]>,
     ws_counter: Arc<WsConnectionCounter>,
 ) -> Endpoint<AsgiBridgeError, AsgiBridgeEnv> {
     let body_effect = effect_future! {
@@ -265,21 +270,17 @@ fn build_asgi_fallback_endpoint(
         body: move |env: Arc<AsgiBridgeEnv>, _ctx| {
             let extensions = extensions.clone();
             let bound_addr = Arc::clone(&bound_addr);
+            let root_path = Arc::clone(&root_path);
             let ws_counter = Arc::clone(&ws_counter);
             async move {
-            let request = match env.request.try_clone() {
-                Ok(r) => r,
-                Err(err) => return Exit::Fail(AsgiBridgeError::Server(ServerError::Memory(err))),
-            };
-            let request_cancel = match request.cancellation().try_clone() {
-                Ok(c) => c,
-                Err(err) => return Exit::Fail(AsgiBridgeError::Server(ServerError::Memory(err))),
-            };
-            let server_addr = *bound_addr
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let request = &env.request;
+            let server_addr = bound_addr.get().copied().unwrap_or(fallback_addr);
             let max_ext = usize::try_from(capacities.max_scope_extensions).unwrap_or(0);
-            let projected_ext = extensions.collect_scope_extensions(&request, max_ext);
+            let projected_ext = if extensions.is_empty() || max_ext == 0 {
+                Vec::new()
+            } else {
+                extensions.collect_scope_extensions(request, max_ext)
+            };
 
             let ws_upgrade = if capacities.enable_websockets != 0 {
                 request.with_extensions(|ext| {
@@ -289,21 +290,77 @@ fn build_asgi_fallback_endpoint(
                 None
             };
 
+            // 1-FFI synchronous fast path: zero HttpInvocation / WakeBridge / oneshot / Box::pin /
+            // ScopeMetadata Vec / Request::try_clone allocations when Mojo completes synchronously!
+            if ws_upgrade.is_none()
+                && let Some(fast_sync) = app.fast_sync
+            {
+                let borrowed = BorrowedScope::from_request(
+                    ASGI_SCOPE_HTTP,
+                    request,
+                    server_addr,
+                    &root_path,
+                    &projected_ext,
+                );
+                let view = borrowed.header_view();
+                let sync_inv = SyncFastInvocation::new(view, request.headers(), &projected_ext);
+                let mut quick_reply = AsgiQuickReply::empty();
+                // SAFETY: `borrowed` and `sync_inv` stay pinned on stack across the synchronous FFI call.
+                let code = unsafe {
+                    fast_sync(
+                        app.app_ctx,
+                        sync_inv.as_ptr(),
+                        &raw const view,
+                        &raw mut quick_reply,
+                    )
+                };
+                match AsgiStatus::from_code(code) {
+                    AsgiStatus::DoneQuickReply => {
+                        let is_head = *request.method() == http::Method::HEAD;
+                        let resp = unsafe {
+                            build_quick_reply_response(&quick_reply, is_head, &capacities)
+                        }
+                        .unwrap_or_else(|_| internal_error_response());
+                        return Exit::Success(reply! { native(resp), });
+                    }
+                    AsgiStatus::Pending => {
+                        drop_unused_quick_reply(&quick_reply);
+                    }
+                    AsgiStatus::Ok
+                    | AsgiStatus::Invalid
+                    | AsgiStatus::MemoryNoSlot
+                    | AsgiStatus::MemoryTooLarge
+                    | AsgiStatus::MemoryBudget
+                    | AsgiStatus::MemoryClosed
+                    | AsgiStatus::MemoryBusy
+                    | AsgiStatus::Disconnected
+                    | AsgiStatus::Protocol
+                    | AsgiStatus::OutputLimit
+                    | AsgiStatus::Cancelled
+                    | AsgiStatus::Defect
+                    | AsgiStatus::Config => {
+                        drop_unused_quick_reply(&quick_reply);
+                        return Exit::Success(reply! { native(internal_error_response()), });
+                    }
+                }
+            }
+
+            let driver_cancel = match env.request.cancellation().try_clone() {
+                Ok(c) => c,
+                Err(err) => return Exit::Fail(AsgiBridgeError::Server(ServerError::Memory(err))),
+            };
+
             let (scope_kind, invocation, wake_bridge, mut head_rx) = if let Some(upgrade) =
                 ws_upgrade
             {
                 let Some(permit) = ws_counter.try_acquire() else {
-                    return Exit::Success(reply! {
-                        native_owned(
-                            service_unavailable_response(),
-                            effect_from_result! { once; result: Ok(()), },
-                        ),
-                    });
+                    return Exit::Success(reply! { native(service_unavailable_response()), });
                 };
                 let scope = ScopeMetadata::from_request(
                     ASGI_SCOPE_WEBSOCKET,
-                    &request,
+                    request,
                     server_addr,
+                    &root_path,
                     projected_ext,
                 );
                 let wake_bridge = Arc::new(WakeBridge::new());
@@ -332,8 +389,9 @@ fn build_asgi_fallback_endpoint(
                 };
                 let scope = ScopeMetadata::from_request(
                     ASGI_SCOPE_HTTP,
-                    &request,
+                    request,
                     server_addr,
+                    &root_path,
                     projected_ext,
                 );
                 let wake_bridge = Arc::new(WakeBridge::new());
@@ -354,10 +412,6 @@ fn build_asgi_fallback_endpoint(
                 )
             };
 
-            let driver_cancel = match request_cancel.try_clone() {
-                Ok(c) => c,
-                Err(err) => return Exit::Fail(AsgiBridgeError::Server(ServerError::Memory(err))),
-            };
             let mut driver = Box::pin(MojoEffectFuture::new(
                 app,
                 scope_kind,
@@ -383,18 +437,20 @@ fn build_asgi_fallback_endpoint(
             };
 
             if driver_done {
-                return Exit::Success(reply! {
-                    native_owned(response, effect_from_result! { once; result: Ok(()), }),
-                });
+                return Exit::Success(reply! { native(response), });
             }
 
             // Continue driving the still-active streaming HTTP or duplex WebSocket Mojo driver
             // on the caller's regional Tokio runtime while retaining a scoped join handle so
             // request cleanup and HostPolicy::drain strictly wait for settlement.
+            let join_cancel = match env.request.cancellation().try_clone() {
+                Ok(c) => c,
+                Err(err) => return Exit::Fail(AsgiBridgeError::Server(ServerError::Memory(err))),
+            };
             let join_handle = env.runtime.spawn(driver);
             let join_guard = Arc::new(Mutex::new(Some(ScopedDriverJoin {
                 handle: Some(join_handle),
-                cancel: request_cancel,
+                cancel: join_cancel,
             })));
             let finish_work: Effect<(), AsgiBridgeError, AsgiBridgeEnv> =
                 native_once(move |_env, _ctx| {
@@ -429,10 +485,11 @@ pub fn build_prepared_server(
     memory: &PreparedMemory<'static>,
     storage: &HostExecutionStorage,
     listen: SocketAddr,
+    root_path: Arc<[u8]>,
     capacities: AsgiHostCapacities,
     app: AsgiAppVTable,
     extensions: &AsgiExtensionList,
-    bound_addr: Arc<Mutex<SocketAddr>>,
+    bound_addr: Arc<OnceLock<SocketAddr>>,
     ws_counter: Arc<WsConnectionCounter>,
     diag_sink: &Arc<Mutex<Option<String>>>,
 ) -> Result<PreparedServer<AsgiBridgeError, AsgiBridgeEnv>, AsgiStatus> {
@@ -495,12 +552,7 @@ pub fn build_prepared_server(
                     } else {
                         internal_error_response()
                     };
-                    reply! {
-                        native_owned(
-                            resp,
-                            effect_from_result! { once; result: Ok(()), },
-                        ),
-                    }
+                    reply! { native(resp), }
                 }
             }
         },
@@ -510,16 +562,20 @@ pub fn build_prepared_server(
         request_binding;
         body: |req: Request| {
             native_once(move |env: Arc<AsgiBridgeEnv>, _ctx| async move {
-                match env.for_request(req) {
-                    Ok(selected) => Exit::Success(selected),
-                    Err(err) => Exit::Fail(err),
-                }
+                Exit::Success(env.for_request(req))
             })
         },
     };
 
-    let fallback =
-        build_asgi_fallback_endpoint(capacities, app, extensions.clone(), bound_addr, ws_counter);
+    let fallback = build_asgi_fallback_endpoint(
+        capacities,
+        app,
+        extensions.clone(),
+        bound_addr,
+        listen,
+        root_path,
+        ws_counter,
+    );
     let routes = router! { fallback(fallback); }.map_err(|_| AsgiStatus::Config)?;
 
     let overload_status = BodyStatus::new(StatusCode::SERVICE_UNAVAILABLE)
@@ -673,6 +729,23 @@ pub fn build_prepared_server(
             http_timeouts(timeouts),
         };
     }
+
+    let max_fields =
+        usize::try_from(capacities.max_response_header_fields.max(1)).unwrap_or(64);
+    let max_bytes =
+        usize::try_from(capacities.max_response_header_bytes.max(64)).unwrap_or(16_384);
+    let response_limits = PreparedResponseLimits {
+        head_fields: max_fields.saturating_add(16),
+        head_bytes: max_bytes.saturating_add(4096),
+        data_frame_bytes: usize::MAX,
+        trailer_fields: max_fields,
+        trailer_bytes: max_bytes,
+    };
+    prepared = server! {
+        prepared_configure;
+        source: prepared,
+        response_limits(response_limits),
+    };
 
     Ok(prepared)
 }

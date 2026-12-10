@@ -3,7 +3,10 @@
 //! Zero polling spin, interleaved Rust transport advancement, cooperative cancellation
 //! propagation, and guaranteed `destroy` on drop.
 
-use crate::abi::{AsgiAppVTable, AsgiStatus};
+use crate::abi::{
+    ASGI_SCOPE_HTTP, AsgiAppVTable, AsgiQuickReply, AsgiScopeHeaderView, AsgiStatus,
+};
+use crate::http_bridge::drop_unused_quick_reply;
 use crate::wake_bridge::WakeBridge;
 use effect::Cancellation;
 use std::ffi::c_void;
@@ -26,6 +29,15 @@ pub trait AsgiInvocationDriver: Send + 'static {
 
     /// Raw opaque pointer handed to Mojo as `rust_invocation`.
     fn as_invocation_ptr(&self) -> *mut c_void;
+
+    /// Zero-copy scope view passed directly into `vtable.start` (0 `ffi_invocation_scope_info` calls).
+    fn scope_header_view(&self) -> AsgiScopeHeaderView;
+
+    /// Commit a stack-allocated `AsgiQuickReply` when `vtable.start` returns `ASGI_DONE_QUICK_REPLY`.
+    fn commit_quick_reply(&self, reply: &AsgiQuickReply) -> AsgiStatus {
+        drop_unused_quick_reply(reply);
+        AsgiStatus::Protocol
+    }
 }
 
 /// Rust `Future` driving one Mojo `AsgiAppVTable` execution for HTTP, WebSocket, or Lifespan.
@@ -49,24 +61,20 @@ unsafe impl<I: AsgiInvocationDriver> Send for MojoEffectFuture<I> {}
 
 impl<I: AsgiInvocationDriver> MojoEffectFuture<I> {
     #[must_use]
-    pub fn new(
+    pub const fn new(
         vtable: AsgiAppVTable,
         scope_kind: u8,
         invocation: Arc<I>,
         wake_bridge: Arc<WakeBridge>,
         cancellation: Cancellation,
     ) -> Self {
-        let cancel_wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = cancellation
-            .try_clone()
-            .ok()
-            .map(|wait_token| Box::pin(async move { wait_token.cancelled().await }) as _);
         Self {
             vtable,
             scope_kind,
             invocation,
             wake_bridge,
             cancellation,
-            cancel_wait,
+            cancel_wait: None,
             mojo_driver: core::ptr::null_mut(),
             started: false,
             cancel_forwarded: false,
@@ -101,19 +109,45 @@ impl<I: AsgiInvocationDriver> Future for MojoEffectFuture<I> {
             let _ = this.wake_bridge.register(cx.waker());
             let mut drv: *mut c_void = core::ptr::null_mut();
             let wake_ptr = Arc::as_ptr(&this.wake_bridge).cast_mut().cast::<c_void>();
-            // SAFETY: `vtable.start` initializes `out_mojo_driver` using live invocation & wake ptrs.
+            let scope_view = this.invocation.scope_header_view();
+            let mut quick_reply = AsgiQuickReply::empty();
+            let quick_reply_ptr = if this.scope_kind == ASGI_SCOPE_HTTP {
+                &raw mut quick_reply
+            } else {
+                core::ptr::null_mut()
+            };
+            // SAFETY: `vtable.start` receives live invocation, stack scope_view, wake ptrs, and optional quick_reply.
             let start_code = unsafe {
                 (this.vtable.start)(
                     this.vtable.app_ctx,
                     this.invocation.as_invocation_ptr(),
                     this.scope_kind,
+                    &raw const scope_view,
                     wake_ptr,
                     WakeBridge::notify_from_mojo,
+                    quick_reply_ptr,
                     &raw mut drv,
                 )
             };
             let start_status = AsgiStatus::from_code(start_code);
-            if start_status != AsgiStatus::Ok {
+            if start_status == AsgiStatus::DoneQuickReply {
+                if !drv.is_null() {
+                    // SAFETY: clean up any returned driver handle.
+                    unsafe { (this.vtable.destroy)(drv) };
+                }
+                let commit_status = this.invocation.commit_quick_reply(&quick_reply);
+                this.finished = true;
+                this.invocation.on_mojo_finished(commit_status);
+                return Poll::Ready(commit_status);
+            }
+            drop_unused_quick_reply(&quick_reply);
+            if start_status == AsgiStatus::Ok && drv.is_null() {
+                // Mojo settled synchronously on poll #1 and already committed via `rust_invocation`.
+                this.finished = true;
+                this.invocation.on_mojo_finished(AsgiStatus::Ok);
+                return Poll::Ready(AsgiStatus::Ok);
+            }
+            if !matches!(start_status, AsgiStatus::Ok | AsgiStatus::Pending) {
                 if !drv.is_null() {
                     // SAFETY: clean up partially returned driver if any.
                     unsafe { (this.vtable.destroy)(drv) };
@@ -128,6 +162,12 @@ impl<I: AsgiInvocationDriver> Future for MojoEffectFuture<I> {
                 return Poll::Ready(AsgiStatus::Defect);
             }
             this.mojo_driver = drv;
+            // Allocate cancellation waiter lazily ONLY when the Mojo driver suspended.
+            this.cancel_wait = this
+                .cancellation
+                .try_clone()
+                .ok()
+                .map(|wait_token| Box::pin(async move { wait_token.cancelled().await }) as _);
         }
 
         // Interleave transport progress and Mojo polling in a bounded loop until quiescent.

@@ -18,9 +18,9 @@ use asgi_server::abi::{
     ASGI_EVENT_WS_CONNECT, ASGI_EVENT_WS_DISCONNECT, ASGI_EVENT_WS_RECEIVE_BYTES,
     ASGI_EVENT_WS_RECEIVE_TEXT, ASGI_LIFESPAN_SHUTDOWN_COMPLETE, ASGI_LIFESPAN_STARTUP_COMPLETE,
     ASGI_SCOPE_HTTP, ASGI_SCOPE_LIFESPAN, ASGI_SCOPE_WEBSOCKET, AsgiAllocatorVTable, AsgiAppVTable,
-    AsgiBoundAddr, AsgiHeaderPair, AsgiHostCapacities, AsgiMojoOwnedBytes, AsgiReceiveEvent,
-    AsgiRustDemand, AsgiRustMemoryReport, AsgiRustSegmentBudget, AsgiScopeHeaderView, AsgiSlice,
-    AsgiStatus, AsgiTokioConfig, AsgiWakeFn,
+    AsgiBoundAddr, AsgiHeaderPair, AsgiHostCapacities, AsgiMojoOwnedBytes, AsgiQuickReply,
+    AsgiReceiveEvent, AsgiRustDemand, AsgiRustMemoryReport, AsgiRustSegmentBudget,
+    AsgiScopeHeaderView, AsgiSlice, AsgiStatus, AsgiTokioConfig, AsgiWakeFn,
 };
 use asgi_server::bytes_bridge::{lease_foreign_bytes, mojo_owned_to_bytes, release_foreign_bytes};
 use asgi_server::demand::compute_rust_demand;
@@ -542,17 +542,23 @@ unsafe extern "C" fn app_start(
     app_ctx: *mut c_void,
     rust_invocation: *mut c_void,
     scope_kind: u8,
+    scope_view: *const AsgiScopeHeaderView,
     _wake_ctx: *mut c_void,
     _wake_fn: AsgiWakeFn,
+    _out_quick_reply: *mut AsgiQuickReply,
     out_driver: *mut *mut c_void,
 ) -> i32 {
     let app = app_ctx.cast::<FakeAppState>();
+    let info = if scope_view.is_null() {
+        let mut fetched = core::mem::MaybeUninit::<AsgiScopeHeaderView>::zeroed();
+        let _ = unsafe { asgi_invocation_scope_info(rust_invocation, fetched.as_mut_ptr()) };
+        unsafe { fetched.assume_init() }
+    } else {
+        unsafe { *scope_view }
+    };
     let kind = match scope_kind {
         ASGI_SCOPE_LIFESPAN => FakeDriverKind::Lifespan { started: false },
         ASGI_SCOPE_WEBSOCKET => {
-            let mut info = core::mem::MaybeUninit::<AsgiScopeHeaderView>::zeroed();
-            let _ = unsafe { asgi_invocation_scope_info(rust_invocation, info.as_mut_ptr()) };
-            let info = unsafe { info.assume_init() };
             let path = unsafe { info.path.as_bytes() }.unwrap_or(b"");
             FakeDriverKind::WebSocket {
                 accepted: false,
@@ -560,9 +566,6 @@ unsafe extern "C" fn app_start(
             }
         }
         ASGI_SCOPE_HTTP => {
-            let mut info = core::mem::MaybeUninit::<AsgiScopeHeaderView>::zeroed();
-            let _ = unsafe { asgi_invocation_scope_info(rust_invocation, info.as_mut_ptr()) };
-            let info = unsafe { info.assume_init() };
             let path = unsafe { info.path.as_bytes() }.unwrap_or(b"");
 
             // Check DemoHeaderTagHook extension projection (id = 777).
@@ -818,6 +821,7 @@ fn live_tcp_http_streaming_trailers_extensions_websocket_and_lifespan() -> Resul
         poll: app_poll,
         cancel: app_cancel,
         destroy: app_destroy,
+        fast_sync: None,
     };
 
     let ext_list = asgi_extensions_new();
@@ -841,6 +845,7 @@ fn live_tcp_http_streaming_trailers_extensions_websocket_and_lifespan() -> Resul
             &raw const cap,
             &raw const app_vtable,
             &raw const bind_slice,
+            core::ptr::null(),
             ext_list,
             ready_ptr,
             notify_signal,

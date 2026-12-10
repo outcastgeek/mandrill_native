@@ -27,8 +27,17 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "s
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 
 [dev-dependencies]
+h2 = "0.4.20"
 hyper = { version = "1.12.0", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+tokio-tungstenite = "0.29.0"
+tungstenite = "0.29.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
 
 [lints.rust]
 warnings = { level = "deny", priority = -1 }

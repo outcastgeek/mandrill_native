@@ -5,9 +5,10 @@
 //! single-shot response fast-path.
 
 use crate::abi::{
-    ASGI_EVENT_HTTP_DISCONNECT, ASGI_EVENT_HTTP_REQUEST, ASGI_SCOPE_HTTP,
+    ASGI_EVENT_HTTP_DISCONNECT, ASGI_EVENT_HTTP_REQUEST, ASGI_QUICK_BODY_MOJO_OWNED,
+    ASGI_QUICK_BODY_NONE, ASGI_QUICK_BODY_STATIC, ASGI_QUICK_MAX_HEADERS, ASGI_SCOPE_HTTP,
     AsgiExtensionEntry, AsgiForeignBytes, AsgiHeaderPair, AsgiHostCapacities, AsgiMojoOwnedBytes,
-    AsgiReceiveEvent, AsgiScopeHeaderView, AsgiSlice, AsgiStatus,
+    AsgiQuickReply, AsgiReceiveEvent, AsgiScopeHeaderView, AsgiSlice, AsgiStatus,
 };
 use crate::bytes_bridge::{
     lease_foreign_bytes, mojo_owned_to_bytes, mojo_static_to_bytes, take_foreign_bytes,
@@ -26,75 +27,349 @@ use http_body::{Body as HttpBody, Frame};
 use percent_encoding::percent_decode;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::net::SocketAddr;
+use std::io::{Cursor, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::sync::{mpsc, oneshot};
 
-/// Immutable request/connection scope metadata projected zero-copy into Mojo `AsgiScope`.
+/// Discriminant at offset 0 of every `rust_invocation` C-ABI target struct so scope-inspection
+/// calls work zero-alloc on both live `AsgiInvocation` and stack-local `SyncFastInvocation`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvocationTag {
+    Live = 1,
+    SyncFast = 2,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ByteRange {
+    start: usize,
+    len: usize,
+}
+
+impl ByteRange {
+    #[inline]
+    fn slice(self, buf: &[u8]) -> &[u8] {
+        let end = self.start.saturating_add(self.len);
+        buf.get(self.start..end).unwrap_or(&[])
+    }
+}
+
+#[inline]
+fn push_range(buf: &mut Vec<u8>, bytes: &[u8]) -> ByteRange {
+    let start = buf.len();
+    buf.extend_from_slice(bytes);
+    ByteRange {
+        start,
+        len: bytes.len(),
+    }
+}
+
+/// Stack-formatted IP string (IPv6 max text length is 39 bytes, fits in 48 bytes with 0 allocs).
+struct StackIpBuf {
+    bytes: [u8; 48],
+    len: usize,
+}
+
+impl StackIpBuf {
+    const fn empty() -> Self {
+        Self {
+            bytes: [0; 48],
+            len: 0,
+        }
+    }
+
+    fn format_ip(ip: IpAddr) -> Self {
+        let mut bytes = [0u8; 48];
+        let mut cursor = Cursor::new(bytes.as_mut_slice());
+        let _ = write!(cursor, "{ip}");
+        let len = usize::try_from(cursor.position()).unwrap_or(0);
+        Self { bytes, len }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or(&[])
+    }
+}
+
+/// Zero-allocation percent-decoded path: borrows directly from `raw_path` when `%` is absent.
+#[allow(clippy::large_enum_variant)]
+enum BorrowedPath<'a> {
+    Borrowed(&'a [u8]),
+    Stack { bytes: [u8; 512], len: usize },
+    Owned(Vec<u8>),
+}
+
+impl<'a> BorrowedPath<'a> {
+    fn from_raw(raw: &'a [u8]) -> Self {
+        if !raw.contains(&b'%') {
+            return Self::Borrowed(raw);
+        }
+        let decoded = percent_decode(raw).decode_utf8_lossy();
+        let src = decoded.as_bytes();
+        if src.len() <= 512 {
+            let mut bytes = [0u8; 512];
+            if let Some(dst) = bytes.get_mut(..src.len()) {
+                dst.copy_from_slice(src);
+                return Self::Stack {
+                    bytes,
+                    len: src.len(),
+                };
+            }
+        }
+        Self::Owned(src.to_vec())
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Stack { bytes, len } => bytes.get(..*len).unwrap_or(&[]),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+#[inline]
+const fn encode_http_version(version: Version) -> u8 {
+    match version {
+        Version::HTTP_10 => 10,
+        Version::HTTP_2 => 20,
+        Version::HTTP_3 => 30,
+        _ => 11,
+    }
+}
+
+/// Zero-`Vec` stack-local scope projection borrowing directly from `effect_server::Request`
+/// for the 1-FFI synchronous fast path.
+pub struct BorrowedScope<'a> {
+    kind: u8,
+    http_version_code: u8,
+    client_port: u16,
+    server_port: u16,
+    method: &'a [u8],
+    scheme: &'static [u8],
+    path: BorrowedPath<'a>,
+    raw_path: &'a [u8],
+    root_path: &'a [u8],
+    query_string: &'a [u8],
+    client_host: StackIpBuf,
+    server_host: StackIpBuf,
+    header_count: usize,
+    extension_count: usize,
+}
+
+impl<'a> BorrowedScope<'a> {
+    #[must_use]
+    pub fn from_request(
+        kind: u8,
+        request: &'a Request,
+        server_addr: SocketAddr,
+        root_path: &'a [u8],
+        extensions: &'a [OwnedExtensionEntry],
+    ) -> Self {
+        let raw_path = request.uri().path().as_bytes();
+        let path = BorrowedPath::from_raw(raw_path);
+        let query_string = request.uri().query().map_or(&[][..], str::as_bytes);
+        let peer = request.with_extensions(|ext| ext.get::<SocketAddr>().copied());
+        let (client_host, client_port) = peer.map_or_else(
+            || (StackIpBuf::empty(), 0),
+            |addr| (StackIpBuf::format_ip(addr.ip()), addr.port()),
+        );
+        let server_host = StackIpBuf::format_ip(server_addr.ip());
+        let server_port = server_addr.port();
+        let scheme: &'static [u8] = if kind == ASGI_SCOPE_HTTP {
+            b"http"
+        } else {
+            b"ws"
+        };
+        let method: &'a [u8] = if kind == ASGI_SCOPE_HTTP {
+            request.method().as_str().as_bytes()
+        } else {
+            &[]
+        };
+        Self {
+            kind,
+            http_version_code: encode_http_version(request.version()),
+            client_port,
+            server_port,
+            method,
+            scheme,
+            path,
+            raw_path,
+            root_path,
+            query_string,
+            client_host,
+            server_host,
+            header_count: request.headers().len(),
+            extension_count: extensions.len(),
+        }
+    }
+
+    /// Borrow a C-ABI `AsgiScopeHeaderView` valid while `self` remains pinned on the caller's stack.
+    #[must_use]
+    pub fn header_view(&self) -> AsgiScopeHeaderView {
+        AsgiScopeHeaderView {
+            kind: self.kind,
+            http_version_code: self.http_version_code,
+            is_tls: 0,
+            pad: 0,
+            client_port: self.client_port,
+            server_port: self.server_port,
+            method: AsgiSlice::from_bytes(self.method),
+            scheme: AsgiSlice::from_bytes(self.scheme),
+            path: AsgiSlice::from_bytes(self.path.as_bytes()),
+            raw_path: AsgiSlice::from_bytes(self.raw_path),
+            root_path: AsgiSlice::from_bytes(self.root_path),
+            query_string: AsgiSlice::from_bytes(self.query_string),
+            client_host: AsgiSlice::from_bytes(self.client_host.as_bytes()),
+            server_host: AsgiSlice::from_bytes(self.server_host.as_bytes()),
+            header_count: self.header_count,
+            extension_count: self.extension_count,
+        }
+    }
+}
+
+/// Stack-local `rust_invocation` handle passed into `AsgiAppVTable::fast_sync`, enabling
+/// zero-allocation `header_at` and `extension_find` without heap-allocating `AsgiInvocation`.
+#[repr(C)]
+pub struct SyncFastInvocation<'a> {
+    tag: InvocationTag,
+    view: AsgiScopeHeaderView,
+    headers: &'a HeaderMap,
+    extensions: &'a [OwnedExtensionEntry],
+}
+
+impl<'a> SyncFastInvocation<'a> {
+    #[must_use]
+    pub const fn new(
+        view: AsgiScopeHeaderView,
+        headers: &'a HeaderMap,
+        extensions: &'a [OwnedExtensionEntry],
+    ) -> Self {
+        Self {
+            tag: InvocationTag::SyncFast,
+            view,
+            headers,
+            extensions,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_ptr(&self) -> *mut c_void {
+        core::ptr::from_ref(self).cast_mut().cast::<c_void>()
+    }
+
+    #[must_use]
+    pub const fn header_view(&self) -> AsgiScopeHeaderView {
+        self.view
+    }
+
+    #[must_use]
+    pub fn header_at(&self, idx: usize) -> Option<AsgiHeaderPair> {
+        self.headers.iter().nth(idx).map(|(name, value)| AsgiHeaderPair {
+            name: AsgiSlice::from_bytes(name.as_str().as_bytes()),
+            value: AsgiSlice::from_bytes(value.as_bytes()),
+        })
+    }
+
+    #[must_use]
+    pub fn extension_find(&self, extension_id: u64) -> Option<AsgiExtensionEntry> {
+        self.extensions
+            .iter()
+            .find(|entry| entry.extension_id == extension_id)
+            .map(OwnedExtensionEntry::as_abi)
+    }
+}
+
+/// Immutable request/connection scope metadata stored in a single flat byte arena
+/// (1 buffer allocation instead of 15–30 per-field `Vec<u8>` allocations).
 pub struct ScopeMetadata {
     pub kind: u8,
     pub http_version_code: u8,
     pub is_tls: u8,
     pub client_port: u16,
     pub server_port: u16,
-    pub method: Vec<u8>,
-    pub scheme: Vec<u8>,
-    pub path: Vec<u8>,
-    pub raw_path: Vec<u8>,
-    pub root_path: Vec<u8>,
-    pub query_string: Vec<u8>,
-    pub client_host: Vec<u8>,
-    pub server_host: Vec<u8>,
-    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    buf: Vec<u8>,
+    method: ByteRange,
+    scheme: ByteRange,
+    path: ByteRange,
+    raw_path: ByteRange,
+    root_path: ByteRange,
+    query_string: ByteRange,
+    client_host: ByteRange,
+    server_host: ByteRange,
+    headers: Vec<(ByteRange, ByteRange)>,
     pub extensions: Vec<OwnedExtensionEntry>,
 }
 
 impl ScopeMetadata {
-    /// Project an incoming HTTP or WebSocket `effect_server::Request` into ASGI 3.0 scope metadata.
+    /// Project an incoming HTTP or WebSocket `effect_server::Request` into flat-arena ASGI 3.0 scope metadata.
     #[must_use]
     pub fn from_request(
         kind: u8,
         request: &Request,
         server_addr: SocketAddr,
+        root_path_bytes: &[u8],
         extensions: Vec<OwnedExtensionEntry>,
     ) -> Self {
-        let http_version_code = match request.version() {
-            Version::HTTP_10 => 10,
-            Version::HTTP_2 => 20,
-            Version::HTTP_3 => 30,
-            _ => 11,
-        };
+        let http_version_code = encode_http_version(request.version());
         let raw_path_bytes = request.uri().path().as_bytes();
-        let decoded_path = percent_decode(raw_path_bytes).decode_utf8_lossy().into_owned();
-        let query_bytes = request
-            .uri()
-            .query()
-            .map_or_else(Vec::new, |q| q.as_bytes().to_vec());
+        let decoded_path = BorrowedPath::from_raw(raw_path_bytes);
+        let path_bytes = decoded_path.as_bytes();
+        let query_bytes = request.uri().query().map_or(&[][..], str::as_bytes);
         let peer = request.with_extensions(|ext| ext.get::<SocketAddr>().copied());
-        let (client_host, client_port) = peer.map_or_else(
-            || (Vec::new(), 0),
-            |addr| (addr.ip().to_string().into_bytes(), addr.port()),
+        let (client_ip, client_port) = peer.map_or_else(
+            || (StackIpBuf::empty(), 0),
+            |addr| (StackIpBuf::format_ip(addr.ip()), addr.port()),
         );
-        let server_host = server_addr.ip().to_string().into_bytes();
+        let server_ip = StackIpBuf::format_ip(server_addr.ip());
         let server_port = server_addr.port();
 
-        let scheme = if kind == ASGI_SCOPE_HTTP {
-            b"http".to_vec()
+        let scheme_bytes: &[u8] = if kind == ASGI_SCOPE_HTTP {
+            b"http"
         } else {
-            b"ws".to_vec()
+            b"ws"
         };
-        let method = if kind == ASGI_SCOPE_HTTP {
-            request.method().as_str().as_bytes().to_vec()
+        let method_bytes: &[u8] = if kind == ASGI_SCOPE_HTTP {
+            request.method().as_str().as_bytes()
         } else {
-            Vec::new()
+            &[]
         };
+
+        let mut total_bytes = method_bytes.len()
+            + scheme_bytes.len()
+            + path_bytes.len()
+            + raw_path_bytes.len()
+            + root_path_bytes.len()
+            + query_bytes.len()
+            + client_ip.as_bytes().len()
+            + server_ip.as_bytes().len();
+        for (name, value) in request.headers() {
+            total_bytes = total_bytes
+                .saturating_add(name.as_str().len())
+                .saturating_add(value.len());
+        }
+
+        let mut buf = Vec::with_capacity(total_bytes);
+        let method = push_range(&mut buf, method_bytes);
+        let scheme = push_range(&mut buf, scheme_bytes);
+        let path = push_range(&mut buf, path_bytes);
+        let raw_path = push_range(&mut buf, raw_path_bytes);
+        let root_path = push_range(&mut buf, root_path_bytes);
+        let query_string = push_range(&mut buf, query_bytes);
+        let client_host = push_range(&mut buf, client_ip.as_bytes());
+        let server_host = push_range(&mut buf, server_ip.as_bytes());
 
         let mut headers = Vec::with_capacity(request.headers().len());
         for (name, value) in request.headers() {
-            headers.push((name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec()));
+            let nr = push_range(&mut buf, name.as_str().as_bytes());
+            let vr = push_range(&mut buf, value.as_bytes());
+            headers.push((nr, vr));
         }
 
         Self {
@@ -103,12 +378,13 @@ impl ScopeMetadata {
             is_tls: 0,
             client_port,
             server_port,
+            buf,
             method,
             scheme,
-            path: decoded_path.into_bytes(),
-            raw_path: raw_path_bytes.to_vec(),
-            root_path: Vec::new(),
-            query_string: query_bytes,
+            path,
+            raw_path,
+            root_path,
+            query_string,
             client_host,
             server_host,
             headers,
@@ -119,20 +395,22 @@ impl ScopeMetadata {
     /// Empty scope metadata for ASGI 3.0 `lifespan`.
     #[must_use]
     pub const fn lifespan() -> Self {
+        let empty = ByteRange { start: 0, len: 0 };
         Self {
             kind: crate::abi::ASGI_SCOPE_LIFESPAN,
             http_version_code: 0,
             is_tls: 0,
             client_port: 0,
             server_port: 0,
-            method: Vec::new(),
-            scheme: Vec::new(),
-            path: Vec::new(),
-            raw_path: Vec::new(),
-            root_path: Vec::new(),
-            query_string: Vec::new(),
-            client_host: Vec::new(),
-            server_host: Vec::new(),
+            buf: Vec::new(),
+            method: empty,
+            scheme: empty,
+            path: empty,
+            raw_path: empty,
+            root_path: empty,
+            query_string: empty,
+            client_host: empty,
+            server_host: empty,
             headers: Vec::new(),
             extensions: Vec::new(),
         }
@@ -147,14 +425,14 @@ impl ScopeMetadata {
             pad: 0,
             client_port: self.client_port,
             server_port: self.server_port,
-            method: AsgiSlice::from_bytes(&self.method),
-            scheme: AsgiSlice::from_bytes(&self.scheme),
-            path: AsgiSlice::from_bytes(&self.path),
-            raw_path: AsgiSlice::from_bytes(&self.raw_path),
-            root_path: AsgiSlice::from_bytes(&self.root_path),
-            query_string: AsgiSlice::from_bytes(&self.query_string),
-            client_host: AsgiSlice::from_bytes(&self.client_host),
-            server_host: AsgiSlice::from_bytes(&self.server_host),
+            method: AsgiSlice::from_bytes(self.method.slice(&self.buf)),
+            scheme: AsgiSlice::from_bytes(self.scheme.slice(&self.buf)),
+            path: AsgiSlice::from_bytes(self.path.slice(&self.buf)),
+            raw_path: AsgiSlice::from_bytes(self.raw_path.slice(&self.buf)),
+            root_path: AsgiSlice::from_bytes(self.root_path.slice(&self.buf)),
+            query_string: AsgiSlice::from_bytes(self.query_string.slice(&self.buf)),
+            client_host: AsgiSlice::from_bytes(self.client_host.slice(&self.buf)),
+            server_host: AsgiSlice::from_bytes(self.server_host.slice(&self.buf)),
             header_count: self.headers.len(),
             extension_count: self.extensions.len(),
         }
@@ -163,8 +441,8 @@ impl ScopeMetadata {
     #[must_use]
     pub fn header_at(&self, idx: usize) -> Option<AsgiHeaderPair> {
         self.headers.get(idx).map(|(name, value)| AsgiHeaderPair {
-            name: AsgiSlice::from_bytes(name),
-            value: AsgiSlice::from_bytes(value),
+            name: AsgiSlice::from_bytes(name.slice(&self.buf)),
+            value: AsgiSlice::from_bytes(value.slice(&self.buf)),
         })
     }
 
@@ -266,7 +544,68 @@ pub unsafe fn parse_and_validate_headers(
 #[must_use]
 const fn is_bodyless_status(status: StatusCode) -> bool {
     let code = status.as_u16();
-    (code >= 100 && code < 200) || code == 204 || code == 304
+    (code >= 100 && code < 200) || code == 204 || code == 205 || code == 304
+}
+
+/// Release any Mojo-owned body inside an unused `AsgiQuickReply` so payload slots never leak.
+pub fn drop_unused_quick_reply(reply: &AsgiQuickReply) {
+    if reply.body_kind == ASGI_QUICK_BODY_MOJO_OWNED {
+        let _ = mojo_owned_to_bytes(reply.owned_body);
+    }
+}
+
+/// Convert a Mojo-populated `AsgiQuickReply` into a validated `http::Response<Body>`
+/// in a single step with zero intermediate bridge allocations.
+///
+/// # Errors
+/// Returns `AsgiStatus::Protocol`, `AsgiStatus::Invalid`, or `AsgiStatus::OutputLimit`
+/// after releasing any Mojo-owned payload bytes cleanly.
+///
+/// # Safety
+/// Static body/header slices inside `reply` must reference valid `'static` or synchronous memory
+/// per `AsgiQuickReply`'s C-ABI contract.
+pub unsafe fn build_quick_reply_response(
+    reply: &AsgiQuickReply,
+    is_head_request: bool,
+    capacities: &AsgiHostCapacities,
+) -> Result<http::Response<Body>, AsgiStatus> {
+    // Take ownership of any Mojo-owned payload FIRST so early error returns drop it cleanly.
+    let bytes = match reply.body_kind {
+        ASGI_QUICK_BODY_NONE => Bytes::new(),
+        ASGI_QUICK_BODY_STATIC => unsafe { mojo_static_to_bytes(reply.static_body)? },
+        ASGI_QUICK_BODY_MOJO_OWNED => mojo_owned_to_bytes(reply.owned_body)?,
+        _ => return Err(AsgiStatus::Invalid),
+    };
+    let status = StatusCode::from_u16(reply.status).map_err(|_| AsgiStatus::Protocol)?;
+    let bodyless = is_bodyless_status(status);
+    if bodyless && !bytes.is_empty() {
+        return Err(AsgiStatus::Protocol);
+    }
+    let header_count = usize::from(reply.header_count);
+    if header_count > ASGI_QUICK_MAX_HEADERS {
+        return Err(AsgiStatus::OutputLimit);
+    }
+    let max_fields = usize::try_from(capacities.max_response_header_fields).unwrap_or(64);
+    let max_bytes = usize::try_from(capacities.max_response_header_bytes).unwrap_or(16_384);
+    let headers = unsafe {
+        parse_and_validate_headers(
+            reply.headers.as_ptr(),
+            header_count,
+            max_fields,
+            max_bytes,
+            OutputLimit::HeadFields,
+            OutputLimit::HeadBytes,
+        )?
+    };
+    let body = if is_head_request || bodyless || bytes.is_empty() {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    };
+    let mut response = http::Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    Ok(response)
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -735,6 +1074,37 @@ impl HttpInvocation {
         })
     }
 
+    /// Commit a stack-allocated `AsgiQuickReply` produced synchronously by `vtable.start`.
+    ///
+    /// # Safety
+    /// `reply` must uphold the `AsgiQuickReply` C-ABI lifetime contract.
+    pub unsafe fn commit_quick_reply(&self, reply: &AsgiQuickReply) -> AsgiStatus {
+        let response =
+            match unsafe { build_quick_reply_response(reply, self.is_head_request, &self.capacities) }
+            {
+                Ok(resp) => resp,
+                Err(status) => return status,
+            };
+        let bodyless = is_bodyless_status(response.status());
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.committed {
+            return AsgiStatus::Protocol;
+        }
+        let Some(head_tx) = guard.head_tx.take() else {
+            return AsgiStatus::Protocol;
+        };
+        guard.committed = true;
+        guard.body_finished = true;
+        guard.trailers_finished = true;
+        guard.response_status_bodyless = bodyless;
+        drop(guard);
+        let _ = head_tx.send(response);
+        AsgiStatus::Ok
+    }
+
     pub fn poll_transport(&self, cx: &mut Context<'_>) -> bool {
         let mut guard = self
             .state
@@ -841,7 +1211,9 @@ pub enum InvocationBody {
 }
 
 /// Unified invocation handle owning immutable `ScopeMetadata` + typed protocol state.
+#[repr(C)]
 pub struct AsgiInvocation {
+    tag: InvocationTag,
     pub scope: ScopeMetadata,
     pub body: InvocationBody,
 }
@@ -850,6 +1222,7 @@ impl AsgiInvocation {
     #[must_use]
     pub const fn new_http(scope: ScopeMetadata, http: HttpInvocation) -> Self {
         Self {
+            tag: InvocationTag::Live,
             scope,
             body: InvocationBody::Http(http),
         }
@@ -858,6 +1231,7 @@ impl AsgiInvocation {
     #[must_use]
     pub const fn new_websocket(scope: ScopeMetadata, ws: WsInvocation) -> Self {
         Self {
+            tag: InvocationTag::Live,
             scope,
             body: InvocationBody::WebSocket(ws),
         }
@@ -866,9 +1240,19 @@ impl AsgiInvocation {
     #[must_use]
     pub const fn new_lifespan(lifespan: LifespanInvocation) -> Self {
         Self {
+            tag: InvocationTag::Live,
             scope: ScopeMetadata::lifespan(),
             body: InvocationBody::Lifespan(lifespan),
         }
+    }
+
+    /// Read the offset-0 discriminant tag from an opaque `rust_invocation` C-ABI pointer.
+    ///
+    /// # Safety
+    /// `ptr` must be a valid non-null pointer to either `AsgiInvocation` or `SyncFastInvocation`.
+    #[must_use]
+    pub const unsafe fn read_tag(ptr: *mut c_void) -> InvocationTag {
+        unsafe { *ptr.cast::<InvocationTag>() }
     }
 
     #[must_use]
@@ -908,5 +1292,19 @@ impl AsgiInvocationDriver for AsgiInvocation {
 
     fn as_invocation_ptr(&self) -> *mut c_void {
         core::ptr::from_ref(self).cast_mut().cast::<c_void>()
+    }
+
+    fn scope_header_view(&self) -> AsgiScopeHeaderView {
+        self.scope.header_view()
+    }
+
+    fn commit_quick_reply(&self, reply: &AsgiQuickReply) -> AsgiStatus {
+        match &self.body {
+            InvocationBody::Http(h) => unsafe { h.commit_quick_reply(reply) },
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => {
+                drop_unused_quick_reply(reply);
+                AsgiStatus::Protocol
+            }
+        }
     }
 }

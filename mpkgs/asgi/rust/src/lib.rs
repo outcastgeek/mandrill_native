@@ -31,7 +31,7 @@ use crate::bytes_bridge::release_foreign_bytes;
 use crate::demand::compute_rust_demand;
 use crate::extension_hooks::{AsgiExtensionList, DemoHeaderTagHook};
 use crate::host_runner::{AsgiRustHost, run_mojo_effect_blocking};
-use crate::http_bridge::{AsgiInvocation, InvocationBody};
+use crate::http_bridge::{AsgiInvocation, InvocationBody, InvocationTag, SyncFastInvocation};
 use crate::memory_bridge::snapshot_rust_memory;
 use crate::tokio_runtime::{AsgiRustBlocking, AsgiRustRuntime, AsgiRustTimer};
 use native_interop::catch_ffi;
@@ -450,13 +450,15 @@ pub unsafe extern "C" fn asgi_extensions_destroy(list: *mut AsgiExtensionList) {
 /// Start an `AsgiRustHost` asynchronously on `rt`.
 ///
 /// # Safety
-/// `rt`, `capacities`, and `app` must be valid non-null pointers. `extensions` may be null.
+/// `rt`, `capacities`, `app`, and `bind_addr` must be valid non-null pointers.
+/// `root_path` and `extensions` may be null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn asgi_host_start(
     rt: *mut AsgiRustRuntime,
     capacities: *const AsgiHostCapacities,
     app: *const AsgiAppVTable,
     bind_addr: *const AsgiSlice,
+    root_path: *const AsgiSlice,
     extensions: *const AsgiExtensionList,
     mojo_wake_ctx: *mut c_void,
     mojo_wake_fn: AsgiWakeFn,
@@ -494,6 +496,16 @@ pub unsafe extern "C" fn asgi_host_start(
             write_status(AsgiStatus::Config);
             return Ok(core::ptr::null_mut());
         };
+        let root_path_arc: Arc<[u8]> = if root_path.is_null() {
+            Arc::from([])
+        } else {
+            // SAFETY: caller supplied valid `root_path` slice pointer.
+            let Some(bytes) = (unsafe { (*root_path).as_bytes() }) else {
+                write_status(AsgiStatus::Invalid);
+                return Ok(core::ptr::null_mut());
+            };
+            Arc::from(bytes)
+        };
         let ext_list = if extensions.is_null() {
             AsgiExtensionList::new()
         } else {
@@ -506,6 +518,7 @@ pub unsafe extern "C" fn asgi_host_start(
             cap,
             vtable,
             parsed_addr,
+            root_path_arc,
             &ext_list,
             mojo_wake_ctx,
             mojo_wake_fn,
@@ -607,7 +620,20 @@ pub unsafe extern "C" fn asgi_host_destroy(host: *mut AsgiRustHost) {
 // 7. Request-lifetime zero-copy Scope inspection
 // ---------------------------------------------------------------------------
 
-/// Read immutable scope metadata for a live invocation.
+/// Borrow a live `&AsgiInvocation` after verifying its offset-0 tag.
+///
+/// # Safety
+/// `rust_invocation` must be non-null and point to a valid `AsgiInvocation` or `SyncFastInvocation`.
+#[inline]
+unsafe fn as_live_invocation<'a>(rust_invocation: *mut c_void) -> Option<&'a AsgiInvocation> {
+    if unsafe { AsgiInvocation::read_tag(rust_invocation) } == InvocationTag::Live {
+        Some(unsafe { &*rust_invocation.cast::<AsgiInvocation>() })
+    } else {
+        None
+    }
+}
+
+/// Read immutable scope metadata for a live or fast-sync invocation.
 ///
 /// # Safety
 /// `rust_invocation` and `out_info` must be valid non-null pointers.
@@ -620,10 +646,18 @@ pub unsafe extern "C" fn asgi_invocation_scope_info(
         if rust_invocation.is_null() || out_info.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let view = match unsafe { AsgiInvocation::read_tag(rust_invocation) } {
+            InvocationTag::Live => {
+                let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+                inv.scope.header_view()
+            }
+            InvocationTag::SyncFast => {
+                let sync_inv = unsafe { &*rust_invocation.cast::<SyncFastInvocation<'_>>() };
+                sync_inv.header_view()
+            }
+        };
         // SAFETY: caller supplied writable `out_info`.
-        unsafe { out_info.write(inv.scope.header_view()) };
+        unsafe { out_info.write(view) };
         Ok(AsgiStatus::Ok.as_i32())
     })
     .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
@@ -643,9 +677,17 @@ pub unsafe extern "C" fn asgi_invocation_header_at(
         if rust_invocation.is_null() || out_pair.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
-        inv.scope.header_at(idx).map_or_else(
+        let pair = match unsafe { AsgiInvocation::read_tag(rust_invocation) } {
+            InvocationTag::Live => {
+                let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+                inv.scope.header_at(idx)
+            }
+            InvocationTag::SyncFast => {
+                let sync_inv = unsafe { &*rust_invocation.cast::<SyncFastInvocation<'_>>() };
+                sync_inv.header_at(idx)
+            }
+        };
+        pair.map_or_else(
             || Ok(AsgiStatus::Invalid.as_i32()),
             |pair| {
                 // SAFETY: caller supplied writable `out_pair`.
@@ -671,9 +713,17 @@ pub unsafe extern "C" fn asgi_invocation_extension_find(
         if rust_invocation.is_null() || out_entry.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
-        inv.scope.extension_find(extension_id).map_or_else(
+        let entry = match unsafe { AsgiInvocation::read_tag(rust_invocation) } {
+            InvocationTag::Live => {
+                let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+                inv.scope.extension_find(extension_id)
+            }
+            InvocationTag::SyncFast => {
+                let sync_inv = unsafe { &*rust_invocation.cast::<SyncFastInvocation<'_>>() };
+                sync_inv.extension_find(extension_id)
+            }
+        };
+        entry.map_or_else(
             || Ok(AsgiStatus::Invalid.as_i32()),
             |entry| {
                 // SAFETY: caller supplied writable `out_entry`.
@@ -688,16 +738,21 @@ pub unsafe extern "C" fn asgi_invocation_extension_find(
 /// Query whether response head / accept / startup has already been committed (`1` = yes, `0` = no).
 ///
 /// # Safety
-/// `rust_invocation` must be null or a live `&AsgiInvocation`.
+/// `rust_invocation` must be null or a live `&AsgiInvocation` / `&SyncFastInvocation`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn asgi_invocation_is_committed(rust_invocation: *mut c_void) -> i32 {
     catch_ffi(|| {
         if rust_invocation.is_null() {
             return Ok(0);
         }
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
-        Ok(i32::from(inv.is_committed()))
+        let committed = match unsafe { AsgiInvocation::read_tag(rust_invocation) } {
+            InvocationTag::Live => {
+                let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+                inv.is_committed()
+            }
+            InvocationTag::SyncFast => false,
+        };
+        Ok(i32::from(committed))
     })
     .unwrap_or(0)
 }
@@ -719,8 +774,9 @@ pub unsafe extern "C" fn asgi_bridge_try_receive(
         if rust_invocation.is_null() || out_event.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
         let mut event = AsgiReceiveEvent::default();
         let status = inv.try_receive(&mut event);
         // SAFETY: caller supplied writable `out_event`.
@@ -746,8 +802,9 @@ pub unsafe extern "C" fn asgi_bridge_send_http_start(
         if rust_invocation.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
         let st = match &inv.body {
             InvocationBody::Http(h) => unsafe {
                 h.send_http_start(status, headers, header_count, has_trailers != 0)
@@ -774,8 +831,10 @@ pub unsafe extern "C" fn asgi_bridge_send_http_body_owned(
         if rust_invocation.is_null() || bytes.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: `rust_invocation` and `bytes` are validated non-null pointers.
-        let (inv, raw_bytes) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *bytes) };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let raw_bytes = unsafe { *bytes };
         let st = match &inv.body {
             InvocationBody::Http(h) => h.send_http_body_owned(raw_bytes, more_body != 0),
             InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
@@ -799,8 +858,10 @@ pub unsafe extern "C" fn asgi_bridge_send_http_body_static(
         if rust_invocation.is_null() || static_bytes.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: validated non-null pointers.
-        let (inv, slice) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *static_bytes) };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let slice = unsafe { *static_bytes };
         let st = match &inv.body {
             InvocationBody::Http(h) => unsafe {
                 h.send_http_body_static(slice, more_body != 0)
@@ -827,9 +888,10 @@ pub unsafe extern "C" fn asgi_bridge_send_http_body_foreign(
         if rust_invocation.is_null() || foreign_bytes.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: validated non-null pointers.
-        let (inv, raw_foreign) =
-            unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *foreign_bytes) };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let raw_foreign = unsafe { *foreign_bytes };
         let st = match &inv.body {
             InvocationBody::Http(h) => unsafe {
                 h.send_http_body_foreign(raw_foreign, more_body != 0)
@@ -856,8 +918,9 @@ pub unsafe extern "C" fn asgi_bridge_send_http_trailers(
         if rust_invocation.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
         let st = match &inv.body {
             InvocationBody::Http(h) => unsafe {
                 h.send_http_trailers(headers, header_count, more_trailers != 0)
@@ -885,8 +948,10 @@ pub unsafe extern "C" fn asgi_bridge_send_http_complete_owned(
         if rust_invocation.is_null() || bytes.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: validated non-null pointers.
-        let (inv, raw_bytes) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *bytes) };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let raw_bytes = unsafe { *bytes };
         let st = match &inv.body {
             InvocationBody::Http(h) => unsafe {
                 h.send_http_complete_owned(status, headers, header_count, raw_bytes)
@@ -914,8 +979,10 @@ pub unsafe extern "C" fn asgi_bridge_send_http_complete_static(
         if rust_invocation.is_null() || static_bytes.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: validated non-null pointers.
-        let (inv, slice) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *static_bytes) };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let slice = unsafe { *static_bytes };
         let st = match &inv.body {
             InvocationBody::Http(h) => unsafe {
                 h.send_http_complete_static(status, headers, header_count, slice)
@@ -948,8 +1015,9 @@ pub unsafe extern "C" fn asgi_bridge_send_ws_accept(
             // SAFETY: caller supplied non-null `subprotocol`.
             unsafe { *subprotocol }
         };
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
         let st = match &inv.body {
             InvocationBody::WebSocket(ws) => unsafe {
                 ws.send_ws_accept(sub_slice, headers, header_count)
@@ -975,8 +1043,10 @@ pub unsafe extern "C" fn asgi_bridge_send_ws_frame_owned(
         if rust_invocation.is_null() || bytes.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: validated non-null pointers.
-        let (inv, raw_bytes) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *bytes) };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let raw_bytes = unsafe { *bytes };
         let st = match &inv.body {
             InvocationBody::WebSocket(ws) => ws.send_ws_frame_owned(is_text != 0, raw_bytes),
             InvocationBody::Http(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
@@ -1000,8 +1070,10 @@ pub unsafe extern "C" fn asgi_bridge_send_ws_frame_static(
         if rust_invocation.is_null() || static_bytes.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: validated non-null pointers.
-        let (inv, slice) = unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *static_bytes) };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let slice = unsafe { *static_bytes };
         let st = match &inv.body {
             InvocationBody::WebSocket(ws) => unsafe {
                 ws.send_ws_frame_static(is_text != 0, slice)
@@ -1027,9 +1099,10 @@ pub unsafe extern "C" fn asgi_bridge_send_ws_frame_foreign(
         if rust_invocation.is_null() || foreign_bytes.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: validated non-null pointers.
-        let (inv, raw_foreign) =
-            unsafe { (&*rust_invocation.cast::<AsgiInvocation>(), *foreign_bytes) };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let raw_foreign = unsafe { *foreign_bytes };
         let st = match &inv.body {
             InvocationBody::WebSocket(ws) => unsafe {
                 ws.send_ws_frame_foreign(is_text != 0, raw_foreign)
@@ -1061,8 +1134,9 @@ pub unsafe extern "C" fn asgi_bridge_send_ws_close(
             // SAFETY: caller supplied non-null `reason`.
             unsafe { *reason }
         };
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
         let st = match &inv.body {
             InvocationBody::WebSocket(ws) => ws.send_ws_close(code, reason_slice),
             InvocationBody::Http(_) | InvocationBody::Lifespan(_) => AsgiStatus::Protocol,
@@ -1092,8 +1166,9 @@ pub unsafe extern "C" fn asgi_bridge_send_lifespan(
             // SAFETY: caller supplied non-null `message`.
             unsafe { *message }
         };
-        // SAFETY: `rust_invocation` is a live `&AsgiInvocation`.
-        let inv = unsafe { &*rust_invocation.cast::<AsgiInvocation>() };
+        let Some(inv) = (unsafe { as_live_invocation(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
         let st = match &inv.body {
             InvocationBody::Lifespan(ls) => ls.send_lifespan(event_kind, msg_slice),
             InvocationBody::Http(_) | InvocationBody::WebSocket(_) => AsgiStatus::Protocol,

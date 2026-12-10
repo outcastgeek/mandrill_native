@@ -11,6 +11,7 @@ from .config import (
     HostPolicy,
 )
 from .ffi import (
+    ASGI_DONE_QUICK_REPLY,
     ASGI_EVENT_HTTP_DISCONNECT,
     ASGI_EVENT_HTTP_REQUEST,
     ASGI_EVENT_LIFESPAN_SHUTDOWN,
@@ -29,17 +30,21 @@ from .ffi import (
     ASGI_SCOPE_HTTP,
     ASGI_SCOPE_LIFESPAN,
     ASGI_SCOPE_WEBSOCKET,
+    CAsgiQuickReply,
     CAsgiSlice,
     assert_c_abi_layouts,
 )
 from .demand import AsgiMojoDemand, AsgiRustDemand, query_rust_demand
 from .blueprint import MemoryBudgetBlueprint
 from .static_http import (
+    AsgiQuickReply,
     BodyStatus,
     HttpStatus,
     ProtocolSpec,
     StaticHeader,
     StaticMethod,
+    static_headers_1,
+    static_headers_2,
 )
 from .memory import (
     AsgiMemorySnapshot,

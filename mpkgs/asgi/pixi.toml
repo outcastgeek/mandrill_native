@@ -9,20 +9,72 @@ max-core = "==26.8.0.dev2026120405"
 zig = ">=0.17.1,<0.18"
 
 [tasks]
-package-effect = { cmd = "zig build -j1 -p dist packages -Dlibrary=effect", cwd = "../.." }
-package = { cmd = "zig build -j1 -p dist packages -Dlibrary=asgi", cwd = "../..", depends-on = ["package-effect"] }
-build-server-backend = { cmd = "zig build -j1 -p dist asgi-server-backend -Dtarget={{ target }}", args = [{ arg = "target", default = "native" }], description = "Compile the selected target's Rust ASGI Effect server static archive" }
-build-program-allocator = { cmd = "zig build -j1 -p dist asgi-program-allocator -Dtarget={{ target }}", args = [{ arg = "target", default = "native" }], description = "Compile the optional executable-only Rust ProgramAllocator shim" }
-build = { cmd = "zig build -p dist libraries -j1 -Dlibrary=asgi -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }], depends-on = ["package-effect"] }
-build-shared = { cmd = "zig build -p dist shared-libraries -j1 -Dlibrary=asgi -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }], depends-on = ["package-effect"] }
-check-native-static = { cmd = "zig build -p dist check-libraries-static -j1 -Dlibrary=asgi -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }], depends-on = ["package-effect"] }
-check-native-shared = { cmd = "zig build -p dist check-libraries-shared -j1 -Dlibrary=asgi -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }], depends-on = ["package-effect"] }
-check-sources = { cmd = "zig build check-sources -j1", depends-on = ["package"] }
-check-examples = { cmd = "zig build check-examples -j1", depends-on = ["package"] }
-check-negative = { cmd = "zig build check-negative -j1", depends-on = ["package"] }
-build-unit-tests = { cmd = "zig build build-unit-tests -j1", depends-on = ["package"] }
-build-gateway = { cmd = "zig build build-gateway -j1", depends-on = ["package"] }
-test-validation = { cmd = "python3 tests/validation/test_asgi_server.py zig-out/bin/gateway", depends-on = ["build-gateway"] }
-benchmark = { cmd = "python3 tests/validation/benchmark.py zig-out/bin/gateway 8 200", depends-on = ["build-gateway"] }
-test-rust = { cmd = "cargo test --offline --manifest-path mpkgs/asgi/rust/Cargo.toml", cwd = "../.." }
-test-rust-clippy = { cmd = "cargo clippy --offline --manifest-path mpkgs/asgi/rust/Cargo.toml --all-targets", cwd = "../.." }
+# ---------------------------------------------------------------------------
+# Packaging & Native C-ABI Libraries (Root Zig Build)
+# ---------------------------------------------------------------------------
+package-effect = { cmd = "zig build -j1 -p dist packages -Dlibrary=effect", cwd = "../..", description = "Precompile portable dist/mojo/effect.mojoc" }
+package = { cmd = "zig build -j1 -p dist packages -Dlibrary=asgi", cwd = "../..", depends-on = ["package-effect"], description = "Precompile portable dist/mojo/asgi.mojoc" }
+build-server-backend = { cmd = "zig build -j1 -p dist asgi-server-backend -Dtarget={{ target }} -Doptimize={{ optimize }}", cwd = "../..", args = [{ arg = "target", default = "native" }, { arg = "optimize", default = "Debug" }], description = "Compile the Rust ASGI Effect server static archive (libasgi_server.a)" }
+build-program-allocator = { cmd = "zig build -j1 -p dist asgi-program-allocator -Dtarget={{ target }} -Doptimize={{ optimize }}", cwd = "../..", args = [{ arg = "target", default = "native" }, { arg = "optimize", default = "Debug" }], description = "Compile the optional executable-only Rust ProgramAllocator shim" }
+build = { cmd = "zig build -p dist libraries -j1 -Dlibrary=asgi -Dtarget-name={{ target }} -Doptimize={{ optimize }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }, { arg = "optimize", default = "Debug" }], depends-on = ["package-effect"], description = "Build static native ASGI library into dist/<target>/" }
+build-shared = { cmd = "zig build -p dist shared-libraries -j1 -Dlibrary=asgi -Dtarget-name={{ target }} -Doptimize={{ optimize }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }, { arg = "optimize", default = "Debug" }], depends-on = ["package-effect"], description = "Build shared native ASGI library into dist/<target>/" }
+check-native-static = { cmd = "zig build -p dist check-libraries-static -j1 -Dlibrary=asgi -Dtarget-name={{ target }} -Doptimize={{ optimize }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }, { arg = "optimize", default = "Debug" }], depends-on = ["package-effect"], description = "Verify static native C-ABI consumer linkage" }
+check-native-shared = { cmd = "zig build -p dist check-libraries-shared -j1 -Dlibrary=asgi -Dtarget-name={{ target }} -Doptimize={{ optimize }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }, { arg = "optimize", default = "Debug" }], depends-on = ["package-effect"], description = "Verify shared native C-ABI consumer linkage" }
+check-native = { depends-on = ["build", "build-shared", "build-server-backend", "build-program-allocator", "check-native-static", "check-native-shared"], description = "Build and verify all static/shared native ASGI artifacts and Rust archives" }
+
+# ---------------------------------------------------------------------------
+# Mojo Compile, Example & Compile-Fail Negative Checks
+# ---------------------------------------------------------------------------
+check-sources = { cmd = "zig build check-sources -j1 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Compile all positive ASGI Mojo test sources" }
+check-examples = { cmd = "zig build check-examples -j1 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Compile all ASGI Mojo example sources (including modular gateway)" }
+check-negative = { cmd = "zig build check-negative -j1", depends-on = ["package"], description = "Verify all 12 compile-fail negative tests are rejected by Mojo 1.3" }
+
+# ---------------------------------------------------------------------------
+# Modular 512 MB Gateway Builds & Execution
+# ---------------------------------------------------------------------------
+build-gateway = { cmd = "zig build build-gateway -j1 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Build modular examples/gateway/ binary (Debug or ReleaseFast)" }
+build-gateway-debug = { cmd = "zig build build-gateway -j1 -Doptimize=Debug", depends-on = ["package"], description = "Build Debug gateway binary (zig-out/bin/gateway-debug)" }
+build-gateway-release = { cmd = "zig build build-gateway -j1 -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast gateway binary (zig-out/bin/gateway-release)" }
+run-gateway = { cmd = "./zig-out/bin/gateway-debug --bind {{ bind }} --workers {{ workers }} --max-conns {{ max_conns }} --max-reqs {{ max_reqs }}", args = [{ arg = "bind", default = "127.0.0.1:8080" }, { arg = "workers", default = "2" }, { arg = "max_conns", default = "32" }, { arg = "max_reqs", default = "16" }], depends-on = ["build-gateway-debug"], description = "Run the Debug 512 MB ASGI gateway" }
+run-gateway-release = { cmd = "./zig-out/bin/gateway-release --bind {{ bind }} --workers {{ workers }} --max-conns {{ max_conns }} --max-reqs {{ max_reqs }}", args = [{ arg = "bind", default = "127.0.0.1:8080" }, { arg = "workers", default = "2" }, { arg = "max_conns", default = "32" }, { arg = "max_reqs", default = "16" }], depends-on = ["build-gateway-release"], description = "Run the ReleaseFast 512 MB ASGI gateway" }
+
+# ---------------------------------------------------------------------------
+# Mojo Unit, Policy, Host & Conformance Tests
+# ---------------------------------------------------------------------------
+build-unit-tests = { cmd = "zig build build-unit-tests -j1 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Build runnable Mojo ASGI unit/policy/host/conformance test binaries" }
+build-unit-tests-release = { cmd = "zig build build-unit-tests -j1 -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast Mojo ASGI unit & conformance test binaries" }
+test-memory-isolation = { cmd = "./zig-out/bin/test_memory_isolation", depends-on = ["build-unit-tests-release"], description = "Verify disjoint segment isolation and refusal accounting" }
+test-policy-exits = { cmd = "./zig-out/bin/test_policy_exits", depends-on = ["build-unit-tests-release"], description = "Verify AsgiPolicy expected error, defect, and refusal exit handling" }
+test-with-host = { cmd = "./zig-out/bin/test_with_host", depends-on = ["build-unit-tests-release"], description = "Verify AsgiServer.with_host lifecycle, HTTP/WS streaming, and 0-leak drain" }
+test-conformance = { cmd = "./zig-out/bin/test_asgi_conformance", depends-on = ["build-unit-tests-release"], description = "Verify Mojo ASGI 3.0 UTF-8 scope, HeaderBuf[32], WS close reason, and 1-FFI fast_sync" }
+test-mojo = { depends-on = ["test-memory-isolation", "test-policy-exits", "test-with-host", "test-conformance"], description = "Run all 4 compiled Mojo ASGI runtime test binaries" }
+
+# ---------------------------------------------------------------------------
+# Rust Bridge Clippy, Core & Wire Conformance Tests
+# ---------------------------------------------------------------------------
+test-rust-clippy = { cmd = "cargo clippy --offline --manifest-path mpkgs/asgi/rust/Cargo.toml --all-targets && cargo clippy --offline --manifest-path mpkgs/asgi/rust_program_allocator/Cargo.toml --all-targets", cwd = "../..", description = "Run strict clippy across both Rust ASGI bridge crates" }
+test-rust = { cmd = "cargo test --offline --manifest-path mpkgs/asgi/rust/Cargo.toml", cwd = "../..", description = "Run Rust ASGI core & wire conformance tests (dev profile)" }
+test-rust-release = { cmd = "cargo test --release --offline --manifest-path mpkgs/asgi/rust/Cargo.toml", cwd = "../..", description = "Run Rust ASGI core & wire conformance tests (release profile)" }
+test-rust-core = { cmd = "cargo test --release --offline --manifest-path mpkgs/asgi/rust/Cargo.toml --test asgi_core_tests", cwd = "../..", description = "Run Rust ASGI memory, zero-copy, and bridge core tests" }
+test-rust-conformance = { cmd = "cargo test --release --offline --manifest-path mpkgs/asgi/rust/Cargo.toml --test asgi_conformance_tests", cwd = "../..", description = "Run Rust ASGI 3.0 wire conformance tests (hyper, h2, tokio-tungstenite, duplex, tower)" }
+
+# ---------------------------------------------------------------------------
+# Black-Box Python Protocol Validation
+# ---------------------------------------------------------------------------
+test-validation = { cmd = "python3 tests/validation/test_asgi_server.py zig-out/bin/gateway-debug", depends-on = ["build-gateway-debug"], description = "Run Python black-box protocol validation against gateway-debug" }
+test-validation-release = { cmd = "python3 tests/validation/test_asgi_server.py zig-out/bin/gateway-release", depends-on = ["build-gateway-release"], description = "Run Python black-box protocol validation against gateway-release" }
+
+# ---------------------------------------------------------------------------
+# Aggregate Check & Full Test Tasks
+# ---------------------------------------------------------------------------
+check = { depends-on = ["check-sources", "check-examples", "check-negative", "test-rust-clippy"], description = "Run compile-only Mojo checks, all 12 negative tests, and Rust clippy" }
+test = { depends-on = ["check", "test-rust-release", "test-mojo", "test-validation", "test-validation-release"], description = "Run the complete ASGI verification suite (compile, negative, Rust, Mojo, black-box)" }
+
+# ---------------------------------------------------------------------------
+# Benchmarks & Markdown Report Generation
+# ---------------------------------------------------------------------------
+bench-debug = { cmd = "cargo run --release --offline --manifest-path rust/Cargo.toml --example asgi_bench -- --binary zig-out/bin/gateway-debug --reqs {{ reqs }} --concurrency {{ concurrency }} --ws-msgs {{ ws_msgs }}", args = [{ arg = "reqs", default = "4000" }, { arg = "concurrency", default = "8" }, { arg = "ws_msgs", default = "500" }], depends-on = ["build-gateway-debug"], description = "Benchmark gateway-debug with the workspace-native Rust asgi_bench harness" }
+bench-release = { cmd = "cargo run --release --offline --manifest-path rust/Cargo.toml --example asgi_bench -- --binary zig-out/bin/gateway-release --reqs {{ reqs }} --concurrency {{ concurrency }} --ws-msgs {{ ws_msgs }}", args = [{ arg = "reqs", default = "4000" }, { arg = "concurrency", default = "8" }, { arg = "ws_msgs", default = "500" }], depends-on = ["build-gateway-release"], description = "Benchmark gateway-release with the workspace-native Rust asgi_bench harness" }
+bench-report = { cmd = "cargo run --release --offline --manifest-path rust/Cargo.toml --example asgi_bench -- --binary zig-out/bin/gateway-debug --compare-binary zig-out/bin/gateway-release --reqs {{ reqs }} --concurrency {{ concurrency }} --ws-msgs {{ ws_msgs }} --uncontended-reqs {{ uncontended_reqs }} --report docs/benchmarks/README.md", args = [{ arg = "reqs", default = "4000" }, { arg = "concurrency", default = "8" }, { arg = "ws_msgs", default = "500" }, { arg = "uncontended_reqs", default = "1000" }], depends-on = ["build-gateway-debug", "build-gateway-release"], description = "Run side-by-side Debug vs ReleaseFast benchmarks and write docs/benchmarks/README.md" }
+bench-python = { cmd = "python3 tests/validation/benchmark.py zig-out/bin/gateway-release {{ concurrency }} {{ reqs }}", args = [{ arg = "concurrency", default = "8" }, { arg = "reqs", default = "200" }], depends-on = ["build-gateway-release"], description = "Run legacy Python concurrency smoke benchmark against gateway-release" }
+install-oha = { cmd = "cargo install --root .tools/oha oha", description = "Optional workspace-local install of oha into gitignored mpkgs/asgi/.tools/oha" }

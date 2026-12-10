@@ -189,19 +189,20 @@ struct HttpResponseHandle[
         status: Int,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        MaxHeaders: Int = 16,
     ](
         deinit self,
         construction: EffectConstruction[E, R],
         native_error: def(AsgiError) thin -> E,
-        headers: HeaderBuf = HeaderBuf(),
+        headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
     ) -> Effect[HttpResponseHandle[HTTP_DONE, False, False], E, R] where (
         Self.phase == HTTP_UNSTARTED
     ):
-        """Commit an empty HTTP response (valid for 204, 304, or any 100..=599 status).
+        """Commit an empty HTTP response (valid for 204, 205, 304, or any 100..=599 status).
         """
         var code = HttpStatus[status].raw()
         var inv = self._invocation
-        return asgi_send_http_complete[E, R](
+        return asgi_send_http_complete[E, R, MaxHeaders](
             construction,
             native_error,
             code,
@@ -220,11 +221,12 @@ struct HttpResponseHandle[
         trailers: Bool,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        MaxHeaders: Int = 16,
     ](
         deinit self,
         construction: EffectConstruction[E, R],
         native_error: def(AsgiError) thin -> E,
-        headers: HeaderBuf = HeaderBuf(),
+        headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
     ) -> Effect[
         HttpResponseHandle[
             HTTP_STREAMING, trailers, not _is_bodyless_status(status)
@@ -239,7 +241,7 @@ struct HttpResponseHandle[
         var code = HttpStatus[status].raw()
         var inv = self._invocation
         comptime AllowsBody = not _is_bodyless_status(status)
-        return asgi_send_http_start[E, R](
+        return asgi_send_http_start[E, R, MaxHeaders](
             construction, native_error, code, headers, trailers
         ).map_with_storage[
             _HandleMintCapture,
@@ -311,18 +313,19 @@ struct HttpResponseHandle[
     def send_trailers[
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        MaxHeaders: Int = 16,
     ](
         deinit self,
         construction: EffectConstruction[E, R],
         native_error: def(AsgiError) thin -> E,
-        trailers: HeaderBuf,
+        trailers: HeaderBuf[MaxHeaders],
     ) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R] where (
         Self.phase == HTTP_AWAIT_TRAILERS and Self.has_trailers
     ):
         """Send final HTTP trailers; only compiles if `start[..., trailers=True]` and `finish_body()` ran.
         """
         var inv = self._invocation
-        return asgi_send_http_trailers[E, R](
+        return asgi_send_http_trailers[E, R, MaxHeaders](
             construction, native_error, trailers, False
         ).map_with_storage[
             _HandleMintCapture,
@@ -360,17 +363,18 @@ struct WsSessionHandle[phase: Int = WS_CONNECTING](
     def accept[
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        MaxHeaders: Int = 16,
     ](
         deinit self,
         construction: EffectConstruction[E, R],
         native_error: def(AsgiError) thin -> E,
         subprotocol: StaticString = "",
-        headers: HeaderBuf = HeaderBuf(),
+        headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
     ) -> Effect[WsSessionHandle[WS_OPEN], E, R] where (
         Self.phase == WS_CONNECTING
     ):
         var inv = self._invocation
-        return asgi_send_ws_accept[E, R](
+        return asgi_send_ws_accept[E, R, MaxHeaders](
             construction, native_error, subprotocol, headers
         ).map_with_storage[
             _HandleMintCapture,

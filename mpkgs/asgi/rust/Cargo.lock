@@ -32,6 +32,7 @@ dependencies = [
  "effect-tokio",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -40,7 +41,9 @@ dependencies = [
  "native-interop",
  "percent-encoding",
  "tokio",
+ "tokio-tungstenite",
  "tower",
+ "tungstenite",
 ]
 
 [[package]]

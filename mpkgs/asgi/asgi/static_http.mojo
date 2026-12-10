@@ -6,13 +6,28 @@ attached to 1xx/204/205/304, and invalid protocol/timeout combinations fail at
 compile time with zero runtime overhead.
 """
 
+from std.collections import Array
 from effect.core.capture import UnsafeAuditedCapture
+from .bytes import (
+    ASGI_BYTES_MOJO_OWNED,
+    ASGI_BYTES_STATIC,
+    AsgiBytes,
+)
 from .config import (
     ASGI_PROTOCOL_HTTP1,
     ASGI_PROTOCOL_HTTP1_AND_HTTP2,
     ASGI_PROTOCOL_HTTP2,
 )
-from .ffi import CAsgiHeaderPair, CAsgiSlice
+from .ffi import (
+    ASGI_DONE_QUICK_REPLY,
+    ASGI_ERR_INVALID,
+    ASGI_QUICK_BODY_MOJO_OWNED,
+    ASGI_QUICK_BODY_NONE,
+    ASGI_QUICK_BODY_STATIC,
+    CAsgiHeaderPair,
+    CAsgiQuickReply,
+    CAsgiSlice,
+)
 
 
 def _is_valid_asgi_header_name(name: StaticString) -> Bool:
@@ -206,3 +221,107 @@ struct ProtocolSpec[
             comptime assert (
                 not Self.enable_websockets
             ), "RFC 6455 HTTP/1.1 WebSocket upgrade requires HTTP/1 enabled"
+
+
+def static_headers_1[
+    n0: StaticString,
+    v0: StaticString,
+    protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
+]() -> Array[CAsgiHeaderPair, 1]:
+    """Compile-time validated 1-element static header array (zero runtime validation)."""
+    return Array[CAsgiHeaderPair, 1](
+        fill=StaticHeader[n0, v0, protocols].to_c_pair()
+    )
+
+
+def static_headers_2[
+    n0: StaticString,
+    v0: StaticString,
+    n1: StaticString,
+    v1: StaticString,
+    protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
+]() -> Array[CAsgiHeaderPair, 2]:
+    """Compile-time validated 2-element static header array (zero runtime validation)."""
+    var arr = Array[CAsgiHeaderPair, 2](
+        fill=StaticHeader[n0, v0, protocols].to_c_pair()
+    )
+    arr[1] = StaticHeader[n1, v1, protocols].to_c_pair()
+    return arr^
+
+
+struct AsgiQuickReply:
+    """Zero-allocation, comptime-validated single-shot HTTP response writer for the 1-FFI fast path.
+
+    Every helper checks `BodyStatus[status]` / `HttpStatus[status]` and `StaticHeader` at compile time
+    and writes directly into Rust's stack-allocated `CAsgiQuickReply` without touching `RunDriver` or
+    taking any `BlockingSpinLock`.
+    """
+
+    @staticmethod
+    def write_static[
+        status: Int,
+        content_type: StaticString,
+        protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
+    ](mut out: CAsgiQuickReply, body: StaticString) -> Int32:
+        out.status = BodyStatus[status].raw()
+        out.body_kind = ASGI_QUICK_BODY_STATIC
+        out.header_count = UInt8(1)
+        out.headers[0] = StaticHeader[
+            "content-type", content_type, protocols
+        ].to_c_pair()
+        out.static_body = CAsgiSlice.from_static(body)
+        return ASGI_DONE_QUICK_REPLY
+
+    @staticmethod
+    def write_static_with_header[
+        status: Int,
+        content_type: StaticString,
+        extra_name: StaticString,
+        extra_value: StaticString,
+        protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
+    ](mut out: CAsgiQuickReply, body: StaticString) -> Int32:
+        out.status = BodyStatus[status].raw()
+        out.body_kind = ASGI_QUICK_BODY_STATIC
+        out.header_count = UInt8(2)
+        out.headers[0] = StaticHeader[
+            "content-type", content_type, protocols
+        ].to_c_pair()
+        out.headers[1] = StaticHeader[
+            extra_name, extra_value, protocols
+        ].to_c_pair()
+        out.static_body = CAsgiSlice.from_static(body)
+        return ASGI_DONE_QUICK_REPLY
+
+    @staticmethod
+    def write_bytes[
+        status: Int,
+        content_type: StaticString,
+        protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
+    ](mut out: CAsgiQuickReply, var body: AsgiBytes) -> Int32:
+        """Transfer zero-copy `StaticString` or `AsgiPayloadSegment` `AsgiBytes` into `CAsgiQuickReply`.
+        """
+        out.status = BodyStatus[status].raw()
+        out.header_count = UInt8(1)
+        out.headers[0] = StaticHeader[
+            "content-type", content_type, protocols
+        ].to_c_pair()
+        if body.kind() == ASGI_BYTES_STATIC:
+            out.body_kind = ASGI_QUICK_BODY_STATIC
+            out.static_body = body._as_static_slice()
+            body._commit_transferred()
+            return ASGI_DONE_QUICK_REPLY
+        if body.kind() == ASGI_BYTES_MOJO_OWNED:
+            out.body_kind = ASGI_QUICK_BODY_MOJO_OWNED
+            out.owned_body = body._peek_mojo_owned()
+            body._commit_transferred()
+            return ASGI_DONE_QUICK_REPLY
+        return ASGI_ERR_INVALID
+
+    @staticmethod
+    def write_empty[
+        status: Int,
+    ](mut out: CAsgiQuickReply) -> Int32:
+        out.status = HttpStatus[status].raw()
+        out.body_kind = ASGI_QUICK_BODY_NONE
+        out.header_count = UInt8(0)
+        return ASGI_DONE_QUICK_REPLY

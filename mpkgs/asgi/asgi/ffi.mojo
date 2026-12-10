@@ -26,6 +26,13 @@ comptime ASGI_ERR_OUTPUT_LIMIT = Int32(10)
 comptime ASGI_ERR_CANCELLED = Int32(11)
 comptime ASGI_ERR_DEFECT = Int32(12)
 comptime ASGI_ERR_CONFIG = Int32(13)
+comptime ASGI_DONE_QUICK_REPLY = Int32(14)
+
+# Quick-reply body kinds (1-FFI synchronous HTTP fast path)
+comptime ASGI_QUICK_BODY_NONE = UInt8(0)
+comptime ASGI_QUICK_BODY_STATIC = UInt8(1)
+comptime ASGI_QUICK_BODY_MOJO_OWNED = UInt8(2)
+comptime ASGI_QUICK_MAX_HEADERS = 16
 
 # Scope kinds
 comptime ASGI_SCOPE_HTTP = UInt8(1)
@@ -62,9 +69,17 @@ comptime CAsgiAppStartFn = def(
     c_size_t,
     c_size_t,
     UInt8,
+    Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
     c_size_t,
     CAsgiWakeFn,
+    Pointer[CAsgiQuickReply, MutUntrackedOrigin],
     Pointer[c_size_t, MutUntrackedOrigin],
+) abi("C") thin -> Int32
+comptime CAsgiAppFastSyncFn = def(
+    c_size_t,
+    c_size_t,
+    Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
+    Pointer[CAsgiQuickReply, MutUntrackedOrigin],
 ) abi("C") thin -> Int32
 comptime CAsgiDriverPollFn = def(c_size_t) abi("C") thin -> Int32
 comptime CAsgiDriverCancelFn = def(c_size_t) abi("C") thin -> None
@@ -323,6 +338,42 @@ struct CAsgiExtensionEntry(Copyable, ImplicitlyCopyable, Movable):
         return Self(UInt64(0), CAsgiSlice.empty(), c_size_t(0))
 
 
+def _noop_drop_ctx(ctx: c_size_t) abi("C"):
+    pass
+
+
+@fieldwise_init
+struct CAsgiQuickReply(Copyable, Movable):
+    var status: UInt16
+    var body_kind: UInt8
+    var header_count: UInt8
+    var pad: UInt32
+    var headers: Array[CAsgiHeaderPair, 16]
+    var static_body: CAsgiSlice
+    var owned_body: CAsgiMojoOwnedBytes
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(
+            UInt16(200),
+            ASGI_QUICK_BODY_NONE,
+            UInt8(0),
+            UInt32(0),
+            Array[CAsgiHeaderPair, 16](fill=CAsgiHeaderPair.empty()),
+            CAsgiSlice.empty(),
+            CAsgiMojoOwnedBytes(
+                c_size_t(0), c_size_t(0), c_size_t(0), _noop_drop_ctx
+            ),
+        )
+
+
+def fast_sync_fn_to_addr(fn_ptr: CAsgiAppFastSyncFn) -> c_size_t:
+    """Convert a thin C-ABI `CAsgiAppFastSyncFn` pointer to its nullable `c_size_t` slot address.
+    """
+    var tmp = fn_ptr
+    return Pointer(to=tmp).unsafe_bitcast[c_size_t]()[]
+
+
 @fieldwise_init
 struct CAsgiAppVTable(Copyable, ImplicitlyCopyable, Movable):
     var app_ctx: c_size_t
@@ -330,6 +381,7 @@ struct CAsgiAppVTable(Copyable, ImplicitlyCopyable, Movable):
     var poll: CAsgiDriverPollFn
     var cancel: CAsgiDriverCancelFn
     var destroy: CAsgiDriverDestroyFn
+    var fast_sync: c_size_t
 
 
 @fieldwise_init
@@ -461,7 +513,13 @@ def assert_c_abi_layouts():
         size_of[CAsgiExtensionEntry]() == size_of[UInt64]() + 3 * PTR
     ), "CAsgiExtensionEntry size drift"
     comptime assert (
-        size_of[CAsgiAppVTable]() == 5 * PTR
+        size_of[CAsgiQuickReply]() == 8 + 70 * PTR
+    ), "CAsgiQuickReply size drift"
+    comptime assert (
+        align_of[CAsgiQuickReply]() == align_of[c_size_t]()
+    ), "CAsgiQuickReply align drift"
+    comptime assert (
+        size_of[CAsgiAppVTable]() == 6 * PTR
     ), "CAsgiAppVTable size drift"
     comptime assert (
         size_of[CAsgiBoundAddr]() == 64 + PTR + 8
@@ -632,6 +690,7 @@ def ffi_host_start(
     capacities: CAsgiHostCapacities,
     app: CAsgiAppVTable,
     bind_addr: CAsgiSlice,
+    root_path: CAsgiSlice,
     extensions: c_size_t,
     mojo_wake_ctx: c_size_t,
     mojo_wake_fn: CAsgiWakeFn,
@@ -640,11 +699,13 @@ def ffi_host_start(
     var hc = capacities
     var vt = app
     var ba = bind_addr
+    var rp = root_path
     return external_call["asgi_host_start", c_size_t](
         rt,
         Pointer(to=hc),
         Pointer(to=vt),
         Pointer(to=ba),
+        Pointer(to=rp),
         extensions,
         mojo_wake_ctx,
         mojo_wake_fn,

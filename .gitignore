@@ -10,4 +10,5 @@ scratch/
 .pixi/
 /dist/
 .jj
+mpkgs/asgi/.tools/
 

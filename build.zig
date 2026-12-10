@@ -25,6 +25,7 @@ const asgi_supported_targets: []const []const u8 = &.{
 };
 
 pub fn build(b: *std.Build) void {
+    const optimize = b.standardOptimizeOption(.{});
     const asgi_library: mojo.Library = .{
         .name = "asgi",
         .src_dir = "mpkgs/asgi",
@@ -33,7 +34,7 @@ pub fn build(b: *std.Build) void {
         .abi_header = "include/asgi.h",
         .imports = &.{"effect"},
         .link = &.{
-            .{ .generated = asgi.backendLinks(b, mojo, rust) },
+            .{ .generated = asgi.backendLinks(b, mojo, rust, optimize) },
         },
         .targets = asgi_supported_targets,
     };
@@ -57,5 +58,5 @@ pub fn build(b: *std.Build) void {
     };
     mojo.configure(b, config);
     effect.addPatternBackend(b, mojo, rust);
-    asgi.addAsgiBackend(b, mojo, rust);
+    asgi.addAsgiBackend(b, mojo, rust, optimize);
 }

@@ -21,11 +21,14 @@ use effect_server::OutputLimit;
 use futures_core::Stream;
 use futures_util::Sink;
 use http::StatusCode;
+use std::convert::Infallible;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::sync::oneshot;
+use tower::{Layer, Service};
 
 /// Request extension holding a lazily extracted `axum::extract::ws::WebSocketUpgrade`.
 #[derive(Clone)]
@@ -41,35 +44,101 @@ impl AsgiUpgradeSlot {
     }
 }
 
-/// Check if an incoming HTTP request carries standard WebSocket upgrade headers.
+/// Fast check whether an incoming HTTP request carries standard RFC 6455 WebSocket upgrade headers.
+/// Checks `sec-websocket-key` first so normal HTTP requests short-circuit in a single header probe.
 #[must_use]
-fn looks_like_ws_upgrade(parts: &http::request::Parts) -> bool {
-    let has_upgrade = parts
-        .headers
+pub fn looks_like_ws_upgrade_headers(headers: &http::HeaderMap) -> bool {
+    if !headers.contains_key("sec-websocket-key") {
+        return false;
+    }
+    headers
         .get(http::header::UPGRADE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    let has_key = parts.headers.contains_key("sec-websocket-key");
-    has_upgrade && has_key
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
 }
 
-/// Install a catch-all WebSocket upgrade extractor onto `axum::Router` via `Server::configure_app`.
-/// Any path carrying valid RFC 6455 upgrade headers gets an `AsgiUpgradeSlot` extension.
-pub fn install_catch_all_ws_extractor(router: axum::Router) -> axum::Router {
-    router.layer(axum::middleware::from_fn(
-        |req: http::Request<Body>, next: axum::middleware::Next| async move {
+/// Zero-boxing Tower `Layer` extracting `WebSocketUpgrade` ONLY on RFC 6455 upgrade requests.
+/// All normal HTTP requests pass directly through to the inner service with zero heap boxing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WsUpgradeLayer;
+
+impl<S> Layer<S> for WsUpgradeLayer {
+    type Service = WsUpgradeService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        WsUpgradeService { inner }
+    }
+}
+
+/// Zero-boxing Tower `Service` paired with `WsUpgradeLayer`.
+#[derive(Clone, Debug)]
+pub struct WsUpgradeService<S> {
+    inner: S,
+}
+
+/// Stack enum future avoiding `Box::pin` for every non-WebSocket HTTP request.
+pub enum WsUpgradeFuture<F, E> {
+    PassThrough(F),
+    Upgrading(Pin<Box<dyn Future<Output = Result<http::Response<Body>, E>> + Send>>),
+}
+
+impl<F, E> Future for WsUpgradeFuture<F, E>
+where
+    F: Future<Output = Result<http::Response<Body>, E>>,
+{
+    type Output = Result<http::Response<Body>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: structural pin projection — `PassThrough(f)` is never moved out while pinned,
+        // and `Upgrading(boxed)` is `Unpin`.
+        unsafe {
+            match self.get_unchecked_mut() {
+                Self::PassThrough(fut) => Pin::new_unchecked(fut).poll(cx),
+                Self::Upgrading(boxed) => boxed.as_mut().poll(cx),
+            }
+        }
+    }
+}
+
+impl<S> Service<http::Request<Body>> for WsUpgradeService<S>
+where
+    S: Service<http::Request<Body>, Response = http::Response<Body>, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = WsUpgradeFuture<S::Future, Infallible>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
+        if !looks_like_ws_upgrade_headers(req.headers()) {
+            return WsUpgradeFuture::PassThrough(self.inner.call(req));
+        }
+        let clone = self.inner.clone();
+        let mut ready_inner = core::mem::replace(&mut self.inner, clone);
+        WsUpgradeFuture::Upgrading(Box::pin(async move {
             let (mut parts, body) = req.into_parts();
-            if looks_like_ws_upgrade(&parts)
-                && let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await
-            {
+            if let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
                 parts
                     .extensions
                     .insert(AsgiUpgradeSlot(Arc::new(Mutex::new(Some(upgrade)))));
             }
             let req = http::Request::from_parts(parts, body);
-            next.run(req).await
-        },
-    ))
+            ready_inner.call(req).await
+        }))
+    }
+}
+
+/// Install the zero-boxing catch-all WebSocket upgrade extractor onto `axum::Router` via `Server::configure_app`.
+/// Any path carrying valid RFC 6455 upgrade headers gets an `AsgiUpgradeSlot` extension.
+pub fn install_catch_all_ws_extractor(router: axum::Router) -> axum::Router {
+    router.layer(WsUpgradeLayer)
 }
 
 /// Bounded active WebSocket connection counter enforcing `AsgiHostCapacities::max_ws_connections`.
@@ -124,7 +193,7 @@ impl Drop for WsConnectionPermit {
 enum WsInbound {
     Bytes(Bytes),
     Text(Bytes),
-    Disconnect(u16),
+    Disconnect(u16, Bytes),
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -249,15 +318,23 @@ impl WsInvocation {
                     };
                     return AsgiStatus::Ok;
                 }
-                WsInbound::Disconnect(code) => {
+                WsInbound::Disconnect(code, reason) => {
                     guard.disconnect_delivered = true;
                     drop(guard);
+                    let payload = if reason.is_empty() {
+                        AsgiForeignBytes::empty()
+                    } else {
+                        match lease_foreign_bytes(&self.memory, reason) {
+                            Ok(f) => f,
+                            Err(status) => return status,
+                        }
+                    };
                     *out_event = AsgiReceiveEvent {
                         kind: ASGI_EVENT_WS_DISCONNECT,
                         more_body: 0,
                         close_code: code,
                         pad: 0,
-                        payload: AsgiForeignBytes::empty(),
+                        payload,
                     };
                     return AsgiStatus::Ok;
                 }
@@ -514,7 +591,7 @@ impl WsInvocation {
                     guard.socket_rx = None;
                     self.peer_disconnected.store(true, Ordering::Release);
                     if guard.mojo_wants_receive && !guard.disconnect_delivered {
-                        guard.pending_inbound = Some(WsInbound::Disconnect(1006));
+                        guard.pending_inbound = Some(WsInbound::Disconnect(1006, Bytes::new()));
                         guard.mojo_wants_receive = false;
                     }
                     drop(guard);
@@ -586,7 +663,7 @@ impl WsInvocation {
                     Poll::Ready(None | Some(Err(_))) => {
                         guard.socket = None;
                         self.peer_disconnected.store(true, Ordering::Release);
-                        guard.pending_inbound = Some(WsInbound::Disconnect(1006));
+                        guard.pending_inbound = Some(WsInbound::Disconnect(1006, Bytes::new()));
                         guard.mojo_wants_receive = false;
                         changed = true;
                         break;
@@ -605,9 +682,16 @@ impl WsInvocation {
                         break;
                     }
                     Poll::Ready(Some(Ok(Message::Close(frame)))) => {
-                        let code = frame.map_or(1005, |f| f.code);
+                        let (code, reason) = frame.map_or((1005, Bytes::new()), |f| {
+                            let reason_bytes = if f.reason.is_empty() {
+                                Bytes::new()
+                            } else {
+                                Bytes::copy_from_slice(f.reason.as_bytes())
+                            };
+                            (f.code, reason_bytes)
+                        });
                         self.peer_disconnected.store(true, Ordering::Release);
-                        guard.pending_inbound = Some(WsInbound::Disconnect(code));
+                        guard.pending_inbound = Some(WsInbound::Disconnect(code, reason));
                         guard.mojo_wants_receive = false;
                         changed = true;
                         break;

@@ -1,9 +1,32 @@
 """Compile-time validated static route tables and zero-allocation unrolled dispatch."""
 
 from std.collections import Array
+from std.ffi import c_size_t
 from effect.core.capture import UnsafeAuditedCapture
+from .ffi import CAsgiSlice
 from .static_http import _is_valid_method
 from .types import AsgiScope
+
+
+@always_inline
+def _slice_equals_comptime[expected: StaticString](slice: CAsgiSlice) -> Bool:
+    """Length-first compile-time specialized byte equality (1-cycle length reject, 0 FFI calls).
+    """
+    comptime raw = expected.as_bytes()
+    comptime expected_len = len(raw)
+    if Int(slice.len) != expected_len:
+        return False
+    comptime if expected_len == 0:
+        return True
+    if slice.data == c_size_t(0):
+        return False
+    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        unsafe_from_address=Int(slice.data)
+    )
+    for i in range(expected_len):
+        if ptr[unsafe_offset=i] != raw[i]:
+            return False
+    return True
 
 
 @fieldwise_init
@@ -84,17 +107,18 @@ struct StaticRouteTable[N: Int, routes: Array[RouteEntry, N]](
 
     @staticmethod
     def dispatch(scope: AsgiScope) -> Int:
-        """Unrolled compile-time route matcher returning the matched route id or -1.
+        """Unrolled compile-time length-first route matcher on cached `scope._view` (0 FFI calls).
         """
         _ = Self()
+        var view = scope.header_view()
         comptime for i in range(Self.N):
             comptime entry = Self.routes[i]
             comptime if entry.method == "*":
-                if scope.path_equals(entry.path):
+                if _slice_equals_comptime[entry.path](view.path):
                     return entry.id
             else:
-                if scope.method_equals(entry.method) and scope.path_equals(
-                    entry.path
-                ):
+                if _slice_equals_comptime[entry.method](
+                    view.method
+                ) and _slice_equals_comptime[entry.path](view.path):
                     return entry.id
         return -1

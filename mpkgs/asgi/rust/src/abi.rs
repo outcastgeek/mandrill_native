@@ -24,6 +24,7 @@ pub enum AsgiStatus {
     Cancelled = 11,
     Defect = 12,
     Config = 13,
+    DoneQuickReply = 14,
 }
 
 impl AsgiStatus {
@@ -48,6 +49,7 @@ impl AsgiStatus {
             10 => Self::OutputLimit,
             11 => Self::Cancelled,
             13 => Self::Config,
+            14 => Self::DoneQuickReply,
             _ => Self::Defect,
         }
     }
@@ -107,6 +109,11 @@ pub const ASGI_LIFESPAN_STARTUP_COMPLETE: u8 = 1;
 pub const ASGI_LIFESPAN_STARTUP_FAILED: u8 = 2;
 pub const ASGI_LIFESPAN_SHUTDOWN_COMPLETE: u8 = 3;
 pub const ASGI_LIFESPAN_SHUTDOWN_FAILED: u8 = 4;
+
+pub const ASGI_QUICK_BODY_NONE: u8 = 0;
+pub const ASGI_QUICK_BODY_STATIC: u8 = 1;
+pub const ASGI_QUICK_BODY_MOJO_OWNED: u8 = 2;
+pub const ASGI_QUICK_MAX_HEADERS: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -298,13 +305,59 @@ pub struct AsgiExtensionEntry {
     pub opaque_handle: *mut c_void,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AsgiQuickReply {
+    pub status: u16,
+    pub body_kind: u8,
+    pub header_count: u8,
+    pub pad: u32,
+    pub headers: [AsgiHeaderPair; ASGI_QUICK_MAX_HEADERS],
+    pub static_body: AsgiSlice,
+    pub owned_body: AsgiMojoOwnedBytes,
+}
+
+const unsafe extern "C" fn noop_release(_ctx: *mut c_void) {}
+
+impl AsgiQuickReply {
+    #[must_use]
+    pub const fn empty() -> Self {
+        let empty_pair = AsgiHeaderPair {
+            name: AsgiSlice::empty(),
+            value: AsgiSlice::empty(),
+        };
+        Self {
+            status: 200,
+            body_kind: ASGI_QUICK_BODY_NONE,
+            header_count: 0,
+            pad: 0,
+            headers: [empty_pair; ASGI_QUICK_MAX_HEADERS],
+            static_body: AsgiSlice::empty(),
+            owned_body: AsgiMojoOwnedBytes {
+                data: core::ptr::null(),
+                len: 0,
+                owner_ctx: core::ptr::null_mut(),
+                release_fn: noop_release,
+            },
+        }
+    }
+}
+
 pub type AsgiAppStartFn = unsafe extern "C" fn(
     *mut c_void,
     *mut c_void,
     u8,
+    *const AsgiScopeHeaderView,
     *mut c_void,
     AsgiWakeFn,
+    *mut AsgiQuickReply,
     *mut *mut c_void,
+) -> i32;
+pub type AsgiAppFastSyncFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *const AsgiScopeHeaderView,
+    *mut AsgiQuickReply,
 ) -> i32;
 pub type AsgiDriverPollFn = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type AsgiDriverCancelFn = unsafe extern "C" fn(*mut c_void);
@@ -320,6 +373,7 @@ pub struct AsgiAppVTable {
     pub poll: AsgiDriverPollFn,
     pub cancel: AsgiDriverCancelFn,
     pub destroy: AsgiDriverDestroyFn,
+    pub fast_sync: Option<AsgiAppFastSyncFn>,
 }
 
 // SAFETY: Mojo's AppVTable carries an immutable SharedSlot host-services pointer + thin fn ptrs.
@@ -407,7 +461,9 @@ const _: () = {
     assert!(size_of::<AsgiForeignBytes>() == 3 * PTR);
     assert!(size_of::<AsgiHeaderPair>() == 4 * PTR);
     assert!(size_of::<AsgiExtensionEntry>() == size_of::<u64>() + 3 * PTR);
-    assert!(size_of::<AsgiAppVTable>() == 5 * PTR);
+    assert!(size_of::<AsgiQuickReply>() == 8 + 70 * PTR);
+    assert!(align_of::<AsgiQuickReply>() == align_of::<usize>());
+    assert!(size_of::<AsgiAppVTable>() == 6 * PTR);
     assert!(size_of::<AsgiBoundAddr>() == 64 + PTR + 8);
     assert!(size_of::<AsgiScopeHeaderView>() == 8 + 18 * PTR);
     assert!(size_of::<AsgiReceiveEvent>() == 8 + 3 * PTR);

@@ -22,8 +22,14 @@ typedef enum AsgiStatus {
     ASGI_ERR_OUTPUT_LIMIT = 10,
     ASGI_ERR_CANCELLED = 11,
     ASGI_ERR_DEFECT = 12,
-    ASGI_ERR_CONFIG = 13
+    ASGI_ERR_CONFIG = 13,
+    ASGI_DONE_QUICK_REPLY = 14
 } AsgiStatus;
+
+#define ASGI_QUICK_BODY_NONE       0
+#define ASGI_QUICK_BODY_STATIC     1
+#define ASGI_QUICK_BODY_MOJO_OWNED 2
+#define ASGI_QUICK_MAX_HEADERS     16
 
 typedef enum AsgiScopeKind {
     ASGI_SCOPE_HTTP = 1,
@@ -187,14 +193,56 @@ typedef struct AsgiExtensionEntry {
     void *opaque_handle;
 } AsgiExtensionEntry;
 
+/* 5b) Stack-allocated single-shot HTTP quick reply (1 FFI crossing, 0 bridge heap allocs) */
+typedef struct AsgiQuickReply {
+    uint16_t status;
+    uint8_t body_kind;
+    uint8_t header_count;
+    uint32_t _pad;
+    AsgiHeaderPair headers[16];
+    AsgiSlice static_body;
+    AsgiMojoOwnedBytes owned_body;
+} AsgiQuickReply;
+
+/* 5c) Request-lifetime zero-copy Scope header view (passed directly into vtable.start / fast_sync) */
+typedef struct AsgiScopeHeaderView {
+    uint8_t kind;
+    uint8_t http_version_code;
+    uint8_t is_tls;
+    uint8_t _pad;
+    uint16_t client_port;
+    uint16_t server_port;
+    AsgiSlice method;
+    AsgiSlice scheme;
+    AsgiSlice path;
+    AsgiSlice raw_path;
+    AsgiSlice root_path;
+    AsgiSlice query_string;
+    AsgiSlice client_host;
+    AsgiSlice server_host;
+    size_t header_count;
+    size_t extension_count;
+} AsgiScopeHeaderView;
+
 /* 6) Monomorphized Mojo Effect driver vtable */
 typedef int32_t (*AsgiAppStartFn)(
     void *app_ctx,
     void *rust_invocation,
     uint8_t scope_kind,
+    const AsgiScopeHeaderView *scope_view,
     void *rust_wake_ctx,
     AsgiWakeFn rust_wake_fn,
+    AsgiQuickReply *out_quick_reply,
     void **out_mojo_driver
+);
+/* Optional synchronous fast-path invoked BEFORE allocating HttpInvocation/WakeBridge/MojoEffectFuture.
+ * Returns ASGI_DONE_QUICK_REPLY when out_quick_reply was populated synchronously, or ASGI_PENDING to
+ * fall through to the full async Effect vtable.start path. */
+typedef int32_t (*AsgiAppFastSyncFn)(
+    void *app_ctx,
+    void *rust_invocation,
+    const AsgiScopeHeaderView *scope_view,
+    AsgiQuickReply *out_quick_reply
 );
 typedef int32_t (*AsgiDriverPollFn)(void *mojo_driver);
 typedef void (*AsgiDriverCancelFn)(void *mojo_driver);
@@ -211,6 +259,7 @@ typedef struct AsgiAppVTable {
     AsgiDriverPollFn poll;
     AsgiDriverCancelFn cancel;
     AsgiDriverDestroyFn destroy;
+    AsgiAppFastSyncFn fast_sync; /* nullable */
 } AsgiAppVTable;
 
 /* 7) Caller-owned effect_tokio runtime + dedicated Rust memory root (lives in R) */
@@ -292,6 +341,7 @@ AsgiRustHost *asgi_host_start(
     const AsgiHostCapacities *capacities,
     const AsgiAppVTable *app,
     const AsgiSlice *bind_addr,
+    const AsgiSlice *root_path,
     const AsgiExtensionList *extensions,
     void *mojo_wake_ctx,
     AsgiWakeFn mojo_wake_fn,
@@ -307,25 +357,6 @@ int32_t asgi_host_poll_shutdown(
 void asgi_host_destroy(AsgiRustHost *host);
 
 /* 9) Request-lifetime zero-copy Scope inspection (capture-safe: request lives until driver settles) */
-typedef struct AsgiScopeHeaderView {
-    uint8_t kind;
-    uint8_t http_version_code;
-    uint8_t is_tls;
-    uint8_t _pad;
-    uint16_t client_port;
-    uint16_t server_port;
-    AsgiSlice method;
-    AsgiSlice scheme;
-    AsgiSlice path;
-    AsgiSlice raw_path;
-    AsgiSlice root_path;
-    AsgiSlice query_string;
-    AsgiSlice client_host;
-    AsgiSlice server_host;
-    size_t header_count;
-    size_t extension_count;
-} AsgiScopeHeaderView;
-
 int32_t asgi_invocation_scope_info(void *rust_invocation, AsgiScopeHeaderView *out_info);
 int32_t asgi_invocation_header_at(void *rust_invocation, size_t idx, AsgiHeaderPair *out_pair);
 int32_t asgi_invocation_extension_find(

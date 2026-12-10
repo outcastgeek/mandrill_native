@@ -123,10 +123,12 @@ struct _HostStartCapture[
     R: HasTokioRuntime & HasAsgiHostMemory & HasAsgiRequestBinding & Deinitable,
 ](Movable, UnsafeAuditedCapture):
     var bind_address: String
+    var root_path: String
     var capacities: AsgiHostCapacities
     var policy: AsgiPolicy[Self.Err, Self.R]
     var application: Optional[Effect[NoneType, Self.Err, Self.R]]
     var extensions: Optional[AsgiExtensions]
+    var fast_sync_addr: c_size_t
     var on_memory: def(MemoryError) thin -> Self.Err
 
     @staticmethod
@@ -137,17 +139,21 @@ struct _HostStartCapture[
     def __init__(
         out self,
         var bind_address: String,
+        var root_path: String,
         capacities: AsgiHostCapacities,
         policy: AsgiPolicy[Self.Err, Self.R],
         var application: Effect[NoneType, Self.Err, Self.R],
         var extensions: Optional[AsgiExtensions],
+        fast_sync_addr: c_size_t,
         on_memory: def(MemoryError) thin -> Self.Err,
     ):
         self.bind_address = bind_address^
+        self.root_path = root_path^
         self.capacities = capacities
         self.policy = policy
         self.application = application^
         self.extensions = extensions^
+        self.fast_sync_addr = fast_sync_addr
         self.on_memory = on_memory
 
 
@@ -161,8 +167,10 @@ struct _HostStartOp[
     var rt_handle: c_size_t
     var driver_mem: PreparedMemory
     var bind_address: String
+    var root_path: String
     var capacities: AsgiHostCapacities
     var app_ctx_handle: c_size_t
+    var fast_sync_addr: c_size_t
     var extensions: Optional[AsgiExtensions]
     var native_error: def(AsgiError) thin -> Self.Err
     var host_handle: c_size_t
@@ -180,8 +188,10 @@ struct _HostStartOp[
         rt_handle: c_size_t,
         var driver_mem: PreparedMemory,
         var bind_address: String,
+        var root_path: String,
         capacities: AsgiHostCapacities,
         app_ctx_handle: c_size_t,
+        fast_sync_addr: c_size_t,
         var extensions: Optional[AsgiExtensions],
         native_error: def(AsgiError) thin -> Self.Err,
         var init_error: Optional[FailureReason[Self.Err]] = None,
@@ -189,8 +199,10 @@ struct _HostStartOp[
         self.rt_handle = rt_handle
         self.driver_mem = driver_mem^
         self.bind_address = bind_address^
+        self.root_path = root_path^
         self.capacities = capacities
         self.app_ctx_handle = app_ctx_handle
+        self.fast_sync_addr = fast_sync_addr
         self.extensions = extensions^
         self.native_error = native_error
         self.host_handle = c_size_t(0)
@@ -243,14 +255,18 @@ struct _HostStartOp[
             var ext_ptr = c_size_t(0)
             if case .some(ref ext) = self.extensions:
                 ext_ptr = ext.raw_handle()
-            var vtable = make_app_vtable[Self.Err, Self.R](self.app_ctx_handle)
+            var vtable = make_app_vtable[Self.Err, Self.R](
+                self.app_ctx_handle, self.fast_sync_addr
+            )
             var st = Int32(-1)
             var addr_bytes = self.bind_address.as_bytes()
+            var root_bytes = self.root_path.as_bytes()
             self.host_handle = ffi_host_start(
                 self.rt_handle,
                 CAsgiHostCapacities.from_config(self.capacities),
                 vtable,
                 CAsgiSlice.from_span(addr_bytes),
+                CAsgiSlice.from_span(root_bytes),
                 ext_ptr,
                 self.wake_ctx,
                 _wake_mojo_from_rust,
@@ -342,7 +358,9 @@ def _make_host_start_op[
             rt_handle,
             driver_mem^,
             cap.bind_address.copy(),
+            cap.root_path.copy(),
             cap.capacities,
+            c_size_t(0),
             c_size_t(0),
             ext_copy^,
             cap.policy.native_error,
@@ -372,8 +390,10 @@ def _make_host_start_op[
         rt_handle,
         driver_mem^,
         cap.bind_address.copy(),
+        cap.root_path.copy(),
         cap.capacities,
         app_ctx_handle,
+        cap.fast_sync_addr,
         ext_copy^,
         cap.policy.native_error,
     )

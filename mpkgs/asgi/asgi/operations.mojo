@@ -60,15 +60,15 @@ from .types import AsgiEvent
 
 
 # ---------------------------------------------------------------------------
-# Zero-heap inline header buffer (up to 16 headers per ASGI response/accept/trailers)
+# Zero-heap inline header buffer (comptime-parameterized capacity, default 16)
 # ---------------------------------------------------------------------------
 
 
-struct HeaderBuf(Copyable, Movable, UnsafeAuditedCapture):
+struct HeaderBuf[MaxHeaders: Int = 16](Copyable, Movable, UnsafeAuditedCapture):
     """Fixed-capacity inline ASGI header list (zero heap allocations)."""
 
-    comptime MAX_HEADERS = 16
-    var pairs: Array[CAsgiHeaderPair, 16]
+    comptime MAX_HEADERS = Self.MaxHeaders
+    var pairs: Array[CAsgiHeaderPair, Self.MaxHeaders]
     var count: Int
 
     @staticmethod
@@ -76,19 +76,24 @@ struct HeaderBuf(Copyable, Movable, UnsafeAuditedCapture):
         pass
 
     def __init__(out self):
-        self.pairs = Array[CAsgiHeaderPair, 16](fill=CAsgiHeaderPair.empty())
+        comptime assert (
+            Self.MaxHeaders >= 1
+        ), "HeaderBuf MaxHeaders must be >= 1"
+        self.pairs = Array[CAsgiHeaderPair, Self.MaxHeaders](
+            fill=CAsgiHeaderPair.empty()
+        )
         self.count = 0
 
     def push_static[name: StaticString, value: StaticString](mut self) -> Bool:
         """Append a compile-time validated `StaticHeader[name, value]`."""
-        if self.count >= Self.MAX_HEADERS:
+        if self.count >= Self.MaxHeaders:
             return False
         self.pairs[self.count] = StaticHeader[name, value].to_c_pair()
         self.count += 1
         return True
 
     def push_raw(mut self, name: CAsgiSlice, value: CAsgiSlice) -> Bool:
-        if self.count >= Self.MAX_HEADERS:
+        if self.count >= Self.MaxHeaders:
             return False
         self.pairs[self.count] = CAsgiHeaderPair(name, value)
         self.count += 1
@@ -214,7 +219,7 @@ def asgi_receive[
 # ---------------------------------------------------------------------------
 
 
-struct _SendHttpStartOp[Err: Movable & Deinitable](
+struct _SendHttpStartOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
     PendingOperation, UnsafeAuditedCapture
 ):
     comptime A = NoneType
@@ -222,7 +227,7 @@ struct _SendHttpStartOp[Err: Movable & Deinitable](
 
     var invocation: c_size_t
     var status: UInt16
-    var headers: HeaderBuf
+    var headers: HeaderBuf[Self.MaxHeaders]
     var has_trailers: Bool
     var native_error: def(AsgiError) thin -> Self.Err
 
@@ -234,7 +239,7 @@ struct _SendHttpStartOp[Err: Movable & Deinitable](
         out self,
         invocation: c_size_t,
         status: UInt16,
-        var headers: HeaderBuf,
+        var headers: HeaderBuf[Self.MaxHeaders],
         has_trailers: Bool,
         native_error: def(AsgiError) thin -> Self.Err,
     ):
@@ -274,11 +279,11 @@ struct _SendHttpStartOp[Err: Movable & Deinitable](
 
 
 @fieldwise_init
-struct _HttpStartCapture[Err: Movable & Deinitable](
+struct _HttpStartCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
     Copyable, Movable, UnsafeAuditedCapture
 ):
     var status: UInt16
-    var headers: HeaderBuf
+    var headers: HeaderBuf[Self.MaxHeaders]
     var has_trailers: Bool
     var native_error: def(AsgiError) thin -> Self.Err
 
@@ -288,14 +293,16 @@ struct _HttpStartCapture[Err: Movable & Deinitable](
 
 
 def _make_http_start_op[
-    Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    MaxHeaders: Int = 16,
 ](
-    cap: _HttpStartCapture[Err], mut env: R, ctx: RunContext
-) raises MemoryError -> _SendHttpStartOp[Err]:
+    cap: _HttpStartCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
+) raises MemoryError -> _SendHttpStartOp[Err, MaxHeaders]:
     var inv = c_size_t(0)
     if case .some(conn) = env.asgi_connection():
         inv = conn.invocation_handle()
-    return _SendHttpStartOp[Err](
+    return _SendHttpStartOp[Err, MaxHeaders](
         inv,
         cap.status,
         cap.headers.copy(),
@@ -305,21 +312,23 @@ def _make_http_start_op[
 
 
 def asgi_send_http_start[
-    Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    MaxHeaders: Int = 16,
 ](
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
     status: UInt16,
-    headers: HeaderBuf,
+    headers: HeaderBuf[MaxHeaders],
     has_trailers: Bool = False,
 ) -> Effect[NoneType, Err, R]:
     return Effect[NoneType, Err, R].pending_reason_with_storage[
-        _HttpStartCapture[Err],
-        _SendHttpStartOp[Err],
-        _make_http_start_op[Err, R],
+        _HttpStartCapture[Err, MaxHeaders],
+        _SendHttpStartOp[Err, MaxHeaders],
+        _make_http_start_op[Err, R, MaxHeaders],
     ](
         construction,
-        _HttpStartCapture[Err](
+        _HttpStartCapture[Err, MaxHeaders](
             status, headers.copy(), has_trailers, native_error
         ),
     )
@@ -452,14 +461,14 @@ def asgi_send_http_body[
     ](construction, _HttpBodyCapture[Err](body^, more_body, native_error))
 
 
-struct _SendHttpTrailersOp[Err: Movable & Deinitable](
+struct _SendHttpTrailersOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
     PendingOperation, UnsafeAuditedCapture
 ):
     comptime A = NoneType
     comptime E = FailureReason[Self.Err]
 
     var invocation: c_size_t
-    var headers: HeaderBuf
+    var headers: HeaderBuf[Self.MaxHeaders]
     var more_trailers: Bool
     var native_error: def(AsgiError) thin -> Self.Err
 
@@ -470,7 +479,7 @@ struct _SendHttpTrailersOp[Err: Movable & Deinitable](
     def __init__(
         out self,
         invocation: c_size_t,
-        var headers: HeaderBuf,
+        var headers: HeaderBuf[Self.MaxHeaders],
         more_trailers: Bool,
         native_error: def(AsgiError) thin -> Self.Err,
     ):
@@ -510,10 +519,10 @@ struct _SendHttpTrailersOp[Err: Movable & Deinitable](
 
 
 @fieldwise_init
-struct _HttpTrailersCapture[Err: Movable & Deinitable](
+struct _HttpTrailersCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
     Copyable, Movable, UnsafeAuditedCapture
 ):
-    var headers: HeaderBuf
+    var headers: HeaderBuf[Self.MaxHeaders]
     var more_trailers: Bool
     var native_error: def(AsgiError) thin -> Self.Err
 
@@ -523,40 +532,46 @@ struct _HttpTrailersCapture[Err: Movable & Deinitable](
 
 
 def _make_http_trailers_op[
-    Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    MaxHeaders: Int = 16,
 ](
-    cap: _HttpTrailersCapture[Err], mut env: R, ctx: RunContext
-) raises MemoryError -> _SendHttpTrailersOp[Err]:
+    cap: _HttpTrailersCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
+) raises MemoryError -> _SendHttpTrailersOp[Err, MaxHeaders]:
     var inv = c_size_t(0)
     if case .some(conn) = env.asgi_connection():
         inv = conn.invocation_handle()
-    return _SendHttpTrailersOp[Err](
+    return _SendHttpTrailersOp[Err, MaxHeaders](
         inv, cap.headers.copy(), cap.more_trailers, cap.native_error
     )
 
 
 def asgi_send_http_trailers[
-    Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    MaxHeaders: Int = 16,
 ](
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
-    headers: HeaderBuf,
+    headers: HeaderBuf[MaxHeaders],
     more_trailers: Bool = False,
 ) -> Effect[NoneType, Err, R]:
     return Effect[NoneType, Err, R].pending_reason_with_storage[
-        _HttpTrailersCapture[Err],
-        _SendHttpTrailersOp[Err],
-        _make_http_trailers_op[Err, R],
+        _HttpTrailersCapture[Err, MaxHeaders],
+        _SendHttpTrailersOp[Err, MaxHeaders],
+        _make_http_trailers_op[Err, R, MaxHeaders],
     ](
         construction,
-        _HttpTrailersCapture[Err](headers.copy(), more_trailers, native_error),
+        _HttpTrailersCapture[Err, MaxHeaders](
+            headers.copy(), more_trailers, native_error
+        ),
     )
 
 
 # --- Atomic single-shot HTTP response fast path (1 FFI call, 0 copies) ---
 
 
-struct _SendHttpCompleteOp[Err: Movable & Deinitable](
+struct _SendHttpCompleteOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
     PendingOperation, UnsafeAuditedCapture
 ):
     comptime A = NoneType
@@ -564,7 +579,7 @@ struct _SendHttpCompleteOp[Err: Movable & Deinitable](
 
     var invocation: c_size_t
     var status: UInt16
-    var headers: HeaderBuf
+    var headers: HeaderBuf[Self.MaxHeaders]
     var body: Optional[AsgiBytes]
     var native_error: def(AsgiError) thin -> Self.Err
 
@@ -576,7 +591,7 @@ struct _SendHttpCompleteOp[Err: Movable & Deinitable](
         out self,
         invocation: c_size_t,
         status: UInt16,
-        var headers: HeaderBuf,
+        var headers: HeaderBuf[Self.MaxHeaders],
         var body: AsgiBytes,
         native_error: def(AsgiError) thin -> Self.Err,
     ):
@@ -649,11 +664,11 @@ struct _SendHttpCompleteOp[Err: Movable & Deinitable](
         )
 
 
-struct _HttpCompleteCapture[Err: Movable & Deinitable](
+struct _HttpCompleteCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
     Movable, UnsafeAuditedCapture
 ):
     var status: UInt16
-    var headers: HeaderBuf
+    var headers: HeaderBuf[Self.MaxHeaders]
     var body: Optional[AsgiBytes]
     var native_error: def(AsgiError) thin -> Self.Err
 
@@ -664,7 +679,7 @@ struct _HttpCompleteCapture[Err: Movable & Deinitable](
     def __init__(
         out self,
         status: UInt16,
-        var headers: HeaderBuf,
+        var headers: HeaderBuf[Self.MaxHeaders],
         var body: AsgiBytes,
         native_error: def(AsgiError) thin -> Self.Err,
     ):
@@ -675,40 +690,46 @@ struct _HttpCompleteCapture[Err: Movable & Deinitable](
 
 
 def _make_http_complete_op[
-    Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    MaxHeaders: Int = 16,
 ](
-    cap: _HttpCompleteCapture[Err], mut env: R, ctx: RunContext
-) raises MemoryError -> _SendHttpCompleteOp[Err]:
+    cap: _HttpCompleteCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
+) raises MemoryError -> _SendHttpCompleteOp[Err, MaxHeaders]:
     var inv = c_size_t(0)
     if case .some(conn) = env.asgi_connection():
         inv = conn.invocation_handle()
-    var mut_cap = Pointer[_HttpCompleteCapture[Err], MutUntrackedOrigin](
-        unsafe_from_address=Int(Pointer(to=cap))
-    )
+    var mut_cap = Pointer[
+        _HttpCompleteCapture[Err, MaxHeaders], MutUntrackedOrigin
+    ](unsafe_from_address=Int(Pointer(to=cap)))
     var payload = AsgiBytes.empty()
     if mut_cap[].body:
         payload = mut_cap[].body.take()
-    return _SendHttpCompleteOp[Err](
+    return _SendHttpCompleteOp[Err, MaxHeaders](
         inv, cap.status, cap.headers.copy(), payload^, cap.native_error
     )
 
 
 def asgi_send_http_complete[
-    Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    MaxHeaders: Int = 16,
 ](
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
     status: UInt16,
-    headers: HeaderBuf,
+    headers: HeaderBuf[MaxHeaders],
     var body: AsgiBytes,
 ) -> Effect[NoneType, Err, R]:
     return Effect[NoneType, Err, R].pending_reason_with_storage[
-        _HttpCompleteCapture[Err],
-        _SendHttpCompleteOp[Err],
-        _make_http_complete_op[Err, R],
+        _HttpCompleteCapture[Err, MaxHeaders],
+        _SendHttpCompleteOp[Err, MaxHeaders],
+        _make_http_complete_op[Err, R, MaxHeaders],
     ](
         construction,
-        _HttpCompleteCapture[Err](status, headers.copy(), body^, native_error),
+        _HttpCompleteCapture[Err, MaxHeaders](
+            status, headers.copy(), body^, native_error
+        ),
     )
 
 
@@ -717,7 +738,7 @@ def asgi_send_http_complete[
 # ---------------------------------------------------------------------------
 
 
-struct _SendWsAcceptOp[Err: Movable & Deinitable](
+struct _SendWsAcceptOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
     PendingOperation, UnsafeAuditedCapture
 ):
     comptime A = NoneType
@@ -725,7 +746,7 @@ struct _SendWsAcceptOp[Err: Movable & Deinitable](
 
     var invocation: c_size_t
     var subprotocol: CAsgiSlice
-    var headers: HeaderBuf
+    var headers: HeaderBuf[Self.MaxHeaders]
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
@@ -736,7 +757,7 @@ struct _SendWsAcceptOp[Err: Movable & Deinitable](
         out self,
         invocation: c_size_t,
         subprotocol: CAsgiSlice,
-        var headers: HeaderBuf,
+        var headers: HeaderBuf[Self.MaxHeaders],
         native_error: def(AsgiError) thin -> Self.Err,
     ):
         self.invocation = invocation
@@ -773,11 +794,11 @@ struct _SendWsAcceptOp[Err: Movable & Deinitable](
 
 
 @fieldwise_init
-struct _WsAcceptCapture[Err: Movable & Deinitable](
+struct _WsAcceptCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
     Copyable, Movable, UnsafeAuditedCapture
 ):
     var subprotocol: CAsgiSlice
-    var headers: HeaderBuf
+    var headers: HeaderBuf[Self.MaxHeaders]
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
@@ -786,33 +807,37 @@ struct _WsAcceptCapture[Err: Movable & Deinitable](
 
 
 def _make_ws_accept_op[
-    Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    MaxHeaders: Int = 16,
 ](
-    cap: _WsAcceptCapture[Err], mut env: R, ctx: RunContext
-) raises MemoryError -> _SendWsAcceptOp[Err]:
+    cap: _WsAcceptCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
+) raises MemoryError -> _SendWsAcceptOp[Err, MaxHeaders]:
     var inv = c_size_t(0)
     if case .some(conn) = env.asgi_connection():
         inv = conn.invocation_handle()
-    return _SendWsAcceptOp[Err](
+    return _SendWsAcceptOp[Err, MaxHeaders](
         inv, cap.subprotocol, cap.headers.copy(), cap.native_error
     )
 
 
 def asgi_send_ws_accept[
-    Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    MaxHeaders: Int = 16,
 ](
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
     subprotocol: StaticString = "",
-    headers: HeaderBuf = HeaderBuf(),
+    headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
 ) -> Effect[NoneType, Err, R]:
     return Effect[NoneType, Err, R].pending_reason_with_storage[
-        _WsAcceptCapture[Err],
-        _SendWsAcceptOp[Err],
-        _make_ws_accept_op[Err, R],
+        _WsAcceptCapture[Err, MaxHeaders],
+        _SendWsAcceptOp[Err, MaxHeaders],
+        _make_ws_accept_op[Err, R, MaxHeaders],
     ](
         construction,
-        _WsAcceptCapture[Err](
+        _WsAcceptCapture[Err, MaxHeaders](
             CAsgiSlice.from_static(subprotocol), headers.copy(), native_error
         ),
     )
