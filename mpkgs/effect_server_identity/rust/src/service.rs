@@ -603,6 +603,7 @@ pub struct ParsedIdentityConfig {
     pub cookie_allow_refresh: bool,
     pub auth_scheme: String,
     pub cookie_name: String,
+    pub cookie_path: String,
     pub trusted_origins: Vec<String>,
     pub initial_keyring_xml: String,
     pub passkey_rp_id: String,
@@ -638,6 +639,7 @@ impl ParsedIdentityConfig {
 
         let auth_scheme = slice_to_owned_string(raw.auth_scheme)?;
         let cookie_name = slice_to_owned_string(raw.cookie_name)?;
+        let cookie_path = slice_to_owned_string(raw.cookie_path)?;
         let trusted_origin_csv = slice_to_owned_string(raw.trusted_origin)?;
         let initial_keyring_xml = slice_to_owned_string(raw.initial_keyring_xml)?;
         let passkey_rp_id = slice_to_owned_string(raw.passkey_rp_id)?.trim().to_owned();
@@ -650,6 +652,11 @@ impl ParsedIdentityConfig {
 
         if auth_scheme.trim().is_empty()
             || cookie_name.trim().is_empty()
+            || cookie_path.is_empty()
+            || !cookie_path.starts_with('/')
+            || cookie_path
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b';')
             || initial_keyring_xml.trim().is_empty()
         {
             return Err(IdentityStatus::Configuration);
@@ -694,6 +701,7 @@ impl ParsedIdentityConfig {
             cookie_allow_refresh: raw.cookie_allow_refresh != 0,
             auth_scheme,
             cookie_name,
+            cookie_path,
             trusted_origins,
             initial_keyring_xml,
             passkey_rp_id,
@@ -2650,6 +2658,7 @@ fn build_policy_parts<B: NativeBackend + BrowserContextStore>(
         ticket_format,
         CookieSessionOptions::new()
             .with_name(cfg.cookie_name.clone())
+            .with_path(cfg.cookie_path.clone())
             .with_secure(cfg.cookie_secure)
             .with_http_only(cfg.cookie_http_only)
             .with_same_site(cfg.cookie_same_site)
@@ -2661,6 +2670,7 @@ fn build_policy_parts<B: NativeBackend + BrowserContextStore>(
             backend,
             cfg.trusted_origins.clone(),
             cfg.cookie_name.clone(),
+            cfg.cookie_path.clone(),
         )?
     } else {
         BridgeBrowserPolicy::disabled()

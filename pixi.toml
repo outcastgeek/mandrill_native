@@ -16,25 +16,26 @@ zig = ">=0.17.1,<0.18"
 
 [activation.env]
 MODULAR_CRASH_REPORTING_ENABLED = "0"
-CARGO_INCREMENTAL = "0"
 ZIG_GLOBAL_CACHE_DIR = "$PIXI_PROJECT_ROOT/.zig-cache/global"
+CARGO_TARGET_DIR = "$PIXI_PROJECT_ROOT/target"
 
 [tasks]
 # ============================================================================
 # Workspace Housekeeping & Formatting
 # ============================================================================
-clean = { cmd = "rm -rf dist .zig-cache zig-out mpkgs/*/.zig-cache mpkgs/*/zig-out examples/*/.zig-cache examples/*/zig-out", description = "Clean Zig build outputs and caches" }
+clean = { cmd = "rm -rf dist .zig-cache zig-out mpkgs/*/.zig-cache mpkgs/*/zig-out examples/*/.zig-cache examples/*/zig-out", description = "Clean Zig/Mojo build outputs and caches (preserves shared Cargo target/)" }
+clean-all = { cmd = "rm -rf dist .zig-cache zig-out target mpkgs/*/.zig-cache mpkgs/*/zig-out mpkgs/*/rust/target examples/*/.zig-cache examples/*/zig-out", description = "Clean all Zig, Mojo, and Cargo build caches including shared target/" }
 fmt = { cmd = "mojo format mpkgs/effect mpkgs/asgi mpkgs/effect_tracing mpkgs/effect_otel mpkgs/effect_sql mpkgs/effect_server_identity mpkgs/effect_html mpkgs/effect_server_web examples/full_stack_cafe", description = "Format all Mojo packages and examples" }
 list = { cmd = "zig build list", description = "List registered apps, libraries, targets, and target groups" }
 
 # ============================================================================
 # Mojo Package Precompilation & Native Library Builds (Powered by build.zig)
 # ============================================================================
-package = { cmd = "zig build -j4 -p dist packages -Dlibrary={{ library }}", args = [
+package = { cmd = "zig build -p dist packages -Dlibrary={{ library }} -Dpackages-only=true", args = [
   { arg = "library", default = "all" },
 ], description = "Precompile one or all portable Mojo packages into dist/mojo/" }
 
-build-libraries = { cmd = "zig build -p dist libraries -j4 -Dlibrary={{ library }} -Dtarget-name={{ target }} -Doptimize={{ optimize }}", args = [
+build-libraries = { cmd = "zig build -p dist libraries -Dlibrary={{ library }} -Dtarget-name={{ target }} -Doptimize={{ optimize }}", args = [
   { arg = "library", default = "all" },
   { arg = "target", default = "macos-arm64" },
   { arg = "optimize", default = "Debug" },
@@ -55,17 +56,19 @@ qemu-setup-x86_64 = { cmd = "zig build qemu-setup-x86_64", description = "Provis
 
 # ============================================================================
 # Full-Stack Cafe Example (`examples/full_stack_cafe/`)
-# Pipeline: Vite (`cafe-assets`) + 8 Mojo packages (`package`) -> Zig/Mojo embed (`cafe-build`)
+# Pipeline: Cached Vite (`cafe-assets`) + 8 Mojo packages (`package`) -> Zig/Mojo embed (`cafe-build`)
 # ============================================================================
-cafe-assets = { cmd = "bun install && bun run build", cwd = "examples/full_stack_cafe/client", description = "Build Cafe CSS/JS static assets and manifest.json with Vite into public/static/" }
+cafe-assets = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig assets", description = "Incrementally build Cafe CSS/JS static assets and manifest.json with Vite into public/static/" }
 
-cafe-check = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig check -j4 -Doptimize={{ optimize }}", args = [
+cafe-check = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig check -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
 ], depends-on = ["package", "cafe-assets"], description = "Compile-check examples/full_stack_cafe without linking" }
 
-cafe-build = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig -j4 -Doptimize={{ optimize }}", args = [
-  { arg = "optimize", default = "ReleaseFast" },
-], depends-on = ["package", "cafe-assets"], description = "Build examples/full_stack_cafe binary (Vite assets + 8 .mojoc packages + embedded static assets)" }
+cafe-build = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package", "cafe-assets"], description = "Build examples/full_stack_cafe binary (cached Vite assets + 8 .mojoc packages + shared Cargo cache)" }
+
+cafe-build-release = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig -Doptimize=ReleaseFast", depends-on = ["package", "cafe-assets"], description = "Build ReleaseFast (-O3) examples/full_stack_cafe binary" }
 
 cafe-run = { cmd = "./examples/full_stack_cafe/zig-out/bin/full_stack_cafe --host {{ host }} --port {{ port }} --metrics-port {{ metrics_port }} --memory-mb {{ memory_mb }} --db-path {{ db_path }}", args = [
   { arg = "port", default = "8080" },

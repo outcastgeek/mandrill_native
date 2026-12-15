@@ -31,6 +31,17 @@ const rust_supported_targets: []const []const u8 = &.{
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const packages_only = b.option(bool, "packages-only", "Skip native Rust backend graph setup when only precompiling .mojoc packages") orelse false;
+    const app_filter = mojo.sharedStringOption(b, "app", "App name or 'all' (default: all)") orelse "all";
+    const target_filter = mojo.sharedStringOption(b, "target-name", "Target name, group (macos/ios/linux/android/windows), or 'all' (default: all)") orelse "all";
+    const lib_filter = mojo.sharedStringOption(b, "library", "Library name or 'all'") orelse "all";
+    const want_asgi_links = !packages_only and (mojo.matches(lib_filter, "asgi") or mojo.matches(app_filter, "runnable_program_example"));
+    const want_tracing_links = !packages_only and mojo.matches(lib_filter, "effect_tracing");
+    const want_sql_links = !packages_only and mojo.matches(lib_filter, "effect_sql");
+    const want_otel_links = !packages_only and mojo.matches(lib_filter, "effect_otel");
+    const want_identity_links = !packages_only and mojo.matches(lib_filter, "effect_server_identity");
+    const want_web_links = !packages_only and mojo.matches(lib_filter, "effect_server_web");
+
     const asgi_library: mojo.Library = .{
         .name = "asgi",
         .src_dir = "mpkgs/asgi",
@@ -38,9 +49,9 @@ pub fn build(b: *std.Build) void {
         .abi_consumer = "tests/native/abi_consumer.mojo",
         .abi_header = "include/asgi.h",
         .imports = &.{"effect"},
-        .link = &.{
-            .{ .generated = asgi.backendLinks(b, mojo, rust, optimize) },
-        },
+        .link = if (want_asgi_links) &.{
+            .{ .generated = asgi.backendLinks(b, mojo, rust, optimize, target_filter) },
+        } else &.{},
         .targets = rust_supported_targets,
     };
     const effect_tracing_library: mojo.Library = .{
@@ -48,9 +59,9 @@ pub fn build(b: *std.Build) void {
         .src_dir = "mpkgs/effect_tracing",
         .use_rt_shim = false,
         .imports = &.{"effect"},
-        .link = &.{
-            .{ .generated = effect_tracing.backendLinks(b, mojo, rust, optimize) },
-        },
+        .link = if (want_tracing_links) &.{
+            .{ .generated = effect_tracing.backendLinks(b, mojo, rust, optimize, target_filter) },
+        } else &.{},
         .targets = rust_supported_targets,
     };
     const effect_sql_library: mojo.Library = .{
@@ -58,9 +69,9 @@ pub fn build(b: *std.Build) void {
         .src_dir = "mpkgs/effect_sql",
         .use_rt_shim = false,
         .imports = &.{"effect"},
-        .link = &.{
-            .{ .generated = effect_sql.backendLinks(b, mojo, rust, optimize) },
-        },
+        .link = if (want_sql_links) &.{
+            .{ .generated = effect_sql.backendLinks(b, mojo, rust, optimize, target_filter) },
+        } else &.{},
         .targets = rust_supported_targets,
     };
     const effect_html_library: mojo.Library = .{
@@ -74,9 +85,9 @@ pub fn build(b: *std.Build) void {
         .src_dir = "mpkgs/effect_otel",
         .use_rt_shim = false,
         .imports = &.{ "effect", "effect_tracing", "asgi" },
-        .link = &.{
-            .{ .generated = effect_otel.backendLinks(b, mojo, rust, optimize) },
-        },
+        .link = if (want_otel_links) &.{
+            .{ .generated = effect_otel.backendLinks(b, mojo, rust, optimize, target_filter) },
+        } else &.{},
         .targets = rust_supported_targets,
     };
     const effect_server_identity_library: mojo.Library = .{
@@ -84,9 +95,9 @@ pub fn build(b: *std.Build) void {
         .src_dir = "mpkgs/effect_server_identity",
         .use_rt_shim = false,
         .imports = &.{ "effect", "asgi", "effect_sql" },
-        .link = &.{
-            .{ .generated = effect_server_identity.backendLinks(b, mojo, rust, optimize) },
-        },
+        .link = if (want_identity_links) &.{
+            .{ .generated = effect_server_identity.backendLinks(b, mojo, rust, optimize, target_filter) },
+        } else &.{},
         .targets = rust_supported_targets,
     };
     const effect_server_web_library: mojo.Library = .{
@@ -102,24 +113,25 @@ pub fn build(b: *std.Build) void {
             "effect_server_identity",
             "effect_html",
         },
-        .link = &.{
-            .{ .generated = effect_server_web.backendLinks(b, mojo, rust, optimize) },
-        },
+        .link = if (want_web_links) &.{
+            .{ .generated = effect_server_web.backendLinks(b, mojo, rust, optimize, target_filter) },
+        } else &.{},
         .targets = rust_supported_targets,
+    };
+    const apps: []const mojo.App = if (packages_only) &.{} else &.{
+        .{
+            .name = "runnable_program_example",
+            .src_dir = "mpkgs/runnable_program_example",
+            .link = &.{
+                .{ .static = "asgi" },
+                .{ .shared = "effect" },
+            },
+        },
+        server_memory_example.app(b, mojo, rust, target_filter),
     };
     const config: mojo.ProjectConfig = .{
         .rt_shim = "csrc/mojo_rt_shim.c",
-        .apps = &.{
-            .{
-                .name = "runnable_program_example",
-                .src_dir = "mpkgs/runnable_program_example",
-                .link = &.{
-                    .{ .static = "asgi" },
-                    .{ .shared = "effect" },
-                },
-            },
-            server_memory_example.app(b, mojo, rust),
-        },
+        .apps = apps,
         .libs = &.{
             effect_library,
             asgi_library,
@@ -132,11 +144,13 @@ pub fn build(b: *std.Build) void {
         },
     };
     mojo.configure(b, config);
-    effect.addPatternBackend(b, mojo, rust);
-    asgi.addAsgiBackend(b, mojo, rust, optimize);
-    effect_tracing.addTracingBackend(b, mojo, rust, optimize);
-    effect_otel.addOtelBackend(b, mojo, rust, optimize);
-    effect_sql.addSqlBackend(b, mojo, rust, optimize);
-    effect_server_identity.addIdentityBackend(b, mojo, rust, optimize);
-    effect_server_web.addWebBackend(b, mojo, rust, optimize);
+    if (!packages_only) {
+        effect.addPatternBackend(b, mojo, rust);
+        asgi.addAsgiBackend(b, mojo, rust, optimize);
+        effect_tracing.addTracingBackend(b, mojo, rust, optimize);
+        effect_otel.addOtelBackend(b, mojo, rust, optimize);
+        effect_sql.addSqlBackend(b, mojo, rust, optimize);
+        effect_server_identity.addIdentityBackend(b, mojo, rust, optimize);
+        effect_server_web.addWebBackend(b, mojo, rust, optimize);
+    }
 }

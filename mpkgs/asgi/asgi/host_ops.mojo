@@ -396,7 +396,9 @@ def _make_host_start_op[
         ext_copy,
         fast_sync_addr,
         on_memory,
-    ) = cap^.into_parts()
+    ) = (
+        cap^.into_parts()
+    )
     var driver_mem = env.asgi_driver_memory().try_clone()
     var cleanup_mem = env.asgi_cleanup_memory().try_clone()
     var rt_handle = env.tokio_runtime().raw_handle()

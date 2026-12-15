@@ -278,6 +278,7 @@ fn default_parsed_config(iterations: u32) -> TestResult<ParsedIdentityConfig> {
         cookie_allow_refresh: 1,
         auth_scheme: MojoSlice::from_bytes(scheme.as_bytes()),
         cookie_name: MojoSlice::from_bytes(cookie.as_bytes()),
+        cookie_path: MojoSlice::from_bytes(b"/"),
         trusted_origin: MojoSlice::from_bytes(origin.as_bytes()),
         initial_keyring_xml: MojoSlice::from_bytes(xml.as_bytes()),
         passkey_rp_id: MojoSlice::from_bytes(rp_id.as_bytes()),
@@ -1262,6 +1263,7 @@ fn demand_and_budget_refusal_isolation() -> TestResult {
         cookie_allow_refresh: 1,
         auth_scheme: MojoSlice::from_bytes(b"Id.Test"),
         cookie_name: MojoSlice::from_bytes(b".Id.Test"),
+        cookie_path: MojoSlice::from_bytes(b"/"),
         trusted_origin: MojoSlice::from_bytes(b"http://localhost"),
         initial_keyring_xml: MojoSlice::from_bytes(xml.as_bytes()),
         passkey_rp_id: MojoSlice::from_bytes(b"localhost"),
@@ -1921,6 +1923,7 @@ fn identity_asgi_hook_end_to_end_live_http() -> TestResult {
         cookie_allow_refresh: 1,
         auth_scheme: MojoSlice::from_bytes(b"Identity.Test"),
         cookie_name: MojoSlice::from_bytes(b".Identity.Test"),
+        cookie_path: MojoSlice::from_bytes(b"/"),
         trusted_origin: MojoSlice::from_bytes(b"http://localhost"),
         initial_keyring_xml: MojoSlice::from_bytes(xml.as_bytes()),
         passkey_rp_id: MojoSlice::from_bytes(b"localhost"),
@@ -2666,6 +2669,7 @@ fn config_validation_rejects_zero_limits_and_missing_feature_fields() -> TestRes
         cookie_allow_refresh: 1,
         auth_scheme: MojoSlice::from_bytes(b"Id.Test"),
         cookie_name: MojoSlice::from_bytes(b".Id.Test"),
+        cookie_path: MojoSlice::from_bytes(b"/"),
         trusted_origin: MojoSlice::from_bytes(b"http://localhost"),
         initial_keyring_xml: MojoSlice::from_bytes(xml.as_bytes()),
         passkey_rp_id: MojoSlice::from_bytes(b"localhost"),
@@ -2676,6 +2680,18 @@ fn config_validation_rejects_zero_limits_and_missing_feature_fields() -> TestRes
     };
 
     // Zero cookie/bearer header limits MUST fail with Configuration (no silent .max(128) clamp)
+    let mut cfg = make_raw();
+    cfg.cookie_path = MojoSlice::from_bytes(b"");
+    assert_eq!(
+        ParsedIdentityConfig::from_abi(&cfg).err(),
+        Some(IdentityStatus::Configuration)
+    );
+    let mut cfg = make_raw();
+    cfg.cookie_path = MojoSlice::from_bytes(b"no-leading-slash");
+    assert_eq!(
+        ParsedIdentityConfig::from_abi(&cfg).err(),
+        Some(IdentityStatus::Configuration)
+    );
     let mut cfg = make_raw();
     cfg.cookie_header_limit_bytes = 0;
     assert_eq!(

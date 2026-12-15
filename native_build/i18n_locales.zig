@@ -23,6 +23,8 @@ pub const Options = struct {
 pub const EmbeddedI18nLocales = struct {
     /// Generated C source embedding parsed catalog rows and raw `<lang>.json` bytes in `.rodata`.
     c_source: std.Build.LazyPath,
+    /// Pre-compiled cached `.o` object file of `c_source` (link directly to skip re-parsing C byte arrays).
+    object_file: std.Build.LazyPath,
     /// Directory containing generated `i18n_keys.mojo` (pass to `mojo build -I`).
     mojo_include_dir: std.Build.LazyPath,
     /// Direct path to generated `i18n_keys.mojo` for explicit file-input tracking.
@@ -30,6 +32,13 @@ pub const EmbeddedI18nLocales = struct {
     /// Optional failure step when `locales/` is missing or contains invalid translation JSON.
     fail_step: ?*std.Build.Step = null,
 };
+
+fn compileEmbeddedCObject(b: *std.Build, c_source: std.Build.LazyPath, obj_name: []const u8) std.Build.LazyPath {
+    const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-c", "-O2", "-x", "c" });
+    cc.addFileArg(c_source);
+    cc.addArg("-o");
+    return cc.addOutputFileArg(obj_name);
+}
 
 const LocaleFile = struct {
     lang: []const u8,
@@ -183,6 +192,7 @@ pub fn addEmbeddedI18nLocales(b: *std.Build, options: Options) EmbeddedI18nLocal
     const keys_mojo = files.add(options.keys_module_name, mojo_text);
     return .{
         .c_source = c_source,
+        .object_file = compileEmbeddedCObject(b, c_source, "embedded_i18n_locales.o"),
         .mojo_include_dir = files.getDirectory(),
         .keys_mojo = keys_mojo,
         .fail_step = null,
@@ -200,6 +210,7 @@ fn makeFailure(
     const stub_mojo = files.add(options.keys_module_name, stubKeysMojo());
     return .{
         .c_source = stub_c,
+        .object_file = compileEmbeddedCObject(b, stub_c, "embedded_i18n_locales.o"),
         .mojo_include_dir = files.getDirectory(),
         .keys_mojo = stub_mojo,
         .fail_step = &fail.step,
@@ -448,12 +459,12 @@ fn stubCSource(b: *std.Build, prefix: []const u8) []const u8 {
 
 fn stubKeysMojo() []const u8 {
     return
-        \\"""Placeholder i18n keys generated when locales/*.json failed to load."""
-        \\
-        \\
-        \\def i18n_key[key: StaticString]() -> StaticString:
-        \\    comptime assert False, "Embedded locales/*.json missing or invalid"
-        \\    return ""
-        \\
+    \\"""Placeholder i18n keys generated when locales/*.json failed to load."""
+    \\
+    \\
+    \\def i18n_key[key: StaticString]() -> StaticString:
+    \\    comptime assert False, "Embedded locales/*.json missing or invalid"
+    \\    return ""
+    \\
     ;
 }

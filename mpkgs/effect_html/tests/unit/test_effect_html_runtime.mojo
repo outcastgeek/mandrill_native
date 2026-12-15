@@ -23,23 +23,31 @@ from std.collections.string import StringSpan
 from std.ffi import c_int, c_size_t, external_call
 from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_false, assert_true
+from max.gpu.host import DeviceContext
 from effect import (
     Defect,
+    Duration,
     Effect,
     EffectConstruction,
     FailurePolicy,
     Finalization,
     HasCancellation,
+    HasClock,
+    HasMAXTaskProvider,
+    HasTaskEnvironment,
+    MAXCPUProvider,
     MemoryError,
     MemoryPlan,
     Partition,
     PreparedMemory,
+    PreparedValues,
     ProviderFailure,
     Refusal,
     RegionAllocator,
     RegionKey,
     RunCancellation,
     SharedSlot,
+    sleep_with_storage,
 )
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import (
@@ -72,6 +80,7 @@ from asgi import (
     HttpStatus,
     RouteEntry,
     StaticRouteTable,
+    TokioSleepingClock,
     asgi_tokio_blocking,
     query_rust_demand,
     run_effect_exit,
@@ -126,9 +135,14 @@ from effect_html import (
 )
 from effect_html.asgi import (
     HtmlStreamPlan,
+    SuspenseBoundary,
+    SuspenseStreamDemand,
+    SuspenseStreamPlan,
     datastar_patch_elements,
     datastar_patch_signals,
     finish_datastar_sse,
+    make_suspense_boundary,
+    make_suspense_boundary_with_timeout,
     render_html_bytes,
     render_html_effect,
     render_html_with_env_effect,
@@ -136,6 +150,8 @@ from effect_html.asgi import (
     send_datastar_patch_elements,
     send_datastar_patch_signals,
     start_datastar_sse,
+    stream_html_split_with_slot,
+    stream_html_suspense,
     stream_html_with_slot,
 )
 
@@ -634,6 +650,8 @@ struct _LiveServices(Movable, UnsafeAuditedCapture):
     var rust_alloc: RegionAllocator
     var payload_alloc: RegionAllocator
     var rt: AsgiTokioRuntime
+    var clk: TokioSleepingClock
+    var tasks: MAXCPUProvider[4]
     var stats: SharedSlot[_LiveStats]
 
     @staticmethod
@@ -647,6 +665,8 @@ struct _LiveServices(Movable, UnsafeAuditedCapture):
         var rust_alloc: RegionAllocator,
         var payload_alloc: RegionAllocator,
         var rt: AsgiTokioRuntime,
+        var clk: TokioSleepingClock,
+        var tasks: MAXCPUProvider[4],
         var stats: SharedSlot[_LiveStats],
     ):
         self.driver_mem = driver_mem^
@@ -654,6 +674,8 @@ struct _LiveServices(Movable, UnsafeAuditedCapture):
         self.rust_alloc = rust_alloc^
         self.payload_alloc = payload_alloc^
         self.rt = rt^
+        self.clk = clk^
+        self.tasks = tasks^
         self.stats = stats^
 
 
@@ -663,10 +685,15 @@ struct _LiveEnv(
     HasAsgiRequest,
     HasAsgiRequestBinding,
     HasCancellation,
+    HasClock,
+    HasMAXTaskProvider,
+    HasTaskEnvironment,
     HasTokioRuntime,
     UnsafeAuditedCapture,
 ):
     comptime SharedServices = SharedSlot[_LiveServices]
+    comptime ClockType = TokioSleepingClock
+    comptime task_width = 4
 
     var services: SharedSlot[_LiveServices]
     var cancel: RunCancellation
@@ -725,6 +752,21 @@ struct _LiveEnv(
         return Pointer[AsgiTokioRuntime, origin_of(self)](
             unsafe_from_address=Int(Pointer(to=self.services.value().rt))
         )[]
+
+    def clock(ref self) -> ref[self] TokioSleepingClock:
+        return Pointer[TokioSleepingClock, origin_of(self)](
+            unsafe_from_address=Int(Pointer(to=self.services.value().clk))
+        )[]
+
+    def task_provider(ref self) -> ref[self] MAXCPUProvider[4]:
+        return Pointer[MAXCPUProvider[4], origin_of(self)](
+            unsafe_from_address=Int(Pointer(to=self.services.value().tasks))
+        )[]
+
+    def task_environment(self) raises MemoryError -> Self:
+        return Self(
+            self.services.try_clone(), self.cancel.try_clone(), self.conn
+        )
 
     def stats_slot(ref self) -> ref[self] SharedSlot[_LiveStats]:
         return Pointer[SharedSlot[_LiveStats], origin_of(self)](
@@ -972,11 +1014,56 @@ def _send_rendered_page(
     )
 
 
-comptime _LIVE_ROUTES: Array[RouteEntry, 3] = [
+comptime _LIVE_ROUTES: Array[RouteEntry, 4] = [
     RouteEntry("GET", "/page", 1),
     RouteEntry("GET", "/stream", 2),
     RouteEntry("GET", "/events", 3),
+    RouteEntry("GET", "/suspense", 4),
 ]
+
+
+def _render_suspense_ok(
+    slot_name: StaticString,
+    var val: NoneType,
+    ref env: _LiveEnv,
+    alloc: RegionAllocator,
+    max_bytes: Int,
+) raises HtmlError -> AsgiBytes:
+    _ = val
+    _ = env
+    var h = inert_html()
+    var slot_span = StringSpan[ImmStaticOrigin](
+        unsafe_from_utf8=slot_name.as_bytes()
+    )
+    var node = h.section(
+        (h.slot_attr(slot_span),),
+        (h.text(StringSpan("resolved:")), h.text(slot_span)),
+    )
+    return render_html_bytes(node, alloc, max_bytes)
+
+
+def _render_suspense_fallback(
+    slot_name: StaticString,
+    var err: Optional[AsgiError],
+    timed_out: Bool,
+    ref env: _LiveEnv,
+    alloc: RegionAllocator,
+    max_bytes: Int,
+) raises HtmlError -> AsgiBytes:
+    _ = err^
+    _ = env
+    var h = inert_html()
+    var slot_span = StringSpan[ImmStaticOrigin](
+        unsafe_from_utf8=slot_name.as_bytes()
+    )
+    var label_span = StringSpan("timeout:") if timed_out else StringSpan(
+        "fallback:"
+    )
+    var node = h.section(
+        (h.slot_attr(slot_span),),
+        (h.text(label_span), h.text(slot_span)),
+    )
+    return render_html_bytes(node, alloc, max_bytes)
 
 
 def _live_dispatch(
@@ -996,7 +1083,7 @@ def _live_dispatch(
             NoneType(), c.memory()
         )
     var scope = conn.scope()
-    var route = StaticRouteTable[3, _LIVE_ROUTES].dispatch(scope)
+    var route = StaticRouteTable[4, _LIVE_ROUTES].dispatch(scope)
 
     if route == 1:
         return render_html_with_env_effect[
@@ -1008,28 +1095,25 @@ def _live_dispatch(
     if route == 2:
         _ = env.stats_slot()._unsafe_mut_pointer()[].stream_hits.fetch_add(1)
         var h = inert_html()
-        var head_shell = h.frag(
+        var page = h.document(
+            (),
             (
-                h.doctype(),
-                h.raw(
-                    TrustedHtml.from_static(
-                        "<html><head><title>Stream</title></head><body><header>Shell</header>"
-                    )
+                h.head((), (h.title((), (h.text(StringSpan("Stream")),)),)),
+                h.body(
+                    (),
+                    (
+                        h.header((), (h.text(StringSpan("Shell")),)),
+                        h.stream_outlet(),
+                        h.footer((), (h.text(StringSpan("Done")),)),
+                    ),
                 ),
-            )
-        )
-        var tail_shell = h.raw(
-            TrustedHtml.from_static("<footer>Done</footer></body></html>")
+            ),
         )
         var slot_eff = asgi_tokio_blocking[AsgiError, _LiveEnv](
             c, _asgi_id_err, c_size_t(0), _compute_slot_job
         )
-        var plan = HtmlStreamPlan(
-            max_head_bytes=512, max_slot_bytes=512, max_tail_bytes=256
-        )
-        return stream_html_with_slot[
-            type_of(head_shell),
-            type_of(tail_shell),
+        return stream_html_split_with_slot[
+            type_of(page),
             Int32,
             Int,
             AsgiError,
@@ -1041,11 +1125,153 @@ def _live_dispatch(
         ](
             HttpResponseHandle.begin(conn),
             c,
-            plan,
-            head_shell^,
+            env.asgi_payload_allocator(),
+            512,
+            512,
+            256,
+            page,
             slot_eff^,
             0,
-            tail_shell^,
+        ).map_with_storage[
+            Int, NoneType, _noop_done
+        ](
+            c, 0
+        )
+
+    if route == 4:
+        var h = inert_html()
+        var page = h.document(
+            (),
+            (
+                h.head((), (h.title((), (h.text(StringSpan("Suspense")),)),)),
+                h.body(
+                    (),
+                    (
+                        h.main_el(
+                            (h.id(StringSpan("suspense-host")),),
+                            (
+                                h.shadow_root["open"](
+                                    (),
+                                    (
+                                        h.slot(
+                                            (h.name(StringSpan("slow")),),
+                                            (
+                                                h.text(
+                                                    StringSpan("Loading slow")
+                                                ),
+                                            ),
+                                        ),
+                                        h.slot(
+                                            (h.name(StringSpan("fast")),),
+                                            (
+                                                h.text(
+                                                    StringSpan("Loading fast")
+                                                ),
+                                            ),
+                                        ),
+                                        h.slot(
+                                            (h.name(StringSpan("timed")),),
+                                            (
+                                                h.text(
+                                                    StringSpan("Loading timed")
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                h.stream_outlet(),
+                            ),
+                        ),
+                        h.footer((), (h.text(StringSpan("All Settled")),)),
+                    ),
+                ),
+            ),
+        )
+        var boundaries: PreparedValues[SuspenseBoundary[AsgiError, _LiveEnv]]
+        try:
+            _ = SuspenseStreamDemand.storage_bytes[AsgiError](3)
+            boundaries = PreparedValues[SuspenseBoundary[AsgiError, _LiveEnv]](
+                c.memory(), 3
+            )
+            boundaries.append(
+                make_suspense_boundary[
+                    NoneType,
+                    AsgiError,
+                    StaticString,
+                    AsgiError,
+                    _LiveEnv,
+                    _render_suspense_ok,
+                    _render_suspense_fallback,
+                    _html_to_asgi_err,
+                    _asgi_on_mem,
+                ](
+                    c,
+                    sleep_with_storage[_LiveEnv, AsgiError](
+                        c, Duration.from_milliseconds(UInt64(80))
+                    ),
+                    "slow",
+                    512,
+                )
+            )
+            boundaries.append(
+                make_suspense_boundary[
+                    NoneType,
+                    AsgiError,
+                    StaticString,
+                    AsgiError,
+                    _LiveEnv,
+                    _render_suspense_ok,
+                    _render_suspense_fallback,
+                    _html_to_asgi_err,
+                    _asgi_on_mem,
+                ](
+                    c,
+                    sleep_with_storage[_LiveEnv, AsgiError](
+                        c, Duration.from_milliseconds(UInt64(5))
+                    ),
+                    "fast",
+                    512,
+                )
+            )
+            boundaries.append(
+                make_suspense_boundary_with_timeout[
+                    NoneType,
+                    AsgiError,
+                    StaticString,
+                    AsgiError,
+                    _LiveEnv,
+                    _render_suspense_ok,
+                    _render_suspense_fallback,
+                    _html_to_asgi_err,
+                    _asgi_on_mem,
+                ](
+                    c,
+                    sleep_with_storage[_LiveEnv, AsgiError](
+                        c, Duration.from_milliseconds(UInt64(250))
+                    ),
+                    "timed",
+                    512,
+                    Duration.from_milliseconds(UInt64(20)),
+                )
+            )
+        except mem_err:
+            return Effect[NoneType, AsgiError, _LiveEnv].refused(
+                mem_err^, _asgi_on_mem
+            )
+        return stream_html_suspense[
+            type_of(page),
+            AsgiError,
+            _LiveEnv,
+            _asgi_id_err,
+            _html_to_asgi_err,
+            _asgi_on_mem,
+        ](
+            HttpResponseHandle.begin(conn),
+            c,
+            env.asgi_payload_allocator(),
+            SuspenseStreamPlan(max_prefix_bytes=1024, max_suffix_bytes=256),
+            page,
+            boundaries^,
         ).map_with_storage[
             Int, NoneType, _noop_done
         ](
@@ -1156,6 +1382,27 @@ def _probe_live_html_server(ctx: c_size_t) abi("C") -> Int32:
         or 'data: signals {"ready":true}\n' not in r4
     ):
         return Int32(4)
+    # 5. GET /suspense (Single-tree concurrent out-of-order DSD Suspense + timeout fallback)
+    var r5 = _raw_http_exchange(
+        port,
+        (
+            "GET /suspense HTTP/1.1\r\nHost: localhost\r\nConnection:"
+            " close\r\n\r\n"
+        ),
+    )
+    var fast_pos = r5.find('<section slot="fast">resolved:fast</section>')
+    var timed_pos = r5.find('<section slot="timed">timeout:timed</section>')
+    var slow_pos = r5.find('<section slot="slow">resolved:slow</section>')
+    if (
+        "200 OK" not in r5
+        or '<template shadowrootmode="open">' not in r5
+        or "</main><footer>All Settled</footer></body></html>" not in r5
+        or not fast_pos
+        or not timed_pos
+        or not slow_pos
+        or not (fast_pos.value() < slow_pos.value())
+    ):
+        return Int32(5)
     return Int32(0)
 
 
@@ -1255,6 +1502,14 @@ def test_live_asgi_streaming_ssr_and_datastar_sse() raises:
     )
 
     var rt = AsgiTokioRuntime.prepare(rust_alloc, driver_mem, budget, tokio_cfg)
+    var clk = TokioSleepingClock(rt.try_clone())
+    var contexts: Array[DeviceContext.CPU, 4] = [
+        DeviceContext.CPU(api="cpu"),
+        DeviceContext.CPU(api="cpu"),
+        DeviceContext.CPU(api="cpu"),
+        DeviceContext.CPU(api="cpu"),
+    ]
+    var tasks = MAXCPUProvider[4](contexts^, driver_mem)
     var cancel = RunCancellation.prepare(driver_mem)
     var svc = (
         driver_mem.reserve[_LiveServices]()
@@ -1265,6 +1520,8 @@ def test_live_asgi_streaming_ssr_and_datastar_sse() raises:
                 rust_alloc^,
                 payload_alloc^,
                 rt^,
+                clk^,
+                tasks^,
                 stats.try_clone(),
             )
         )

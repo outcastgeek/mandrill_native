@@ -25,6 +25,8 @@ pub const Options = struct {
 pub const EmbeddedViteAssets = struct {
     /// Generated C source embedding Vite's built files in `.rodata` + lookup function.
     c_source: std.Build.LazyPath,
+    /// Pre-compiled cached `.o` object file of `c_source` (link directly to avoid re-parsing `.rodata` C arrays).
+    object_file: std.Build.LazyPath,
     /// Directory containing generated `vite_manifest.mojo` (pass to `mojo build -I`).
     mojo_include_dir: std.Build.LazyPath,
     /// Direct path to generated `vite_manifest.mojo` for explicit file-input tracking.
@@ -32,6 +34,84 @@ pub const EmbeddedViteAssets = struct {
     /// Optional failure step when `public/static/manifest.json` has not been built by Vite yet.
     fail_step: ?*std.Build.Step = null,
 };
+
+pub const ViteBuildOptions = struct {
+    /// Directory containing `package.json`, `vite.config.*`, and frontend source assets.
+    client_dir: []const u8 = "client",
+    /// Subdirectory under `client_dir` containing source assets (CSS/JS/TS/etc.).
+    assets_subdir: []const u8 = "assets",
+    /// Output manifest path relative to the Zig build root (checked for presence).
+    manifest_rel: []const u8 = "public/static/manifest.json",
+    /// Package manager / runner executable (`bun` by default).
+    bun_exe: []const u8 = "bun",
+};
+
+/// Add a Zig-cached Vite build step that skips `bun install && bun run build` (0ms)
+/// whenever `package.json`, lockfiles, `vite.config.*`, and `assets/**` are unchanged.
+pub fn addCachedViteBuild(b: *std.Build, options: ViteBuildOptions) *std.Build.Step.Run {
+    const cmd = b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        "bun_bin=\"$1\"; stamp=\"$2\"; " ++
+            "if [ ! -d node_modules ]; then \"$bun_bin\" install; fi; " ++
+            "\"$bun_bin\" run build && printf 'ok\\n' > \"$stamp\"",
+        "_",
+        options.bun_exe,
+    });
+    cmd.setCwd(b.path(options.client_dir));
+    _ = cmd.addOutputFileArg("vite-assets.ok");
+
+    // Track root config & lockfiles inside `client_dir`.
+    for ([_][]const u8{
+        "package.json",
+        "bun.lock",
+        "bun.lockb",
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.js",
+        "vite.config.mjs",
+    }) |cfg_name| {
+        const rel = b.pathJoin(&.{ options.client_dir, cfg_name });
+        if (b.root.access(b.graph.io, rel, .{})) |_| {
+            cmd.addFileInput(b.path(rel));
+        } else |_| {}
+    }
+
+    // If `public/static/manifest.json` is missing (e.g. after `clean`), force Vite to run.
+    // Do NOT register `manifest_rel` as a `FileInput` of the Vite command itself because Vite
+    // rewrites `manifest.json` during execution, which would self-invalidate the Zig Run cache.
+    // (`addEmbeddedViteAssets` tracks `public/static` at configure time so wiping it triggers reconfigure.)
+    if (b.root.access(b.graph.io, options.manifest_rel, .{})) |_| {} else |_| {
+        cmd.has_side_effects = true;
+    }
+
+    // Recursively track all source files inside `<client_dir>/<assets_subdir>`.
+    const assets_rel = b.pathJoin(&.{ options.client_dir, options.assets_subdir });
+    trackClientDirRecursive(b, cmd, assets_rel);
+    return cmd;
+}
+
+fn trackClientDirRecursive(b: *std.Build, cmd: *std.Build.Step.Run, sub_path: []const u8) void {
+    var dir = b.root.openDir(b.graph.io, sub_path, .{ .iterate = true }) catch return;
+    defer dir.close(b.graph.io);
+    b.dependOnDirectoryContents(b.path(sub_path));
+    var it = dir.iterate();
+    while (it.next(b.graph.io) catch null) |entry| {
+        if (entry.kind == .directory) {
+            if (std.mem.eql(u8, entry.name, "node_modules") or std.mem.eql(u8, entry.name, ".git")) continue;
+            trackClientDirRecursive(b, cmd, b.pathJoin(&.{ sub_path, entry.name }));
+        } else if (entry.kind == .file) {
+            cmd.addFileInput(b.path(b.pathJoin(&.{ sub_path, entry.name })));
+        }
+    }
+}
+
+fn compileEmbeddedCObject(b: *std.Build, c_source: std.Build.LazyPath, obj_name: []const u8) std.Build.LazyPath {
+    const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-c", "-O2", "-x", "c" });
+    cc.addFileArg(c_source);
+    cc.addArg("-o");
+    return cc.addOutputFileArg(obj_name);
+}
 
 const AssetBlob = struct {
     rel_file: []const u8,
@@ -66,6 +146,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
         const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
         return .{
             .c_source = stub_c,
+            .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
             .mojo_include_dir = files.getDirectory(),
             .manifest_mojo = stub_mojo,
             .fail_step = &fail.step,
@@ -82,6 +163,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
         const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
         return .{
             .c_source = stub_c,
+            .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
             .mojo_include_dir = files.getDirectory(),
             .manifest_mojo = stub_mojo,
             .fail_step = &fail.step,
@@ -98,6 +180,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
         const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
         return .{
             .c_source = stub_c,
+            .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
             .mojo_include_dir = files.getDirectory(),
             .manifest_mojo = stub_mojo,
             .fail_step = &fail.step,
@@ -110,6 +193,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
         const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
         return .{
             .c_source = stub_c,
+            .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
             .mojo_include_dir = files.getDirectory(),
             .manifest_mojo = stub_mojo,
             .fail_step = &fail.step,
@@ -148,6 +232,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
             const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
             return .{
                 .c_source = stub_c,
+                .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
                 .mojo_include_dir = files.getDirectory(),
                 .manifest_mojo = stub_mojo,
                 .fail_step = &fail.step,
@@ -187,6 +272,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
     const manifest_mojo = files.add(options.manifest_module_name, mojo_text);
     return .{
         .c_source = c_source,
+        .object_file = compileEmbeddedCObject(b, c_source, "embedded_vite_assets.o"),
         .mojo_include_dir = files.getDirectory(),
         .manifest_mojo = manifest_mojo,
         .fail_step = null,
@@ -455,12 +541,12 @@ fn stubCSource(b: *std.Build, symbol_name: []const u8) []const u8 {
 
 fn stubMojoManifest() []const u8 {
     return
-        \\"""Placeholder manifest generated when Vite `manifest.json` is missing."""
-        \\
-        \\
-        \\def asset_url[src: StaticString]() -> StaticString:
-        \\    comptime assert False, "Run Vite first (`pixi run cafe-assets`) to generate manifest.json"
-        \\    return ""
-        \\
+    \\"""Placeholder manifest generated when Vite `manifest.json` is missing."""
+    \\
+    \\
+    \\def asset_url[src: StaticString]() -> StaticString:
+    \\    comptime assert False, "Run Vite first (`pixi run cafe-assets`) to generate manifest.json"
+    \\    return ""
+    \\
     ;
 }

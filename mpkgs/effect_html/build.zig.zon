@@ -3,6 +3,8 @@
     .fingerprint = 0x119212edb6b360ad,
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
     .paths = .{ "build.zig", "build.zig.zon", "effect_html", "tests" },
 }

@@ -1293,6 +1293,8 @@ def emit_attrs_tuple[
     comptime n = len(attr_types)
     comptime if n == 0:
         return
+    if not sink.is_emitting():
+        return
     ref tup = rebind[Tuple[*attr_types]](attrs)
 
     # 1. Direct non-mergeable attributes
@@ -1581,3 +1583,33 @@ def rx[o: ImmOrigin](value: StringSpan[o]) -> StaticAttr["rx", o]:
 
 def ry[o: ImmOrigin](value: StringSpan[o]) -> StaticAttr["ry", o]:
     return StaticAttr["ry", o](value)
+
+
+# Standard WHATWG HTML5 Slot & Declarative Shadow DOM attributes
+def slot_attr[o: ImmOrigin](name: StringSpan[o]) -> StaticAttr["slot", o]:
+    """Standard HTML global `slot="..."` attribute for Shadow DOM slot projection.
+    """
+    return StaticAttr["slot", o](name)
+
+
+def shadowrootdelegatesfocus(
+    enabled: Bool = True,
+) -> StaticBoolAttr["shadowrootdelegatesfocus"]:
+    """Standard WHATWG Declarative Shadow DOM `shadowrootdelegatesfocus` attribute.
+    """
+    return StaticBoolAttr["shadowrootdelegatesfocus"](enabled)
+
+
+def shadowrootclonable(
+    enabled: Bool = True,
+) -> StaticBoolAttr["shadowrootclonable"]:
+    """Standard WHATWG Declarative Shadow DOM `shadowrootclonable` attribute."""
+    return StaticBoolAttr["shadowrootclonable"](enabled)
+
+
+def shadowrootserializable(
+    enabled: Bool = True,
+) -> StaticBoolAttr["shadowrootserializable"]:
+    """Standard WHATWG Declarative Shadow DOM `shadowrootserializable` attribute.
+    """
+    return StaticBoolAttr["shadowrootserializable"](enabled)

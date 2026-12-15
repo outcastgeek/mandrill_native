@@ -93,11 +93,11 @@ pub const default_targets = [_]TargetSpec{
 };
 
 pub fn configure(b: *std.Build, config: ProjectConfig) void {
-    const app_filter = b.option([]const u8, "app", "App name or 'all' (default: all)") orelse "all";
-    const target_filter = b.option([]const u8, "target-name", "Target name, group (macos/ios/linux/android/windows), or 'all' (default: all)") orelse "all";
-    const target_accelerator = b.option([]const u8, "target-accelerator", "Optional Mojo --target-accelerator value (e.g. 'none')");
+    const app_filter = sharedStringOption(b, "app", "App name or 'all' (default: all)") orelse "all";
+    const target_filter = sharedStringOption(b, "target-name", "Target name, group (macos/ios/linux/android/windows), or 'all' (default: all)") orelse "all";
+    const target_accelerator = sharedStringOption(b, "target-accelerator", "Optional Mojo --target-accelerator value (e.g. 'none')");
 
-    const lib_filter = b.option([]const u8, "library", "Library name or 'all'") orelse "all";
+    const lib_filter = sharedStringOption(b, "library", "Library name or 'all'") orelse "all";
     const pkgs_step = b.step("packages", "Precompile portable Mojo packages");
     const libraries_step = b.step("libraries", "Build native static archives");
     const shared_libraries_step = b.step("shared-libraries", "Build native shared libraries");
@@ -727,10 +727,155 @@ fn addPackageImport(command: *std.Build.Step.Run, pkg: std.Build.LazyPath) void 
     command.addFileInput(pkg);
 }
 
-fn matches(filter: []const u8, name: []const u8) bool {
+pub fn sharedStringOption(b: *std.Build, name: []const u8, description: []const u8) ?[]const u8 {
+    if (!b.available_options_map.contains(name)) {
+        return b.option([]const u8, name, description);
+    }
+    const provided = b.user_input_options.get(name) orelse return null;
+    return switch (provided) {
+        .scalar => |value| value,
+        else => null,
+    };
+}
+
+pub const TrackDirOptions = struct {
+    ignore_dirs: []const []const u8 = &.{
+        ".zig-cache",
+        "zig-out",
+        ".pixi",
+        ".git",
+        "node_modules",
+        "target",
+    },
+    track_root_dir: bool = true,
+};
+
+/// Recursively track all `.mojo` files under `sub_path` using make-time `addFileInput`
+/// and directory-entry tracking (`b.dependOnDirectoryContents` — NEVER configure-time
+/// `b.dependOnFileContents` on source files!).
+pub fn trackMojoDir(
+    b: *std.Build,
+    cmd: *std.Build.Step.Run,
+    sub_path: []const u8,
+    options: TrackDirOptions,
+) void {
+    const io = b.graph.io;
+    const is_root = std.mem.eql(u8, sub_path, ".");
+    var dir = b.root.openDir(io, sub_path, .{ .iterate = true }) catch |err| {
+        const fail = b.addFail(b.fmt("Cannot open Mojo source directory '{s}': {s}", .{ sub_path, @errorName(err) }));
+        cmd.step.dependOn(&fail.step);
+        return;
+    };
+    defer dir.close(io);
+    // Note: Zig 0.17's Cache.resolveAppendPath normalizes `b.path(".")` to an empty
+    // sub_path `""` relative to `build_root` when invoked via `--build-file <subdir>/build.zig`,
+    // causing `openat(dirfd, "") -> ENOENT -> FileSystemFailure` on macOS. Every nested
+    // non-ignored subdirectory still registers `b.dependOnDirectoryContents`.
+    if (!is_root) {
+        b.dependOnDirectoryContents(b.path(sub_path));
+    }
+
+    var it = dir.iterate();
+    while (it.next(io) catch |err| {
+        const fail = b.addFail(b.fmt("Cannot enumerate Mojo source directory '{s}': {s}", .{ sub_path, @errorName(err) }));
+        cmd.step.dependOn(&fail.step);
+        return;
+    }) |entry| {
+        if (entry.kind == .directory) {
+            var ignored = false;
+            for (options.ignore_dirs) |skip| {
+                if (std.mem.eql(u8, entry.name, skip)) {
+                    ignored = true;
+                    break;
+                }
+            }
+            if (ignored) continue;
+            const child = if (is_root) b.dupe(entry.name) else b.pathJoin(&.{ sub_path, entry.name });
+            trackMojoDir(b, cmd, child, .{
+                .ignore_dirs = options.ignore_dirs,
+                .track_root_dir = true,
+            });
+        } else if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".mojo")) {
+            const rel = if (is_root) b.dupe(entry.name) else b.pathJoin(&.{ sub_path, entry.name });
+            cmd.addFileInput(b.path(rel));
+        }
+    }
+}
+
+/// Add a 100%-cached compile-fail Mojo negative test emitting a `.neg.ok` stamp file
+/// (no `/tmp/*-$$.o` collisions under parallel `-jN` runs and zero re-execution on cache hit).
+pub fn addNegativeCompileTest(
+    b: *std.Build,
+    mojo_exe: []const u8,
+    src_path: []const u8,
+    include_dir_paths: []const []const u8,
+    include_lazy_dirs: []const std.Build.LazyPath,
+    input_files: []const std.Build.LazyPath,
+) *std.Build.Step.Run {
+    const stem = std.fs.path.stem(src_path);
+    const neg = b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        "mojo_bin=\"$1\"; src=\"$2\"; stamp=\"$3\"; shift 3; " ++
+            "tmp_obj=\"${stamp}.tmp.o\"; " ++
+            "\"$mojo_bin\" build --target-accelerator none --num-threads 1 -O0 --emit object \"$@\" \"$src\" -o \"$tmp_obj\" >/dev/null 2>&1; " ++
+            "rc=$?; rm -f \"$tmp_obj\"; " ++
+            "if [ $rc -eq 1 ]; then printf 'ok\\n' > \"$stamp\"; exit 0; fi; " ++
+            "rm -f \"$stamp\"; echo \"NEGATIVE TEST EXPECTED EXIT 1 BUT GOT $rc: $src\"; exit 1",
+        "_",
+        mojo_exe,
+    });
+    neg.setCwd(b.path("."));
+    neg.addFileArg(b.path(src_path));
+    _ = neg.addOutputFileArg(b.fmt("{s}.neg.ok", .{stem}));
+    for (include_lazy_dirs) |inc| {
+        neg.addArg("-I");
+        neg.addDirectoryArg(inc);
+    }
+    for (include_dir_paths) |inc| {
+        neg.addArgs(&.{ "-I", inc });
+    }
+    for (input_files) |inp| {
+        neg.addFileInput(inp);
+    }
+    return neg;
+}
+
+/// Resolve configurable `--num-threads` value for `mojo build` (`-Dmojo-threads=<N>`).
+pub fn resolveMojoThreads(b: *std.Build, default_threads: []const u8) []const u8 {
+    return sharedStringOption(b, "mojo-threads", "Number of threads passed to mojo build --num-threads") orelse default_threads;
+}
+
+/// Append Mojo runtime and platform system link flags using `-Dmojo-lib-dir` or `CONDA_PREFIX/lib`.
+pub fn addMojoRuntimeLinkFlagsEx(
+    b: *std.Build,
+    cc: *std.Build.Step.Run,
+    os: std.Target.Os.Tag,
+    darwin_frameworks: []const []const u8,
+) void {
+    const lib_dir = sharedStringOption(b, "mojo-lib-dir", "Directory containing Mojo runtime shared libraries") orelse blk: {
+        const prefix = b.graph.environ_map.get("CONDA_PREFIX") orelse {
+            const fail = b.addFail("Linking Mojo binaries requires -Dmojo-lib-dir or an active CONDA_PREFIX");
+            cc.step.dependOn(&fail.step);
+            return;
+        };
+        break :blk b.pathJoin(&.{ prefix, "lib" });
+    };
+    cc.addArgs(&.{ b.fmt("-L{s}", .{lib_dir}), "-lKGENCompilerRTShared", "-lAsyncRTMojoBindings" });
+    if (os.isDarwin()) {
+        cc.addArgs(&.{ b.fmt("-Wl,-rpath,{s}", .{lib_dir}), "-lc", "-liconv" });
+        for (darwin_frameworks) |fw| {
+            cc.addArgs(&.{ "-framework", fw });
+        }
+    } else if (os == .linux) {
+        cc.addArgs(&.{ "-Wl,--disable-new-dtags", b.fmt("-Wl,-rpath,{s}", .{lib_dir}), "-lc", "-lm", "-lpthread", "-ldl", "-lunwind" });
+    }
+}
+
+pub fn matches(filter: []const u8, name: []const u8) bool {
     return std.mem.eql(u8, filter, "all") or std.mem.eql(u8, filter, name);
 }
 
-fn matchesTarget(filter: []const u8, spec: TargetSpec) bool {
+pub fn matchesTarget(filter: []const u8, spec: TargetSpec) bool {
     return matches(filter, spec.name) or std.mem.eql(u8, filter, spec.group);
 }

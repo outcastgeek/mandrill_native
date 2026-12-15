@@ -199,9 +199,10 @@ struct StaticGrantPolicy[SelfLifetimeSecs: Int64, RecentLifetimeSecs: Int64](
 
 @fieldwise_init
 struct CookiePolicy(Copyable, Movable, UnsafeAuditedCapture):
-    """Explicit cookie session configuration."""
+    """Explicit cookie session and browser-context path configuration."""
 
     var cookie_name: String
+    var cookie_path: String
     var same_site: UInt8
     var secure: Bool
     var http_only: Bool
@@ -215,6 +216,7 @@ struct CookiePolicy(Copyable, Movable, UnsafeAuditedCapture):
 
     def __init__(out self, *, copy: Self):
         self.cookie_name = copy.cookie_name.copy()
+        self.cookie_path = copy.cookie_path.copy()
         self.same_site = copy.same_site
         self.secure = copy.secure
         self.http_only = copy.http_only

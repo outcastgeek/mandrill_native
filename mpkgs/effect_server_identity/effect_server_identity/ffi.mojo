@@ -259,6 +259,7 @@ struct CIdentityConfig(Copyable, ImplicitlyCopyable, Movable):
     var cookie_allow_refresh: UInt8
     var auth_scheme: CIdentitySlice
     var cookie_name: CIdentitySlice
+    var cookie_path: CIdentitySlice
     var trusted_origin: CIdentitySlice
     var initial_keyring_xml: CIdentitySlice
     var passkey_rp_id: CIdentitySlice
@@ -363,7 +364,7 @@ def assert_identity_c_abi_layouts():
     comptime assert align_of[CIdentityDemand]() == 8
     comptime assert size_of[CIdentityMemoryReport]() == 216
     comptime assert align_of[CIdentityMemoryReport]() == 8
-    comptime assert size_of[CIdentityConfig]() == 208
+    comptime assert size_of[CIdentityConfig]() == 224
     comptime assert align_of[CIdentityConfig]() == 8
     comptime assert size_of[CIdentityOpOutcome]() == 80
     comptime assert align_of[CIdentityOpOutcome]() == 8

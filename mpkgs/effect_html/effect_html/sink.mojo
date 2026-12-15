@@ -216,6 +216,7 @@ struct HtmlError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     comptime KIND_INVALID_ATTR_NAME = 5
     comptime KIND_INVALID_TAG_NAME = 6
     comptime KIND_UNSAFE_URL = 7
+    comptime KIND_INVALID_STREAM_OUTLET = 8
 
     var _kind: Int
     var _memory: Optional[MemoryError]
@@ -256,6 +257,10 @@ struct HtmlError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     def unsafe_url() -> Self:
         return Self(Self.KIND_UNSAFE_URL)
 
+    @staticmethod
+    def invalid_stream_outlet() -> Self:
+        return Self(Self.KIND_INVALID_STREAM_OUTLET)
+
     def kind(self) -> Int:
         return self._kind
 
@@ -279,6 +284,9 @@ struct HtmlError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
 
     def is_unsafe_url(self) -> Bool:
         return self._kind == Self.KIND_UNSAFE_URL
+
+    def is_invalid_stream_outlet(self) -> Bool:
+        return self._kind == Self.KIND_INVALID_STREAM_OUTLET
 
     def memory_error(self) -> Optional[MemoryError]:
         return self._memory.copy()
@@ -310,6 +318,8 @@ struct HtmlError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
             writer.write("HtmlError.InvalidTagName")
         elif self._kind == Self.KIND_UNSAFE_URL:
             writer.write("HtmlError.UnsafeUrl")
+        elif self._kind == Self.KIND_INVALID_STREAM_OUTLET:
+            writer.write("HtmlError.InvalidStreamOutlet")
         else:
             writer.write("HtmlError.Unknown(", self._kind, ")")
 
@@ -424,13 +434,18 @@ comptime _SSE_PREFIX_NONE = UInt8(0)
 comptime _SSE_PREFIX_ELEMENTS = UInt8(1)
 comptime _SSE_PREFIX_SIGNALS = UInt8(2)
 
+comptime _STREAM_PHASE_ALL = UInt8(0)
+comptime _STREAM_PHASE_PREFIX = UInt8(1)
+comptime _STREAM_PHASE_SUFFIX = UInt8(2)
+
 
 struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     """Zero-allocation, sticky-failure UTF-8 HTML sink over a consumer-owned byte span.
 
-    Supports both direct writing into a `RegionAllocation` / stack `Array` and a
-    zero-write counting mode (`HtmlSink.measuring(max_bytes)`) used to compute exact
-    allocation sizes before reserving a single exact-fit `RegionAllocation`.
+    Supports direct writing into a `RegionAllocation` / stack `Array`, zero-write
+    counting (`HtmlSink.measuring(max_bytes)`), and single-tree prefix/suffix split
+    modes (`prefix`/`suffix`/`measuring_prefix`/`measuring_suffix`) for streaming SSR
+    around a single `StreamOutletNode` with zero partial HTML string fragments.
     """
 
     var _buf: Span[mut=True, UInt8, Self.origin]
@@ -438,14 +453,24 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     var _len: Int
     var _counting: Bool
     var _sse_prefix_mode: UInt8
+    var _stream_phase: UInt8
+    var _emitting: Bool
+    var _outlet_count: Int
     var _error: Optional[HtmlError]
 
-    def __init__(out self, buf: Span[mut=True, UInt8, Self.origin]):
+    def __init__(
+        out self,
+        buf: Span[mut=True, UInt8, Self.origin],
+        stream_phase: UInt8 = _STREAM_PHASE_ALL,
+    ):
         self._buf = buf
         self._cap = len(buf)
         self._len = 0
         self._counting = False
         self._sse_prefix_mode = _SSE_PREFIX_NONE
+        self._stream_phase = stream_phase
+        self._emitting = stream_phase != _STREAM_PHASE_SUFFIX
+        self._outlet_count = 0
         self._error = None
 
     def __init__(
@@ -453,12 +478,16 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
         *,
         _counting_buf: Span[mut=True, UInt8, Self.origin],
         max_bytes: Int,
+        stream_phase: UInt8 = _STREAM_PHASE_ALL,
     ):
         self._buf = _counting_buf
         self._cap = max_bytes
         self._len = 0
         self._counting = True
         self._sse_prefix_mode = _SSE_PREFIX_NONE
+        self._stream_phase = stream_phase
+        self._emitting = stream_phase != _STREAM_PHASE_SUFFIX
+        self._outlet_count = 0
         self._error = None
 
     @staticmethod
@@ -474,6 +503,76 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
                 MemoryError(MemoryError.InvalidLayout, max_bytes, 0)
             )
         return sink^
+
+    @staticmethod
+    def measuring_prefix(max_bytes: Int) -> HtmlSink[MutUntrackedOrigin]:
+        """Measure bytes emitted strictly before the single `StreamOutletNode`.
+        """
+        var empty = Span[mut=True, UInt8, MutUntrackedOrigin]()
+        var sink = HtmlSink[MutUntrackedOrigin](
+            _counting_buf=empty,
+            max_bytes=max_bytes,
+            stream_phase=_STREAM_PHASE_PREFIX,
+        )
+        if max_bytes < 0:
+            sink._error = HtmlError.memory(
+                MemoryError(MemoryError.InvalidLayout, max_bytes, 0)
+            )
+        return sink^
+
+    @staticmethod
+    def measuring_suffix(max_bytes: Int) -> HtmlSink[MutUntrackedOrigin]:
+        """Measure bytes emitted strictly after the single `StreamOutletNode`.
+        """
+        var empty = Span[mut=True, UInt8, MutUntrackedOrigin]()
+        var sink = HtmlSink[MutUntrackedOrigin](
+            _counting_buf=empty,
+            max_bytes=max_bytes,
+            stream_phase=_STREAM_PHASE_SUFFIX,
+        )
+        if max_bytes < 0:
+            sink._error = HtmlError.memory(
+                MemoryError(MemoryError.InvalidLayout, max_bytes, 0)
+            )
+        return sink^
+
+    @staticmethod
+    def prefix[o: MutOrigin](buf: Span[mut=True, UInt8, o]) -> HtmlSink[o]:
+        """Construct a sink emitting only the prefix before `StreamOutletNode`.
+        """
+        return HtmlSink[o](buf, _STREAM_PHASE_PREFIX)
+
+    @staticmethod
+    def suffix[o: MutOrigin](buf: Span[mut=True, UInt8, o]) -> HtmlSink[o]:
+        """Construct a sink emitting only the balanced suffix after `StreamOutletNode`.
+        """
+        return HtmlSink[o](buf, _STREAM_PHASE_SUFFIX)
+
+    @inline(.always)
+    def is_emitting(self) -> Bool:
+        return self._emitting and not self._error
+
+    @inline(.always)
+    def outlet_count(self) -> Int:
+        return self._outlet_count
+
+    @inline(.always)
+    def mark_stream_outlet(mut self):
+        """Record a `StreamOutletNode` boundary and flip emission for prefix/suffix splits.
+        """
+        if self._error:
+            return
+        self._outlet_count += 1
+        if self._stream_phase == _STREAM_PHASE_PREFIX:
+            if self._outlet_count == 1:
+                self._emitting = False
+            else:
+                self._error = HtmlError.invalid_stream_outlet()
+        elif self._stream_phase == _STREAM_PHASE_SUFFIX:
+            if self._outlet_count == 1:
+                self._emitting = True
+            else:
+                self._error = HtmlError.invalid_stream_outlet()
 
     @inline(.always)
     def checkpoint(self) -> Int:
@@ -552,13 +651,22 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
             raise err.copy()
         return self._len
 
+    def finish_split(self) raises HtmlError -> Int:
+        """Finish a prefix/suffix split pass, verifying exactly one `StreamOutletNode` was seen.
+        """
+        if case .some(err) = self._error:
+            raise err.copy()
+        if self._outlet_count != 1:
+            raise HtmlError.invalid_stream_outlet()
+        return self._len
+
     @inline(.always)
     def _set_sse_prefix_mode(mut self, mode: UInt8):
         self._sse_prefix_mode = mode
 
     @inline(.always)
     def _write_raw_unchecked(mut self, bytes: Span[mut=False, UInt8, _]):
-        if self._error:
+        if self._error or not self._emitting:
             return
         var n = len(bytes)
         if n == 0:
@@ -580,7 +688,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
 
     def write_bytes(mut self, bytes: Span[mut=False, UInt8, _]):
         """Write raw bytes into the sink (with bulk memcpy fast path)."""
-        if self._error:
+        if self._error or not self._emitting:
             return
         var n = len(bytes)
         if n == 0:
@@ -610,7 +718,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
 
     @inline(.always)
     def write_byte(mut self, b: UInt8):
-        if self._error:
+        if self._error or not self._emitting:
             return
         if self._sse_prefix_mode != _SSE_PREFIX_NONE and b == UInt8(0x0A):
             if self._sse_prefix_mode == _SSE_PREFIX_ELEMENTS:
@@ -645,7 +753,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_int(mut self, value: Int):
         """Format a signed integer directly into the sink with zero heap allocations.
         """
-        if self._error:
+        if self._error or not self._emitting:
             return
         var buf = Array[UInt8, _MAX_INT64_DECIMAL_BYTES](fill=UInt8(0))
         var pos = _MAX_INT64_DECIMAL_BYTES
@@ -675,7 +783,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_escaped_bytes(mut self, bytes: Span[mut=False, UInt8, _]):
         """Fast-path bulk-copy HTML escaping: escapes `& < > \" '`, `\\r` -> `&#13;`, rejects `\\0`.
         """
-        if self._error:
+        if self._error or not self._emitting:
             return
         var mark = self._len
         var n = len(bytes)
@@ -746,7 +854,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
         neutralizes `javascript:` / `vbscript:` schemes (case-insensitively) to empty
         output. Safe URLs are emitted with full attribute escaping (and NUL rejection).
         """
-        if self._error:
+        if self._error or not self._emitting:
             return
         var raw = url.as_bytes()
         if not is_safe_url_bytes(raw):
@@ -757,7 +865,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_strict_url(mut self, url: StringSpan):
         """Strict URL check: sets sticky `HtmlError.UnsafeUrl` on `javascript:`/`vbscript:`.
         """
-        if self._error:
+        if self._error or not self._emitting:
             return
         var raw = url.as_bytes()
         if not is_safe_url_bytes(raw):
@@ -768,7 +876,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_raw_text_checked(mut self, content: StringSpan):
         """Emit raw-text `<script>`/`<style>` content, refusing `\\0`, `</script`, `</style`, `<!--`.
         """
-        if self._error:
+        if self._error or not self._emitting:
             return
         var mark = self._len
         var raw = content.as_bytes()
@@ -788,7 +896,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_comment_checked(mut self, comment: StringSpan):
         """Emit HTML comment body, refusing `\\0`, `-->`, `--!>`, leading `>`/`->`, trailing `<!-`.
         """
-        if self._error:
+        if self._error or not self._emitting:
             return
         var mark = self._len
         var raw = comment.as_bytes()
@@ -808,7 +916,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_script_json_escaped(mut self, json: StringSpan):
         """Emit JSON safely inside `<script>` by escaping `<` -> `\\u003c`, `>` -> `\\u003e`, `&` -> `\\u0026`.
         """
-        if self._error:
+        if self._error or not self._emitting:
             return
         var mark = self._len
         var raw = json.as_bytes()

@@ -37,8 +37,12 @@ from .elements import (
     NoncedScriptNode,
     NoncedStyleNode,
     OptionalNode,
+    SHADOW_ROOT_CLOSED,
+    SHADOW_ROOT_OPEN,
     ScriptJsonNode,
+    ShadowRootNode,
     StaticTextNode,
+    StreamOutletNode,
     TextAreaElement,
     TextNode,
     TrustedHtmlNode,
@@ -562,6 +566,27 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
     ](self, var attrs: A, var children: C) -> Element["template", A, C]:
         return Element["template", A, C](attrs^, children^)
 
+    def shadow_root[
+        mode: StaticString = SHADOW_ROOT_OPEN,
+        A: __TupleLike & Movable & Deinitable = Tuple[],
+        C: __TupleLike & Movable & Deinitable = Tuple[],
+    ](self, var attrs: A, var children: C) -> ShadowRootNode[mode, A, C]:
+        """Emit standard WHATWG Declarative Shadow DOM `<template shadowrootmode="open|closed">`.
+        """
+        return ShadowRootNode[mode, A, C](attrs^, children^)
+
+    def slot[
+        A: __TupleLike & Movable & Deinitable,
+        C: __TupleLike & Movable & Deinitable,
+    ](self, var attrs: A, var children: C) -> Element["slot", A, C]:
+        """Emit standard HTML5 `<slot ...>fallback</slot>` element."""
+        return Element["slot", A, C](attrs^, children^)
+
+    def stream_outlet(self) -> StreamOutletNode:
+        """Zero-size streaming split marker inside ONE complete HTML document or element tree.
+        """
+        return StreamOutletNode()
+
     # -----------------------------------------------------------------------
     # Capability-Gated Security & Hypermedia Builders (`comptime assert`)
     # -----------------------------------------------------------------------
@@ -845,6 +870,28 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
 
     def open_(self, enabled: Bool = True) -> StaticBoolAttr["open"]:
         return StaticBoolAttr["open"](enabled)
+
+    def slot_attr[
+        o: ImmOrigin
+    ](self, val: StringSpan[o]) -> StaticAttr["slot", o]:
+        """Emit standard global `slot="..."` attribute for Shadow DOM projection.
+        """
+        return StaticAttr["slot", o](val)
+
+    def shadowrootdelegatesfocus(
+        self, enabled: Bool = True
+    ) -> StaticBoolAttr["shadowrootdelegatesfocus"]:
+        return StaticBoolAttr["shadowrootdelegatesfocus"](enabled)
+
+    def shadowrootclonable(
+        self, enabled: Bool = True
+    ) -> StaticBoolAttr["shadowrootclonable"]:
+        return StaticBoolAttr["shadowrootclonable"](enabled)
+
+    def shadowrootserializable(
+        self, enabled: Bool = True
+    ) -> StaticBoolAttr["shadowrootserializable"]:
+        return StaticBoolAttr["shadowrootserializable"](enabled)
 
     # ARIA convenience methods
     def role[o: ImmOrigin](self, val: StringSpan[o]) -> StaticAttr["role", o]:

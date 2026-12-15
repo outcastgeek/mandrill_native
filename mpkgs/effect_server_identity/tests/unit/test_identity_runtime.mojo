@@ -1017,6 +1017,7 @@ def _identity_service_config() -> IdentityServiceConfig:
     var gp = StaticGrantPolicy[600, 180]().to_grant_policy()
     var cp = CookiePolicy(
         cookie_name=String(".Id.MojoTest"),
+        cookie_path=String("/"),
         same_site=COOKIE_SAMESITE_LAX,
         secure=False,
         http_only=True,

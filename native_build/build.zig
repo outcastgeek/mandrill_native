@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const mojo = @import("mojo.zig");
 pub const rust = @import("rust.zig");
 pub const cmake = @import("cmake.zig");
 pub const vite_assets = @import("vite_assets.zig");

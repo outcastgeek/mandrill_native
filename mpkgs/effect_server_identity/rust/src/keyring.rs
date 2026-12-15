@@ -460,12 +460,14 @@ fn normalize_csrf_headers(
     Ok(Cow::Borrowed(headers))
 }
 
-/// Wrapper over untouched `BrowserSecurityPolicy<B>` accepting native and `X-CSRF-Token` headers.
+/// Wrapper over untouched `BrowserSecurityPolicy<B>` accepting native and `X-CSRF-Token` headers
+/// and applying the consumer's explicitly configured cookie `Path` attribute via `cookie::Cookie`.
 ///
 /// Preserves strict origin, context-cookie, SHA-256 session-binding, and constant-time token
 /// verification while accepting either `X-Identity-CSRF` or a single non-conflicting `X-CSRF-Token`.
 pub struct BridgeBrowserSecurity<B> {
     inner: BrowserSecurityPolicy<B>,
+    cookie_path: String,
 }
 
 impl<B: BrowserContextStore> BrowserRequestSecurity for BridgeBrowserSecurity<B> {
@@ -474,7 +476,20 @@ impl<B: BrowserContextStore> BrowserRequestSecurity for BridgeBrowserSecurity<B>
     }
 
     async fn issue(&self, headers: &http::HeaderMap) -> axum::response::Response {
-        self.inner.issue(headers).await
+        let mut resp = self.inner.issue(headers).await;
+        if let Some(raw) = resp
+            .headers()
+            .get(http::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            && let Ok(mut parsed) = cookie::Cookie::parse(raw.to_owned())
+        {
+            parsed.set_path(self.cookie_path.clone());
+            if let Ok(rewritten) = parsed.to_string().parse::<http::HeaderValue>() {
+                resp.headers_mut()
+                    .insert(http::header::SET_COOKIE, rewritten);
+            }
+        }
+        resp
     }
 
     async fn authorize(&self, headers: &http::HeaderMap) -> Result<(), http::StatusCode> {
@@ -518,6 +533,7 @@ pub enum BridgeBrowserPolicy {
         configuration: StorageConfiguration,
         origins: Vec<String>,
         cookie: String,
+        cookie_path: String,
     },
 }
 
@@ -528,21 +544,31 @@ impl BridgeBrowserPolicy {
         Self::Disabled
     }
 
-    /// Validate exact trusted origins and cookie name through untouched `BrowserSecurityPolicy::new`.
+    /// Validate exact trusted origins, cookie name, and explicit consumer cookie path.
     ///
     /// # Errors
-    /// Returns `IdentityError::Policy` on invalid origin or cookie name.
+    /// Returns `IdentityError::Policy` on invalid origin, cookie name, or cookie path.
     pub fn new<B: NativeBackend + BrowserContextStore>(
         backend: &B,
         origins: Vec<String>,
         cookie: String,
+        cookie_path: String,
     ) -> Result<Self, IdentityError> {
+        if cookie_path.is_empty()
+            || !cookie_path.starts_with('/')
+            || cookie_path
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b';')
+        {
+            return Err(IdentityError::Policy(http::StatusCode::BAD_REQUEST));
+        }
         BrowserSecurityPolicy::new(origins.clone(), backend.clone(), cookie.clone())
             .map_err(IdentityError::Policy)?;
         Ok(Self::Enabled {
             configuration: backend.configuration(),
             origins,
             cookie,
+            cookie_path,
         })
     }
 }
@@ -559,6 +585,7 @@ impl<B: NativeBackend + BrowserContextStore> BrowserComponents<B> for BridgeBrow
             configuration,
             origins,
             cookie,
+            cookie_path,
         } = self
         else {
             return Err(IdentityError::MissingPolicy("browser"));
@@ -569,7 +596,10 @@ impl<B: NativeBackend + BrowserContextStore> BrowserComponents<B> for BridgeBrow
         let inner = BrowserSecurityPolicy::new(origins.clone(), backend, cookie.clone())
             .map_err(IdentityError::Policy)?
             .with_utc_now(clock.callable());
-        Ok(BridgeBrowserSecurity { inner })
+        Ok(BridgeBrowserSecurity {
+            inner,
+            cookie_path: cookie_path.clone(),
+        })
     }
 }
 

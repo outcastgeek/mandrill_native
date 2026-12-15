@@ -29,6 +29,7 @@ native-interop = { path = "../../../crates/native_interop" }
 # Feature-unification only (`memory` store feature for untouched `crates/effect_server_identity`);
 # `src/` exclusively imports identity types via `effect_server_identity::native::identity::*`.
 identity_rs = { git = "https://github.com/OUTCASTGEEK-TECH/identity.rs.git", rev = "7ba00864e5fcf1b45a007d7ef689f3500fb7c922", default-features = false, features = ["memory"] }
+cookie = "0.18.2"
 http-body-util = "0.1.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

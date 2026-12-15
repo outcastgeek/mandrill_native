@@ -1166,6 +1166,7 @@ name = "effect-server-identity-mojo-bridge"
 version = "0.1.0"
 dependencies = [
  "asgi-server-core",
+ "cookie",
  "effect",
  "effect-server",
  "effect-server-identity",

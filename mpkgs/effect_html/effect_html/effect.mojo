@@ -71,6 +71,65 @@ def render_to_allocation[
     return region_alloc^
 
 
+def measure_split_html[
+    Node: HtmlNode
+](
+    node: Node, max_prefix_bytes: Int, max_suffix_bytes: Int
+) raises HtmlError -> Tuple[Int, Int]:
+    """Validate and measure `(prefix_bytes, suffix_bytes)` of one complete `HtmlNode` tree split at `StreamOutletNode`.
+
+    Rejects missing (`0`) or duplicate (`> 1`) outlets, security breakouts, and byte-cap
+    overflows across BOTH halves before allocating any regional memory.
+    """
+    var prefix_sink = HtmlSink[MutUntrackedOrigin].measuring_prefix(
+        max_prefix_bytes
+    )
+    node.emit_node(prefix_sink)
+    var prefix_len = prefix_sink.finish_split()
+
+    var suffix_sink = HtmlSink[MutUntrackedOrigin].measuring_suffix(
+        max_suffix_bytes
+    )
+    node.emit_node(suffix_sink)
+    var suffix_len = suffix_sink.finish_split()
+    return (prefix_len, suffix_len)
+
+
+def render_split_allocations[
+    Node: HtmlNode
+](
+    node: Node,
+    alloc: RegionAllocator,
+    max_prefix_bytes: Int,
+    max_suffix_bytes: Int,
+) raises HtmlError -> Tuple[RegionAllocation, RegionAllocation]:
+    """Render one complete `HtmlNode` tree split at `StreamOutletNode` into exact-fit `(prefix, suffix)` `RegionAllocation`s.
+    """
+    var prefix_len, suffix_len = measure_split_html(
+        node, max_prefix_bytes, max_suffix_bytes
+    )
+    var prefix_alloc: RegionAllocation
+    try:
+        prefix_alloc = alloc.allocate_bytes(prefix_len, 1)
+    except mem_err:
+        raise HtmlError.memory(mem_err)
+    var suffix_alloc: RegionAllocation
+    try:
+        suffix_alloc = alloc.allocate_bytes(suffix_len, 1)
+    except mem_err:
+        _ = prefix_alloc^
+        raise HtmlError.memory(mem_err)
+    if prefix_len > 0:
+        var psink = HtmlSink.prefix(prefix_alloc.mutable_span())
+        node.emit_node(psink)
+        _ = psink.finish_split()
+    if suffix_len > 0:
+        var ssink = HtmlSink.suffix(suffix_alloc.mutable_span())
+        node.emit_node(ssink)
+        _ = ssink.finish_split()
+    return (prefix_alloc^, suffix_alloc^)
+
+
 struct _RenderAllocCapture[Node: HtmlNode & UnsafeAuditedCapture](
     Movable, UnsafeAuditedCapture
 ):

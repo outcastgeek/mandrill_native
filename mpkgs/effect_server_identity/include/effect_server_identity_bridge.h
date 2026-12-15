@@ -190,6 +190,7 @@ typedef struct IdentityConfig {
     uint8_t cookie_allow_refresh;
     MojoSlice auth_scheme;
     MojoSlice cookie_name;
+    MojoSlice cookie_path;
     MojoSlice trusted_origin;
     MojoSlice initial_keyring_xml;
     MojoSlice passkey_rp_id;

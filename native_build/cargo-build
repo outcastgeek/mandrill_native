@@ -3,7 +3,7 @@ set -eu
 # All paths are supplied as build graph arguments, including generated sources.
 cargo_exe=$1
 project_dir=$2
-target_dir=$3
+default_target_dir=$3
 support_dir=$4
 zig_exe=$5
 rust_target=$6
@@ -11,6 +11,15 @@ zig_target=$7
 rustup_exe=$8
 toolchain=$9
 shift 9
+profile=$1
+archive_name=$2
+archive_out=$3
+shift 3
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    target_dir="$CARGO_TARGET_DIR"
+else
+    target_dir="$default_target_dir"
+fi
 case "$target_dir" in
     /*) ;;
     *) target_dir="$PWD/$target_dir" ;;
@@ -18,6 +27,10 @@ esac
 case "$support_dir" in
     /*) ;;
     *) support_dir="$PWD/$support_dir" ;;
+esac
+case "$archive_out" in
+    /*) ;;
+    *) archive_out="$PWD/$archive_out" ;;
 esac
 export ZIG_RUST_TARGET="$rust_target" ZIG_RUST_ZIG="$zig_exe"
 if [ -n "$zig_target" ]; then
@@ -28,9 +41,29 @@ if [ -n "$zig_target" ]; then
     export "CC_${cc_target_var}=$support_dir/zcc"
     export "CXX_${cc_target_var}=$support_dir/zcxx"
     export "AR_${cc_target_var}=$support_dir/zar"
+    src_archive="$target_dir/$rust_target/$profile/$archive_name"
+else
+    # Native host build: omit `--target` so Zig builds share 100% of compiled `.rlib`s
+    # in `<target_dir>/{debug,release}` with CLI `cargo check` / `clippy` / `test`.
+    src_archive="$target_dir/$profile/$archive_name"
 fi
+mkdir -p "$target_dir"
 cd "$project_dir"
 if [ "$toolchain" != - ]; then
-    exec "$rustup_exe" run "$toolchain" "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@"
+    if [ -n "$zig_target" ]; then
+        "$rustup_exe" run "$toolchain" "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@"
+    else
+        "$rustup_exe" run "$toolchain" "$cargo_exe" build --target-dir "$target_dir" "$@"
+    fi
+else
+    if [ -n "$zig_target" ]; then
+        "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@"
+    else
+        "$cargo_exe" build --target-dir "$target_dir" "$@"
+    fi
 fi
-exec "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@"
+mkdir -p "$(dirname "$archive_out")"
+if [ ! -e "$archive_out" ] || ! [ "$src_archive" -ef "$archive_out" ]; then
+    rm -f "$archive_out"
+    ln "$src_archive" "$archive_out" 2>/dev/null || cp -f "$src_archive" "$archive_out"
+fi

@@ -429,6 +429,8 @@ struct CommentNode[origin: ImmOrigin](
         self.text = text
 
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
         var mark = sink.checkpoint()
         sink.write_static["<!--"]()
         sink.write_comment_checked(self.text)
@@ -490,6 +492,8 @@ struct NoncedScriptNode[
         self.code = code
 
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
         var mark = sink.checkpoint()
         sink.write_static["<script"]()
         emit_attrs_tuple(self.attrs, sink)
@@ -533,6 +537,8 @@ struct ScriptJsonNode[
         self.json = json
 
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
         var mark = sink.checkpoint()
         sink.write_static['<script type="application/json"']()
         emit_attrs_tuple(self.attrs, sink)
@@ -577,6 +583,8 @@ struct NoncedStyleNode[
         self.css = css
 
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
         var mark = sink.checkpoint()
         sink.write_static["<style"]()
         emit_attrs_tuple(self.attrs, sink)
@@ -614,6 +622,8 @@ struct CsrfHiddenInputNode[
         self.token = token
 
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
         var mark = sink.checkpoint()
         if len(self.field_name.as_bytes()) == 0:
             sink.set_error(HtmlError.invalid_attribute_name())
@@ -625,3 +635,72 @@ struct CsrfHiddenInputNode[
         sink.write_static['">']()
         if sink.has_error():
             sink.rollback(mark)
+
+
+# ---------------------------------------------------------------------------
+# 5. Standard WHATWG Declarative Shadow DOM & Single-Tree Stream Outlet
+# ---------------------------------------------------------------------------
+
+comptime SHADOW_ROOT_OPEN: StaticString = "open"
+comptime SHADOW_ROOT_CLOSED: StaticString = "closed"
+
+
+struct ShadowRootNode[
+    Mode: StaticString,
+    Attrs: __TupleLike & Movable & Deinitable,
+    Children: __TupleLike & Movable & Deinitable,
+](HtmlNode, UnsafeAuditedCapture):
+    """Standard WHATWG Declarative Shadow DOM `<template shadowrootmode="open|closed">`.
+    """
+
+    var attrs: Self.Attrs
+    var children: Self.Children
+
+    @staticmethod
+    def audit_capture():
+        require_owned_capture[Self.Attrs]()
+        require_owned_capture[Self.Children]()
+
+    def __init__(out self, var attrs: Self.Attrs, var children: Self.Children):
+        comptime assert (
+            Self.Mode == SHADOW_ROOT_OPEN or Self.Mode == SHADOW_ROOT_CLOSED
+        ), "ShadowRootNode mode must be 'open' or 'closed'"
+        validate_attr_tuple[Self.Attrs]()
+        validate_node_tuple[Self.Children]()
+        self.attrs = attrs^
+        self.children = children^
+
+    def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
+        sink.write_static['<template shadowrootmode="']()
+        sink.write_static[Self.Mode]()
+        sink.write_byte(UInt8(ord('"')))
+        emit_attrs_tuple(self.attrs, sink)
+        if sink.has_error():
+            return
+        sink.write_byte(UInt8(ord(">")))
+        emit_node_tuple(self.children, sink)
+        if sink.has_error():
+            return
+        sink.write_static["</template>"]()
+
+
+struct StreamOutletNode(
+    Copyable, HtmlNode, ImplicitlyCopyable, UnsafeAuditedCapture
+):
+    """Zero-size streaming split marker inside ONE complete, statically balanced `HtmlNode` tree.
+
+    Eliminates manual partial-HTML fragments (`"</body></html>"`): `render_split_allocations`
+    and `stream_html_suspense` emit everything before this marker immediately as Chunk 1
+    and emit every auto-balanced closing tag and trailing sibling after this marker as the
+    final chunk once all streamed chunks settle.
+    """
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(out self):
+        pass
+
+    def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
+        sink.mark_stream_outlet()

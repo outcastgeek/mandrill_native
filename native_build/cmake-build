@@ -2,26 +2,38 @@
 set -eu
 cmake_exe=$1
 source_dir=$2
-install_dir=$3
-support_dir=$4
-zig_exe=$5
-rust_target=$6
-zig_target=$7
-build_type=$8
-system_name=$9
+build_dir=$3
+install_dir=$4
+support_dir=$5
+zig_exe=$6
+rust_target=$7
+zig_target=$8
+build_type=$9
 shift 9
-system_processor=$1
-target_mode=$2
-prefix_count=$3
-shift 3
+system_name=$1
+system_processor=$2
+target_mode=$3
+prefix_count=$4
+shift 4
 prefix_path=
 while [ "$prefix_count" -gt 0 ]; do
     if [ -n "$prefix_path" ]; then prefix_path="$prefix_path;$1"; else prefix_path=$1; fi
     prefix_count=$((prefix_count - 1))
     shift
 done
+case "$build_dir" in
+    /*) ;;
+    *) build_dir="$PWD/$build_dir" ;;
+esac
+case "$install_dir" in
+    /*) ;;
+    *) install_dir="$PWD/$install_dir" ;;
+esac
+case "$support_dir" in
+    /*) ;;
+    *) support_dir="$PWD/$support_dir" ;;
+esac
 export ZIG_RUST_TARGET="$rust_target" ZIG_RUST_ZIG="$zig_exe" ZIG_RUST_ZIG_TARGET="$zig_target"
-build_dir="$install_dir/build"
 if [ "$target_mode" = cross ]; then
     set -- "-DCMAKE_SYSTEM_NAME=$system_name" "-DCMAKE_SYSTEM_PROCESSOR=$system_processor" "-DCMAKE_FIND_ROOT_PATH=$prefix_path" "$@"
 fi
@@ -55,6 +67,7 @@ esac
 if [ -n "${ZIG_RUST_APPLE_DEPLOYMENT_TARGET:-}" ]; then
     set -- "-DCMAKE_OSX_DEPLOYMENT_TARGET=$ZIG_RUST_APPLE_DEPLOYMENT_TARGET" "$@"
 fi
+mkdir -p "$build_dir" "$install_dir"
 "$cmake_exe" -S "$source_dir" -B "$build_dir" \
     "-DCMAKE_INSTALL_PREFIX=$install_dir" "-DCMAKE_INSTALL_LIBDIR=lib" \
     "-DCMAKE_BUILD_TYPE=$build_type" "-DCMAKE_PREFIX_PATH=$prefix_path" \
@@ -63,5 +76,5 @@ fi
     "-DCMAKE_RANLIB=$support_dir/zranlib" \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF \
     -DBUILD_TESTING=OFF -DPERFORM_HEADER_CHECK=OFF "$@"
-"$cmake_exe" --build "$build_dir" --config "$build_type"
+"$cmake_exe" --build "$build_dir" --config "$build_type" --parallel
 "$cmake_exe" --install "$build_dir" --config "$build_type"

@@ -45,6 +45,22 @@ from .sink import (
     _SSE_PREFIX_NONE,
     _SSE_PREFIX_SIGNALS,
 )
+from .stream_writer import (
+    finish_html_bytes,
+    finish_html_stream,
+    render_split_html,
+    send_html_chunk,
+    start_html_stream,
+    stream_html_split_with_slot,
+)
+from .suspense import (
+    SuspenseBoundary,
+    SuspenseStreamDemand,
+    SuspenseStreamPlan,
+    make_suspense_boundary,
+    make_suspense_boundary_with_timeout,
+    stream_html_suspense,
+)
 
 
 # ---------------------------------------------------------------------------

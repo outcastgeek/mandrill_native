@@ -367,6 +367,7 @@ pub struct IdentityConfig {
     pub cookie_allow_refresh: u8,
     pub auth_scheme: MojoSlice,
     pub cookie_name: MojoSlice,
+    pub cookie_path: MojoSlice,
     pub trusted_origin: MojoSlice,
     pub initial_keyring_xml: MojoSlice,
     pub passkey_rp_id: MojoSlice,
@@ -543,7 +544,7 @@ const _: () = {
     assert!(offset_of!(IdentityMemoryReport, security_records) == 152);
     assert!(offset_of!(IdentityMemoryReport, records) == 184);
 
-    assert!(size_of::<IdentityConfig>() == 208);
+    assert!(size_of::<IdentityConfig>() == 224);
     assert!(align_of::<IdentityConfig>() == 8);
     assert!(offset_of!(IdentityConfig, self_lifetime_secs) == 0);
     assert!(offset_of!(IdentityConfig, recent_lifetime_secs) == 8);
@@ -560,13 +561,14 @@ const _: () = {
     assert!(offset_of!(IdentityConfig, cookie_allow_refresh) == 63);
     assert!(offset_of!(IdentityConfig, auth_scheme) == 64);
     assert!(offset_of!(IdentityConfig, cookie_name) == 80);
-    assert!(offset_of!(IdentityConfig, trusted_origin) == 96);
-    assert!(offset_of!(IdentityConfig, initial_keyring_xml) == 112);
-    assert!(offset_of!(IdentityConfig, passkey_rp_id) == 128);
-    assert!(offset_of!(IdentityConfig, passkey_rp_name) == 144);
-    assert!(offset_of!(IdentityConfig, passkey_origin) == 160);
-    assert!(offset_of!(IdentityConfig, external_shared_secret) == 176);
-    assert!(offset_of!(IdentityConfig, key_repo_owner) == 192);
+    assert!(offset_of!(IdentityConfig, cookie_path) == 96);
+    assert!(offset_of!(IdentityConfig, trusted_origin) == 112);
+    assert!(offset_of!(IdentityConfig, initial_keyring_xml) == 128);
+    assert!(offset_of!(IdentityConfig, passkey_rp_id) == 144);
+    assert!(offset_of!(IdentityConfig, passkey_rp_name) == 160);
+    assert!(offset_of!(IdentityConfig, passkey_origin) == 176);
+    assert!(offset_of!(IdentityConfig, external_shared_secret) == 192);
+    assert!(offset_of!(IdentityConfig, key_repo_owner) == 208);
 
     assert!(size_of::<IdentityOpOutcome>() == 80);
     assert!(align_of::<IdentityOpOutcome>() == 8);

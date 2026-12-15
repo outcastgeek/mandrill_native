@@ -1459,6 +1459,7 @@ def _build_c_config[
         UInt8(1) if config.cookie_policy.allow_refresh else UInt8(0),
         CIdentitySlice.from_span(config.auth_scheme.as_bytes()),
         CIdentitySlice.from_span(config.cookie_policy.cookie_name.as_bytes()),
+        CIdentitySlice.from_span(config.cookie_policy.cookie_path.as_bytes()),
         CIdentitySlice.from_span(config.trusted_origin.as_bytes()),
         CIdentitySlice.from_span(config.initial_keyring_xml.as_bytes()),
         CIdentitySlice.from_span(config.passkey_rp_id.as_bytes()),

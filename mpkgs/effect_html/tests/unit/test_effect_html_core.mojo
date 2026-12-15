@@ -38,6 +38,10 @@ from effect_html import (
     HtmlError,
     HtmlNode,
     HtmlSink,
+    SHADOW_ROOT_CLOSED,
+    SHADOW_ROOT_OPEN,
+    ShadowRootNode,
+    StreamOutletNode,
     TrustedHtml,
     aria_checked,
     aria_controls,
@@ -61,12 +65,18 @@ from effect_html import (
     is_valid_html_tag,
     is_void_tag,
     measure_html,
+    measure_split_html,
     merge_attrs,
     render_allocation_effect,
     render_allocation_with_env_effect,
+    render_split_allocations,
     render_to_allocation,
     render_to_span,
     role,
+    shadowrootclonable,
+    shadowrootdelegatesfocus,
+    shadowrootserializable,
+    slot_attr,
     stroke,
     stroke_linecap,
     stroke_linejoin,
@@ -659,10 +669,168 @@ def test_region_allocation_overflow_rollback_and_effect() raises:
     _ = sealed^
 
 
+def test_declarative_shadow_dom_and_single_tree_stream_outlet() raises:
+    var h = inert_html()
+
+    # 1. Standard WHATWG Declarative Shadow DOM + <slot> + slot="..." (tag-agnostic)
+    var dsd_div = h.div(
+        (h.id(StringSpan("host-1")),),
+        (
+            h.shadow_root[SHADOW_ROOT_OPEN](
+                (
+                    h.shadowrootdelegatesfocus(),
+                    h.shadowrootclonable(),
+                    h.shadowrootserializable(),
+                ),
+                (
+                    h.slot(
+                        (h.name(StringSpan("orders")),),
+                        (h.p((), (h.text(StringSpan("Loading orders...")),)),),
+                    ),
+                ),
+            ),
+            h.section(
+                (h.slot_attr(StringSpan("orders")),),
+                (h.text(StringSpan("Ready")),),
+            ),
+        ),
+    )
+    assert_equal(
+        _render_str(dsd_div),
+        (
+            '<div id="host-1"><template shadowrootmode="open"'
+            " shadowrootdelegatesfocus shadowrootclonable"
+            ' shadowrootserializable><slot name="orders"><p>Loading'
+            " orders...</p></slot></template><section"
+            ' slot="orders">Ready</section></div>'
+        ),
+    )
+
+    var closed_custom = h.element["x-widget"](
+        (),
+        (
+            h.shadow_root[SHADOW_ROOT_CLOSED](
+                (), (h.slot((), (h.text(StringSpan("Fallback")),)),)
+            ),
+        ),
+    )
+    assert_equal(
+        _render_str(closed_custom),
+        (
+            "<x-widget><template"
+            ' shadowrootmode="closed"><slot>Fallback</slot></template></x-widget>'
+        ),
+    )
+
+    # 2. Single complete document split around `h.stream_outlet()` (0 partial tag strings!)
+    var full_page = h.document(
+        (h.lang(StringSpan("en-US")),),
+        (
+            h.head((), (h.title((), (h.text(StringSpan("Cafe")),)),)),
+            h.body(
+                (),
+                (
+                    h.main_el(
+                        (h.id(StringSpan("suspense-host")),),
+                        (
+                            h.shadow_root["open"](
+                                (),
+                                (
+                                    h.slot(
+                                        (h.name(StringSpan("s1")),),
+                                        (h.text(StringSpan("Loading...")),),
+                                    ),
+                                ),
+                            ),
+                            h.stream_outlet(),
+                        ),
+                    ),
+                    h.footer((), (h.text(StringSpan("Done")),)),
+                ),
+            ),
+        ),
+    )
+
+    # Full render treats `h.stream_outlet()` as a 0-byte no-op.
+    assert_equal(
+        _render_str(full_page),
+        (
+            '<!DOCTYPE html><html lang="en-US"><head><title>Cafe</title></head>'
+            '<body><main id="suspense-host"><template shadowrootmode="open">'
+            '<slot name="s1">Loading...</slot></template></main>'
+            "<footer>Done</footer></body></html>"
+        ),
+    )
+
+    # Split render produces exact prefix & auto-balanced suffix with 0 leaked bytes.
+    var plan = MemoryPlan(2 * 1024 * 1024, alignment=64)
+    var split_reg = plan.partition(Partition[_HtmlSeg](8, 1024, alignment=64))
+    var sealed = plan^.seal()
+    var mem = split_reg.select(RegionKey[_HtmlSeg]()).try_clone()
+    var alloc = RegionAllocator(mem)
+
+    var prefix_alloc, suffix_alloc = render_split_allocations(
+        full_page, alloc, 1024, 1024
+    )
+    assert_equal(
+        String(StringSpan(unsafe_from_utf8=prefix_alloc.as_span())),
+        (
+            '<!DOCTYPE html><html lang="en-US"><head><title>Cafe</title></head>'
+            '<body><main id="suspense-host"><template shadowrootmode="open">'
+            '<slot name="s1">Loading...</slot></template>'
+        ),
+    )
+    assert_equal(
+        String(StringSpan(unsafe_from_utf8=suffix_alloc.as_span())),
+        "</main><footer>Done</footer></body></html>",
+    )
+    _ = prefix_alloc^
+    _ = suffix_alloc^
+    assert_equal(mem.usage().active, 0)
+
+    # 3. Missing outlet (0) and duplicate outlet (2) fail cleanly with InvalidStreamOutlet.
+    var no_outlet = h.div((), (h.text(StringSpan("plain")),))
+    var saw_missing = False
+    try:
+        _ = measure_split_html(no_outlet, 256, 256)
+    except err:
+        saw_missing = err.is_invalid_stream_outlet()
+    assert_true(saw_missing)
+
+    var two_outlets = h.div((), (h.stream_outlet(), h.stream_outlet()))
+    var saw_dup = False
+    try:
+        _ = measure_split_html(two_outlets, 256, 256)
+    except err:
+        saw_dup = err.is_invalid_stream_outlet()
+    assert_true(saw_dup)
+
+    # 4. Suffix security error rejects BEFORE allocating prefix (0 active bytes).
+    var bad_suffix = h.div(
+        (),
+        (
+            h.text(StringSpan("ok")),
+            h.stream_outlet(),
+            h.comment(StringSpan("break --> out")),
+        ),
+    )
+    var saw_breakout = False
+    try:
+        var p, s = render_split_allocations(bad_suffix, alloc, 256, 256)
+        _ = p^
+        _ = s^
+    except err:
+        saw_breakout = err.is_comment_breakout()
+    assert_true(saw_breakout)
+    assert_equal(mem.usage().active, 0)
+    _ = sealed^
+
+
 def main() raises:
     test_comptime_validators()
     test_escaping_security_and_breakouts()
     test_attr_bag_merging_aria_svg_and_datastar()
     test_headless_primitives()
     test_region_allocation_overflow_rollback_and_effect()
-    print("PASS: test_effect_html_core (5/5 core suites, 0 leaked bytes)")
+    test_declarative_shadow_dom_and_single_tree_stream_outlet()
+    print("PASS: test_effect_html_core (6/6 core suites, 0 leaked bytes)")

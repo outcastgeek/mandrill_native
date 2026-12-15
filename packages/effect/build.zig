@@ -30,7 +30,7 @@ pub fn build(b: *std.Build) void {
     b.step("docs", "Generate Effect API documentation in zig-out/docs").dependOn(&docs_evidence.step);
     const tests = b.addTest(.{ .root_module = effect });
     const test_step = b.step("test", "Run typed outcome and representation tests");
-    test_step.dependOn(boundedTests(b, tests));
+    test_step.dependOn(boundedTests(b, tests, "root"));
     const dsl_step = b.step("dsl-test", "Run all DSL correctness, public-consumer, and coverage gates");
     const dsl_coverage = b.addSystemCommand(&.{ "python3", "-B" });
     dsl_coverage.addFileArg2(b.path("tests/check_dsl_coverage.py"), .{});
@@ -62,7 +62,7 @@ pub fn build(b: *std.Build) void {
             dsl_step.dependOn(&run_recipe.step);
             examples_step.dependOn(&run_recipe.step);
         }
-        const run_consumer = if (is_dsl) registeredDslTests(b, consumer_tests, source, optimize) else boundedTests(b, consumer_tests);
+        const run_consumer = if (is_dsl) registeredDslTests(b, consumer_tests, source, optimize) else boundedTests(b, consumer_tests, std.fs.path.stem(source));
         test_step.dependOn(run_consumer);
         if (is_dsl) {
             dsl_step.dependOn(run_consumer);
@@ -71,9 +71,17 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, source, "proofs/facilities.zig") or std.mem.eql(u8, source, "proofs/concurrency-contracts.zig") or std.mem.eql(u8, source, "proofs/mixed-pipeline.zig") or std.mem.eql(u8, source, "proofs/lifecycle-contracts.zig")) provider_step.dependOn(run_consumer);
     }
 
-    const leak_check = b.addSystemCommand(&.{ "python3", "-B" });
+    const leak_check = b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        "python3 -B \"$1\" \"$2\" && printf 'ok\\n' > \"$3\"",
+        "_",
+    });
     leak_check.addFileArg2(b.path("tests/check_leak_detection.py"), .{});
     leak_check.addArg(b.graph.zig_exe);
+    _ = leak_check.addOutputFileArg("leak-check.ok");
+    leak_check.addFileInput(b.path("tests/leak_detection_build.zig"));
+    leak_check.addFileInput(b.path("tests/leak_detection.zig"));
     test_step.dependOn(&leak_check.step);
     b.step("leak-check", "Prove allocator leaks fail the native test runner in debug and safe").dependOn(&leak_check.step);
 
@@ -86,8 +94,9 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "effect", .module = effect }},
         }),
     });
-    dsl_step.dependOn(&b.addRunArtifact(example).step);
-    examples_step.dependOn(&b.addRunArtifact(example).step);
+    const run_example = b.addRunArtifact(example);
+    dsl_step.dependOn(&run_example.step);
+    examples_step.dependOn(&run_example.step);
 
     const independent_consumer = b.addSystemCommand(&.{ "python3", "-B" });
     independent_consumer.addFileArg2(b.path("tests/stage_consumer.py"), .{});
@@ -109,6 +118,11 @@ pub fn build(b: *std.Build) void {
     dsl_coverage.step.dependOn(&negative.step);
     b.step("compile-fail", "Check invalid consumers fail for the intended reason").dependOn(&negative.step);
 
+    const fast_effect = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .fast,
+    });
     const codegen = b.addObject(.{
         .name = "effect-codegen",
         // This proof inspects LLVM's optimized output. The compiler's native
@@ -118,11 +132,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("proofs/codegen.zig"),
             .target = target,
             .optimize = .fast,
-            .imports = &.{.{ .name = "effect", .module = b.createModule(.{
-                .root_source_file = b.path("src/root.zig"),
-                .target = target,
-                .optimize = .fast,
-            }) }},
+            .imports = &.{.{ .name = "effect", .module = fast_effect }},
         }),
     });
     const assembly = b.addInstallFile(codegen.getEmittedAsm(), "proofs/effect-codegen.s");
@@ -140,7 +150,6 @@ pub fn build(b: *std.Build) void {
     const performance = b.addSystemCommand(&.{ "python3", "-B" });
     performance.addFileArg2(b.path("tests/check_dsl_performance.py"), .{});
     performance.addArg(b.graph.zig_exe);
-    const fast_effect = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = .fast });
     const performance_tests = b.addTest(.{ .use_llvm = true, .root_module = b.createModule(.{
         .root_source_file = b.path("proofs/dsl-performance.zig"),
         .target = target,
@@ -153,11 +162,17 @@ pub fn build(b: *std.Build) void {
     b.step("dsl-perf", "Measure DSL allocations, execution, and stage/binding/branch/field scaling").dependOn(&performance.step);
 }
 
-fn boundedTests(b: *std.Build, binary: *std.Build.Step.Compile) *std.Build.Step {
-    const run = b.addSystemCommand(&.{ "python3", "-B" });
+fn boundedTests(b: *std.Build, binary: *std.Build.Step.Compile, label: []const u8) *std.Build.Step {
+    const run = b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        "python3 -B \"$1\" \"$2\" \"$3\" && printf 'ok\\n' > \"$4\"",
+        "_",
+    });
     run.addFileArg2(b.path("tests/run_bounded.py"), .{});
     run.addArg("120"); // Test-only subprocess watchdog; not a runtime library policy.
     run.addArtifactArg2(binary, .{});
+    _ = run.addOutputFileArg(b.fmt("{s}.test.ok", .{label}));
     return &run.step;
 }
 

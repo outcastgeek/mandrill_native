@@ -1396,8 +1396,8 @@ def main() raises:
     assert_equal(StaticCultureId["fr-CA"].tag(), StaticString("fr-CA"))
     var explicit_vite = ViteAssetPolicy(
         url_prefix="/assets/",
+        logical_cache_control="public, max-age=300",
         immutable_cache_control="public, max-age=31536000, immutable",
-        mutable_cache_control="public, max-age=300",
     )
     assert_equal(explicit_vite.url_prefix, StaticString("/assets/"))
     var explicit_i18n = I18nJsonPolicy(
