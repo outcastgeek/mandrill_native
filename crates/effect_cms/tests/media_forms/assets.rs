@@ -1,10 +1,13 @@
 use super::*;
 use effect_cms::{
     attachments::*,
-    media::{assets::*, contentmedia::*, presentation::*},
+    media::{MediaError, assets::*, contentmedia::*, presentation::*},
 };
 use effect_server::ByteFormData;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    PoisonError,
+    atomic::{AtomicUsize, Ordering},
+};
 fn cdn() -> MediaAssetURLResolver {
     Arc::new(|raw| {
         if raw.starts_with(b"/") {
@@ -55,12 +58,12 @@ fn primary_preview_resolve_paths_and_preserve_explicit_cdn() {
             ..Default::default()
         },
     ] {
-        assert!(media_asset_preview_url(&item, "image", Some(&resolver)).is_empty())
+        assert!(media_asset_preview_url(&item, "image", Some(&resolver)).is_empty());
     }
     assert!(media_asset_primary_url(&MediaAssetRecord::default(), Some(&resolver)).is_empty());
 }
 #[test]
-fn creation_defaults_are_lazy_and_update_preserves_created_metadata() {
+fn creation_defaults_are_lazy_and_update_preserves_created_metadata() -> Result<(), String> {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let id: MediaAssetIdGenerator = Arc::new(move || {
@@ -68,7 +71,7 @@ fn creation_defaults_are_lazy_and_update_preserves_created_metadata() {
         "asset-1".into()
     });
     let now: MediaAssetNowUnix = Arc::new(|| 99);
-    let program = prepare_record_for_create::<(), ()>(
+    let program = prepare_record_for_create::<()>(
         MediaAssetRecord {
             kind: " video ".into(),
             source_kind: " embed ".into(),
@@ -77,11 +80,11 @@ fn creation_defaults_are_lazy_and_update_preserves_created_metadata() {
             title: " Demo ".into(),
             ..Default::default()
         },
-        Some(&id),
-        Some(&now),
+        &id,
+        &now,
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let record = success(program, Arc::new(()));
+    let record = success(program, Arc::new(()))?;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         (
@@ -97,17 +100,31 @@ fn creation_defaults_are_lazy_and_update_preserves_created_metadata() {
     assert_eq!((record.created_at, record.updated_at), (99, 99));
     let later: MediaAssetNowUnix = Arc::new(|| 120);
     let record = success(
-        prepare_record_for_update::<(), ()>(record, Some(&later)),
+        prepare_record_for_update::<()>(record, &later),
         Arc::new(()),
-    );
+    )?;
     assert_eq!((record.created_at, record.updated_at), (99, 120));
+    let blank_id: MediaAssetIdGenerator = Arc::new(|| "   ".into());
+    assert!(matches!(
+        block_on(
+            prepare_record_for_create::<()>(MediaAssetRecord::default(), &blank_id, &now)
+                .run(Arc::new(()))
+        ),
+        Exit::Fail(MediaError::MissingIdGenerator)
+    ));
+    let zero_clock: MediaAssetNowUnix = Arc::new(|| 0);
+    assert!(matches!(
+        block_on(prepare_record_for_update::<()>(record, &zero_clock).run(Arc::new(()))),
+        Exit::Fail(MediaError::MissingClock)
+    ));
+    Ok(())
 }
 #[test]
-fn attachment_store_replace_skips_blank_and_retains_original_positions() {
+fn attachment_store_replace_skips_blank_and_retains_original_positions() -> Result<(), String> {
     let id: MediaAssetIdGenerator = Arc::new(|| "attachment-1".into());
     let now: MediaAssetNowUnix = Arc::new(|| 42);
     let records = success(
-        prepare_media_attachment_store_records_for_replace::<(), ()>(
+        prepare_media_attachment_store_records_for_replace::<()>(
             &[
                 MediaAttachmentStoreRecord::default(),
                 MediaAttachmentStoreRecord {
@@ -117,22 +134,26 @@ fn attachment_store_replace_skips_blank_and_retains_original_positions() {
                     ..Default::default()
                 },
             ],
-            Some(&id),
-            Some(&now),
+            &id,
+            &now,
         ),
         Arc::new(()),
-    );
+    )?;
     assert_eq!(records.len(), 1);
-    let r = &records[0];
-    assert_eq!(r.record.media_asset_id.as_bytes(), b"asset-1");
-    assert_eq!(r.record.role.as_bytes(), b"hero");
-    assert_eq!(r.record.caption.as_bytes(), b"Caption");
-    assert_eq!((r.position, r.created_at, r.updated_at), (1, 42, 42));
+    let first = records.first().ok_or("missing replacement record")?;
+    assert_eq!(first.record.media_asset_id.as_bytes(), b"asset-1");
+    assert_eq!(first.record.role.as_bytes(), b"hero");
+    assert_eq!(first.record.caption.as_bytes(), b"Caption");
+    assert_eq!(
+        (first.position, first.created_at, first.updated_at),
+        (1, 42, 42)
+    );
+    Ok(())
 }
 #[test]
 fn attachment_collection_orders_columns_and_preserves_callback_observations() {
     let mut form = ByteFormData {
-        values: Default::default(),
+        values: std::collections::BTreeMap::default(),
     };
     form.values.insert(
         b"attachment_ids[]".to_vec(),
@@ -153,7 +174,10 @@ fn attachment_collection_orders_columns_and_preserves_callback_observations() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let output = seen.clone();
     let normalizer: RoleNormalizer = Arc::new(move |raw| {
-        output.lock().unwrap().push(raw.to_vec());
+        output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(raw.to_vec());
         raw.into()
     });
     let rows = collect_media_attachment_inputs(Some(&form), Some(normalizer.as_ref()));
@@ -164,7 +188,7 @@ fn attachment_collection_orders_columns_and_preserves_callback_observations() {
         vec![b"b".as_slice(), b"a".as_slice()]
     );
     assert_eq!(
-        *seen.lock().unwrap(),
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
         vec![
             b" hero ".to_vec(),
             b"blank-row".to_vec(),
@@ -180,7 +204,7 @@ fn attachment_collection_orders_columns_and_preserves_callback_observations() {
     );
 }
 #[test]
-fn attachment_promote_dedupe_remove_preserve_one_hero_and_order() {
+fn attachment_promote_dedupe_remove_preserve_one_hero_and_order() -> Result<(), String> {
     let options = MediaAttachmentRoleOptions::default();
     let input = vec![
         MediaAttachmentInput {
@@ -202,16 +226,27 @@ fn attachment_promote_dedupe_remove_preserve_one_hero_and_order() {
     let deduped = dedupe_media_attachment_inputs(&input, None);
     assert_eq!(deduped.len(), 2);
     let promoted = promote_attachment_input(&deduped, "b", &options);
-    assert_eq!(promoted[0].asset_id.as_bytes(), b"b");
-    assert_eq!(promoted[0].role.as_bytes(), b"hero");
-    assert_eq!(promoted[1].asset_id.as_bytes(), b"a");
-    assert_eq!(promoted[1].role.as_bytes(), b"gallery");
+    let first = promoted.first().ok_or("missing first promoted")?;
+    let second = promoted.get(1).ok_or("missing second promoted")?;
+    assert_eq!(first.asset_id.as_bytes(), b"b");
+    assert_eq!(first.role.as_bytes(), b"hero");
+    assert_eq!(second.asset_id.as_bytes(), b"a");
+    assert_eq!(second.role.as_bytes(), b"gallery");
     let removed = remove_attachment_input(&promoted, "a", None);
     assert_eq!(removed.len(), 1);
-    assert_eq!(removed[0].asset_id.as_bytes(), b"b");
+    assert_eq!(
+        removed
+            .first()
+            .ok_or("missing remaining item")?
+            .asset_id
+            .as_bytes(),
+        b"b"
+    );
+    Ok(())
 }
 #[test]
-fn content_attachment_video_provider_normalizes_and_collection_excludes_embedded() {
+fn content_attachment_video_provider_normalizes_and_collection_excludes_embedded()
+-> Result<(), String> {
     let items = content_media_items_from_attachment_items(&[MediaAttachmentFormItem {
         asset_id: "video".into(),
         kind: "video".into(),
@@ -220,7 +255,14 @@ fn content_attachment_video_provider_normalizes_and_collection_excludes_embedded
         ..Default::default()
     }]);
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].provider.as_bytes(), b"youtube");
+    assert_eq!(
+        items
+            .first()
+            .ok_or("missing video item")?
+            .provider
+            .as_bytes(),
+        b"youtube"
+    );
     let raw = r#"[{"id":"hero","role":"hero","type":"image","url":"/hero.png"},{"id":"inline","type":"video","url":"https://youtube.com/watch?v=1"},{"id":"gallery","type":"image","url":"/gallery.png"}]"#;
     let view = build_content_media_collection_view(&ContentMediaCollectionViewOptions {
         title: "Story".into(),
@@ -228,14 +270,26 @@ fn content_attachment_video_provider_normalizes_and_collection_excludes_embedded
         media_json: raw.into(),
         resolve_url: Some(cdn()),
         ..Default::default()
-    });
-    assert_eq!(view.hero_model.as_ref().unwrap().id.as_bytes(), b"hero");
+    })
+    .map_err(|error| error.to_string())?;
     assert_eq!(
-        view.hero_block.as_ref().unwrap().url,
+        view.hero_model
+            .as_ref()
+            .ok_or("missing hero model")?
+            .id
+            .as_bytes(),
+        b"hero"
+    );
+    assert_eq!(
+        view.hero_block.as_ref().ok_or("missing hero block")?.url,
         "https://cdn.example/assets/hero.png"
     );
     assert_eq!(view.slide_items.len(), 1);
-    assert_eq!(view.slide_items[0].id, "gallery");
+    assert_eq!(
+        view.slide_items.first().ok_or("missing slide item")?.id,
+        "gallery"
+    );
+    Ok(())
 }
 #[test]
 fn preview_map_skips_blank_keys_and_trims_both_projections() {
@@ -246,5 +300,5 @@ fn preview_map_skips_blank_keys_and_trims_both_projections() {
         Some(&|v: &(&str, &str)| v.1.into()),
     );
     assert_eq!(map.len(), 1);
-    assert_eq!(map["first"], "/first.jpg");
+    assert_eq!(map.get("first").map(String::as_str), Some("/first.jpg"));
 }

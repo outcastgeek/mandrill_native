@@ -115,6 +115,7 @@ struct Backend(Logging):
 @fieldwise_init
 struct SpanBackend(Tracing):
     comptime redacts = True
+    comptime prepared = False
     var counts: SharedSlot[Counts]
 
     def redact(self, source: SharedAnnotations) raises Defect -> Annotations:

@@ -13,7 +13,9 @@
 //! exposing a writer callback.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
+use effect::{JsonWriter, JsonWriterPolicy, SchemaIssue, SchemaIssueKind, memory::MemoryError};
 use effect_server::{Reply, reply};
 use http::{HeaderName, HeaderValue, header};
 use serde::Serialize;
@@ -118,37 +120,170 @@ pub fn authoring_translation_signals_from_localized(
     }
 }
 
+/// Compute the exact encoded byte length of one Datastar signal-patch event.
+fn datastar_signal_patch_len(mut signals: &str) -> usize {
+    const HEADER: &str = "event: datastar-patch-signals\n";
+    const LINE_PREFIX: &str = "data: signals ";
+    let mut len = HEADER.len() + 1;
+    loop {
+        let (line, separator) = signals
+            .find(['\r', '\n'])
+            .map_or((signals, ""), |end| signals.split_at(end));
+        len = len
+            .saturating_add(LINE_PREFIX.len())
+            .saturating_add(line.len())
+            .saturating_add(1);
+        if separator.is_empty() {
+            break;
+        }
+        let Some(rest) = separator
+            .strip_prefix("\r\n")
+            .or_else(|| separator.strip_prefix(['\r', '\n']))
+        else {
+            break;
+        };
+        signals = rest;
+    }
+    len
+}
+
 /// Encode one Datastar signal-patch event.
 ///
 /// Line endings are normalized to LF and every payload line receives the
 /// `data: signals ` prefix, matching the source event formatter.
 fn datastar_signal_patch_event(mut signals: &str) -> String {
-    let mut event = String::with_capacity(48 + signals.len());
+    let mut event = String::with_capacity(datastar_signal_patch_len(signals));
     event.push_str("event: datastar-patch-signals\n");
     loop {
-        let end = signals.find(['\r', '\n']).unwrap_or(signals.len());
-        let (line, separator) = signals.split_at(end);
+        let (line, separator) = signals
+            .find(['\r', '\n'])
+            .map_or((signals, ""), |end| signals.split_at(end));
         event.push_str("data: signals ");
         event.push_str(line);
         event.push('\n');
         if separator.is_empty() {
             break;
         }
-        signals = separator
+        let Some(rest) = separator
             .strip_prefix("\r\n")
             .or_else(|| separator.strip_prefix(['\r', '\n']))
-            .unwrap_or_default();
+        else {
+            break;
+        };
+        signals = rest;
     }
     event.push('\n');
     event
 }
 
-/// Encode the payload as the event's signal JSON, invoking the fallback only on encoding failure.
-fn encoded_signals(
-    payload: &AuthoringTranslationPatch,
-    fallback_signals_json: impl FnOnce() -> String,
-) -> String {
-    serde_json::to_string(payload).unwrap_or_else(|_| fallback_signals_json())
+/// Compute the exact UTF-8 byte length emitted by [`JsonWriter::string`] for one string.
+fn json_quoted_bytes(value: &str) -> Option<usize> {
+    let mut bytes = 2_usize;
+    for character in value.chars() {
+        let encoded = match character {
+            '"' | '\\' | '\n' | '\r' | '\t' => 2,
+            c if c <= '\u{001f}' => 6,
+            c => c.len_utf8(),
+        };
+        bytes = bytes.checked_add(encoded)?;
+    }
+    Some(bytes)
+}
+
+/// Exact byte length of one JSON boolean token (`true` or `false`).
+const fn json_bool_bytes(value: bool) -> usize {
+    if value { 4 } else { 5 }
+}
+
+/// Encode a flat signal patch map using [`JsonWriter`] with exact byte and depth bounds.
+fn encode_patch_json(payload: &AuthoringTranslationPatch) -> Result<String, SchemaIssue> {
+    let overflow = || SchemaIssue::new(SchemaIssueKind::Memory(MemoryError::ArithmeticOverflow));
+    let mut exact = 2_usize;
+    for (index, (key, value)) in payload.iter().enumerate() {
+        if index > 0 {
+            exact = exact.checked_add(1).ok_or_else(overflow)?;
+        }
+        let key_bytes = json_quoted_bytes(key).ok_or_else(overflow)?;
+        let value_bytes = match value {
+            TranslationSignalValue::Bool(flag) => json_bool_bytes(*flag),
+            TranslationSignalValue::Text(text) => json_quoted_bytes(text).ok_or_else(overflow)?,
+        };
+        exact = exact
+            .checked_add(key_bytes)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(value_bytes))
+            .ok_or_else(overflow)?;
+    }
+    let bytes = NonZeroUsize::new(exact).ok_or_else(overflow)?;
+    let depth = NonZeroUsize::MIN.saturating_add(1);
+    let mut writer = JsonWriter::new(JsonWriterPolicy { bytes, depth });
+    writer.begin_object()?;
+    for (key, value) in payload {
+        writer.property(key)?;
+        match value {
+            TranslationSignalValue::Bool(flag) => writer.boolean(*flag)?,
+            TranslationSignalValue::Text(text) => writer.string(text)?,
+        }
+    }
+    writer.end_object()?;
+    let encoded = writer.finish()?;
+    String::from_utf8(encoded)
+        .map_err(|_| SchemaIssue::new(SchemaIssueKind::Memory(MemoryError::UnsupportedRunContract)))
+}
+
+/// Encode a single- or two-entry status patch in sorted key order via [`JsonWriter`].
+fn encode_status_patch_json(
+    translating_key: &str,
+    status_text_key: &str,
+    status_text: &str,
+) -> Result<String, SchemaIssue> {
+    let overflow = || SchemaIssue::new(SchemaIssueKind::Memory(MemoryError::ArithmeticOverflow));
+    let status_key_bytes = json_quoted_bytes(status_text_key).ok_or_else(overflow)?;
+    let status_val_bytes = json_quoted_bytes(status_text).ok_or_else(overflow)?;
+    let status_entry = status_key_bytes
+        .checked_add(1)
+        .and_then(|n| n.checked_add(status_val_bytes))
+        .ok_or_else(overflow)?;
+    let exact = if translating_key == status_text_key {
+        2_usize.checked_add(status_entry).ok_or_else(overflow)?
+    } else {
+        let translating_key_bytes = json_quoted_bytes(translating_key).ok_or_else(overflow)?;
+        let translating_entry = translating_key_bytes
+            .checked_add(1)
+            .and_then(|n| n.checked_add(json_bool_bytes(false)))
+            .ok_or_else(overflow)?;
+        2_usize
+            .checked_add(status_entry)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(translating_entry))
+            .ok_or_else(overflow)?
+    };
+    let bytes = NonZeroUsize::new(exact).ok_or_else(overflow)?;
+    let depth = NonZeroUsize::MIN.saturating_add(1);
+    let mut writer = JsonWriter::new(JsonWriterPolicy { bytes, depth });
+    writer.begin_object()?;
+    match translating_key.cmp(status_text_key) {
+        std::cmp::Ordering::Equal => {
+            writer.property(status_text_key)?;
+            writer.string(status_text)?;
+        }
+        std::cmp::Ordering::Less => {
+            writer.property(translating_key)?;
+            writer.boolean(false)?;
+            writer.property(status_text_key)?;
+            writer.string(status_text)?;
+        }
+        std::cmp::Ordering::Greater => {
+            writer.property(status_text_key)?;
+            writer.string(status_text)?;
+            writer.property(translating_key)?;
+            writer.boolean(false)?;
+        }
+    }
+    writer.end_object()?;
+    let encoded = writer.finish()?;
+    String::from_utf8(encoded)
+        .map_err(|_| SchemaIssue::new(SchemaIssueKind::Memory(MemoryError::UnsupportedRunContract)))
 }
 
 /// Build an SSE reply from an already-encoded signal JSON payload.
@@ -189,69 +324,45 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let json = encoded_signals(payload, || fallback_signals_json.to_owned());
-    signal_patch_reply(&json)
-}
-
-/// Direct sorted-key JSON serializer matching `authoring_translation_status_patch`.
-struct StatusPatchJson<'a> {
-    translating_key: &'a str,
-    status_text_key: &'a str,
-    status_text: &'a str,
-}
-
-impl Serialize for StatusPatchJson<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        match self.translating_key.cmp(self.status_text_key) {
-            std::cmp::Ordering::Equal => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(self.status_text_key, self.status_text)?;
-                map.end()
-            }
-            std::cmp::Ordering::Less => {
-                let mut map = serializer.serialize_map(Some(2))?;
-                map.serialize_entry(self.translating_key, &false)?;
-                map.serialize_entry(self.status_text_key, self.status_text)?;
-                map.end()
-            }
-            std::cmp::Ordering::Greater => {
-                let mut map = serializer.serialize_map(Some(2))?;
-                map.serialize_entry(self.status_text_key, self.status_text)?;
-                map.serialize_entry(self.translating_key, &false)?;
-                map.end()
-            }
-        }
-    }
+    encode_patch_json(payload).map_or_else(
+        |_| signal_patch_reply(fallback_signals_json),
+        |json| signal_patch_reply(&json),
+    )
 }
 
 /// The fallback signals JSON for the status patch.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`SchemaIssue`] if the serialized signal payload exceeds representable JSON writer bounds.
 pub fn authoring_translation_fallback_signals_json(
     signals: &AuthoringTranslationSignals,
     status_text: &str,
-) -> String {
-    serde_json::to_string(&StatusPatchJson {
-        translating_key: signals.translating.as_str(),
-        status_text_key: signals.status_text.as_str(),
+) -> Result<String, SchemaIssue> {
+    encode_status_patch_json(
+        signals.translating.as_str(),
+        signals.status_text.as_str(),
         status_text,
-    })
-    .unwrap_or_else(|_| "{}".to_owned())
+    )
 }
 
 /// Write one authoring translation signal patch as a completed SSE reply.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`SchemaIssue`] if both the primary patch and fallback status patch fail JSON encoding.
 pub fn write_authoring_translation_signal_patch<E, R>(
     payload: &AuthoringTranslationPatch,
     signals: &AuthoringTranslationSignals,
     fallback_status_text: &str,
-) -> Reply<E, R>
+) -> Result<Reply<E, R>, SchemaIssue>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    let json = encoded_signals(payload, || {
-        authoring_translation_fallback_signals_json(signals, fallback_status_text)
-    });
-    signal_patch_reply(&json)
+    let json = match encode_patch_json(payload) {
+        Ok(json) => json,
+        Err(_) => authoring_translation_fallback_signals_json(signals, fallback_status_text)?,
+    };
+    Ok(signal_patch_reply(&json))
 }

@@ -13,7 +13,7 @@ from effect.http.headers import (
 from effect.http.response import OwnedHttpBody, HttpResponse
 from effect.http.body import HttpBodyMemory, HttpBodyMemoryCapacity
 from effect.http.request import HttpStatus
-from effect.core.outcome import Outcome, Defect
+from effect.core.outcome import Outcome, Defect, LibraryDefect
 from effect.encoding.bytes import ByteBuffer
 from effect.memory.storage import PreparedMemory, Region, RegionKey, MemoryError
 from effect.runtime.poll import RunContext
@@ -169,7 +169,7 @@ def main() raises:
         loss_cause.with_defect(
             lambda (value: Defect) -> Int: value.code
         ).or_else(-1),
-        5107,
+        LibraryDefect.RunDriverDropped.code(),
     )
     assert_true(loss_retirement.is_failure())
     _ = loss_retirement^

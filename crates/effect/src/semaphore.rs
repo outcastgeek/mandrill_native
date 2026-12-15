@@ -619,8 +619,11 @@ impl OrdinarySemaphore {
                 return result;
             }
             let changed = pin!(changed);
-            let cancelled = pin!(cancellation.cancelled());
-            let _ = select(changed, cancelled).await;
+            let cancelled = match cancellation.try_cancelled() {
+                Ok(cancelled) => cancelled,
+                Err(error) => return Exit::Fail(SemaphoreError::Memory(error)),
+            };
+            let _ = select(changed, pin!(cancelled)).await;
         }
     }
 }

@@ -31,11 +31,17 @@ pub const DEFAULT_FORBIDDEN_MESSAGE_KEY: &str = "error.forbidden_message";
 /// One authenticated principal as the access owner reads it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AccessPrincipal {
+    /// Consumer-supplied unique user identifier.
     user_id: String,
+    /// Display or login user name.
     user_name: String,
+    /// User email address.
     email: String,
+    /// Consumer-supplied role names checked against access rules.
     roles: Vec<String>,
+    /// Session or credential security stamp.
     security_stamp: String,
+    /// Authentication method label recorded by the consumer identity layer.
     authentication_method: String,
 }
 

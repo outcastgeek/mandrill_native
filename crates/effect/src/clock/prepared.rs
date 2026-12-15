@@ -12,7 +12,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -36,7 +36,8 @@ impl PreparedClockCapacity {
             .map_err(|_| MemoryError::InvalidLayout)?;
         let advances = Layout::array::<AdvanceRef>(self.advances.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
-        SlotPool::<Timer>::storage_bytes(self.timers.get())?
+        SlotPool::<Core>::storage_bytes(1)?
+            .checked_add(SlotPool::<Timer>::storage_bytes(self.timers.get())?)?
             .checked_add(SlotPool::<Advance>::storage_bytes(self.advances.get())?)?
             .checked_add(Bytes::new(timers.size()))?
             .checked_add(Bytes::new(advances.size()))
@@ -248,10 +249,17 @@ struct Core {
 }
 
 /// A selected reusable virtual clock with bounded native waits and advancement.
-#[derive(Clone)]
-pub struct PreparedTestClock(Arc<Core>);
+pub struct PreparedTestClock(SharedSlot<'static, Core>);
 
 impl PreparedTestClock {
+    /// Retain another handle to this prepared virtual clock with checked regional ownership.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if the regional clock control cannot retain another handle.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self(self.0.try_clone()?))
+    }
+
     /// Provision indexes and timer/advance records before sealing the region.
     ///
     /// # Errors
@@ -263,7 +271,7 @@ impl PreparedTestClock {
         capacity: PreparedClockCapacity,
     ) -> Result<Self, MemoryError> {
         capacity.storage_bytes()?;
-        Ok(Self(Arc::new(Core {
+        let mut core = Some(Core {
             state: Mutex::new(State {
                 now: initial,
                 timers: FixedVector::prepare(memory.allocator(region)?, capacity.timers.get())?,
@@ -271,7 +279,9 @@ impl PreparedTestClock {
             }),
             timers: memory.slots(region, capacity.timers.get(), |_| Ok(Timer::new()))?,
             advances: memory.slots(region, capacity.advances.get(), |_| Ok(Advance::default()))?,
-        })))
+        });
+        let pool = memory.slots(region, 1, |_| core.take().ok_or(MemoryError::NoSlot))?;
+        Ok(Self(pool.checkout()?.share()))
     }
 
     /// Observe the current virtual time.
@@ -332,12 +342,10 @@ impl PreparedTestClock {
             .split_at_mut(index)
             .1
             .rotate_right(1);
+        let clock = self.try_clone()?;
         drop(state);
         Ok(PreparedClockWait {
-            state: Some(Wait::Timed {
-                clock: self.clone(),
-                timer,
-            }),
+            state: Some(Wait::Timed { clock, timer }),
         })
     }
 
@@ -356,9 +364,10 @@ impl PreparedTestClock {
             .advances
             .push(queue)
             .map_err(|_| MemoryError::NoSlot)?;
+        let clock = self.try_clone()?;
         drop(state);
         Ok(PreparedClockAdvance {
-            clock: self.clone(),
+            clock,
             entry: Some(entry),
             duration,
             target: None,
@@ -551,7 +560,7 @@ impl PreparedClockWait {
         if matches!(self.state, Some(Wait::Immediate)) {
             return self.await;
         }
-        let notified = cancellation.reserve_wait_owned()?;
+        let notified = cancellation.reserve_prepared_wait_owned()?;
         let notified = pin!(notified.wait());
         match select(notified, self).await {
             Either::Left(((), wait)) => {

@@ -69,10 +69,38 @@ impl std::fmt::Display for ShortcodeFilterAction<'_> {
         )
     }
 }
-#[must_use]
 /// Render searchable shortcode media selection, shortcode options, preview, and copy/insert actions.
-pub fn media_shortcode_modal(c: MediaRenderContext<'_>, p: &ShortcodeToolsProps) -> Markup {
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::Overflow`] if `p.items.len()` exceeds `i64::MAX`,
+/// or propagates any pagination rendering error.
+pub fn media_shortcode_modal(
+    c: MediaRenderContext<'_>,
+    p: &ShortcodeToolsProps,
+) -> Result<Markup, crate::media::MediaError> {
     let form_id = shortcode_filter_form_id(p);
+    let pagination_markup = if p.items.is_empty() {
+        None
+    } else {
+        let item_count = i64::try_from(p.items.len())
+            .map_err(|_| crate::media::MediaError::Overflow("shortcode item count"))?;
+        Some(super::render_library::media_library_pagination_with_form(
+            c,
+            &MediaLibraryPaginationProps {
+                page: p.page,
+                page_size: p.page_size,
+                total: p.total,
+                pages: p.pages,
+                item_count,
+                previous_label: c.t("common.pagination.previous"),
+                next_label: c.t("common.pagination.next"),
+                class: "media-ui-shortcode-pagination mt-4 border-t border-border pt-4".into(),
+                ..Default::default()
+            },
+            &form_id,
+            false,
+        )?)
+    };
     let filter_action = maud::display(ShortcodeFilterAction(&form_id));
     let dismiss = media_dismiss_action("shortcodeModalOpen", &p.root_id);
     let content = html! {
@@ -99,7 +127,7 @@ pub fn media_shortcode_modal(c: MediaRenderContext<'_>, p: &ShortcodeToolsProps)
             div class="media-ui-shortcode-list px-4 py-4 sm:border-r sm:border-border sm:px-5" {
                 @if p.items.is_empty(){(card::Card(&card::CardProps{class:"rounded-[0.9rem] border border-dashed border-border bg-muted/10 shadow-none".into(),..Default::default()},card::CardContent(&card::CardContentProps{class:"space-y-3 px-4 py-6 text-center".into(),..Default::default()},html!{p class="text-base font-semibold text-foreground" {(c.t("media.shortcode.empty_title"))}p class="text-sm leading-6 text-muted-foreground" {(c.t("media.shortcode.empty_description"))}p class="text-xs leading-5 text-muted-foreground" {(c.t("media.shortcode.empty_hint"))}})))}
                 @else {div class="media-ui-picker-grid media-ui-shortcode-grid" {@for item in &p.items {(media_shortcode_attachment_button(c,item))}}
-                    (super::render_library::media_library_pagination_with_form(c,&MediaLibraryPaginationProps{page:p.page,page_size:p.page_size,total:p.total,pages:p.pages,item_count:i64::try_from(p.items.len()).unwrap_or(i64::MAX),previous_label:c.t("common.pagination.previous"),next_label:c.t("common.pagination.next"),class:"media-ui-shortcode-pagination mt-4 border-t border-border pt-4".into(),..Default::default()},&form_id,false))
+                    @if let Some(pagination) = pagination_markup {(pagination)}
                 }
             }
             div class="media-ui-shortcode-sidebar border-t border-border bg-muted/10 px-4 py-4 sm:border-l sm:border-t-0 sm:border-border sm:px-5" data-show="$shortcodeAssetID !== ''" style="display:none" {
@@ -132,12 +160,14 @@ pub fn media_shortcode_modal(c: MediaRenderContext<'_>, p: &ShortcodeToolsProps)
             (media_shortcode_action_button(c, &p.root_id, Some(&p.target_field_id)))
         }}
     };
-    html! {div data-signals=(maud::display(shortcode_signals(p))) data-on:load=(SCROLL_LOCK_ACTION) {
-        (dialog::DialogWithAccessibility(&dialog::DialogProps{id:p.dialog_id.clone(),open:true,signal:"shortcodeModalOpen".into(),class:"media-ui-overlay z-[1000001]".into(),role:"dialog".into(),..Default::default()},Some(format_args!("{}-title",p.dialog_id)),Some(format_args!("{}-description",p.dialog_id)),html!{
-            (dialog::DialogOverlay(&dialog::DialogOverlayProps{dialog_id:p.dialog_id.clone(),class:"z-[1000002] bg-background/70 backdrop-blur-sm".into(),attributes:attrs(&[("style","z-index:1000002;"),("data-on:click",&dismiss)])}))
-            (dialog::DialogContent(&dialog::DialogContentProps{dialog_id:p.dialog_id.clone(),size:shared::SIZE_LG,disable_full_width:true,class:"media-ui-shortcode-dialog z-[1000003] overflow-hidden rounded-[0.95rem] border border-border bg-card p-0 shadow-xl".into(),attributes:attrs(&[("style","z-index:1000003;")]),..Default::default()},content))
-        }))
-    }}
+    Ok(
+        html! {div data-signals=(maud::display(shortcode_signals(p))) data-on:load=(SCROLL_LOCK_ACTION) {
+            (dialog::DialogWithAccessibility(&dialog::DialogProps{id:p.dialog_id.clone(),open:true,signal:"shortcodeModalOpen".into(),class:"media-ui-overlay z-[1000001]".into(),role:"dialog".into(),..Default::default()},Some(format_args!("{}-title",p.dialog_id)),Some(format_args!("{}-description",p.dialog_id)),html!{
+                (dialog::DialogOverlay(&dialog::DialogOverlayProps{dialog_id:p.dialog_id.clone(),class:"z-[1000002] bg-background/70 backdrop-blur-sm".into(),attributes:attrs(&[("style","z-index:1000002;"),("data-on:click",&dismiss)])}))
+                (dialog::DialogContent(&dialog::DialogContentProps{dialog_id:p.dialog_id.clone(),size:shared::SIZE_LG,disable_full_width:true,class:"media-ui-shortcode-dialog z-[1000003] overflow-hidden rounded-[0.95rem] border border-border bg-card p-0 shadow-xl".into(),attributes:attrs(&[("style","z-index:1000003;")]),..Default::default()},content))
+            }))
+        }},
+    )
 }
 fn media_shortcode_attachment_button(
     c: MediaRenderContext<'_>,

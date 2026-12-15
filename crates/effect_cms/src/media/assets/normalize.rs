@@ -1,22 +1,20 @@
 //! Media asset normalization and form/record preparation.
 
 use crate::commands::InputBytes;
+use crate::media::MediaError;
 use crate::validation::trim_unicode_whitespace;
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use effect::{Effect, effect_sync};
-use uuid::Uuid;
+use effect::{Effect, effect_try_sync};
 
 use crate::attachments::{MediaAttachmentStoreRecord, normalize_media_attachment_role};
 
 use super::super::surface::MediaQuery;
 use super::model::{
-    DEFAULT_MEDIA_LIBRARY_PAGE_SIZE, MEDIA_KIND_DOCUMENT, MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO,
-    MEDIA_SORT_ALPHA, MEDIA_SORT_NEWEST, MEDIA_SORT_OLDEST, MEDIA_SOURCE_KIND_EMBED,
-    MEDIA_SOURCE_KIND_REMOTE, MEDIA_SOURCE_KIND_UPLOAD, MEDIA_STATUS_ARCHIVED, MEDIA_STATUS_DRAFT,
-    MEDIA_STATUS_READY, MediaAssetFormInput, MediaAssetIdGenerator, MediaAssetNowUnix,
-    MediaAssetRecord, PreparedMediaAttachmentStoreRecord,
+    MEDIA_KIND_DOCUMENT, MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO, MEDIA_SORT_ALPHA, MEDIA_SORT_NEWEST,
+    MEDIA_SORT_OLDEST, MEDIA_SOURCE_KIND_EMBED, MEDIA_SOURCE_KIND_REMOTE, MEDIA_SOURCE_KIND_UPLOAD,
+    MEDIA_STATUS_ARCHIVED, MEDIA_STATUS_DRAFT, MEDIA_STATUS_READY, MediaAssetFormInput,
+    MediaAssetIdGenerator, MediaAssetNowUnix, MediaAssetRecord, PreparedMediaAttachmentStoreRecord,
 };
 
 const NON_IMAGE_EXTENSIONS: &[&str] = &[
@@ -73,7 +71,7 @@ pub fn parse_optional_positive_int(raw: impl AsRef<[u8]>) -> Option<i64> {
 /// Parse a positive integer, or zero.
 #[must_use]
 pub fn parse_positive_int(raw: &str) -> i64 {
-    parse_optional_positive_int(raw).unwrap_or_default()
+    parse_optional_positive_int(raw).unwrap_or(0)
 }
 
 /// Normalize and deduplicate asset identities, preserving first occurrence order.
@@ -91,9 +89,18 @@ pub fn normalize_media_asset_ids(ids: &[String]) -> Vec<String> {
     normalized
 }
 
-/// Normalize a media query.
-#[must_use]
-pub fn normalize_media_query(mut query: MediaQuery) -> MediaQuery {
+/// Normalize and validate a media query.
+///
+/// # Errors
+/// Returns [`MediaError::InvalidPageSize`] when `query.limit <= 0`, or
+/// [`MediaError::NegativeOffset`] when `query.offset < 0`.
+pub fn normalize_media_query(mut query: MediaQuery) -> Result<MediaQuery, MediaError> {
+    if query.limit <= 0 {
+        return Err(MediaError::InvalidPageSize(query.limit));
+    }
+    if query.offset < 0 {
+        return Err(MediaError::NegativeOffset(query.offset));
+    }
     query.kind = query.kind.trim();
     query.status = query.status.trim();
     query.search = query.search.trim();
@@ -101,13 +108,7 @@ pub fn normalize_media_query(mut query: MediaQuery) -> MediaQuery {
     if query.sort != MEDIA_SORT_OLDEST && query.sort != MEDIA_SORT_ALPHA {
         query.sort = MEDIA_SORT_NEWEST.into();
     }
-    if query.limit <= 0 {
-        query.limit = DEFAULT_MEDIA_LIBRARY_PAGE_SIZE;
-    }
-    if query.offset < 0 {
-        query.offset = 0;
-    }
-    query
+    Ok(query)
 }
 
 /// Resolve the provider for one form input.
@@ -159,7 +160,7 @@ pub fn resolve_media_provider(
 }
 
 fn capitalize_first_host_label(host: &str) -> InputBytes {
-    let label = host.split('.').next().unwrap_or("").as_bytes();
+    let label = host.split('.').next().map_or(&[][..], str::as_bytes);
     let Some((first, rest)) = label.split_first() else {
         return InputBytes::default();
     };
@@ -200,7 +201,9 @@ pub fn media_looks_renderable_as_image(raw: impl AsRef<[u8]>) -> bool {
 }
 
 fn path_extension(path: &[u8]) -> Vec<u8> {
-    let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
+    let Some(name) = path.rsplit(|byte| *byte == b'/').next() else {
+        return Vec::new();
+    };
     let Some(index) = name.iter().rposition(|byte| *byte == b'.') else {
         return Vec::new();
     };
@@ -253,53 +256,60 @@ pub fn apply_media_asset_form_record(
 
 /// Prepare a record for creation.
 ///
-/// The identity generator runs only when the normalized identity is blank, and the
-/// Unix-time source runs once after normalization.
-pub fn prepare_record_for_create<E: Send + 'static, R: Send + Sync + 'static>(
+/// The caller-supplied identity generator runs only when the normalized identity is blank,
+/// and the caller-supplied Unix-time source runs once after normalization.
+///
+/// Fails with [`MediaError::MissingIdGenerator`] if an identity is needed and the generator
+/// returns a blank string, or [`MediaError::MissingClock`] if the clock returns a non-positive timestamp.
+pub fn prepare_record_for_create<R: Send + Sync + 'static>(
     record: MediaAssetRecord,
-    new_id: Option<&MediaAssetIdGenerator>,
-    now_unix: Option<&MediaAssetNowUnix>,
-) -> Effect<MediaAssetRecord, E, R> {
-    let new_id = new_id.cloned();
-    let now_unix = now_unix.cloned();
-    effect_sync! { body: move || prepare_record_for_create_inner(record.clone(), new_id.as_ref(), now_unix.as_ref()) }
+    new_id: &MediaAssetIdGenerator,
+    now_unix: &MediaAssetNowUnix,
+) -> Effect<MediaAssetRecord, MediaError, R> {
+    let new_id = new_id.clone();
+    let now_unix = now_unix.clone();
+    effect_try_sync! { body: move || prepare_record_for_create_sync(record.clone(), &new_id, &now_unix) }
 }
 
-fn prepare_record_for_create_inner(
+/// Synchronously normalize a record for creation using explicit identity and clock capabilities.
+pub fn prepare_record_for_create_sync(
     record: MediaAssetRecord,
-    new_id: Option<&MediaAssetIdGenerator>,
-    now_unix: Option<&MediaAssetNowUnix>,
-) -> MediaAssetRecord {
+    new_id: &MediaAssetIdGenerator,
+    now_unix: &MediaAssetNowUnix,
+) -> Result<MediaAssetRecord, MediaError> {
     let mut record = normalize_media_asset_store_record(record);
     if record.id.is_empty() {
-        record.id = media_store_new_id(new_id);
+        record.id = media_store_new_id(new_id)?;
     }
-    let now = media_store_now(now_unix);
+    let now = media_store_now(now_unix)?;
     if record.created_at <= 0 {
         record.created_at = now;
     }
     if record.updated_at <= 0 {
         record.updated_at = now;
     }
-    record
+    Ok(record)
 }
 
-/// Prepare a record for update.
-pub fn prepare_record_for_update<E: Send + 'static, R: Send + Sync + 'static>(
+/// Prepare a record for update using the caller-supplied Unix-time source.
+///
+/// Fails with [`MediaError::MissingClock`] if the clock returns a non-positive timestamp.
+pub fn prepare_record_for_update<R: Send + Sync + 'static>(
     record: MediaAssetRecord,
-    now_unix: Option<&MediaAssetNowUnix>,
-) -> Effect<MediaAssetRecord, E, R> {
-    let now_unix = now_unix.cloned();
-    effect_sync! { body: move || prepare_record_for_update_inner(record.clone(), now_unix.as_ref()) }
+    now_unix: &MediaAssetNowUnix,
+) -> Effect<MediaAssetRecord, MediaError, R> {
+    let now_unix = now_unix.clone();
+    effect_try_sync! { body: move || prepare_record_for_update_sync(record.clone(), &now_unix) }
 }
 
-fn prepare_record_for_update_inner(
+/// Synchronously normalize a record for update using an explicit clock capability.
+pub fn prepare_record_for_update_sync(
     record: MediaAssetRecord,
-    now_unix: Option<&MediaAssetNowUnix>,
-) -> MediaAssetRecord {
+    now_unix: &MediaAssetNowUnix,
+) -> Result<MediaAssetRecord, MediaError> {
     let mut record = normalize_media_asset_store_record(record);
-    record.updated_at = media_store_now(now_unix);
-    record
+    record.updated_at = media_store_now(now_unix)?;
+    Ok(record)
 }
 
 /// Normalize one stored asset record.
@@ -323,31 +333,31 @@ pub fn normalize_media_asset_store_record(mut record: MediaAssetRecord) -> Media
 /// Prepare attachment rows for replacement.
 ///
 /// Rows without an asset identity are skipped. Each kept row gets a trimmed
-/// identity, a normalized role, trimmed overrides, its original index as position,
-/// and the same creation/update time.
-pub fn prepare_media_attachment_store_records_for_replace<
-    E: Send + 'static,
-    R: Send + Sync + 'static,
->(
+/// identity (using `new_id` when blank), a normalized role, trimmed overrides,
+/// its original index as position, and the same creation/update time from `now_unix`.
+///
+/// Fails with [`MediaError::MissingIdGenerator`], [`MediaError::MissingClock`], or
+/// [`MediaError::Overflow`] if an index cannot fit in `i64`.
+pub fn prepare_media_attachment_store_records_for_replace<R: Send + Sync + 'static>(
     items: &[MediaAttachmentStoreRecord],
-    new_id: Option<&MediaAssetIdGenerator>,
-    now_unix: Option<&MediaAssetNowUnix>,
-) -> Effect<Vec<PreparedMediaAttachmentStoreRecord>, E, R> {
+    new_id: &MediaAssetIdGenerator,
+    now_unix: &MediaAssetNowUnix,
+) -> Effect<Vec<PreparedMediaAttachmentStoreRecord>, MediaError, R> {
     let items = items.to_vec();
-    let new_id = new_id.cloned();
-    let now_unix = now_unix.cloned();
-    effect_sync! { body: move || prepare_attachment_records_inner(&items, new_id.as_ref(), now_unix.as_ref()) }
+    let new_id = new_id.clone();
+    let now_unix = now_unix.clone();
+    effect_try_sync! { body: move || prepare_attachment_records_inner(&items, &new_id, &now_unix) }
 }
 
 fn prepare_attachment_records_inner(
     items: &[MediaAttachmentStoreRecord],
-    new_id: Option<&MediaAssetIdGenerator>,
-    now_unix: Option<&MediaAssetNowUnix>,
-) -> Vec<PreparedMediaAttachmentStoreRecord> {
+    new_id: &MediaAssetIdGenerator,
+    now_unix: &MediaAssetNowUnix,
+) -> Result<Vec<PreparedMediaAttachmentStoreRecord>, MediaError> {
     if items.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let now = media_store_now(now_unix);
+    let now = media_store_now(now_unix)?;
     let mut prepared = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let mut item = item.clone();
@@ -357,39 +367,40 @@ fn prepare_attachment_records_inner(
         }
         item.id = item.id.trim();
         if item.id.is_empty() {
-            item.id = media_store_new_id(new_id).into();
+            item.id = media_store_new_id(new_id)?.into();
         }
         item.role = normalize_media_attachment_role(&item.role).into();
         item.title_override = item.title_override.trim();
         item.caption = item.caption.trim();
         item.alt_override = item.alt_override.trim();
+        let position =
+            i64::try_from(index).map_err(|_| MediaError::Overflow("attachment position"))?;
         prepared.push(PreparedMediaAttachmentStoreRecord {
             record: item,
-            position: i64::try_from(index).unwrap_or(i64::MAX),
+            position,
             created_at: now,
             updated_at: now,
         });
     }
-    prepared
+    Ok(prepared)
 }
 
-fn media_store_new_id(new_id: Option<&MediaAssetIdGenerator>) -> String {
-    let id = new_id.map_or_default(|generate| generate().trim().to_owned());
+/// Generate and trim a non-empty asset or attachment identity using the consumer generator.
+fn media_store_new_id(new_id: &MediaAssetIdGenerator) -> Result<String, MediaError> {
+    let id = new_id().trim().to_owned();
     if id.is_empty() {
-        Uuid::new_v4().to_string()
+        Err(MediaError::MissingIdGenerator)
     } else {
-        id
+        Ok(id)
     }
 }
 
-fn media_store_now(now_unix: Option<&MediaAssetNowUnix>) -> i64 {
-    let now = now_unix.map_or_default(|clock| clock());
+/// Read a strictly positive Unix timestamp in seconds from the consumer clock capability.
+fn media_store_now(now_unix: &MediaAssetNowUnix) -> Result<i64, MediaError> {
+    let now = now_unix();
     if now > 0 {
-        now
+        Ok(now)
     } else {
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or_else(
-            |error| i64::try_from(-i128::from(error.duration().as_secs())).unwrap_or(i64::MIN),
-            |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
-        )
+        Err(MediaError::MissingClock)
     }
 }

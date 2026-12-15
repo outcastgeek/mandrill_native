@@ -98,6 +98,39 @@ async fn dispose_socket(socket: &AxumSocket) {
     socket.send.value().lock().await.take();
     socket.receive.value().lock().await.take();
 }
+/// Region payload and exact fresh-partition demand for [`WebSocketUpgradeMemory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebSocketUpgradeMemoryDemand {
+    /// Raw region payload bytes, excluding region allocator headers and padding.
+    pub region_bytes: effect::memory::Bytes,
+    /// Exact fresh-partition demand (bytes, alignment, and allocation count) inside `RegionAllocator`.
+    pub partition: crate::PartitionDemand,
+}
+/// Exact transport and capture frame layouts required by [`WebSocketPolicy`] and [`Router::websocket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebSocketFrameLayouts {
+    /// Minimal padded envelope layout covering every transport frame reserved by the Axum WebSocket adapter.
+    pub transport_frame: std::alloc::Layout,
+    /// Exact layout of the shared native WebSocket slot frame (`AxumSocketSlot`).
+    pub socket_slot: std::alloc::Layout,
+    /// Exact layout of the split native send-half frame (`NativeSend`).
+    pub send_half: std::alloc::Layout,
+    /// Exact layout of the split native receive-half frame (`NativeReceive`).
+    pub receive_half: std::alloc::Layout,
+    /// Exact layout of the prepared session-disposal `PreparedTransportFuture` frame.
+    pub disposal_future: std::alloc::Layout,
+    /// Exact layout of the `AxumSocket::send` `TransportFuture` frame.
+    pub send_future: std::alloc::Layout,
+    /// Exact layout of the `AxumSocket::receive` `TransportFuture` frame.
+    pub receive_future: std::alloc::Layout,
+    /// Exact layout of the `AxumSocket::close` `TransportFuture` frame.
+    pub close_future: std::alloc::Layout,
+    /// Exact layout of one `WebSocketPolicy<E, R>` captured on `EffectConstruction`.
+    pub policy_capture: std::alloc::Layout,
+    /// Minimum simultaneous transport frames per concurrent upgrade
+    /// (`send_half` + `receive_half` + `socket_slot` + `disposal_future` + active send/close + active receive).
+    pub transport_frames_per_upgrade: usize,
+}
 /// Caller-provisioned native upgrade deliveries, including receiver wake storage.
 pub struct WebSocketUpgradeMemory {
     channels: effect::PreparedOneshotPool<()>,
@@ -108,6 +141,74 @@ pub struct WebSocketUpgradeMemory {
     aborts: effect::PreparedCancellationPool,
 }
 impl WebSocketUpgradeMemory {
+    /// Compute raw region payload bytes (excluding allocator headers/padding) for preparing
+    /// `WebSocketUpgradeMemory`.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout if upgrade or abort capacities cannot be represented.
+    pub fn storage_bytes(
+        upgrades: usize,
+        abort_listeners_per_upgrade: usize,
+    ) -> Result<effect::memory::Bytes, effect::memory::MemoryError> {
+        let channels = upgrades
+            .checked_mul(2)
+            .ok_or(effect::memory::MemoryError::InvalidLayout)?;
+        effect::PreparedOneshotPool::<()>::storage_bytes(channels)?
+            .checked_add(crate::prepared_request_storage::Pool::<
+                publication::UpgradeState,
+            >::storage_bytes(upgrades)?)?
+            .checked_add(effect::memory::RegionalOwner::<
+                crate::prepared_request_storage::Pool<publication::UpgradeState>,
+                effect::memory::RegionAllocator<'static>,
+            >::storage_bytes())?
+            .checked_add(effect::PreparedCancellationPool::storage_bytes(
+                upgrades,
+                abort_listeners_per_upgrade,
+            )?)
+    }
+    /// Compute exact fresh-partition demand (bytes, alignment, allocation count) for preparing
+    /// `WebSocketUpgradeMemory` inside a `RegionAllocator` partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout if upgrade or abort capacities cannot be represented.
+    pub fn partition_demand(
+        upgrades: usize,
+        abort_listeners_per_upgrade: usize,
+    ) -> Result<crate::PartitionDemand, effect::memory::MemoryError> {
+        use crate::partition_demand::{
+            prepared_cancellation_pool_demand, prepared_oneshot_demand, regional_owner_demand,
+        };
+        let channels = upgrades
+            .checked_mul(2)
+            .ok_or(effect::memory::MemoryError::InvalidLayout)?;
+        prepared_oneshot_demand::<()>(channels)?
+            .checked_add(crate::prepared_request_storage::Pool::<
+                publication::UpgradeState,
+            >::partition_demand(upgrades)?)?
+            .checked_add(regional_owner_demand::<
+                crate::prepared_request_storage::Pool<publication::UpgradeState>,
+            >()?)?
+            .checked_add(prepared_cancellation_pool_demand(
+                upgrades,
+                abort_listeners_per_upgrade,
+            )?)
+    }
+    /// Compute combined raw storage bytes and exact fresh-partition demand for `WebSocketUpgradeMemory`.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout if upgrade or abort capacities cannot be represented.
+    pub fn demand(
+        upgrades: usize,
+        abort_listeners_per_upgrade: usize,
+    ) -> Result<WebSocketUpgradeMemoryDemand, effect::memory::MemoryError> {
+        Ok(WebSocketUpgradeMemoryDemand {
+            region_bytes: Self::storage_bytes(upgrades, abort_listeners_per_upgrade)?,
+            partition: Self::partition_demand(upgrades, abort_listeners_per_upgrade)?,
+        })
+    }
     ///
     /// # Errors
     ///
@@ -166,6 +267,75 @@ pub struct WebSocketPolicy<E: Send + 'static, R: Send + Sync + 'static> {
     callbacks: PolicyCallbacks<E, R>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> WebSocketPolicy<E, R> {
+    /// Exact compiler-derived transport and policy-capture frame layouts required for
+    /// [`WebSocketPolicy`] and [`Router::websocket`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::InvalidLayout` if the combined transport envelope layout cannot be represented.
+    pub fn frame_layouts() -> Result<WebSocketFrameLayouts, effect::memory::MemoryError> {
+        fn transport_closure_layout<Arg, Factory, P, T, Err>(
+            _: impl FnOnce(Arg) -> Factory,
+        ) -> std::alloc::Layout
+        where
+            Factory: FnOnce() -> P + Send + 'static,
+            P: std::future::Future<Output = Result<T, Err>> + Send + 'static,
+            Err: From<Defect>,
+        {
+            TransportFuture::<T, Err>::layout::<Factory, P>()
+        }
+        fn prepared_transport_layout<I, F, P, T, Err>(_: F) -> std::alloc::Layout
+        where
+            I: Send + 'static,
+            F: FnOnce(I) -> P + Send + 'static,
+            P: std::future::Future<Output = Result<T, Err>> + Send + 'static,
+            Err: From<Defect>,
+        {
+            effect::PreparedTransportFuture::<I, F, P, T, Err>::layout()
+        }
+        let socket_slot = std::alloc::Layout::new::<AxumSocketSlot>();
+        let send_half = std::alloc::Layout::new::<NativeSend>();
+        let receive_half = std::alloc::Layout::new::<NativeReceive>();
+        let disposal_future = prepared_transport_layout(publication::session_release);
+        let send_future =
+            transport_closure_layout(|args: AxumSendArgs| move || axum_send_future(args));
+        let receive_future =
+            transport_closure_layout(|args: AxumReceiveArgs| move || axum_receive_future(args));
+        let close_future =
+            transport_closure_layout(|args: AxumCloseArgs| move || axum_close_future(args));
+        let transport_frame = crate::partition_demand::layout_envelope(&[
+            socket_slot,
+            send_half,
+            receive_half,
+            disposal_future,
+            send_future,
+            receive_future,
+            close_future,
+        ])?;
+        Ok(WebSocketFrameLayouts {
+            transport_frame,
+            socket_slot,
+            send_half,
+            receive_half,
+            disposal_future,
+            send_future,
+            receive_future,
+            close_future,
+            policy_capture: std::alloc::Layout::new::<Self>(),
+            transport_frames_per_upgrade: 6,
+        })
+    }
+    /// Exact compiler-derived recipe-frame capture layout for the three callbacks passed to
+    /// [`WebSocketPolicy::new`].
+    #[must_use]
+    pub const fn callback_capture_layout<A, O, N>() -> std::alloc::Layout
+    where
+        A: Fn(Request) -> Effect<(), E, R> + Send + Sync + 'static,
+        O: Fn(effect::WebSocketError) -> E + Send + Sync + 'static,
+        N: Fn(ServerError) -> E + Send + Sync + 'static,
+    {
+        std::alloc::Layout::new::<(A, O, N)>()
+    }
     fn authorize(&self, request: Request) -> Effect<(), E, R> {
         self.callbacks.authorize(&self.storage, request)
     }
@@ -227,9 +397,87 @@ impl<E: Send + 'static, R: Send + Sync + 'static> WebSocketPolicy<E, R> {
 /// Native registration marker ensures extraction occurs before request parts move into their owner.
 #[derive(Clone)]
 pub struct WebSocketRoute;
+/// Regional or ordinary owner for one extracted native WebSocket upgrade.
+pub struct RetiringUpgradeSlot(
+    std::mem::ManuallyDrop<effect::memory::SharedSlot<'static, Mutex<Option<WebSocketUpgrade>>>>,
+);
+impl RetiringUpgradeSlot {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self(std::mem::ManuallyDrop::new(self.0.try_clone()?)))
+    }
+}
+impl Drop for RetiringUpgradeSlot {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is initialized once and taken only here.
+        let slot = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
+        if let Some(slot) = slot.into_last() {
+            let upgrade = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(upgrade);
+            drop(slot);
+        }
+    }
+}
+/// Backing representation for an extracted native WebSocket upgrade.
+pub enum UpgradeSlotInner {
+    /// Ordinary server path using an `Arc<Mutex<...>>`.
+    Ordinary(Arc<Mutex<Option<WebSocketUpgrade>>>),
+    /// Prepared server path using a pre-allocated regional slot; deferred error on `Clone` saturation.
+    Prepared(Result<RetiringUpgradeSlot, effect::memory::MemoryError>),
+}
 /// One native upgrade owner; shared metadata does not clone the consumed handshake.
-#[derive(Clone)]
-pub struct UpgradeSlot(pub(crate) Arc<Mutex<Option<WebSocketUpgrade>>>);
+pub struct UpgradeSlot(pub(crate) UpgradeSlotInner);
+impl Clone for UpgradeSlot {
+    fn clone(&self) -> Self {
+        Self(match &self.0 {
+            UpgradeSlotInner::Ordinary(slot) => UpgradeSlotInner::Ordinary(Arc::clone(slot)),
+            UpgradeSlotInner::Prepared(slot) => UpgradeSlotInner::Prepared(
+                slot.as_ref()
+                    .map_err(|error| *error)
+                    .and_then(RetiringUpgradeSlot::try_clone),
+            ),
+        })
+    }
+}
+impl UpgradeSlot {
+    /// Wrap an upgrade on an ordinary non-prepared server.
+    pub(crate) fn ordinary(upgrade: WebSocketUpgrade) -> Self {
+        Self(UpgradeSlotInner::Ordinary(Arc::new(Mutex::new(Some(
+            upgrade,
+        )))))
+    }
+    /// Wrap an upgrade inside a pre-allocated regional slot.
+    pub(crate) fn prepared(
+        slot: effect::memory::SlotLease<'static, Mutex<Option<WebSocketUpgrade>>>,
+        upgrade: WebSocketUpgrade,
+    ) -> Self {
+        let displaced = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(upgrade);
+        drop(displaced);
+        Self(UpgradeSlotInner::Prepared(Ok(RetiringUpgradeSlot(
+            std::mem::ManuallyDrop::new(slot.share()),
+        ))))
+    }
+    /// Take the upgrade once, propagating any deferred regional clone refusal.
+    fn take(&self) -> Result<Option<WebSocketUpgrade>, effect::memory::MemoryError> {
+        match &self.0 {
+            UpgradeSlotInner::Ordinary(slot) => Ok(slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()),
+            UpgradeSlotInner::Prepared(Ok(slot)) => Ok(slot
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()),
+            UpgradeSlotInner::Prepared(Err(error)) => Err(*error),
+        }
+    }
+}
 type NativeSend =
     tokio::sync::Mutex<Option<futures_util::stream::SplitSink<NativeSocket, Message>>>;
 type NativeReceive = tokio::sync::Mutex<Option<futures_util::stream::SplitStream<NativeSocket>>>;
@@ -325,6 +573,123 @@ impl WebSocket for AxumSocketSlot {
         self.0.get()?.subprotocol()
     }
 }
+struct AxumSendArgs {
+    send: effect::memory::SharedFrameValue<NativeSend>,
+    message: WebSocketMessage,
+    cancelled: effect::OwnedCancellationWait,
+    aborted: effect::OwnedCancellationWait,
+}
+async fn axum_send_future(args: AxumSendArgs) -> Result<(), Defect> {
+    let AxumSendArgs {
+        send,
+        message,
+        cancelled,
+        aborted,
+    } = args;
+    let message = native_payload::message(message)?;
+    select! {
+        () = cancelled.wait() => Err(Defect::static_message("WebSocket send cancelled")),
+        () = aborted.wait() => Err(Defect::static_message("WebSocket aborted")),
+        result = async {
+            let mut send = send.value().lock().await;
+            let sender = send.as_mut().ok_or_else(|| Defect::static_message("WebSocket send owner closed"))?;
+            let result = sender.send(message).await;
+            drop(send);
+            result.map_err(|error| Defect::new(error.to_string()))
+        } => result,
+    }
+}
+struct AxumReceiveArgs {
+    receive: effect::memory::SharedFrameValue<NativeReceive>,
+    send: effect::memory::SharedFrameValue<NativeSend>,
+    cancelled: effect::OwnedCancellationWait,
+    aborted: effect::OwnedCancellationWait,
+    description: effect::WebSocketTextStorage,
+}
+async fn axum_receive_future(
+    args: AxumReceiveArgs,
+) -> Result<WebSocketFrame, effect::WebSocketTransportError> {
+    let AxumReceiveArgs {
+        receive,
+        send,
+        cancelled,
+        aborted,
+        description,
+    } = args;
+    let mut cancelled = std::pin::pin!(cancelled.wait());
+    let mut aborted = std::pin::pin!(aborted.wait());
+    loop {
+        let next = select! {
+            () = &mut cancelled => return Err(Defect::static_message("WebSocket receive cancelled").into()),
+            () = &mut aborted => return Err(Defect::static_message("WebSocket aborted").into()),
+            result = async {
+                let mut receive = receive.value().lock().await;
+                match receive.as_mut() { Some(stream) => stream.next().await, None => None }
+            } => result,
+        };
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                return Ok(WebSocketFrame::Data {
+                    kind: WebSocketFragmentKind::Text,
+                    bytes: bytes::Bytes::from(text).into(),
+                    end: true,
+                });
+            }
+            Some(Ok(Message::Binary(bytes))) => {
+                return Ok(WebSocketFrame::Data {
+                    kind: WebSocketFragmentKind::Binary,
+                    bytes: bytes.into(),
+                    end: true,
+                });
+            }
+            Some(Ok(Message::Close(frame))) => {
+                select! {
+                    ()=&mut cancelled=>return Err(Defect::static_message("WebSocket receive cancelled").into()),
+                    ()=&mut aborted=>return Err(Defect::static_message("WebSocket aborted").into()),
+                    result=async {let mut send=send.value().lock().await;let sender=send.as_mut().ok_or_else(||Defect::static_message("WebSocket send owner closed"))?;let result=sender.flush().await;drop(send);result.map_err(|error|Defect::new(error.to_string()))}=>result?,
+                }
+                return Ok(WebSocketFrame::Close(WebSocketCloseInfo {
+                    status: frame.as_ref().map(|frame| frame.code),
+                    description: match frame {
+                        Some(frame) => Some(description.finish(frame.reason.as_str())?),
+                        None => None,
+                    },
+                }));
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Err(error)) => return Err(Defect::new(error.to_string()).into()),
+            None => {
+                return Ok(WebSocketFrame::Close(WebSocketCloseInfo {
+                    status: None,
+                    description: None,
+                }));
+            }
+        }
+    }
+}
+struct AxumCloseArgs {
+    send: effect::memory::SharedFrameValue<NativeSend>,
+    cancelled: effect::OwnedCancellationWait,
+    aborted: effect::OwnedCancellationWait,
+}
+async fn axum_close_future(args: AxumCloseArgs) -> Result<(), Defect> {
+    let AxumCloseArgs {
+        send,
+        cancelled,
+        aborted,
+    } = args;
+    select! {
+        () = cancelled.wait() => Err(Defect::static_message("WebSocket close cancelled")),
+        () = aborted.wait() => Err(Defect::static_message("WebSocket aborted")),
+        result = async {
+            let mut send = send.value().lock().await;
+            match send.as_mut() {
+                Some(send) => send.send(Message::Close(None)).await.map_err(|error| Defect::new(error.to_string())),
+                None => Ok(()),
+            }
+        } => result,
+    }
+}
 impl WebSocket for AxumSocket {
     /// Move one native message under send ownership and cooperative cancellation.
     fn send(
@@ -336,10 +701,13 @@ impl WebSocket for AxumSocket {
         let send = self.send.try_clone()?;
         let cancelled = cancellation.reserve_prepared_wait_owned()?;
         let aborted = self.abort.reserve_prepared_wait_owned()?;
-        TransportFuture::prepare(frames, move || async move {
-            let message = native_payload::message(message)?;
-            select! { () = cancelled.wait() => Err(Defect::static_message("WebSocket send cancelled")), () = aborted.wait() => Err(Defect::static_message("WebSocket aborted")), result = async { let mut send = send.value().lock().await; let sender = send.as_mut().ok_or_else(|| Defect::static_message("WebSocket send owner closed"))?; let result = sender.send(message).await; drop(send); result.map_err(|error| Defect::new(error.to_string())) } => result }
-        })
+        let args = AxumSendArgs {
+            send,
+            message,
+            cancelled,
+            aborted,
+        };
+        TransportFuture::prepare(frames, move || axum_send_future(args))
     }
     /// Pull native complete frames; axum handles control frames and core handles message limits.
     /// Flush the native peer-close acknowledgment before core disposal can drop either half.
@@ -357,51 +725,14 @@ impl WebSocket for AxumSocket {
         let send = self.send.try_clone()?;
         let cancelled = cancellation.reserve_prepared_wait_owned()?;
         let aborted = self.abort.reserve_prepared_wait_owned()?;
-        TransportFuture::prepare(frames, move || async move {
-            let mut cancelled = std::pin::pin!(cancelled.wait());
-            let mut aborted = std::pin::pin!(aborted.wait());
-            loop {
-                let next = select! { () = &mut cancelled => return Err(Defect::static_message("WebSocket receive cancelled").into()), () = &mut aborted => return Err(Defect::static_message("WebSocket aborted").into()), result = async { let mut receive = receive.value().lock().await; match receive.as_mut() { Some(stream) => stream.next().await, None => None } } => result };
-                match next {
-                    Some(Ok(Message::Text(text))) => {
-                        return Ok(WebSocketFrame::Data {
-                            kind: WebSocketFragmentKind::Text,
-                            bytes: bytes::Bytes::from(text).into(),
-                            end: true,
-                        });
-                    }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        return Ok(WebSocketFrame::Data {
-                            kind: WebSocketFragmentKind::Binary,
-                            bytes: bytes.into(),
-                            end: true,
-                        });
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        select! {
-                            ()=&mut cancelled=>return Err(Defect::static_message("WebSocket receive cancelled").into()),
-                            ()=&mut aborted=>return Err(Defect::static_message("WebSocket aborted").into()),
-                            result=async {let mut send=send.value().lock().await;let sender=send.as_mut().ok_or_else(||Defect::static_message("WebSocket send owner closed"))?;let result=sender.flush().await;drop(send);result.map_err(|error|Defect::new(error.to_string()))}=>result?,
-                        }
-                        return Ok(WebSocketFrame::Close(WebSocketCloseInfo {
-                            status: frame.as_ref().map(|frame| frame.code),
-                            description: match frame {
-                                Some(frame) => Some(description.finish(frame.reason.as_str())?),
-                                None => None,
-                            },
-                        }));
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Err(error)) => return Err(Defect::new(error.to_string()).into()),
-                    None => {
-                        return Ok(WebSocketFrame::Close(WebSocketCloseInfo {
-                            status: None,
-                            description: None,
-                        }));
-                    }
-                }
-            }
-        })
+        let args = AxumReceiveArgs {
+            receive,
+            send,
+            cancelled,
+            aborted,
+            description,
+        };
+        TransportFuture::prepare(frames, move || axum_receive_future(args))
     }
     /// Start native close transmission; core joins peer close under its selected deadline.
     fn close(
@@ -412,9 +743,12 @@ impl WebSocket for AxumSocket {
         let send = self.send.try_clone()?;
         let cancelled = cancellation.reserve_prepared_wait_owned()?;
         let aborted = self.abort.reserve_prepared_wait_owned()?;
-        TransportFuture::prepare(frames, move || async move {
-            select! { () = cancelled.wait() => Err(Defect::static_message("WebSocket close cancelled")), () = aborted.wait() => Err(Defect::static_message("WebSocket aborted")), result = async { let mut send = send.value().lock().await; match send.as_mut() { Some(send) => send.send(Message::Close(None)).await.map_err(|error| Defect::new(error.to_string())), None => Ok(()) } } => result }
-        })
+        let args = AxumCloseArgs {
+            send,
+            cancelled,
+            aborted,
+        };
+        TransportFuture::prepare(frames, move || axum_close_future(args))
     }
     /// Signal pending I/O cancellation; disposal below awaits ownership before dropping halves.
     fn abort(&self) -> Result<(), Defect> {
@@ -435,15 +769,12 @@ fn websocket_registration<E: Send + 'static, R: Send + Sync + 'static>(
     Ok(registered! { endpoint: endpoint! { effect(effect) }, metadata(WebSocketRoute); })
 }
 
-fn take_native_upgrade(request: &Request) -> Option<WebSocketUpgrade> {
+fn take_native_upgrade(
+    request: &Request,
+) -> Result<Option<WebSocketUpgrade>, effect::memory::MemoryError> {
     request
         .with_extensions(|extensions| extensions.get::<UpgradeSlot>().cloned())
-        .and_then(|slot| {
-            slot.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-        })
+        .map_or_else(|| Ok(None), |slot| slot.take())
 }
 
 fn validate_websocket_options(request: &Request) -> Result<(), effect::memory::MemoryError> {
@@ -482,6 +813,7 @@ where
     ///
     /// Propagates selected-storage ownership or callback-capture refusal and
     /// route registration errors. Session callbacks are deferred until execution.
+    #[allow(clippy::too_many_lines)]
     pub fn websocket(
         self,
         path: &str,
@@ -513,7 +845,12 @@ where
                     program: policy.value().authorize(request),
                     body: move |()| {
                         let policy = &upgrade_policy;
-                        let upgrade = take_native_upgrade(&request_for_upgrade);
+                        let upgrade = match take_native_upgrade(&request_for_upgrade) {
+                            Ok(upgrade) => upgrade,
+                            Err(error) => {
+                                return Effect::construction_refused(&policy.value().storage, error);
+                            }
+                        };
                         let Some(upgrade) = upgrade else {
                             return effect_from_result! { once; storage:&policy.value().storage,result: Err(policy.value().map_native(
                                 ServerError::Invalid("native WebSocket upgrade unavailable".into()),
@@ -581,6 +918,7 @@ where
                         };
                         effect_from_result! {
                             once;
+                            storage: &policy.value().storage,
                             result: Ok(crate::Reply::native_upgrade(response, work, publication)),
                         }
                     },

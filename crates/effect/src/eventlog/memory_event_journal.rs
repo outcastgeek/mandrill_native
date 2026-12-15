@@ -326,7 +326,7 @@ impl JournalCompaction for MemoryEventJournal {
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     fn compact(&self, permit: CompactionPermit) -> Effect<CompactionOutcome, Self::Error> {
         let state = Arc::clone(&self.state);
-        let retention_state = Arc::clone(&self.retention.state);
+        let retention_authority = self.retention.clone();
         let capacity = self.capacity;
         let permit = Mutex::new(Some(permit));
         effect_try_sync! { body: move || {
@@ -335,15 +335,11 @@ impl JournalCompaction for MemoryEventJournal {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
                 .ok_or(MemoryJournalError::InputConsumed)?;
-            if !Arc::ptr_eq(&permit.state, &retention_state) {
+            if !permit.same_authority(&retention_authority) {
                 return Err(MemoryJournalError::WrongRetentionAuthority);
             }
             let retention = permit
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            retention
-                .validate(&permit.stream, permit.through)
+                .lock_and_validate()
                 .map_err(MemoryJournalError::Retention)?;
             let mut state = state
                 .lock()

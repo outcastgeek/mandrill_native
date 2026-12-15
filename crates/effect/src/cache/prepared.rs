@@ -15,7 +15,6 @@ use crate::{
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
-use std::sync::Arc;
 
 /// Regional cells whose payloads are initialized only when published.
 type CellPool<T> = SlotPool<'static, MaybeUninit<T>>;
@@ -131,8 +130,8 @@ impl<T> Deref for Cell<T> {
 pub struct CacheKey<K: Send + Sync + 'static> {
     /// Shared cell retaining the immutable key.
     cell: Cell<K>,
-    /// Identity token distinguishing keys prepared by different caches.
-    origin: Arc<()>,
+    /// Regional identity token distinguishing keys prepared by different caches.
+    origin: SharedSlot<'static, ()>,
 }
 
 impl<K: Send + Sync + 'static> CacheKey<K> {
@@ -141,7 +140,7 @@ impl<K: Send + Sync + 'static> CacheKey<K> {
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             cell: self.cell.try_clone()?,
-            origin: Arc::clone(&self.origin),
+            origin: self.origin.try_clone()?,
         })
     }
 }
@@ -253,7 +252,8 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> PreparedCac
         .checked_add(cleanup_bytes::<E>(
             retirement_count(capacity)?,
             capacity.cleanup_entries,
-        )?)
+        )?)?
+        .checked_add(SlotPool::<()>::storage_bytes(1)?)
     }
 
     /// Provision the actual buffers and cells before accepting cache work.
@@ -315,6 +315,8 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> PreparedCac
             prepared_notification::Event::prepare(memory, region, settlement_listeners(capacity)?)?;
         let closed =
             prepared_notification::Event::prepare(memory, region, close_listeners(capacity)?)?;
+        let origin_pool = memory.slots(region, 1, |_| Ok(()))?;
+        let origin = origin_pool.checkout()?.share();
         Ok(Self {
             index,
             payloads: Payloads {
@@ -327,7 +329,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> PreparedCac
                 retirement,
                 changed,
                 closed,
-                origin: Arc::new(()),
+                origin,
             },
         })
     }
@@ -352,13 +354,30 @@ fn close_listeners(capacity: PreparedCacheCapacity) -> Result<usize, MemoryError
         .ok_or(MemoryError::ArithmeticOverflow)
 }
 
-/// Budget five runtime frames for each concurrent loader.
+/// Runtime frames per concurrent loader:
+/// 1 driver + 1 completion notice + 1 parallel context + 2 interpreter frames.
+const LOADER_DRIVER_FRAMES: usize = 1;
+/// Completion notice frame per concurrent loader.
+const LOADER_COMPLETION_NOTICE_FRAMES: usize = 1;
+/// Parallel context frame per concurrent loader.
+const LOADER_PARALLEL_CONTEXT_FRAMES: usize = 1;
+/// Interpreter frames per concurrent loader.
+const LOADER_INTERPRETER_FRAMES: usize = 2;
+/// Total runtime frames required per concurrent loader.
+const LOADER_FRAMES_PER_ACTIVE: usize = LOADER_DRIVER_FRAMES
+    + LOADER_COMPLETION_NOTICE_FRAMES
+    + LOADER_PARALLEL_CONTEXT_FRAMES
+    + LOADER_INTERPRETER_FRAMES;
+/// Fixed error cells required per outcome before secondary cleanup entries:
+/// 1 primary error + 1 first cleanup failure.
+const FIXED_OUTCOME_ERROR_CELLS: usize = 2;
+
+/// Budget runtime frames for each concurrent loader.
 fn loader_frames(capacity: PreparedCacheCapacity) -> Result<usize, MemoryError> {
-    // Driver, completion notice, parallel context, and two interpreter frames.
     capacity
         .active
         .get()
-        .checked_mul(5)
+        .checked_mul(LOADER_FRAMES_PER_ACTIVE)
         .ok_or(MemoryError::ArithmeticOverflow)
 }
 
@@ -402,9 +421,8 @@ fn error_width(capacity: PreparedCacheCapacity) -> Result<usize, MemoryError> {
 
 /// Ensure each row can hold the primary error, first cleanup error, and retained suffix.
 fn outcome_error_width(retained: usize, error_cells: usize) -> Result<usize, MemoryError> {
-    // Include the primary error and first cleanup failure as well as the rest.
     let width = retained
-        .checked_add(2)
+        .checked_add(FIXED_OUTCOME_ERROR_CELLS)
         .ok_or(MemoryError::ArithmeticOverflow)?;
     if width > error_cells {
         return Err(MemoryError::NoSlot);
@@ -443,6 +461,28 @@ pub struct PreparedOutcomeCapacity {
 }
 
 impl<A: Send + 'static, E: Send + 'static> PreparedOutcomePool<A, E> {
+    /// Checked regional storage demand for `PreparedOutcomePool::prepare`, excluding allocator headers and alignment padding.
+    ///
+    /// # Errors
+    /// Returns a memory error if the value/error cell pools, error rows, or cleanup ledgers overflow or cannot fit.
+    pub fn storage_bytes(limits: &PreparedOutcomeCapacity) -> Result<Bytes, MemoryError> {
+        let width = outcome_error_width(limits.retained, limits.errors)?;
+        SlotPool::<MaybeUninit<crate::memory::MetadataLock<A>>>::storage_bytes(limits.values)?
+            .checked_add(
+                SlotPool::<MaybeUninit<crate::memory::MetadataLock<E>>>::storage_bytes(
+                    limits.errors,
+                )?,
+            )?
+            .checked_add(SlotPool::<ErrorRows<E>>::storage_bytes(limits.active)?)?
+            .checked_add(
+                FixedVector::<'_, SlotLease<'static, MaybeUninit<crate::memory::MetadataLock<E>>>>::storage_bytes(
+                    width,
+                )?
+                .checked_mul(limits.active)?,
+            )?
+            .checked_add(cleanup_bytes::<E>(limits.cleanup, limits.retained)?)
+    }
+
     /// Prepare reusable value, error, and cleanup backing for loader completion.
     pub(crate) fn prepare(
         memory: &PreparedMemory<'static>,
@@ -499,19 +539,33 @@ pub(super) struct Payloads<K: Send + Sync + 'static, A: Send + 'static, E: Send 
     pub(super) changed: prepared_notification::Event,
     /// Prepared notification raised on cache closure.
     pub(super) closed: prepared_notification::Event,
-    /// Token shared with keys published by this cache.
-    origin: Arc<()>,
+    /// Regional identity token shared with keys published by this cache.
+    origin: SharedSlot<'static, ()>,
+}
+
+/// Admitted key cell paired with its cache-origin identity handle.
+pub(super) struct ReservedKey<K> {
+    /// Exclusive vacant key cell from the cache's key inventory.
+    cell: CellLease<K>,
+    /// Retained regional origin identity token.
+    origin: SharedSlot<'static, ()>,
 }
 
 impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Payloads<K, A, E> {
     /// Check out an uninitialized cell from the ordinary key inventory.
-    pub(super) fn reserve_key(&self) -> Result<CellLease<K>, MemoryError> {
-        self.keys.checkout()
+    pub(super) fn reserve_key(&self) -> Result<ReservedKey<K>, MemoryError> {
+        Ok(ReservedKey {
+            cell: self.keys.checkout()?,
+            origin: self.origin.try_clone()?,
+        })
     }
 
     /// Check out a key cell from the maintenance-only inventory.
-    pub(super) fn reserve_maintenance_key(&self) -> Result<CellLease<K>, MemoryError> {
-        self.maintenance_keys.checkout()
+    pub(super) fn reserve_maintenance_key(&self) -> Result<ReservedKey<K>, MemoryError> {
+        Ok(ReservedKey {
+            cell: self.maintenance_keys.checkout()?,
+            origin: self.origin.try_clone()?,
+        })
     }
 
     /// Check out a regional cell for sharing an expected error.
@@ -527,16 +581,16 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Payloads<K,
     }
 
     /// Publish the key in its prepared cell and attach this cache's identity.
-    pub(super) fn publish_key(&self, lease: CellLease<K>, key: K) -> CacheKey<K> {
+    pub(super) fn publish_key(reserved: ReservedKey<K>, key: K) -> CacheKey<K> {
         CacheKey {
-            cell: Cell::publish(lease, key),
-            origin: self.origin.clone(),
+            cell: Cell::publish(reserved.cell, key),
+            origin: reserved.origin,
         }
     }
 
     /// Check the key's origin token against this cache.
     pub(super) fn owns_key(&self, key: &CacheKey<K>) -> bool {
-        Arc::ptr_eq(&self.origin, &key.origin)
+        self.origin.same_slot(&key.origin)
     }
 
     /// Admit the complete prepared loader outcome backing.
@@ -652,9 +706,9 @@ impl<A: Send + 'static, E: Send + 'static> OutcomeStorage<A, E> {
                         value: SharedStorage::Regional(frame),
                     })
                 };
+                let mut share_error =
+                    |payload| share_error(payload).map_err(retire_unpublishable_error);
                 if let Some((rest, retained)) = cleanup {
-                    let share_error =
-                        |payload| share_error(payload).map_err(retire_unpublishable_error);
                     return publish_prepared(
                         outcome,
                         ttl_failure,
@@ -664,10 +718,10 @@ impl<A: Send + 'static, E: Send + 'static> OutcomeStorage<A, E> {
                         share_error,
                     );
                 }
-                let outcome = super::share_with(
+                let outcome = publish_regional(
                     outcome,
                     |payload| SharedValue::from_frame(value, payload),
-                    |payload| share_error(payload).unwrap_or_else(SharedValue::new),
+                    &mut share_error,
                 );
                 if let Some(defect) = ttl_failure {
                     crate::internal::outcome::append_cleanup(outcome, Exit::Die(defect))
@@ -727,6 +781,44 @@ fn retire_unpublishable_error<E>(error: E) -> Defect {
         crate::defect::retire_panic_payload(payload);
     }
     defect
+}
+
+/// Publish a regional outcome without falling back to global-heap `Arc` on error-cell exhaustion.
+fn publish_regional<A: Send + 'static, E: Send + 'static>(
+    outcome: Exit<A, E>,
+    share_value: impl FnOnce(A) -> SharedValue<A>,
+    share_error: &mut impl FnMut(E) -> Result<SharedValue<E>, Defect>,
+) -> Exit<SharedValue<A>, SharedValue<E>> {
+    match outcome {
+        Exit::Success(payload) => Exit::Success(share_value(payload)),
+        Exit::Fail(error) => match share_error(error) {
+            Ok(error) => Exit::Fail(error),
+            Err(defect) => Exit::Die(defect),
+        },
+        Exit::Die(defect) => Exit::Die(defect),
+        Exit::Interrupted => Exit::Interrupted,
+        Exit::FinalizationFailed(details) => {
+            let primary = match details.primary {
+                PrimaryOutcome::Succeeded => PrimaryOutcome::Succeeded,
+                PrimaryOutcome::Failed(error) => match share_error(error) {
+                    Ok(error) => PrimaryOutcome::Failed(error),
+                    Err(defect) => PrimaryOutcome::Defected(defect),
+                },
+                PrimaryOutcome::Defected(defect) => PrimaryOutcome::Defected(defect),
+                PrimaryOutcome::WasInterrupted => PrimaryOutcome::WasInterrupted,
+            };
+            let first = map_failure(details.first, share_error);
+            let mut rest = crate::CleanupFailures::default();
+            for failure in details.rest {
+                rest.push(map_failure(failure, share_error));
+            }
+            Exit::FinalizationFailed(Finalization {
+                primary,
+                first,
+                rest,
+            })
+        }
+    }
 }
 
 /// Publish shared values and map cleanup errors within the retained suffix bound.

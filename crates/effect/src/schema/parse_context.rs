@@ -54,13 +54,18 @@ enum IssueCounter {
     ),
 }
 impl IssueCounter {
-    /// Borrows or temporarily takes guarded operation state for synchronous work, retaining the same backing owner.
-    fn with<T>(&self, f: impl FnOnce(&mut usize) -> T) -> T {
+    /// Borrows or temporarily takes guarded operation state for synchronous work, propagating deferred ownership refusals.
+    fn try_with<T>(&self, f: impl FnOnce(&mut usize) -> T) -> Result<T, SchemaIssue> {
         match self {
-            Self::Ordinary(value) => f(&mut value
+            Self::Ordinary(value) => Ok(f(&mut value
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)),
-            Self::Prepared(root) => f(&mut root.lock().issues),
+                .unwrap_or_else(std::sync::PoisonError::into_inner))),
+            Self::Prepared(root) => {
+                let mut counts = root
+                    .try_lock()
+                    .map_err(|error| SchemaIssue::new(SchemaIssueKind::Memory(error)))?;
+                Ok(f(&mut counts.issues))
+            }
         }
     }
 }
@@ -68,7 +73,7 @@ impl IssueBudget {
     /// Charges newly produced issue nodes since the recorded baseline without double-counting child issues.
     pub(super) fn record_precounted(&self, before: usize, count: usize) -> Result<(), SchemaIssue> {
         self.spent
-            .with(|spent| record_count(spent, self.maximum, before, count))
+            .try_with(|spent| record_count(spent, self.maximum, before, count))?
     }
     /// Creates the typed descriptor or cursor from its supplied owners without invoking deferred child codec callbacks.
     pub(crate) fn new(maximum: NonZeroUsize) -> Self {
@@ -90,14 +95,14 @@ impl IssueBudget {
     /// Return the number of issue-tree nodes already charged to this invocation.
     #[must_use]
     pub fn used(&self) -> usize {
-        self.spent.with(|spent| *spent)
+        self.spent.try_with(|spent| *spent).unwrap_or(self.maximum)
     }
     /// Reject further issue accumulation when this invocation has no capacity left.
     ///
     /// # Errors
     /// Returns an issue-budget exhaustion issue if no further diagnostic can be admitted.
     pub fn available(&self) -> Result<(), SchemaIssue> {
-        if self.used() >= self.maximum {
+        if self.spent.try_with(|spent| *spent)? >= self.maximum {
             Err(Self::exhausted())
         } else {
             Ok(())
@@ -116,7 +121,7 @@ impl IssueBudget {
             IssueCounter::Ordinary(_) => issue_count(issue),
         };
         self.spent
-            .with(|spent| record_count(spent, self.maximum, before, count))
+            .try_with(|spent| record_count(spent, self.maximum, before, count))?
     }
     /// Constructs the logical issue-budget exhaustion issue for this invocation.
     pub(crate) const fn exhausted() -> SchemaIssue {
@@ -234,21 +239,37 @@ impl ParseContext {
         }
     }
     /// Updates the shared node counter under its selected native or prepared synchronization.
-    fn with_nodes<T>(&self, f: impl FnOnce(&mut usize) -> T) -> T {
+    fn with_nodes<T>(
+        &self,
+        f: impl FnOnce(&mut usize) -> Result<T, SchemaIssue>,
+    ) -> Result<T, SchemaIssue> {
         match &self.counters {
             ContextCounters::Ordinary { nodes, .. } => f(&mut nodes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)),
-            ContextCounters::Prepared(root) => f(&mut root.lock().nodes),
+            ContextCounters::Prepared(root) => {
+                let mut counts = root
+                    .try_lock()
+                    .map_err(|error| SchemaIssue::new(SchemaIssueKind::Memory(error)))?;
+                f(&mut counts.nodes)
+            }
         }
     }
     /// Updates the shared cumulative pattern-work counter under its selected synchronization.
-    fn with_pattern<T>(&self, f: impl FnOnce(&mut usize) -> T) -> T {
+    fn with_pattern<T>(
+        &self,
+        f: impl FnOnce(&mut usize) -> Result<T, SchemaIssue>,
+    ) -> Result<T, SchemaIssue> {
         match &self.counters {
             ContextCounters::Ordinary { pattern, .. } => f(&mut pattern
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)),
-            ContextCounters::Prepared(root) => f(&mut root.lock().pattern),
+            ContextCounters::Prepared(root) => {
+                let mut counts = root
+                    .try_lock()
+                    .map_err(|error| SchemaIssue::new(SchemaIssueKind::Memory(error)))?;
+                f(&mut counts.pattern)
+            }
         }
     }
     /// Return the immutable limits and error policies governing this invocation.

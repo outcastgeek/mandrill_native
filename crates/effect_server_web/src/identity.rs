@@ -8,7 +8,7 @@
 //! native order without creating raw-store verifier shortcuts or default providers.
 
 use crate::security::SecurityGuard;
-use effect::{PreparedAdmissionError, PreparedProviderAdmission};
+use effect::{Effect, EffectConstruction, PreparedAdmissionError, PreparedProviderAdmission};
 use effect_server_identity::capabilities::StoreSelection;
 use effect_server_identity::components::{BrowserComponents, PrincipalComponents};
 use effect_server_identity::native::identity::{
@@ -29,33 +29,49 @@ use std::sync::Arc;
 /// The original verifier still establishes all authentication authority.
 #[must_use]
 pub fn admitted_stage<E: Send + 'static, R: Send + Sync + 'static>(
+    storage: &EffectConstruction<R, E>,
     stage: SecurityGuard<E, R>,
-    owner: Arc<PreparedProviderAdmission>,
+    owner: PreparedProviderAdmission,
     on_capacity: impl Fn(PreparedAdmissionError) -> E + Send + Sync + 'static,
 ) -> SecurityGuard<E, R> {
-    let on_capacity = Arc::new(on_capacity);
+    let guard_storage = storage.try_clone();
+    let on_capacity = storage.capture(on_capacity);
     Arc::new(move |request| {
+        let (guard_storage, on_capacity) = match (&guard_storage, &on_capacity) {
+            (Ok(storage), Ok(on_capacity)) => (storage, on_capacity),
+            (Err(error), _) | (_, Err(error)) => return crate::admission::retained(Err(*error)),
+        };
+        let on_capacity = match on_capacity.try_clone() {
+            Ok(on_capacity) => on_capacity,
+            Err(error) => return Effect::construction_refused(guard_storage, error),
+        };
+        let inner_storage = match guard_storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => return Effect::construction_refused(guard_storage, error),
+        };
         let stage = stage.clone();
-        let on_capacity = on_capacity.clone();
         crate::admission::prepared_independent(
-            owner.clone(),
+            guard_storage,
+            &owner,
             move || match request.try_clone() {
                 Ok(request) => stage(request),
-                Err(error) => crate::admission::retained(Err(error)),
+                Err(error) => crate::admission::retained_in(&inner_storage, Err(error)),
             },
-            move |error| on_capacity(error),
+            move |error| (on_capacity.value())(error),
         )
     })
 }
 
-/// Adapt D18's selected native bearer provider and configured current-user manager
-/// before application environment projection. Each invocation uses Identity's real
-/// backend error capture and selected personal-data adaptation. Missing/rejected
-/// proofs yield false; provider/SQL/cleanup failures retain their original Effect
+/// Adapt D18's selected native bearer provider and configured current-user manager.
+///
+/// Runs before application environment projection using Identity's real backend
+/// error capture and selected personal-data adaptation. Missing/rejected proofs
+/// yield false; provider/SQL/cleanup failures retain their original Effect
 /// outcome through the definition's error mapping. Successful verification alone
-/// installs Identity's privately constructed SelfGrant.
+/// installs Identity's privately constructed `SelfGrant`.
 #[must_use]
 pub fn verified_bearer<S, C, P, M, E, R>(
+    storage: &EffectConstruction<R, E>,
     definition: &IdentityDefinition<S, C, P, M>,
 ) -> SecurityGuard<E, R>
 where
@@ -69,12 +85,13 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    Arc::new(identity! { identity: definition, selected_bearer_stage(), })
+    Arc::new(identity! { identity: definition, storage: storage, selected_bearer_stage(), })
 }
 /// Build Web's bearer authentication hook with the definition's prepared
 /// invocation and an explicit aggregate credential header byte limit.
 #[must_use]
 pub fn prepared_verified_bearer<S, C, P, M, E, R>(
+    storage: &EffectConstruction<R, E>,
     definition: &IdentityDefinition<S, C, P, M>,
     header_bytes: NonZeroUsize,
 ) -> SecurityGuard<E, R>
@@ -89,14 +106,19 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    Arc::new(identity! { identity: definition, prepared_bearer_stage(header_bytes), })
+    Arc::new(
+        identity! { identity: definition, storage: storage, prepared_bearer_stage(header_bytes), },
+    )
 }
-/// Adapt D18's selected cookie/ticket, principal and configured current-user manager
-/// before request environment projection. Verified authority is private; native
-/// renewal/removal headers append to Server's staged response metadata. Protected
-/// account adaptation and original invocation SQL failures remain with Identity.
+/// Adapt D18's selected cookie/ticket, principal and configured current-user manager.
+///
+/// Runs before request environment projection. Verified authority is private;
+/// native renewal/removal headers append to Server's staged response metadata.
+/// Protected account adaptation and original invocation SQL failures remain with
+/// Identity.
 #[must_use]
 pub fn verified_cookie<S, C, P, M, E, R>(
+    storage: &EffectConstruction<R, E>,
     definition: &IdentityDefinition<S, C, P, M>,
 ) -> SecurityGuard<E, R>
 where
@@ -111,12 +133,13 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    Arc::new(identity! { identity: definition, cookie_stage(), })
+    Arc::new(identity! { identity: definition, storage: storage, cookie_stage(), })
 }
 /// Build Web's cookie authentication hook with the definition's prepared
 /// invocation and an explicit aggregate credential header byte limit.
 #[must_use]
 pub fn prepared_verified_cookie<S, C, P, M, E, R>(
+    storage: &EffectConstruction<R, E>,
     definition: &IdentityDefinition<S, C, P, M>,
     header_bytes: NonZeroUsize,
 ) -> SecurityGuard<E, R>
@@ -132,15 +155,20 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    Arc::new(identity! { identity: definition, prepared_cookie_stage(header_bytes), })
+    Arc::new(
+        identity! { identity: definition, storage: storage, prepared_cookie_stage(header_bytes), },
+    )
 }
-/// Adapt D18's selected server-backed browser factory after authentication and
-/// before writes/cache handling. The factory binds the actual invocation backend,
-/// retaining original SQL failures even when native browser APIs narrow errors to
-/// HTTP status. Unsafe requests revalidate private actor authority and bind a
-/// ProtectedRequestGrant to the exact method/URI; safe methods need no mutation proof.
+/// Adapt D18's selected server-backed browser factory after authentication.
+///
+/// Runs before writes/cache handling. The factory binds the actual invocation
+/// backend, retaining original SQL failures even when native browser APIs narrow
+/// errors to HTTP status. Unsafe requests revalidate private actor authority and
+/// bind a `ProtectedRequestGrant` to the exact method/URI; safe methods need no
+/// mutation proof.
 #[must_use]
 pub fn server_antiforgery<S, C, P, M, E, R>(
+    storage: &EffectConstruction<R, E>,
     definition: &IdentityDefinition<S, C, P, M>,
 ) -> SecurityGuard<E, R>
 where
@@ -152,5 +180,5 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    Arc::new(identity! { identity: definition, selected_antiforgery_stage(), })
+    Arc::new(identity! { identity: definition, storage: storage, selected_antiforgery_stage(), })
 }

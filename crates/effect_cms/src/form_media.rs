@@ -3,30 +3,44 @@
 use crate::validation::trim_unicode_whitespace;
 use std::collections::BTreeMap;
 
+/// Check whether a byte is an RFC 2045 MIME token delimiter (`tspecial`).
 fn media_special(byte: u8) -> bool {
     b"()<>@,;:\\\"/[]?=".contains(&byte)
 }
 
+/// Check whether a byte is a valid RFC 2045 MIME token character.
 fn media_token(byte: u8) -> bool {
-    (33..=126).contains(&byte) && !media_special(byte)
+    (b'!'..=b'~').contains(&byte) && !media_special(byte)
 }
 
+/// Split a leading MIME token prefix from the remaining raw bytes.
 fn take_media_token(raw: &[u8]) -> (&[u8], &[u8]) {
-    let end = raw
-        .iter()
+    raw.iter()
         .position(|byte| !media_token(*byte))
-        .unwrap_or(raw.len());
-    raw.split_at(end)
+        .map_or((raw, &[]), |end| raw.split_at(end))
 }
 
+/// Split raw header bytes at the first `;` delimiter, if present.
+fn split_semicolon(raw: &[u8]) -> (&[u8], &[u8]) {
+    raw.iter()
+        .position(|byte| *byte == b';')
+        .map_or((raw, &[]), |end| raw.split_at(end))
+}
+
+/// Borrowed MIME parameter parsed from a `Content-Type` header.
 struct MediaParameter<'a> {
+    /// Raw parameter name token before case folding.
     name: &'a [u8],
+    /// Raw parameter value bytes (unquoted inner bytes when `quoted` is true).
     value: &'a [u8],
+    /// Whether the parameter value was wrapped in double quotes.
     quoted: bool,
+    /// Remaining header bytes after this parameter.
     tail: &'a [u8],
 }
 
 impl MediaParameter<'_> {
+    /// Iterate decoded parameter value bytes, unescaping quoted MIME specials.
     fn value_bytes(&self) -> impl Iterator<Item = u8> + '_ {
         let mut raw = self.value.iter().copied().peekable();
         std::iter::from_fn(move || {
@@ -40,6 +54,7 @@ impl MediaParameter<'_> {
     }
 }
 
+/// Parse one `; name=value` MIME parameter from the leading slice.
 fn borrow_media_parameter(raw: &[u8]) -> Option<MediaParameter<'_>> {
     let rest = trim_unicode_whitespace(raw).strip_prefix(b";")?;
     let rest = trim_unicode_whitespace(rest);
@@ -88,6 +103,7 @@ fn borrow_media_parameter(raw: &[u8]) -> Option<MediaParameter<'_>> {
     None
 }
 
+/// Parse one MIME parameter into owned lowercase name and decoded value bytes.
 fn take_media_parameter(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>, &[u8])> {
     let parameter = borrow_media_parameter(raw)?;
     Some((
@@ -102,13 +118,12 @@ pub fn form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
     if raw.is_empty() {
         return (false, None);
     }
-    let end = raw.iter().position(|b| *b == b';').unwrap_or(raw.len());
-    let Some((head, tail)) = raw.split_at_checked(end) else {
-        return (false, Some("mime: invalid media type"));
-    };
+    let (head, tail) = split_semicolon(raw);
     let base = trim_unicode_whitespace(head);
     let mut parts = base.split(|b| *b == b'/');
-    let first = parts.next().unwrap_or_default();
+    let Some(first) = parts.next() else {
+        return (false, Some("mime: invalid media type"));
+    };
     let second = parts.next();
     if first.is_empty()
         || !first.iter().all(|b| media_token(*b))
@@ -141,13 +156,7 @@ pub fn form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
 
 /// Checks whether a content type uses URL-encoded form data.
 pub fn recognizes_urlencoded(raw: &[u8]) -> bool {
-    let end = raw
-        .iter()
-        .position(|byte| *byte == b';')
-        .unwrap_or(raw.len());
-    let Some((head, tail)) = raw.split_at_checked(end) else {
-        return false;
-    };
+    let (head, tail) = split_semicolon(raw);
     let base = trim_unicode_whitespace(head);
     if !base.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
         return false;
@@ -176,11 +185,7 @@ pub fn recognizes_urlencoded(raw: &[u8]) -> bool {
 /// admitted header bytes. Compare previous parameters in place to preserve
 /// duplicate-name behavior without a detached parameter map.
 pub fn recognizes_prepared_urlencoded(raw: &[u8]) -> bool {
-    let (base, parameters) = raw.split_at(
-        raw.iter()
-            .position(|byte| *byte == b';')
-            .unwrap_or(raw.len()),
-    );
+    let (base, parameters) = split_semicolon(raw);
     if !trim_unicode_whitespace(base).eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
         return false;
     }
@@ -196,14 +201,12 @@ pub fn prepared_form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
     if raw.is_empty() {
         return (false, None);
     }
-    let (base, parameters) = raw.split_at(
-        raw.iter()
-            .position(|byte| *byte == b';')
-            .unwrap_or(raw.len()),
-    );
+    let (base, parameters) = split_semicolon(raw);
     let base = trim_unicode_whitespace(base);
     let mut parts = base.split(|byte| *byte == b'/');
-    let first = parts.next().unwrap_or_default();
+    let Some(first) = parts.next() else {
+        return (false, Some("mime: invalid media type"));
+    };
     let second = parts.next();
     if first.is_empty()
         || !first.iter().all(|byte| media_token(*byte))
@@ -220,11 +223,15 @@ pub fn prepared_form_media_type(raw: &[u8]) -> (bool, Option<&'static str>) {
     }
 }
 
+/// Parameter validation failure encountered while scanning a `Content-Type` header.
 enum MediaParameterIssue {
+    /// Parameter syntax did not conform to MIME `name=value` rules.
     Malformed,
+    /// Two parameters shared a case-insensitive name with differing values.
     Duplicate,
 }
 
+/// Validate all MIME parameters in place without allocating an auxiliary map.
 fn prepared_media_parameters(parameters: &[u8]) -> Result<(), MediaParameterIssue> {
     let mut rest = parameters;
     loop {
@@ -269,6 +276,10 @@ pub struct MergedFormPolicy {
     pub multipart_values: ByteFieldBounds,
     /// File-memory allowance, distinct from total body limits.
     pub file_memory: usize,
+    /// Maximum encoded query segments examined.
+    pub query_segments: NonZeroUsize,
+    /// Maximum encoded URL-encoded body segments examined.
+    pub body_segments: NonZeroUsize,
 }
 
 /// Select whether multipart form values are initialized.
@@ -280,6 +291,7 @@ pub enum InitializeForm {
     FormValue,
 }
 
+/// Append incoming byte-valued form pairs onto an existing pair map in arrival order.
 fn append_pairs(target: &mut BytePairs, incoming: BytePairs) {
     for (key, values) in incoming {
         target.entry(key).or_default().extend(values);
@@ -315,24 +327,18 @@ pub async fn initialize_merged_form_inner(
     policy: MergedFormPolicy,
     mode: InitializeForm,
 ) -> Result<(ByteFormData, Option<ServerError>), ServerError> {
-    let encoded_query = request.uri().query().unwrap_or_default().as_bytes();
-    let (mut merged, mut diagnostic) = if encoded_query.split(|byte| *byte == b'&').count() > 10_000
-    {
-        (
-            BytePairs::new(),
-            Some(ServerError::Limit("form segments".into())),
-        )
-    } else {
-        let query = decode_url_encoded_pairs_partial(encoded_query);
-        (query.values, query.diagnostic)
-    };
+    let encoded_query = request.uri().query().map_or(&[][..], str::as_bytes);
+    if encoded_query.split(|byte| *byte == b'&').count() > policy.query_segments.get() {
+        return Err(ServerError::Limit("form segments".into()));
+    }
+    let query = decode_url_encoded_pairs_partial(encoded_query);
+    let (mut merged, mut diagnostic) = (query.values, query.diagnostic);
     let content_type = request
         .headers()
         .get(http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
-        .unwrap_or_default()
-        .trim();
+        .map_or("", str::trim);
     let reads_urlencoded = matches!(request.method().as_str(), "POST" | "PUT" | "PATCH")
         && request
             .headers()
@@ -340,11 +346,17 @@ pub async fn initialize_merged_form_inner(
             .is_some_and(|value| crate::form_media::recognizes_urlencoded(value.as_bytes()));
     if reads_urlencoded {
         match request
-            .read_partial_byte_form_with_segment_limit(policy.urlencoded, NonZeroUsize::new(10_000))
+            .read_partial_byte_form_with_segment_limit(
+                policy.urlencoded,
+                Some(policy.body_segments),
+            )
             .await
         {
             Ok(body) => {
                 if let Some(error) = &body.diagnostic {
+                    if let ServerError::Limit(reason) = error {
+                        return Err(ServerError::Limit(reason.clone()));
+                    }
                     diagnostic = Some(ServerError::Invalid(format!("parse form: {error}")));
                 }
                 let mut body_values = std::sync::Arc::try_unwrap(body)
@@ -352,6 +364,12 @@ pub async fn initialize_merged_form_inner(
                 append_pairs(&mut body_values, merged);
                 merged = body_values;
             }
+            Err(
+                error @ (ServerError::Limit(_)
+                | ServerError::Memory(_)
+                | ServerError::BodyClaimed
+                | ServerError::FormPolicyConflict),
+            ) => return Err(error),
             Err(error) => diagnostic = Some(error),
         }
     } else if matches!(mode, InitializeForm::FormValue)

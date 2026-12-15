@@ -89,7 +89,7 @@ fn shared_views_reuse_payload_then_allow_owned_transfer_and_exact_destruction() 
                 }, }),
      body: |fiber| {
                     effect! {
-                        let fiber = fiber.clone();
+                        let fiber = fiber.try_clone().expect("test clone");
                         let view = fiber.await_exit_shared()?;
                         let rejected = effect_sandbox! { program: fiber.join(), defect: |defect| {
                             assert_eq!(defect.kind(), DefectKind::Library(LibraryDefect::FiberOutcomeShared));
@@ -97,7 +97,7 @@ fn shared_views_reuse_payload_then_allow_owned_transfer_and_exact_destruction() 
                         }, }.either()?;
                         assert!(rejected.is_err());
                         assert_eq!(view.with(|exit| matches!(exit, Exit::Success(value) if value.1.get() == Marker::Value)), Ok(true));
-                        let repeated = view.clone(); // Shared ownership, no payload clone.
+                        let repeated = view.try_clone().expect("test clone"); // Shared ownership, no payload clone.
                         assert_eq!(view.with(|exit| match exit {
                             Exit::Success(value) => Some(std::ptr::from_ref(value)),
                             Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => None,
@@ -142,7 +142,7 @@ fn shared_handle_release_restores_unique_owned_join() -> Result<(), String> {
                 .fork(effect_sync! { body: || Payload(Cell::new(Marker::Value)), }),
      body: |fiber| {
                     effect! {
-                        let fiber = fiber.clone();
+                        let fiber = fiber.try_clone().expect("test clone");
                         let view = fiber.await_exit_shared()?;
                         assert_eq!(view.with(|exit| matches!(exit, Exit::Success(_))), Ok(true));
                         drop(view);
@@ -179,7 +179,7 @@ fn shared_inspection_uses_separate_gate_from_completion_status() -> Result<(), S
      program: scope
                 .fork(effect_sync! { body: || Payload(Cell::new(Marker::Value)), }),
      body: |fiber| {
-                    let witness = fiber.clone();
+                    let witness = fiber.try_clone().expect("test clone");
                     effect_map! { program: fiber.await_exit_shared(), map: move |view| {
                         assert_eq!(
                             view.with(|_| witness.settled().now_or_never().and_then(Result::ok)),
@@ -227,7 +227,7 @@ fn scoped_children_drive_synchronous_work_on_independent_workers() -> Result<(),
      bind;
      program: scope.fork(child),
      body: move |first| {
-                    let first = first.clone();
+                    let first = first.try_clone().expect("test clone");
                     effect! {
      bind;
      program: second.clone(),
@@ -264,27 +264,27 @@ fn repeated_interrupt_observations_share_the_same_interrupted_exit() -> Result<(
         .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
         .unwrap();
     let entered = Cancellation::try_new().map_err(|error| error.to_string())?;
-    let witness = entered.clone();
+    let witness = entered.try_clone().expect("test clone");
     let env = Arc::new(Environment::try_default().map_err(|error| error.to_string())?);
     let child: Effect<(), Payload, Environment> = effect_future! { body: move |token| {
         let _ = witness.request();
-        async move { token.cancelled().await }
+        async move { let _ = token.cancelled().await; }
     }, };
     let program: Effect<(), Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
             let child = child.clone();
-            let entered = entered.clone();
+            let entered = entered.try_clone().expect("test clone");
             effect! {
      bind;
      program: scope.fork(child),
      body: move |fiber| {
-                let entered = entered.clone();
+                let entered = entered.try_clone().expect("test clone");
                 effect! {
-                    let fiber = fiber.clone();
-                    let entered = entered.clone();
+                    let fiber = fiber.try_clone().expect("test clone");
+                    let entered = entered.try_clone().expect("test clone");
                     effect_future! { body: move |_| {
-                        let entered = entered.clone();
-                        async move { entered.cancelled().await }
+                        let entered = entered.try_clone().expect("test clone");
+                        async move { let _ = entered.cancelled().await; }
                     }, }?;
                     let first = fiber.interrupt_shared()?;
                     let second = fiber.interrupt_shared()?;
@@ -319,14 +319,14 @@ fn parent_cancellation_joins_protected_child_and_retains_unobserved_error()
         .unwrap();
     let entered = Cancellation::try_new()?;
     let finish = Cancellation::try_new()?;
-    let witness = entered.clone();
-    let gate = finish.clone();
+    let witness = entered.try_clone().expect("test clone");
+    let gate = finish.try_clone().expect("test clone");
     let env = Arc::new(Environment::try_default()?);
     let child: Effect<(), Payload, Environment> = effect_uninterruptible! { program: effect_try_future! { body: move |_| {
         let _ = witness.request();
-        let gate = gate.clone();
+        let gate = gate.try_clone().expect("test clone");
         async move {
-            gate.cancelled().await;
+            let _ = gate.cancelled().await;
             Err::<(), _>(Payload(Cell::new(Marker::Error)))
         }
     }, on_error: |error| error, }, };
@@ -336,7 +336,7 @@ fn parent_cancellation_joins_protected_child_and_retains_unobserved_error()
      bind;
      program: scope
                 .fork(child.clone()),
-     body: |_| effect_future! { body: |token| async move { token.cancelled().await }, },
+     body: |_| effect_future! { body: |token| async move { let _ = token.cancelled().await; }, },
      }
         },
     };
@@ -508,35 +508,35 @@ fn interruption_waits_for_child_release_before_observation()
     let finish = Cancellation::try_new()?;
     let entered = Cancellation::try_new()?;
     let env = Arc::new(Environment::try_default()?);
-    let started = entered.clone();
-    let witness = releasing.clone();
-    let gate = finish.clone();
+    let started = entered.try_clone().expect("test clone");
+    let witness = releasing.try_clone().expect("test clone");
+    let gate = finish.try_clone().expect("test clone");
     let child: Effect<(), Payload, Environment> = effect_resource! {
     ensuring; program: effect_future! { body: move |token| {
             let _ = started.request();
-            async move { token.cancelled().await }
+            async move { let _ = token.cancelled().await; }
         }, }, release: { let __dsl_cleanup = effect_future! { body: move |_| {
-            let witness = witness.clone();
-            let gate = gate.clone();
+            let witness = witness.try_clone().expect("test clone");
+            let gate = gate.try_clone().expect("test clone");
             async move {
                 let _ = witness.request();
-                gate.cancelled().await;
+                let _ = gate.cancelled().await;
             }
         }, }; move |_| __dsl_cleanup.clone() },
     };
     let program = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
-            let entered = entered.clone();
+            let entered = entered.try_clone().expect("test clone");
             effect! {
      bind;
      program: scope.fork(child.clone()),
      body: move |fiber| {
-                let entered = entered.clone();
+                let entered = entered.try_clone().expect("test clone");
                 effect! {
      bind;
      program: effect_future! { body: move |_| {
-                    let entered = entered.clone();
-                    async move { entered.cancelled().await }
+                    let entered = entered.try_clone().expect("test clone");
+                    async move { let _ = entered.cancelled().await; }
                 }, },
      body: move |()| fiber.interrupt(),
      }
@@ -567,14 +567,14 @@ fn cancelled_external_waiter_leaves_protected_failure_for_the_scope_owner()
     let finish_body = Cancellation::try_new()?;
     let slot = Arc::new(std::sync::Mutex::new(None));
     let published = Arc::clone(&slot);
-    let witness = entered.clone();
-    let child_gate = finish_child.clone();
-    let body_gate = finish_body.clone();
+    let witness = entered.try_clone().expect("test clone");
+    let child_gate = finish_child.try_clone().expect("test clone");
+    let body_gate = finish_body.try_clone().expect("test clone");
     let child: Effect<(), Payload, Environment> = effect_uninterruptible! { program: effect_try_future! { body: move |_| {
         let _ = witness.request();
-        let gate = child_gate.clone();
+        let gate = child_gate.try_clone().expect("test clone");
         async move {
-            gate.cancelled().await;
+            let _ = gate.cancelled().await;
             Err::<(), _>(Payload(Cell::new(Marker::Error)))
         }
     }, on_error: |error| error, }, };
@@ -582,7 +582,7 @@ fn cancelled_external_waiter_leaves_protected_failure_for_the_scope_owner()
     let program: Effect<(), Payload, Environment> = effect_scope! { storage: &scope_storage, execution: &scope_memory.execution,
     body: move |scope| {
             let published = Arc::clone(&published);
-            let body_gate = body_gate.clone();
+            let body_gate = body_gate.try_clone().expect("test clone");
             effect! {
      bind;
      program: scope.fork(child.clone()),
@@ -590,10 +590,10 @@ fn cancelled_external_waiter_leaves_protected_failure_for_the_scope_owner()
                 *published
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fiber);
-                let gate = body_gate.clone();
+                let gate = body_gate.try_clone().expect("test clone");
                 effect_future! { body: move |_| {
-                    let gate = gate.clone();
-                    async move { gate.cancelled().await }
+                    let gate = gate.try_clone().expect("test clone");
+                    async move { let _ = gate.cancelled().await; }
                 }, }
             },
      }

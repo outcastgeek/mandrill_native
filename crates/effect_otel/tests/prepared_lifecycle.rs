@@ -8,16 +8,18 @@
 /// Shared prepared memory and native working-set fixtures used by lifecycle integration tests.
 mod fixture;
 
+use effect::memory::RunFrames;
 use effect::prepared_provider::ProviderWorkingSet;
 use effect::{
-    AdmissionCapacity, DiagnosticCapacity, DiagnosticOverflow, Diagnostics, Effect, Exit,
-    HasBlockingExecutor, HasClock, HasTracer, PanicMessageOverflow, PreparedPanicConfig,
-    PreparedPanicPool, Tracer, effect_future, span,
+    AdmissionCapacity, DiagnosticCapacity, DiagnosticOverflow, Diagnostics, Effect,
+    EffectConstruction, Exit, HasBlockingExecutor, HasClock, HasTracer, PanicMessageOverflow,
+    PreparedPanicConfig, PreparedPanicPool, Tracer, effect_future, span,
 };
 use effect_otel::{
     LogRouting, MetricPolicy, NativeError, OtelBackend, OtelContext, OtelMetricError,
-    OtelMetricRecorder, PreparedOwnedProviders, PreparedProviderLifecycle, PreparedShutdownWorkers,
-    ProviderFactories, Redaction, ShutdownPolicy,
+    OtelMetricRecorder, PreparedOwnedProviders, PreparedProviderLifecycle,
+    PreparedProviderLifecycleError, PreparedShutdownWorkers, ProviderFactories, Redaction,
+    ShutdownPolicy,
 };
 use effect_tokio::{TokioBlocking, TokioClock};
 use fixture::{NATIVE, REGION};
@@ -96,6 +98,10 @@ impl HasTracer for SpanEnv {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "End-to-end prepared lifecycle start/drain/close integration fixture"
+)]
 /// Verify that selected close waits for live span with ordinary blocking stopped.
 fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result<(), String> {
     let runtime = Arc::new(
@@ -111,7 +117,7 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
         &memory,
         REGION,
         PreparedPanicConfig {
-            slots: 7,
+            slots: PreparedShutdownWorkers::<SdkFixtureWork>::PARKED_SHUTDOWN_PANICS,
             bytes_per_message: 256.into(),
             overflow: PanicMessageOverflow::Utf8Prefix,
         },
@@ -135,7 +141,9 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
         .reserve(budget)
         .map_err(|error| format!("{error:?}"))?;
     let exporter = observations.clone();
+    let native_access = NonZeroUsize::MIN.saturating_add(3);
     let factories = ProviderFactories::new(
+        AdmissionCapacity::Bounded(native_access),
         move |builder| Ok(builder.with_simple_exporter(exporter.clone()).build()),
         |builder| Ok(builder.build()),
         |builder| Ok(builder.build()),
@@ -146,15 +154,9 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
         .active_payload;
     let needed = PreparedProviderLifecycle::<SdkFixtureWork>::storage_bytes(1)
         .map_err(|error| format!("{error:?}"))?;
-    let lifecycle = PreparedProviderLifecycle::prepare(
-        &memory,
-        REGION,
-        factories,
-        NonZeroUsize::MIN.saturating_add(3),
-        1,
-        command,
-    )
-    .map_err(|error| format!("{error:?}"))?;
+    let lifecycle =
+        PreparedProviderLifecycle::prepare(&memory, REGION, factories, native_access, 1, command)
+            .map_err(|error| format!("{error:?}"))?;
     let after = memory
         .usage(REGION)
         .map_err(|error| format!("{error:?}"))?
@@ -172,6 +174,46 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
             std::alloc::Layout::from_size_align(4096, 8).map_err(|error| error.to_string())?,
         )
         .map_err(|error| format!("{error:?}"))?;
+    let work_frames = memory
+        .frames(
+            REGION,
+            16,
+            std::alloc::Layout::from_size_align(4096, 8).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    let cleanup_frames = memory
+        .frames(
+            REGION,
+            8,
+            std::alloc::Layout::from_size_align(4096, 8).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    let run_frames = RunFrames::new(work_frames, cleanup_frames)
+        .and_then(|frames| frames.with_cancellation(&memory, REGION, 8, 8))
+        .and_then(|frames| {
+            frames.with_child_cancellation_groups(
+                &memory,
+                REGION,
+                4,
+                4,
+                NonZeroUsize::MIN.saturating_add(1),
+                NonZeroUsize::MIN.saturating_add(1),
+            )
+        })
+        .map_err(|error| format!("{error:?}"))?;
+    let startup_storage: EffectConstruction<Startup, PreparedProviderLifecycleError> =
+        effect::effect! {
+            construction;
+            pool: &controls,
+            on_capacity: PreparedProviderLifecycleError::Observe,
+        }
+        .map_err(|error| format!("{error:?}"))?;
+    let close_storage: EffectConstruction<(), PreparedProviderLifecycleError> = effect::effect! {
+        construction;
+        pool: &controls,
+        on_capacity: PreparedProviderLifecycleError::Observe,
+    }
+    .map_err(|error| format!("{error:?}"))?;
     let tracing =
         effect_otel::TracingStorage::prepare(&controls, &memory, REGION, NonZeroUsize::MIN)
             .map_err(|error| format!("{error:?}"))?;
@@ -188,9 +230,14 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
     let policy =
         ShutdownPolicy::new(Duration::from_secs(5), true).map_err(|error| error.to_string())?;
     let before_sdk = GLOBAL.usage().allocation_calls;
-    let owned = match runtime
-        .block_on(PreparedOwnedProviders::start(lifecycle, policy).run(startup.clone()))
-    {
+    let owned = match runtime.block_on(
+        PreparedOwnedProviders::start(&startup_storage, lifecycle, policy).run_with_frames(
+            startup.clone(),
+            run_frames
+                .try_clone()
+                .map_err(|error| format!("{error:?}"))?,
+        ),
+    ) {
         Exit::Success(owned) => owned,
         Exit::Fail(error) => return Err(error.to_string()),
         Exit::Die(defect) => return Err(defect.message().to_owned()),
@@ -203,15 +250,23 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
         "SDK provider construction bypassed the process allocator"
     );
     runtime
-        .block_on(startup.0.stop().wait())
-        .expect("provider drains");
+        .block_on(
+            startup
+                .0
+                .stop()
+                .map_err(|error| format!("{error:?}"))?
+                .wait(),
+        )
+        .map_err(|error| format!("{error:?}"))?;
     let owned = owned.try_clone().map_err(|error| format!("{error:?}"))?;
-    let providers = owned.borrowed();
+    let providers = owned.borrowed().map_err(|error| format!("{error:?}"))?;
     let scope = InstrumentationScope::builder("prepared-lifecycle-fixture").build();
     let dispatch = OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)
         .map_err(|error| error.to_string())?;
     let metrics = OtelMetricRecorder::new(
-        providers.clone(),
+        providers
+            .try_clone()
+            .map_err(|error| format!("{error:?}"))?,
         scope,
         MetricPolicy::new(
             NonZeroUsize::MIN,
@@ -228,7 +283,9 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
             controls: &controls,
         },
         diagnostics,
-        providers.clone(),
+        providers
+            .try_clone()
+            .map_err(|error| format!("{error:?}"))?,
         OtelContext::default(),
         Redaction::new(
             |annotations| Ok(annotations.clone()),
@@ -236,6 +293,7 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
             |message| Ok(Arc::from(message)),
         ),
         metrics,
+        tracing::Level::INFO,
     )
     .map_err(|error| format!("{error:?}"))?;
     let span_env = Arc::new(SpanEnv {
@@ -255,8 +313,15 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
-        let first = owned.close::<()>();
-        let mut first = std::pin::pin!(first.run(Arc::new(())));
+        let first = owned.close::<()>(&close_storage);
+        let mut first = std::pin::pin!(
+            first.run_with_frames(
+                Arc::new(()),
+                run_frames
+                    .try_clone()
+                    .map_err(|error| format!("{error:?}"))?,
+            )
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut first)
                 .await
@@ -277,7 +342,15 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
             .map_err(|error| error.to_string())?;
         assert!(matches!(first, Exit::Success(())), "{first:?}");
         assert!(matches!(
-            owned.close::<()>().run(Arc::new(())).await,
+            owned
+                .close::<()>(&close_storage)
+                .run_with_frames(
+                    Arc::new(()),
+                    run_frames
+                        .try_clone()
+                        .map_err(|error| format!("{error:?}"))?,
+                )
+                .await,
             Exit::Success(())
         ));
         Ok::<_, String>(())
@@ -299,6 +372,10 @@ struct ExportGate {
 }
 impl ExportGate {
     /// Enter this adapter’s selected native context and return its restoration guard.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "Condvar::wait_while consumes the MutexGuard atomically"
+    )]
     fn enter(&self) {
         let mut state = self
             .state
@@ -306,24 +383,28 @@ impl ExportGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.0 = true;
         self.changed.notify_all();
-        drop(
-            self.changed
-                .wait_while(state, |state| !state.1)
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let waited = self
+            .changed
+            .wait_while(state, |state| !state.1)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(waited);
     }
 
     /// Wait for export to enter the gate with a bounded test timeout.
     fn wait_entered(&self) -> bool {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (state, _) = self
             .changed
-            .wait_timeout_while(state, Duration::from_secs(5), |state| !state.0)
+            .wait_timeout_while(
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                Duration::from_secs(5),
+                |state| !state.0,
+            )
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.0
+        let entered = state.0;
+        drop(state);
+        entered
     }
 
     /// Release a blocked exporter and wake its waiting native worker.
@@ -337,6 +418,10 @@ impl ExportGate {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "End-to-end bounded export backpressure and recovery fixture"
+)]
 /// Verify that blocked trace delivery keeps native queue finite and recovers.
 fn blocked_trace_delivery_keeps_native_queue_finite_and_recovers() -> Result<(), String> {
     use effect_otel::{
@@ -369,10 +454,7 @@ fn blocked_trace_delivery_keeps_native_queue_finite_and_recovers() -> Result<(),
         bytes_per_batch: 8.into(),
     };
     let encode = |batch: PreparedExportBatch<'_>, bytes: &mut ExportBuffer<'_>| {
-        if let PreparedExportBatch::Traces {
-            records,
-            resource: _,
-        } = batch
+        if let PreparedExportBatch::Traces { records, .. } = batch
             && !records.is_empty()
         {
             bytes
@@ -411,6 +493,8 @@ fn blocked_trace_delivery_keeps_native_queue_finite_and_recovers() -> Result<(),
         batch: NonZeroUsize::MIN,
         record_bytes: 512.into(),
         interval: Duration::from_secs(1),
+        max_export_timeout: Duration::from_secs(5),
+        max_concurrent_exports: NonZeroUsize::MIN,
     };
     let limits = PreparedProviderLimits {
         native_access: NonZeroUsize::MIN.saturating_add(1),
@@ -451,7 +535,7 @@ fn blocked_trace_delivery_keeps_native_queue_finite_and_recovers() -> Result<(),
             }
         };
     let rollback = std::mem::DropGuard::new(gate.clone(), |gate| gate.open());
-    let borrowed = owned.borrowed();
+    let borrowed = owned.borrowed().map_err(|error| format!("{error:?}"))?;
     let tracer = borrowed.tracer().tracer("bounded-export-fixture");
     tracer.start("first").end();
     assert!(gate.wait_entered());
@@ -465,15 +549,21 @@ fn blocked_trace_delivery_keeps_native_queue_finite_and_recovers() -> Result<(),
 
     let close = runtime.block_on(owned.close().run(startup.clone()));
     assert!(matches!(close, Exit::Success(())), "{close:?}");
-    let sent = calls.load(Ordering::Relaxed);
+    let delivered = calls.load(Ordering::Relaxed);
     assert!(
-        (2..=3).contains(&sent),
-        "bounded queue delivered {sent} batches"
+        (2..=3).contains(&delivered),
+        "bounded queue delivered {delivered} batches"
     );
     assert_eq!(export.discarded_batches(Signal::Traces), 0);
     runtime
-        .block_on(startup.0.stop().wait())
-        .expect("provider drains");
+        .block_on(
+            startup
+                .0
+                .stop()
+                .map_err(|error| format!("{error:?}"))?
+                .wait(),
+        )
+        .map_err(|error| format!("{error:?}"))?;
     drop(tracer);
     drop(borrowed);
     drop(owned);
@@ -508,7 +598,8 @@ fn metric_registry_refuses_wide_drafts_and_keeps_existing_series() -> Result<(),
         &SdkTracerProvider::builder().build(),
         &SdkMeterProvider::builder().build(),
         &SdkLoggerProvider::builder().build(),
-    );
+    )
+    .map_err(|error| format!("{error:?}"))?;
     let policy = MetricPolicy::new(
         NonZeroUsize::MIN,
         NonZeroUsize::MIN,
@@ -566,12 +657,14 @@ fn metric_registry_refuses_wide_drafts_and_keeps_existing_series() -> Result<(),
     };
     assert!(matches!(
         recorder.record(&make("wide")?),
-        Err(OtelMetricError::CapacityReached)
+        Err(OtelMetricError::Memory(
+            effect::memory::MemoryError::ValueTooLarge { .. }
+        ))
     ));
     recorder
         .record(&make("one")?)
         .map_err(|error| error.to_string())?;
-    let retained = recorder.clone();
+    let retained = recorder.try_clone().map_err(|error| error.to_string())?;
     drop(recorder);
     assert_eq!(payload(&memory)?, funded);
     assert!(matches!(
@@ -629,6 +722,10 @@ impl opentelemetry::propagation::TextMapPropagator for CarrierWriter {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "End-to-end carrier overflow and slot reuse fixture"
+)]
 /// Verify that oversized carrier does not mutate destination and slot is reusable.
 fn oversized_carrier_does_not_mutate_destination_and_slot_is_reusable() -> Result<(), String> {
     use effect_otel::{PreparedPropagationCapacity, PreparedPropagationCarriers, Propagation};
@@ -692,8 +789,8 @@ fn oversized_carrier_does_not_mutate_destination_and_slot_is_reusable() -> Resul
             &frames,
             CarrierWriter {
                 second: false,
-                drops: drops.clone()
-            }
+                drops: Arc::clone(&drops),
+            },
         ),
         Err(effect::memory::MemoryError::NoSlot)
     ));
@@ -730,8 +827,8 @@ fn oversized_carrier_does_not_mutate_destination_and_slot_is_reusable() -> Resul
             &frames,
             CarrierWriter {
                 second: false,
-                drops: drops.clone()
-            }
+                drops,
+            },
         )
         .is_ok()
     );

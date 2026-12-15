@@ -49,16 +49,16 @@ pub struct CatalogStatus {
 #[must_use]
 pub struct PreparedCatalogGenerations<C: Send + Sync + 'static> {
     /// Reusable initialized-generation owner slots.
-    slots: Arc<SlotPool<'static, MaybeUninit<Catalog<C>>>>,
-    /// Prepared bounded source and index storage for each retained generation.
-    data: Arc<SlotPool<'static, PreparedCatalogData>>,
+    slots: SlotPool<'static, MaybeUninit<Catalog<C>>>,
+    /// Prepared bounded source, pre-parsed template parts, and JSON reader storage for each retained generation.
+    data: SlotPool<'static, PreparedCatalogData>,
     /// Prepared per-resource file scratch buffers.
-    files: Arc<SlotPool<'static, Buffer<'static>>>,
+    files: SlotPool<'static, Buffer<'static>>,
     /// Selected maximum resource count used to size generation backing.
     resources: NonZeroUsize,
 }
 impl<C: Send + Sync + 'static> PreparedCatalogGenerations<C> {
-    /// Size actual generation records, template bytes/indexes and bounded file-read scratch.
+    /// Size actual generation records, template bytes/parts/index, JSON reader scratch, and bounded file-read scratch.
     ///
     /// # Errors
     /// Returns a layout or arithmetic error if catalogue generation, entry, template, or source backing cannot be represented.
@@ -67,7 +67,7 @@ impl<C: Send + Sync + 'static> PreparedCatalogGenerations<C> {
         limits: CatalogLimits,
         resources: NonZeroUsize,
     ) -> Result<Bytes, MemoryError> {
-        let (entries, templates, source) = Self::sizes(limits, resources)?;
+        let source = Bytes::new(limits.bytes.get());
         SlotPool::<MaybeUninit<Catalog<C>>>::storage_bytes(generations.get())?
             .checked_add(SlotPool::<PreparedCatalogData>::storage_bytes(
                 generations.get(),
@@ -76,8 +76,31 @@ impl<C: Send + Sync + 'static> PreparedCatalogGenerations<C> {
                 generations.get(),
             )?)?
             .checked_add(
-                PreparedCatalogData::storage_bytes(entries, templates)?
+                PreparedCatalogData::storage_bytes(limits, resources)?
                     .checked_add(source)?
+                    .checked_mul(generations.get())?,
+            )
+    }
+
+    /// Exact fresh-partition demand for [`Self::prepare`], including `RegionAllocator` headers and alignment padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if catalogue generation, entry, template, or source backing cannot be represented.
+    pub fn partition_demand(
+        generations: NonZeroUsize,
+        limits: CatalogLimits,
+        resources: NonZeroUsize,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        crate::slot_pool_partition_demand::<MaybeUninit<Catalog<C>>>(generations.get())?
+            .checked_add(crate::slot_pool_partition_demand::<PreparedCatalogData>(
+                generations.get(),
+            )?)?
+            .checked_add(crate::buffer_pool_partition_demand(
+                generations.get(),
+                Bytes::new(limits.bytes.get()),
+            )?)?
+            .checked_add(
+                PreparedCatalogData::partition_demand(limits, resources)?
                     .checked_mul(generations.get())?,
             )
     }
@@ -93,53 +116,48 @@ impl<C: Send + Sync + 'static> PreparedCatalogGenerations<C> {
         limits: CatalogLimits,
         resources: NonZeroUsize,
     ) -> Result<Self, MemoryError> {
-        let (entries, templates, source) = Self::sizes(limits, resources)?;
+        let source = Bytes::new(limits.bytes.get());
         Ok(Self {
-            slots: Arc::new(
-                memory.slots(region, generations.get(), |_| Ok(MaybeUninit::uninit()))?,
-            ),
-            data: Arc::new(memory.slots(region, generations.get(), |_| {
-                PreparedCatalogData::prepare(memory, region, entries, templates)
-            })?),
-            files: Arc::new(memory.buffers(region, generations.get(), source)?),
+            slots: memory.slots(region, generations.get(), |_| Ok(MaybeUninit::uninit()))?,
+            data: memory.slots(region, generations.get(), |_| {
+                PreparedCatalogData::prepare(memory, region, limits, resources)
+            })?,
+            files: memory.buffers(region, generations.get(), source)?,
             resources,
         })
     }
 
-    /// Compute index, aggregate template and per-file scratch demand using checked resource-count arithmetic.
-    fn sizes(
-        limits: CatalogLimits,
-        resources: NonZeroUsize,
-    ) -> Result<(usize, Bytes, Bytes), MemoryError> {
-        let entries = limits
-            .keys
-            .get()
-            .checked_mul(resources.get())
-            .ok_or(MemoryError::ArithmeticOverflow)?;
-        let source = Bytes::new(limits.bytes.get());
-        Ok((entries, source.checked_mul(resources.get())?, source))
+    /// Retain the exact startup-selected generation and resource-buffer pools.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if generation or file-buffer pool ownership cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            slots: self.slots.try_clone()?,
+            data: self.data.try_clone()?,
+            files: self.files.try_clone()?,
+            resources: self.resources,
+        })
     }
 
     /// Build a file resource whose bytes are read into the selected prepared scratch pool.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if the prepared file-buffer pool handle cannot be retained.
     pub fn file<R: effect::HasBlockingExecutor + Send + Sync + 'static>(
         &self,
         identity: impl Into<Arc<str>>,
         culture: CultureId,
         path: std::path::PathBuf,
         maximum: NonZeroUsize,
-    ) -> CatalogResource<R> {
-        CatalogResource::prepared_file(identity, culture, path, maximum, self.files.clone())
-    }
-}
-impl<C: Send + Sync + 'static> Clone for PreparedCatalogGenerations<C> {
-    /// Retain the same catalog generation or startup resource pools; infallible generation cloning preserves its owner-limit panic contract.
-    fn clone(&self) -> Self {
-        Self {
-            slots: self.slots.clone(),
-            data: self.data.clone(),
-            files: self.files.clone(),
-            resources: self.resources,
-        }
+    ) -> Result<CatalogResource<R>, MemoryError> {
+        Ok(CatalogResource::prepared_file(
+            identity,
+            culture,
+            path,
+            maximum,
+            self.files.try_clone()?,
+        ))
     }
 }
 
@@ -200,13 +218,6 @@ impl<C: Send + Sync + 'static> Generation<C> {
         })
     }
 }
-impl<C: Send + Sync + 'static> Clone for Generation<C> {
-    #[allow(clippy::expect_used)] // Existing infallible clone contract retains owner-limit panic.
-    /// Retain the same catalog generation or startup resource pools; infallible generation cloning preserves its owner-limit panic contract.
-    fn clone(&self) -> Self {
-        self.try_clone().expect("generation owner limit")
-    }
-}
 impl<C: Send + Sync + 'static> Deref for Generation<C> {
     /// The immutable catalog family retained by this generation owner.
     type Target = Catalog<C>;
@@ -242,6 +253,44 @@ pub struct LocalizationRuntimeMemory<C: Send + Sync + 'static> {
     execution: PreparedScopedExecution<LocalizationError>,
 }
 impl<C: Send + Sync + 'static> LocalizationRuntimeMemory<C> {
+    /// Checked regional payload demand for `instances` runtimes and `versions` retained snapshots,
+    /// excluding allocator headers, padding, and caller-supplied gate, recipe, and execution pools.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the synchronized reference pools cannot be sized.
+    pub fn storage_bytes(instances: usize, versions: usize) -> Result<Bytes, MemoryError> {
+        SynchronizedRefMemory::<State<C>>::storage_bytes(instances, versions)
+    }
+
+    /// Exact fresh-partition demand for [`Self::prepare`], including `RegionAllocator` headers and
+    /// alignment padding, excluding caller-supplied gate, recipe, and execution pools.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the synchronized reference pools cannot be sized.
+    pub fn partition_demand(
+        instances: usize,
+        versions: usize,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        let one_instance_total = SynchronizedRefMemory::<State<C>>::storage_bytes(1, 0)?.get();
+        let zero_version_cells =
+            FramePool::storage_bytes(0, std::alloc::Layout::new::<State<C>>())?.get();
+        let one_instance_cells =
+            FramePool::storage_bytes(1, std::alloc::Layout::new::<()>())?.get();
+        let inner_size = one_instance_total
+            .checked_sub(zero_version_cells)
+            .and_then(|value| value.checked_sub(one_instance_cells))
+            .ok_or(MemoryError::InvalidLayout)?;
+        let inner_align =
+            std::mem::align_of::<effect::memory::MetadataLock<effect::PubSubValue<State<C>>>>()
+                .max(std::mem::align_of::<FramePool<'static>>())
+                .max(std::mem::align_of::<effect::Semaphore>());
+        let inner_layout = std::alloc::Layout::from_size_align(inner_size, inner_align)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        crate::frame_pool_partition_demand(instances, inner_layout)?.checked_add(
+            crate::frame_pool_partition_demand(versions, std::alloc::Layout::new::<State<C>>())?,
+        )
+    }
+
     /// Prepare exactly the requested concurrent runtimes and retained state
     /// versions. The supplied gate, recipes and cleanup retain caller capacity.
     ///
@@ -303,20 +352,25 @@ pub struct Localization<C: Send + Sync + 'static, R: Send + Sync + 'static> {
     /// Optional prepared generation pools selected before runtime acquisition.
     generations: Option<PreparedCatalogGenerations<C>>,
 }
-impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Clone for Localization<C, R> {
-    /// Share inert metadata/callbacks only; loaded state belongs to a scoped runtime.
-    fn clone(&self) -> Self {
-        Self {
+impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
+    /// Retain the same inert metadata, callbacks, and optional prepared generation pools.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if prepared generation pool ownership cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
             catalogue: self.catalogue.clone(),
             cultures: self.cultures.clone(),
             select_by: self.select_by.clone(),
             missing: self.missing,
             reload: self.reload,
-            generations: self.generations.clone(),
-        }
+            generations: self
+                .generations
+                .as_ref()
+                .map(PreparedCatalogGenerations::try_clone)
+                .transpose()?,
+        })
     }
-}
-impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
     /// Validate positive refresh duration and retain the typed selected callbacks.
     ///
     /// # Errors
@@ -395,17 +449,43 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
         self
     }
 
-    /// Load one complete replacement generation using the configured ordinary or prepared storage path.
-    fn load_generation(&self) -> Effect<Generation<C>, LocalizationError, R> {
-        let definition = self.clone();
+    /// Load one complete replacement generation using the configured ordinary or prepared storage path,
+    /// framing the loader effect in `storage`.
+    fn load_generation(
+        &self,
+        storage: &EffectConstruction<R, LocalizationError>,
+    ) -> Effect<Generation<C>, LocalizationError, R> {
+        let definition = match self.try_clone() {
+            Ok(definition) => definition,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let load_storage = match storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
         effect_future! {
             exit_with_context;
+            storage: storage,
             body: move |env: Arc<R>, context| {
-                let definition = definition.clone();
+                let definition = definition.try_clone();
+                let load_storage = load_storage.try_clone();
                 async move {
+                    let definition = match definition {
+                        Ok(definition) => definition,
+                        Err(error) => return Exit::Fail(LocalizationError::Memory(error)),
+                    };
+                    let load_storage = match load_storage {
+                        Ok(storage) => storage,
+                        Err(error) => return Exit::Fail(LocalizationError::Memory(error)),
+                    };
                     let slot = match &definition.generations {
-                        Some(generations) if definition.catalogue.resource_count() > generations.resources.get() => {
-                            return Exit::Fail(LocalizationError::Limit("catalogue resources".into()));
+                        Some(generations)
+                            if definition.catalogue.resource_count()
+                                > generations.resources.get() =>
+                        {
+                            return Exit::Fail(LocalizationError::Limit(
+                                "catalogue resources".into(),
+                            ));
                         }
                         Some(generations) => match generations.slots.checkout() {
                             Ok(slot) => Some(slot),
@@ -413,13 +493,24 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
                         },
                         None => None,
                     };
-                    let data = definition.generations.as_ref().map(|generations| generations.data.clone());
+                    let data = match definition
+                        .generations
+                        .as_ref()
+                        .map(|generations| generations.data.try_clone())
+                        .transpose()
+                    {
+                        Ok(data) => data,
+                        Err(error) => return Exit::Fail(LocalizationError::Memory(error)),
+                    };
                     let catalog = match effect::effect! {
                         run_in_context;
                         context: context,
-                        program: definition.catalogue.load_with(data),
+                        program: definition.catalogue.load_with(Some(&load_storage), data),
                         environment: env,
-                    }.await.into_failure() {
+                    }
+                    .await
+                    .into_failure()
+                    {
                         Ok(catalog) => catalog,
                         Err(failure) => return failure,
                     };
@@ -446,7 +537,10 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
         F: Fn(LocalizationError) -> E + Send + Sync + 'static,
         R: HasClock + HasTaskSpawner,
     {
-        let definition = self.clone();
+        let definition = match self.try_clone() {
+            Ok(definition) => definition,
+            Err(error) => return Effect::construction_refused(startup, error),
+        };
         let memory = match memory.try_clone() {
             Ok(memory) => memory,
             Err(error) => return Effect::construction_refused(startup, error),
@@ -460,19 +554,21 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> Localization<C, R> {
             Err(error) => return Effect::construction_refused(startup, error),
         };
         effect_future! {exit_with_context;storage:startup,body:move|environment:Arc<R>,native| {
-            let definition=definition.clone();let scope=scope.try_clone().map_err(|error|selected.capacity_error(error));
-            let admitted=(||Ok::<_,MemoryError>((memory.try_clone()?,inject.try_clone()?,selected.try_clone()?)))().map_err(|error|selected.capacity_error(error));
+            let scope=scope.try_clone().map_err(|error|selected.capacity_error(error));
+            let admitted=(||Ok::<_,MemoryError>((definition.try_clone()?,memory.try_clone()?,inject.try_clone()?,selected.try_clone()?)))().map_err(|error|selected.capacity_error(error));
             async move {
                 let scope=match scope {Ok(scope)=>scope,Err(error)=>return Exit::Fail(error)};
-                let (memory,inject,storage)=match admitted {Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(error)};
+                let (definition,memory,inject,storage)=match admitted {Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(error)};
                 // State, initial snapshot and mutation authority precede loader
                 // side effects; a refusal cannot launch an unowned runtime.
                 let state=match memory.states.reserve(){Ok(state)=>state,Err(error)=>return Exit::Fail((inject.value())(reference_error(&error)))};
-                let catalog=match native.run(definition.load_generation(),Arc::clone(&environment)).await.into_failure::<CatalogRuntime<C,R>>() {
+                let load_storage=match memory.construction::<R>(){Ok(storage)=>storage,Err(error)=>return Exit::Fail((inject.value())(LocalizationError::Memory(error)))};
+                let catalog=match native.run(definition.load_generation(&load_storage),Arc::clone(&environment)).await.into_failure::<CatalogRuntime<C,R>>() {
                     Ok(catalog)=>catalog,Err(failure)=>return failure.map_error(|error|(inject.value())(error)),
                 };
-                let runtime=CatalogRuntime{definition:definition.clone(),state:state.initialize(State{catalog,status:CatalogStatus{generation:0,failure:None}}),memory};
-                let Some(interval)=definition.reload else {return Exit::Success(runtime)};
+                let interval=definition.reload;
+                let runtime=CatalogRuntime{definition,state:state.initialize(State{catalog,status:CatalogStatus{generation:0,failure:None}}),memory};
+                let Some(interval)=interval else {return Exit::Success(runtime)};
                 let worker_runtime=match runtime.try_clone(){Ok(runtime)=>runtime,Err(error)=>return Exit::Fail(storage.capacity_error(error))};
                 let worker_inject=match inject.try_clone(){Ok(inject)=>inject,Err(error)=>return Exit::Fail(storage.capacity_error(error))};
                 let worker_storage=match storage.try_clone(){Ok(storage)=>storage,Err(error)=>return Exit::Fail(storage.capacity_error(error))};
@@ -516,7 +612,7 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogRuntime<C, R> {
     /// Returns the actual memory refusal if pinned generation, state, or runtime storage cannot be retained.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
-            definition: self.definition.clone(),
+            definition: self.definition.try_clone()?,
             state: self.state.try_clone()?,
             memory: self.memory.try_clone()?,
         })
@@ -537,16 +633,22 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogRuntime<C, R> {
             Ok(storage) => storage,
             Err(error) => return Effect::construction_refused(&storage, error),
         };
-        let source = self.definition.clone();
+        let source = match self.definition.try_clone() {
+            Ok(source) => source,
+            Err(error) => return Effect::construction_refused(&storage, error),
+        };
         let modified = effect_ref! {synchronized;reference:self.state,storage:&storage,execution:&self.memory.execution,
             modify:move|old:effect::PubSubValue<State<C>>| {
-                let load=source.load_generation();
+                let load=source.load_generation(&updates);
                 effect_future!{exit_with_context;storage:&updates,body:move|environment,native| {
                     let admitted=(||Ok::<_,MemoryError>((old.try_clone()?,load.try_clone_recipe()?)))().map_err(LocalizationError::Memory);
                     async move {
                         let (old,load)=match admitted{Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(error)};
                         let outcome=native.run(load,environment).await;
-                        Exit::Success(reloaded(&old,outcome))
+                        match reloaded(&old,outcome) {
+                            Ok(next)=>Exit::Success(next),
+                            Err(error)=>Exit::Fail(error),
+                        }
                     }
                 },}
             },on_error:|_|LocalizationError::Admission,
@@ -645,7 +747,7 @@ fn pin_catalog<C: Send + Sync + 'static>(
         .try_clone()
         .map_err(LocalizationError::Memory)?;
     Ok(PinnedCatalog {
-        catalog,
+        catalog: Ok(catalog),
         generation: state.status.generation,
         selection,
         culture,
@@ -657,8 +759,9 @@ fn pin_catalog<C: Send + Sync + 'static>(
 /// catalogue ownership and cannot silently reload midway through rendering.
 #[must_use]
 pub struct PinnedCatalog<C: Send + Sync + 'static> {
-    /// Complete immutable generation retained until request/body cleanup ends.
-    catalog: Generation<C>,
+    /// Complete immutable generation retained until request/body cleanup ends,
+    /// or the regional owner-limit refusal recorded if an infallible `Clone` could not retain it.
+    catalog: Result<Generation<C>, MemoryError>,
     /// Content generation selected for this request.
     pub generation: u64,
     /// UI/formatting/vary metadata selected before request projection.
@@ -671,10 +774,15 @@ pub struct PinnedCatalog<C: Send + Sync + 'static> {
     marker: PhantomData<fn() -> C>,
 }
 impl<C: Send + Sync + 'static> Clone for PinnedCatalog<C> {
-    /// Share one generation without copying catalogue/application payloads.
+    /// Share one generation without copying catalogue/application payloads;
+    /// any regional owner-limit refusal is preserved as a typed memory error without panicking.
     fn clone(&self) -> Self {
+        let catalog = match &self.catalog {
+            Ok(generation) => generation.try_clone(),
+            Err(error) => Err(*error),
+        };
         Self {
-            catalog: self.catalog.clone(),
+            catalog,
             generation: self.generation,
             selection: self.selection.clone(),
             culture: self.culture.clone(),
@@ -684,6 +792,24 @@ impl<C: Send + Sync + 'static> Clone for PinnedCatalog<C> {
     }
 }
 impl<C: Send + Sync + 'static> PinnedCatalog<C> {
+    /// Share one immutable generation owner while immediately reporting regional owner-limit refusals.
+    ///
+    /// # Errors
+    /// Returns the actual memory refusal if the pinned generation cannot retain another owner.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        let catalog = match &self.catalog {
+            Ok(generation) => generation.try_clone()?,
+            Err(error) => return Err(*error),
+        };
+        Ok(Self {
+            catalog: Ok(catalog),
+            generation: self.generation,
+            selection: self.selection.clone(),
+            culture: self.culture.clone(),
+            missing: self.missing,
+            marker: PhantomData,
+        })
+    }
     /// Format only a message from this catalogue family, with its typed argument
     /// contract. Exact/parent/default precedence matches enumeration/native access.
     ///
@@ -727,11 +853,15 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
         message: &BoundMessage<M>,
         mut append: impl FnMut(&str) -> Result<(), LocalizationError>,
     ) -> Result<(), LocalizationError> {
-        if self.catalog.identity.as_ref() != M::CATALOGUE {
+        let catalog = self
+            .catalog
+            .as_ref()
+            .map_err(|error| LocalizationError::Memory(*error))?;
+        if catalog.identity.as_ref() != M::CATALOGUE {
             return Err(LocalizationError::Definition("message catalogue".into()));
         }
         for culture in self.culture.precedence.iter() {
-            if self.catalog.write(
+            if catalog.write(
                 culture,
                 M::KEY,
                 &message.arguments,
@@ -744,7 +874,7 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
         match self.missing {
             MissingMessage::Fail => Err(LocalizationError::Missing(M::KEY.into())),
             MissingMessage::Key => {
-                if M::KEY.len() > self.catalog.limits.message_bytes.get() {
+                if M::KEY.len() > catalog.limits.message_bytes.get() {
                     return Err(LocalizationError::Limit("formatted message bytes".into()));
                 }
                 append(M::KEY)
@@ -756,8 +886,11 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
     #[must_use]
     pub fn enumerate(&self) -> BTreeMap<String, super::Template> {
         let mut output = BTreeMap::new();
+        let Ok(catalog) = &self.catalog else {
+            return output;
+        };
         for culture in self.culture.precedence.iter().rev() {
-            self.catalog.enumerate(culture, &mut output);
+            catalog.enumerate(culture, &mut output);
         }
         output
     }
@@ -819,7 +952,7 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> IntoLocalization<C, R>
 fn reloaded<C: Send + Sync + 'static>(
     old: &State<C>,
     outcome: Exit<Generation<C>, LocalizationError>,
-) -> (Exit<(), LocalizationError>, State<C>) {
+) -> Result<(Exit<(), LocalizationError>, State<C>), LocalizationError> {
     match outcome {
         Exit::Success(catalog) => {
             let unchanged = match old.catalog.same(&catalog) {
@@ -827,67 +960,63 @@ fn reloaded<C: Send + Sync + 'static>(
                 Err(error) => return reload_failed(old, error),
             };
             if unchanged {
-                (
+                Ok((
                     Exit::Success(()),
                     State {
-                        catalog: old.catalog.clone(),
+                        catalog: old.catalog.try_clone().map_err(LocalizationError::Memory)?,
                         status: CatalogStatus {
                             generation: old.status.generation,
                             failure: None,
                         },
                     },
-                )
+                ))
             } else {
-                old.status.generation.checked_add(1).map_or_else(
-                    || {
-                        (
-                            Exit::Fail(LocalizationError::GenerationOverflow),
-                            State {
-                                catalog: old.catalog.clone(),
-                                status: CatalogStatus {
-                                    generation: old.status.generation,
-                                    failure: Some(LocalizationError::GenerationOverflow),
-                                },
+                match old.status.generation.checked_add(1) {
+                    None => Ok((
+                        Exit::Fail(LocalizationError::GenerationOverflow),
+                        State {
+                            catalog: old.catalog.try_clone().map_err(LocalizationError::Memory)?,
+                            status: CatalogStatus {
+                                generation: old.status.generation,
+                                failure: Some(LocalizationError::GenerationOverflow),
                             },
-                        )
-                    },
-                    |generation| {
-                        (
-                            Exit::Success(()),
-                            State {
-                                catalog,
-                                status: CatalogStatus {
-                                    generation,
-                                    failure: None,
-                                },
+                        },
+                    )),
+                    Some(generation) => Ok((
+                        Exit::Success(()),
+                        State {
+                            catalog,
+                            status: CatalogStatus {
+                                generation,
+                                failure: None,
                             },
-                        )
-                    },
-                )
+                        },
+                    )),
+                }
             }
         }
         Exit::Fail(error) => reload_failed(old, error),
-        Exit::Die(defect) => (
+        Exit::Die(defect) => Ok((
             Exit::Die(defect),
             State {
-                catalog: old.catalog.clone(),
+                catalog: old.catalog.try_clone().map_err(LocalizationError::Memory)?,
                 status: old.status.clone(),
             },
-        ),
-        Exit::Interrupted => (
+        )),
+        Exit::Interrupted => Ok((
             Exit::Interrupted,
             State {
-                catalog: old.catalog.clone(),
+                catalog: old.catalog.try_clone().map_err(LocalizationError::Memory)?,
                 status: old.status.clone(),
             },
-        ),
-        Exit::FinalizationFailed(failure) => (
+        )),
+        Exit::FinalizationFailed(failure) => Ok((
             Exit::FinalizationFailed(failure),
             State {
-                catalog: old.catalog.clone(),
+                catalog: old.catalog.try_clone().map_err(LocalizationError::Memory)?,
                 status: old.status.clone(),
             },
-        ),
+        )),
     }
 }
 
@@ -895,16 +1024,16 @@ fn reloaded<C: Send + Sync + 'static>(
 fn reload_failed<C: Send + Sync + 'static>(
     old: &State<C>,
     error: LocalizationError,
-) -> (Exit<(), LocalizationError>, State<C>) {
+) -> Result<(Exit<(), LocalizationError>, State<C>), LocalizationError> {
     let status_error = error.clone();
-    (
+    Ok((
         Exit::Fail(error),
         State {
-            catalog: old.catalog.clone(),
+            catalog: old.catalog.try_clone().map_err(LocalizationError::Memory)?,
             status: CatalogStatus {
                 generation: old.status.generation,
                 failure: Some(status_error),
             },
         },
-    )
+    ))
 }

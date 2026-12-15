@@ -482,11 +482,14 @@ impl<A: Send + 'static, E: Send + 'static> Transaction<A, E> {
                     }
                     if domain.inner.is_prepared() {
                         let cancelled = cancellation
-                            .reserve_wait_owned()
+                            .reserve_prepared_wait_owned()
                             .map_err(TransactionError::Memory)?;
                         let _ = select(pin!(listener), pin!(cancelled.wait())).await;
                     } else {
-                        let _ = select(pin!(listener), pin!(cancellation.cancelled())).await;
+                        let cancelled = cancellation
+                            .try_cancelled()
+                            .map_err(TransactionError::Memory)?;
+                        let _ = select(pin!(listener), pin!(cancelled)).await;
                     }
                     if cancellation.is_requested() {
                         return Err(TransactionError::Cancelled);

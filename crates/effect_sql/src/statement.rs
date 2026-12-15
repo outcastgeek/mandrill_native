@@ -4,7 +4,6 @@ use crate::SqlError;
 use crate::sql;
 use effect::memory::{AdmissionBundle, MemoryError};
 use sqlx::{Arguments, Encode, Turso, TursoArguments, Type, Value};
-use std::collections::HashSet;
 
 /// Validated identifier path; each component is quoted with `SQLite`/Turso double quotes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,9 +413,6 @@ impl SqlPredicate {
     }
 }
 
-/// Column count threshold above which `MutationBuilder` promotes duplicate tracking to a `HashSet`.
-const INLINE_DEDUP_LIMIT: usize = 32;
-
 /// Checked insert/update collector used by macros; duplicate columns fail before I/O.
 #[must_use]
 pub struct MutationBuilder {
@@ -426,8 +422,6 @@ pub struct MutationBuilder {
     columns: Vec<Identifier>,
     /// Native binding payloads moved in declaration order.
     arguments: TursoArguments,
-    /// Optional lookup set allocated only when column count exceeds `INLINE_DEDUP_LIMIT`.
-    seen: Option<HashSet<String>>,
 }
 impl MutationBuilder {
     /// Start a nonexecuting mutation description for one table.
@@ -436,7 +430,6 @@ impl MutationBuilder {
             table: Identifier::new(table),
             columns: Vec::new(),
             arguments: TursoArguments::default(),
-            seen: None,
         }
     }
     /// Move one assignment into the description; native encoders retain original value types.
@@ -453,49 +446,17 @@ impl MutationBuilder {
         }
         let result = (|| {
             let column = Identifier::new(column)?;
-            if let Some(seen) = &mut self.seen {
-                if seen.contains(column.quoted()) {
-                    return Err(SqlError::Configuration("duplicate mutation column".into()));
-                }
-                seen.try_reserve(1)
-                    .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
-                self.columns
-                    .try_reserve(1)
-                    .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
-                let key = copy_quoted_key(column.quoted())?;
-                self.arguments.add(value).map_err(SqlError::Binding)?;
-                seen.insert(key);
-            } else {
-                if self
-                    .columns
-                    .iter()
-                    .any(|existing| existing.quoted() == column.quoted())
-                {
-                    return Err(SqlError::Configuration("duplicate mutation column".into()));
-                }
-                self.columns
-                    .try_reserve(1)
-                    .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
-                if self.columns.len() >= INLINE_DEDUP_LIMIT {
-                    let capacity = self
-                        .columns
-                        .len()
-                        .checked_add(1)
-                        .ok_or(SqlError::Memory(MemoryError::ArithmeticOverflow))?;
-                    let mut seen = HashSet::new();
-                    seen.try_reserve(capacity)
-                        .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
-                    for existing in &self.columns {
-                        seen.insert(copy_quoted_key(existing.quoted())?);
-                    }
-                    let key = copy_quoted_key(column.quoted())?;
-                    self.arguments.add(value).map_err(SqlError::Binding)?;
-                    seen.insert(key);
-                    self.seen = Some(seen);
-                } else {
-                    self.arguments.add(value).map_err(SqlError::Binding)?;
-                }
+            if self
+                .columns
+                .iter()
+                .any(|existing| existing.quoted() == column.quoted())
+            {
+                return Err(SqlError::Configuration("duplicate mutation column".into()));
             }
+            self.columns
+                .try_reserve(1)
+                .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
+            self.arguments.add(value).map_err(SqlError::Binding)?;
             self.columns.push(column);
             Ok(())
         })();
@@ -503,7 +464,6 @@ impl MutationBuilder {
             self.table = Err(error);
             drop(std::mem::take(&mut self.arguments));
             drop(std::mem::take(&mut self.columns));
-            drop(self.seen.take());
         }
         self
     }
@@ -681,18 +641,6 @@ fn append_quoted_identifier(text: &mut String, value: &str) -> Result<(), SqlErr
         .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
     write_quoted_identifier(text, value);
     Ok(())
-}
-
-#[expect(
-    clippy::result_large_err,
-    reason = "retains the original SQL error representation without heap allocation"
-)]
-fn copy_quoted_key(quoted: &str) -> Result<String, SqlError> {
-    let mut key = String::new();
-    key.try_reserve_exact(quoted.len())
-        .map_err(|_| SqlError::Memory(MemoryError::CollectionReservationFailed))?;
-    key.push_str(quoted);
-    Ok(key)
 }
 
 #[expect(

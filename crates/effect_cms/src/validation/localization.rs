@@ -146,12 +146,11 @@ pub fn validation_summary_message<C: ValidationTranslation>(
     if count <= 1 {
         return translate_validation(context, VALIDATION_SUMMARY_ONE_KEY, &[]);
     }
-    let count = i64::try_from(count).unwrap_or(i64::MAX);
-    translate_validation(
-        context,
-        VALIDATION_SUMMARY_MANY_KEY,
-        &[ValidationArgument::Integer(count)],
-    )
+    let count = i64::try_from(count).map_or_else(
+        |_| ValidationArgument::Text(count.to_string()),
+        ValidationArgument::Integer,
+    );
+    translate_validation(context, VALIDATION_SUMMARY_MANY_KEY, &[count])
 }
 
 /// The localized validation summary title.
@@ -339,8 +338,9 @@ fn validation_field_candidate_matches(field_candidate: &str, candidate: &str) ->
     if field_candidate == candidate {
         return true;
     }
-    candidate.starts_with(&format!("{field_candidate}."))
-        || candidate.starts_with(&format!("{field_candidate}_"))
+    candidate
+        .strip_prefix(field_candidate)
+        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('_'))
 }
 
 /// The number of distinct fields the issues report, counting form-level issues

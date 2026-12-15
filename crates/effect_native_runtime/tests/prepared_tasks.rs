@@ -102,7 +102,7 @@ fn native_submission_runs_funded_effects_and_observes_precancellation() -> Resul
     };
     let (done, outcomes) = mpsc::channel();
     let handle = runtime.handle();
-    let mut observer = None;
+    let mut held_wait = None;
     for (cancelled, saturated) in [(false, false), (true, false), (false, true)] {
         let token = NativeCancellation::new();
         if cancelled {
@@ -114,7 +114,7 @@ fn native_submission_runs_funded_effects_and_observes_precancellation() -> Resul
                 .map_err(|error| error.to_string())?,
         ));
         if saturated {
-            observer = Some(
+            held_wait = Some(
                 environment
                     .0
                     .reserve_prepared_wait_owned()
@@ -148,7 +148,7 @@ fn native_submission_runs_funded_effects_and_observes_precancellation() -> Resul
                 | (false, true, Exit::Fail(MemoryError::NoSlot))
         ));
     }
-    drop(observer);
+    drop(held_wait);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(frames.usage().work.active, 0);
     assert_eq!(runtime.active(), 0);

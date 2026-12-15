@@ -1,17 +1,20 @@
 //! `MojoEffectFuture` cooperative driver bridging Mojo `AsgiAppVTable` onto Tokio.
 //!
-//! Zero polling spin, interleaved Rust transport advancement, cooperative cancellation
-//! propagation, and guaranteed `destroy` on drop.
+//! Zero polling spin, zero-alloc `effect::OwnedCancellationWait`, interleaved Rust
+//! transport advancement, cooperative cancellation propagation, and guaranteed `destroy` on drop.
 
 use crate::abi::{ASGI_SCOPE_HTTP, AsgiAppVTable, AsgiQuickReply, AsgiScopeHeaderView, AsgiStatus};
 use crate::http_bridge::drop_unused_quick_reply;
 use crate::wake_bridge::WakeBridge;
-use effect::Cancellation;
+use effect::{Cancellation, OwnedCancellationWait};
 use std::ffi::c_void;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+
+/// Maximum consecutive synchronous poll transitions before cooperatively yielding to Tokio.
+pub(crate) const MAX_SYNC_POLL_QUANTA: usize = 64;
 
 /// Invocation transport hook for HTTP, WebSocket, and Lifespan state machines.
 ///
@@ -45,7 +48,7 @@ pub struct MojoEffectFuture<I: AsgiInvocationDriver> {
     invocation: Arc<I>,
     wake_bridge: Arc<WakeBridge>,
     cancellation: Cancellation,
-    cancel_wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    cancel_wait: Option<OwnedCancellationWait>,
     mojo_driver: *mut c_void,
     started: bool,
     cancel_forwarded: bool,
@@ -97,7 +100,7 @@ impl<I: AsgiInvocationDriver> MojoEffectFuture<I> {
         if self.cancellation.is_requested() {
             cancel_just_fired = true;
         } else if let Some(wait) = self.cancel_wait.as_mut()
-            && wait.as_mut().poll(cx).is_ready()
+            && core::pin::pin!(wait.wait_ref()).poll(cx).is_ready()
         {
             cancel_just_fired = true;
         }
@@ -181,12 +184,20 @@ impl<I: AsgiInvocationDriver> MojoEffectFuture<I> {
             return Some(Poll::Ready(AsgiStatus::Defect));
         }
         self.mojo_driver = drv;
-        // Allocate cancellation waiter lazily ONLY when the Mojo driver suspended.
-        self.cancel_wait = self
-            .cancellation
-            .try_clone()
-            .ok()
-            .map(|wait_token| Box::pin(async move { wait_token.cancelled().await }) as _);
+        // Reserve a zero-alloc prepared cancellation observer lazily ONLY when the Mojo driver
+        // suspended and cancellation has not already fired (strictly NO heap fallback).
+        if !self.cancellation.is_requested() {
+            match self.cancellation.reserve_prepared_wait_owned() {
+                Ok(wait) => self.cancel_wait = Some(wait),
+                Err(err) => {
+                    self.destroy_driver();
+                    self.finished = true;
+                    let status = AsgiStatus::from_memory(err);
+                    self.invocation.on_mojo_finished(status);
+                    return Some(Poll::Ready(status));
+                }
+            }
+        }
         if start_status == AsgiStatus::Pending {
             let transport_changed = self.invocation.poll_transport(cx);
             let cancel_fired = self.forward_cancel_if_needed(cx);
@@ -217,7 +228,7 @@ impl<I: AsgiInvocationDriver> Future for MojoEffectFuture<I> {
         }
 
         // Interleave transport progress and Mojo polling in a bounded loop until quiescent.
-        for _ in 0..64 {
+        for _ in 0..MAX_SYNC_POLL_QUANTA {
             // 1. Advance Rust transport first so inbound chunks / send capacity / disconnects are visible.
             let _ = this.invocation.poll_transport(cx);
 
@@ -250,7 +261,7 @@ impl<I: AsgiInvocationDriver> Future for MojoEffectFuture<I> {
             }
         }
 
-        // Yield cooperatively to Tokio executor if 64 consecutive transitions completed synchronously.
+        // Yield cooperatively to Tokio executor if consecutive transitions completed synchronously.
         cx.waker().wake_by_ref();
         Poll::Pending
     }

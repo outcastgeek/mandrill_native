@@ -542,7 +542,7 @@ fn shutdown_notifies_waiters_and_releases_the_gate_before_discarded_payload_dest
             queue
                 .offer(Value {
                     _gate: Some(DropGate {
-                        entered: entered.clone(),
+                        entered: entered.try_clone().expect("test clone"),
                         release: released
                     })
                 })
@@ -558,8 +558,8 @@ fn shutdown_notifies_waiters_and_releases_the_gate_before_discarded_payload_dest
         assert!(send.send(block_on(shutdown.run(Arc::new(())))).is_ok());
     });
     let entered_wait = effect_future! { body: move |_| {
-        let entered = entered.clone();
-        async move { entered.cancelled().await }
+        let entered = entered.try_clone().expect("test clone");
+        async move { let _ = entered.cancelled().await; }
     }, };
     assert_eq!(run(entered_wait, Arc::new(()))?, Exit::Success(()));
     assert_eq!(run(queue.size(), Arc::new(()))?, Exit::Success(0));
@@ -823,7 +823,7 @@ struct SuspendedTasks {
 }
 impl TaskSpawner for SuspendedTasks {
     fn spawn(&self, task: ScheduledTask) -> Result<(), Defect> {
-        let entered = self.entered.clone();
+        let entered = self.entered.try_clone().expect("test clone");
         let worker = std::thread::Builder::new()
             .spawn(move || {
                 let mut task = Box::pin(task);
@@ -853,7 +853,7 @@ fn scope_closure_cancels_and_joins_a_child_actually_blocked_on_queue_offer() -> 
         entered: Cancellation::try_new().map_err(|error| error.to_string())?,
         worker: Mutex::new(None),
     });
-    let entered = env.entered.clone();
+    let entered = env.entered.try_clone().expect("test clone");
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
     let offered = queue.clone();
     let funding =
@@ -864,15 +864,15 @@ fn scope_closure_cancels_and_joins_a_child_actually_blocked_on_queue_offer() -> 
     let program = effect_scope! {
         storage: &storage, execution: &funding.execution,
     body: move |scope| {
-            let entered = entered.clone();
+            let entered = entered.try_clone().expect("test clone");
             effect! {
      bind;
      program: effect_scope! { fork; scope: scope, program: offered.offer(payload(Marker::First)), },
      body: move |_fiber| {
-                    let entered = entered.clone();
+                    let entered = entered.try_clone().expect("test clone");
                     effect_future! { body: move |_| {
-                        let entered = entered.clone();
-                        async move { entered.cancelled().await }
+                        let entered = entered.try_clone().expect("test clone");
+                        async move { let _ = entered.cancelled().await; }
                     }, }
                 },
      }

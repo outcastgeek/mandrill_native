@@ -151,6 +151,14 @@ async fn sqlx_and_native_replicas_round_trip_through_turso_cli() -> sqlx::Result
         .map_err(|_| sqlx::Error::Protocol("local Turso replica test timed out".to_owned()))?
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end replica sync round-trip verifies ordered state transitions"
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "first connection is moved into into_native_sync_parts"
+)]
 async fn run_replica_round_trip() -> sqlx::Result<()> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -267,12 +275,34 @@ async fn run_replica_round_trip() -> sqlx::Result<()> {
         .map_err(sqlx::Error::config)?;
     assert_eq!(second_row.get::<i64>(0).map_err(sqlx::Error::config)?, 4);
 
-    let deferred_path = directory.0.join("deferred-replica.db");
+    verify_deferred_and_partial_replicas(&directory.0, &remote_url).await?;
+
+    let (first_database, first_native) = first.into_native_sync_parts().await?;
+    let native_stats = first_database.stats().await.map_err(sqlx::Error::config)?;
+    assert!(native_stats.last_push_unix_time.is_some());
+    let mut rebuilt = TursoConnection::from_native_sync_parts(first_database, first_native)?;
+    let row = rebuilt
+        .fetch_one("SELECT COUNT(*) AS count FROM messages")
+        .await?;
+    assert_eq!(row.try_get::<i64, _>("count")?, 4);
+
+    drop(server);
+    drop(rebuilt);
+    drop(second_native);
+    drop(second_database);
+    Ok(())
+}
+
+async fn verify_deferred_and_partial_replicas(
+    directory: &std::path::Path,
+    remote_url: &str,
+) -> sqlx::Result<()> {
+    let deferred_path = directory.join("deferred-replica.db");
     let mut deferred = TursoConnectOptions::new()
         .filename(&deferred_path)
         .create_if_missing(true)
         .with_sync_options(
-            TursoSyncOptions::new(&remote_url)
+            TursoSyncOptions::new(remote_url)
                 .with_bootstrap_if_empty(false)
                 .with_client_name("sqlx-turso-deferred"),
         )
@@ -288,12 +318,13 @@ async fn run_replica_round_trip() -> sqlx::Result<()> {
     let row = deferred
         .fetch_one("SELECT COUNT(*) AS count FROM messages")
         .await?;
+    drop(deferred);
     assert_eq!(row.try_get::<i64, _>("count")?, 4);
 
     let mut partial = TursoConnectOptions::new()
         .in_memory(true)
         .with_sync_options(
-            TursoSyncOptions::new(&remote_url)
+            TursoSyncOptions::new(remote_url)
                 .with_partial_sync_options(turso::sync::PartialSyncOpts {
                     bootstrap_strategy: Some(turso::sync::PartialBootstrapStrategy::Prefix {
                         length: 128 * 1024,
@@ -310,42 +341,25 @@ async fn run_replica_round_trip() -> sqlx::Result<()> {
         .await?;
     assert_eq!(row.try_get::<i64, _>("count")?, 4);
     assert!(partial.sync_stats().await?.network_received_bytes > 0);
+    drop(partial);
 
     let mut query_partial = TursoConnectOptions::new()
         .in_memory(true)
-        .with_sync_options(
-            TursoSyncOptions::new(&remote_url).with_partial_sync_options(
-                turso::sync::PartialSyncOpts {
-                    bootstrap_strategy: Some(turso::sync::PartialBootstrapStrategy::Query {
-                        query: "SELECT * FROM messages WHERE id <= 2".to_owned(),
-                    }),
-                    segment_size: 0,
-                    prefetch: false,
-                },
-            ),
-        )
+        .with_sync_options(TursoSyncOptions::new(remote_url).with_partial_sync_options(
+            turso::sync::PartialSyncOpts {
+                bootstrap_strategy: Some(turso::sync::PartialBootstrapStrategy::Query {
+                    query: "SELECT * FROM messages WHERE id <= 2".to_owned(),
+                }),
+                segment_size: 0,
+                prefetch: false,
+            },
+        ))
         .connect()
         .await?;
     let row = query_partial
         .fetch_one("SELECT value FROM messages WHERE id = 1")
         .await?;
-    assert_eq!(row.try_get::<String, _>("value")?, "from-sqlx");
-
-    let (first_database, first_native) = first.into_native_sync_parts().await?;
-    let native_stats = first_database.stats().await.map_err(sqlx::Error::config)?;
-    assert!(native_stats.last_push_unix_time.is_some());
-    let mut first = TursoConnection::from_native_sync_parts(first_database, first_native)?;
-    let row = first
-        .fetch_one("SELECT COUNT(*) AS count FROM messages")
-        .await?;
-    assert_eq!(row.try_get::<i64, _>("count")?, 4);
-
-    drop(server);
-    drop(first);
     drop(query_partial);
-    drop(partial);
-    drop(deferred);
-    drop(second_native);
-    drop(second_database);
+    assert_eq!(row.try_get::<String, _>("value")?, "from-sqlx");
     Ok(())
 }

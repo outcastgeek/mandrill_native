@@ -39,6 +39,29 @@ impl PreparedSqlStatementCapacity {
         SlotPool::<StatementStorage>::storage_bytes(self.statements)?
             .checked_add(payload.checked_mul(self.statements)?)
     }
+
+    /// Exact worst-case partition bytes (including `RegionAllocator::fresh_partition_capacity`
+    /// headers and alignment slack) for preparing this statement pool in one shared region.
+    ///
+    /// # Errors
+    /// Returns a memory error if any layout or combined partition byte count overflows.
+    pub fn partition_demand(self) -> Result<Bytes, MemoryError> {
+        let sql_layout = std::alloc::Layout::array::<u8>(self.sql_bytes)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let bytes_layout = std::alloc::Layout::array::<u8>(self.binding_bytes)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let descriptors_layout = std::alloc::Layout::array::<Binding>(self.bindings)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let per_statement = crate::demand_math::sequential_partition_bytes(sql_layout)?
+            .checked_add(crate::demand_math::sequential_partition_bytes(
+                bytes_layout,
+            )?)?
+            .checked_add(crate::demand_math::sequential_partition_bytes(
+                descriptors_layout,
+            )?)?;
+        crate::demand_math::slot_pool_partition_bytes::<StatementStorage>(self.statements)?
+            .checked_add(per_statement.checked_mul(self.statements)?)
+    }
 }
 /// A prepared-construction failure; no dynamic error allocation is needed.
 #[derive(Clone, Copy, Debug)]
@@ -157,6 +180,23 @@ pub struct PreparedSqlStatement {
     materialization_admission: Option<Arc<Admission<'static, 1>>>,
 }
 impl PreparedSqlStatementPool {
+    /// Requested region bytes for `capacity` (excluding allocator overhead).
+    ///
+    /// # Errors
+    /// Returns a memory error if any layout or combined storage byte count overflows.
+    pub fn storage_bytes(capacity: PreparedSqlStatementCapacity) -> Result<Bytes, MemoryError> {
+        capacity.demand()
+    }
+
+    /// Exact worst-case partition bytes (including allocator headers and alignment slack)
+    /// for preparing `capacity` in one shared region.
+    ///
+    /// # Errors
+    /// Returns a memory error if any layout or combined partition byte count overflows.
+    pub fn partition_demand(capacity: PreparedSqlStatementCapacity) -> Result<Bytes, MemoryError> {
+        capacity.partition_demand()
+    }
+
     /// Prepare every fixed SQL, binding-byte and descriptor buffer at startup.
     ///
     /// # Errors

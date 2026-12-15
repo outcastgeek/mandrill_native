@@ -24,7 +24,7 @@ pub fn relation_request_action(
     loading: &str,
     failed: &str,
 ) -> String {
-    let quote = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+    let quote = |value: &str| crate::forms::localized_tabs::quoted_js_bytes(value.as_bytes());
     let mut action = String::new();
     action.push_str("(async () => { evt.preventDefault(); const root = document.getElementById(");
     action.push_str(&quote(id));

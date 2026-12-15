@@ -59,10 +59,67 @@
 //! of this owner: they hold the declarations and the mechanics, while this module
 //! is the owner's deliberate public surface.
 
+use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use effect::Effect;
 use effect_server::{Request, ServerError};
+
+/// Configuration or decoding refusal produced by the localization owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalizationError {
+    /// Required default language configuration was blank.
+    BlankDefaultLanguage,
+    /// Query or form segment count exceeded the caller-configured limit.
+    SegmentLimitExceeded {
+        /// Observed encoded segment count.
+        observed: usize,
+        /// Caller-configured maximum segment count.
+        limit: NonZeroUsize,
+    },
+    /// Localized description JSON nesting depth exceeded the caller-configured limit.
+    NestingDepthExceeded {
+        /// Caller-configured maximum nesting depth.
+        limit: NonZeroUsize,
+    },
+    /// Localized description JSON was malformed or did not begin with an object.
+    InvalidDescriptionJson(
+        /// Diagnostic detail explaining why the description document was rejected.
+        String,
+    ),
+}
+
+impl fmt::Display for LocalizationError {
+    /// Render a concise diagnostic describing the localization refusal.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BlankDefaultLanguage => {
+                formatter.write_str("localization: default language must not be blank")
+            }
+            Self::SegmentLimitExceeded { observed, limit } => {
+                write!(
+                    formatter,
+                    "localization: query segments {observed} exceed configured limit {limit}"
+                )
+            }
+            Self::NestingDepthExceeded { limit } => {
+                write!(
+                    formatter,
+                    "localization: description JSON nesting depth exceeds limit {limit}"
+                )
+            }
+            Self::InvalidDescriptionJson(detail) => {
+                write!(
+                    formatter,
+                    "localization: invalid description JSON: {detail}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for LocalizationError {}
 
 /// Localized authoring values, row options and localized selection.
 mod drafts;
@@ -80,6 +137,7 @@ pub use self::drafts::{
     LOCALIZED_DESCRIPTION_FIELD_KEY, LocalizedContentDraft, LocalizedRowOptions,
     LocalizedTextDraft, RowAccessor, ValueRowAccessor,
 };
+pub use self::json::DescriptionJsonPolicy;
 pub use self::normalizer::{
     ContractLanguageNormalizerOptions, FormatNormalizer, FormatNormalizerRef, Normalizer,
     NormalizerRef,
@@ -178,11 +236,15 @@ pub fn normalize_authoring_language(lang: &str, normalize: Option<NormalizerRef<
 /// Construct the owner's language normalizer.
 ///
 /// The returned callback resolves an empty language to the trimmed configured
-/// default (or `en` when that is blank), returns an explicitly preserved language
-/// unchanged, and otherwise applies the caller's normalized value, the caller's
-/// fallback key and finally that value.
-#[must_use]
-pub fn new_contract_language_normalizer(options: ContractLanguageNormalizerOptions) -> Normalizer {
+/// default, returns an explicitly preserved language unchanged, and otherwise
+/// applies the caller's normalized value, the caller's fallback key and finally
+/// that value.
+///
+/// # Errors
+/// Returns [`LocalizationError::BlankDefaultLanguage`] when `options.default_language` is blank.
+pub fn new_contract_language_normalizer(
+    options: ContractLanguageNormalizerOptions,
+) -> Result<Normalizer, LocalizationError> {
     normalizer::new_contract_language_normalizer(options)
 }
 
@@ -396,14 +458,19 @@ pub fn find_localized_text_draft_for_route_lang<'a>(
     drafts::find_localized_text_draft_for_route_lang(drafts, route_lang, normalize)
 }
 
-/// Decode localized descriptions into one text draft per requested language.
-#[must_use]
+/// Decode localized descriptions into one text draft per requested language under an explicit nesting policy.
+///
+/// # Errors
+/// Returns [`LocalizationError::NestingDepthExceeded`] when nesting exceeds
+/// `policy.max_nesting_depth`, or [`LocalizationError::InvalidDescriptionJson`] when
+/// non-blank input is malformed or is not a JSON object.
 pub fn localized_text_drafts_from_description_json(
     langs: &[String],
     raw: impl AsRef<[u8]>,
     normalize: Option<NormalizerRef<'_>>,
-) -> Vec<LocalizedTextDraft> {
-    json::localized_text_drafts_from_description_json(langs, raw, normalize)
+    policy: DescriptionJsonPolicy,
+) -> Result<Vec<LocalizedTextDraft>, LocalizationError> {
+    json::localized_text_drafts_from_description_json(langs, raw, normalize, policy)
 }
 
 /// Encode localized descriptions as JSON.

@@ -1,5 +1,6 @@
 """Concrete C-ABI export verifying Effect-based Mojo ASGI + Rust bridge linkage."""
 
+from effect import CACHE_LINE_ALIGNMENT
 from asgi import (
     ASGI_PROTOCOL_HTTP1_AND_HTTP2,
     AsgiHostCapacities,
@@ -23,6 +24,10 @@ def native_demand_smoke(max_connections: UInt32) abi("C") -> Int32:
         blocking_admission_limit=UInt32(4),
         prepared_timers=UInt32(16),
         install_os_signal_cancel=False,
+        diag_entries=UInt32(64),
+        diag_messages=UInt32(64),
+        diag_bytes_per_message=UInt32(256),
+        diag_snapshots=UInt32(2),
     )
     var cap = AsgiHostCapacities(
         max_connections=max_connections,
@@ -51,7 +56,10 @@ def native_demand_smoke(max_connections: UInt32) abi("C") -> Int32:
     )
     try:
         var demand = query_rust_demand(tokio_cfg, cap)
-        if demand.min_total_bytes > 0 and demand.required_alignment >= 64:
+        if (
+            demand.min_total_bytes > 0
+            and demand.required_alignment >= CACHE_LINE_ALIGNMENT
+        ):
             return Int32(1)
         return Int32(0)
     except:

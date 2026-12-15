@@ -139,6 +139,92 @@ pub fn addLibrary(context: Context, options: LibraryOptions) Library {
         .context = context,
     };
 }
+
+/// One sibling Rust `rlib` crate included in a deduplicated multi-package staticlib bundle.
+pub const BundleCrate = struct {
+    /// Cargo package name (e.g. "asgi-server-core").
+    package: []const u8,
+    /// Rust `extern crate` identifier (e.g. "asgi_server").
+    crate_name: []const u8,
+    /// Path to the crate directory containing Cargo.toml, relative to the current build root.
+    path: []const u8,
+    /// Optional Cargo feature list enabled for this crate in the bundle.
+    features: []const []const u8 = &.{},
+    /// Whether to keep the crate's default Cargo features enabled.
+    default_features: bool = true,
+};
+
+pub const BundleOptions = struct {
+    /// Stable build-graph name and emitted staticlib crate name (`-` normalized to `_`).
+    name: []const u8,
+    /// Path to Cargo.lock (relative to current build root) staged for deterministic `--offline` builds.
+    lockfile: []const u8 = "Cargo.lock",
+    /// Sibling Rust `rlib` crates linked into ONE deduplicated staticlib (zero duplicate `std` symbols,
+    /// exact shared `TypeId` across extensions, single-pass thin LTO).
+    crates: []const BundleCrate,
+    cargo_args: []const []const u8 = &.{"--offline"},
+    toolchain: ?[]const u8 = null,
+};
+
+/// Generate a staged Cargo crate combining `options.crates` into ONE deduplicated staticlib archive.
+pub fn addBundle(context: Context, options: BundleOptions) Library {
+    const b = context.b;
+    const crate_ident = normalizeCrateName(b, options.name);
+    const build_root_abs = std.Io.Dir.cwd().realPathFileAlloc(
+        b.graph.io,
+        b.root.joinString(b.allocator, "") catch @panic("out of memory"),
+        b.allocator,
+    ) catch @panic("cannot resolve build root for rust.addBundle");
+
+    var toml: std.ArrayList(u8) = .empty;
+    toml.appendSlice(b.allocator, b.fmt(
+        "[package]\nname = \"{s}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[lib]\nname = \"{s}\"\ncrate-type = [\"staticlib\"]\n\n[dependencies]\n",
+        .{ options.name, crate_ident },
+    )) catch @panic("out of memory");
+
+    var lib_rs: std.ArrayList(u8) = .empty;
+    lib_rs.appendSlice(b.allocator, "//! Auto-generated unified Rust staticlib bundle.\n#![allow(unused_extern_crates)]\n") catch @panic("out of memory");
+
+    for (options.crates) |entry| {
+        const abs_path = b.pathResolve(&.{ build_root_abs, entry.path });
+        toml.appendSlice(b.allocator, b.fmt("{s} = {{ path = \"{s}\"", .{ entry.package, abs_path })) catch @panic("out of memory");
+        if (!entry.default_features) {
+            toml.appendSlice(b.allocator, ", default-features = false") catch @panic("out of memory");
+        }
+        if (entry.features.len != 0) {
+            toml.appendSlice(b.allocator, ", features = [") catch @panic("out of memory");
+            for (entry.features, 0..) |feat, i| {
+                if (i > 0) toml.appendSlice(b.allocator, ", ") catch @panic("out of memory");
+                toml.appendSlice(b.allocator, b.fmt("\"{s}\"", .{feat})) catch @panic("out of memory");
+            }
+            toml.appendSlice(b.allocator, "]") catch @panic("out of memory");
+        }
+        toml.appendSlice(b.allocator, " }\n") catch @panic("out of memory");
+        lib_rs.appendSlice(b.allocator, b.fmt("pub extern crate {s};\n", .{entry.crate_name})) catch @panic("out of memory");
+    }
+
+    toml.appendSlice(b.allocator, "\n[profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 16\ndebug = false\n\n[workspace]\n") catch @panic("out of memory");
+    lib_rs.appendSlice(b.allocator, b.fmt(
+        "\n#[unsafe(no_mangle)]\npub extern \"C\" fn {s}_bundle_abi_version() -> u32 {{\n    1\n}}\n",
+        .{crate_ident},
+    )) catch @panic("out of memory");
+
+    const files = b.addWriteFiles();
+    _ = files.add("Cargo.toml", toml.items);
+    _ = files.add("src/lib.rs", lib_rs.items);
+    _ = files.addCopyFile(b.path(options.lockfile), "Cargo.lock");
+
+    const lib = addLibrary(context, .{
+        .name = options.name,
+        .project_dir = ".",
+        .project_path = files.getDirectory(),
+        .crate_name = crate_ident,
+        .cargo_args = options.cargo_args,
+        .toolchain = options.toolchain,
+    });
+    lib.build.has_side_effects = true;
+    return lib;
+}
 /// Keep CMake and Cargo compiler wrappers on the final Zig target's SDK and
 /// deployment settings, including C build scripts invoked by Rust crates.
 pub fn setTargetEnvironment(context: Context,command: *std.Build.Step.Run) void {

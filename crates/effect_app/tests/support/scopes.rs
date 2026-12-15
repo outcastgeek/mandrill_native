@@ -31,8 +31,8 @@ impl<E: From<AppError> + Send + 'static> ScopeMemory<E> {
             region,
             32,
             32,
-            std::num::NonZeroUsize::new(32).unwrap(),
-            std::num::NonZeroUsize::new(32).unwrap(),
+            std::num::NonZeroUsize::new(32).ok_or(MemoryError::InvalidLayout)?,
+            std::num::NonZeroUsize::new(32).ok_or(MemoryError::InvalidLayout)?,
         )?;
         let scopes = effect::effect_scope! { prepare_pool;
             memory: memory, metadata: region, scopes: 2,

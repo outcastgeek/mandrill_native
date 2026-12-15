@@ -10,7 +10,8 @@ turso = ["dep:sqlx"]
 # Static checked queries use the local SQLx macro facade and its coupled driver.
 macros = ["turso", "sqlx/macros"]
 # Native sync statistics remain an explicitly selected local-driver capability.
-sync = ["turso", "sqlx/sync"]
+# Route libzstd allocations from sync HTTP compression through Rust's selected allocator.
+sync = ["turso", "sqlx/sync", "dep:zstd"]
 # Forward Turso's existing full-text search capability without changing defaults.
 fts = ["turso", "sqlx/fts"]
 # Explicit process-startup capability; never installed by connection creation.
@@ -23,6 +24,9 @@ sqlx = { workspace = true, optional = true, features = ["migrate", "json", "uuid
 futures-util = { workspace = true }
 either = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "fs"] }
+# Match compression-codecs' locked version and route native zstd contexts through
+# Rust's selected allocator (`ProgramAllocator` funded from consumer `R`).
+zstd = { version = "=0.14.3", default-features = false, features = ["with-rust-allocator"], optional = true }
 
 [[example]]
 name = "cafe_orders"

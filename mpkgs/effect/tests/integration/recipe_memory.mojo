@@ -52,7 +52,7 @@ def classify(error: MemoryError) -> Int:
 
 
 def build_recipe() raises MemoryError -> Effect[Int, Int, Environment]:
-    var construction = PreparedMemory(4)
+    var construction = PreparedMemory(4, 512)
     var first = Effect[Int, Int, Environment].leaf[Int, read_offset, classify](
         20, construction
     )
@@ -62,8 +62,12 @@ def build_recipe() raises MemoryError -> Effect[Int, Int, Environment]:
 def main() raises:
     construction_refusal()
     var recipe = build_recipe()
-    var first = Environment(PreparedMemory(2), 0, 1, PreparedMemory(0))
-    var second = Environment(PreparedMemory(2), 0, 6, PreparedMemory(0))
+    var first = Environment(
+        PreparedMemory(2, 512), 0, 1, PreparedMemory(0, 512)
+    )
+    var second = Environment(
+        PreparedMemory(2, 512), 0, 6, PreparedMemory(0, 512)
+    )
     var held1 = first.frames.reserve[Int]()
     var held2 = first.frames.reserve[Int]()
     var refused = recipe.run(first, Errors())
@@ -140,13 +144,13 @@ def synchronous_root_switch() raises:
 
 
 def construction_refusal() raises:
-    var construction = PreparedMemory(1)
+    var construction = PreparedMemory(1, 512)
     var refused = Effect[Int, Int, Environment].leaf[
         Int, read_offset, classify
     ](20, construction)
     assert_equal(construction.usage().rejected(MemoryError.NoSlot), 1)
     assert_equal(construction.usage().active, 0)
-    var env = Environment(PreparedMemory(2), 0, 1, PreparedMemory(0))
+    var env = Environment(PreparedMemory(2, 512), 0, 1, PreparedMemory(0, 512))
     var failure = 0
     try:
         _ = refused.run(env, Errors()).take()
@@ -174,8 +178,10 @@ def render(capture: Int, mut env: Environment) -> BoundedExit[Receipt, Int, 0]:
 
 
 def retained_output() raises:
-    var construction = PreparedMemory(2)
-    var environment = Environment(PreparedMemory(1), 0, 0, PreparedMemory(1))
+    var construction = PreparedMemory(2, 512)
+    var environment = Environment(
+        PreparedMemory(1, 512), 0, 0, PreparedMemory(1, 512)
+    )
     var receipt = Effect[Receipt, Int, Environment].leaf_bounded[
         Int, 0, render, classify
     ](42, construction)
@@ -240,7 +246,7 @@ def receipt_recipe() raises MemoryError -> (
 
 def owned_receipts() raises:
     var too_small = Environment(
-        PreparedMemory(2, 1024), 0, 0, PreparedMemory(1)
+        PreparedMemory(2, 1024), 0, 0, PreparedMemory(1, 512)
     )
     var rejected = start_effect(Errors(), receipt_recipe(), too_small^)
     var admission_error = 0

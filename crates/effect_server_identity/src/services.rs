@@ -327,8 +327,10 @@ impl<A: Send + 'static, C: crate::store::records::RecordCodec<A>> ConsentStore
         if self.category() != crate::store::records::RecordCategory::Consent {
             return Err(IdentityError::Configuration("consent record category"));
         }
+        let mut owner_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        let owner_text: &str = owner.as_uuid().hyphenated().encode_lower(&mut owner_buf);
         Ok(self
-            .find(&owner.to_string(), key, now)
+            .find(owner_text, key, now)
             .await?
             .map(|record| VersionedDocument {
                 id: record.id,
@@ -349,14 +351,15 @@ impl<A: Send + 'static, C: crate::store::records::RecordCodec<A>> ConsentStore
         if self.category() != crate::store::records::RecordCategory::Consent {
             return Err(IdentityError::Configuration("consent record category"));
         }
-        let owner = owner.to_string();
+        let mut owner_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        let owner: &str = owner.as_uuid().hyphenated().encode_lower(&mut owner_buf);
         match expected {
             Some(expected) => self
-                .replace(&owner, key, expected, expires_at, value)
+                .replace(owner, key, expected, expires_at, value)
                 .await
                 .map_err(IdentityError::from),
             None => self
-                .create(&owner, key, expires_at, value)
+                .create(owner, key, expires_at, value)
                 .await
                 .map_err(IdentityError::from),
         }
@@ -374,7 +377,9 @@ impl<T: identity_rs::identity::ticket::AuthenticationTicketFormat + 'static> Sto
         expires_at: OffsetDateTime,
         ticket: &'a AuthenticationTicket,
     ) -> Result<Uuid, IdentityError> {
-        self.store(&owner.to_string(), id, expires_at, ticket)
+        let mut owner_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        let owner_text: &str = owner.as_uuid().hyphenated().encode_lower(&mut owner_buf);
+        self.store(owner_text, id, expires_at, ticket)
             .await
             .map_err(IdentityError::from)
     }
@@ -385,13 +390,17 @@ impl<T: identity_rs::identity::ticket::AuthenticationTicketFormat + 'static> Sto
         id: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<AuthenticationTicket>, IdentityError> {
-        self.load(&owner.to_string(), id, now)
+        let mut owner_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        let owner_text: &str = owner.as_uuid().hyphenated().encode_lower(&mut owner_buf);
+        self.load(owner_text, id, now)
             .await
             .map_err(IdentityError::from)
     }
     /// Acknowledge only the exact owner/session revision; uncertainty is not reported as absence.
     async fn revoke(&self, owner: UserId, id: Uuid, expected: Uuid) -> Result<bool, IdentityError> {
-        self.revoke(&owner.to_string(), id, expected)
+        let mut owner_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        let owner_text: &str = owner.as_uuid().hyphenated().encode_lower(&mut owner_buf);
+        self.revoke(owner_text, id, expected)
             .await
             .map_err(IdentityError::from)
     }
@@ -418,9 +427,9 @@ impl<A: Send + 'static, C: crate::store::records::RecordCodec<A>> DurableRequest
         expires_at: Option<OffsetDateTime>,
         value: A,
     ) -> Result<AcceptedDocument<A>, IdentityError> {
-        let accepted = self
-            .accept(&owner.to_string(), id, expires_at, value)
-            .await?;
+        let mut owner_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        let owner_text: &str = owner.as_uuid().hyphenated().encode_lower(&mut owner_buf);
+        let accepted = self.accept(owner_text, id, expires_at, value).await?;
         Ok(AcceptedDocument {
             id: accepted.id,
             revision: accepted.revision,
@@ -434,8 +443,10 @@ impl<A: Send + 'static, C: crate::store::records::RecordCodec<A>> DurableRequest
         id: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<VersionedDocument<A>>, IdentityError> {
+        let mut owner_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        let owner_text: &str = owner.as_uuid().hyphenated().encode_lower(&mut owner_buf);
         Ok(self
-            .find(&owner.to_string(), id, now)
+            .find(owner_text, id, now)
             .await?
             .map(|record| VersionedDocument {
                 id: record.id,
@@ -453,7 +464,9 @@ impl<A: Send + 'static, C: crate::store::records::RecordCodec<A>> DurableRequest
         expires_at: Option<OffsetDateTime>,
         value: A,
     ) -> Result<Uuid, IdentityError> {
-        self.update(&owner.to_string(), id, expected, expires_at, value)
+        let mut owner_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        let owner_text: &str = owner.as_uuid().hyphenated().encode_lower(&mut owner_buf);
+        self.update(owner_text, id, expected, expires_at, value)
             .await
             .map_err(IdentityError::from)
     }

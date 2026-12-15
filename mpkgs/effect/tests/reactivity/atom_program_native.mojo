@@ -11,7 +11,13 @@ from effect.reactivity.atom_ref.runtime import AtomRef
 from effect.reactivity.atom_ref.errors import AtomRefError
 from effect.reactivity.registry.runtime import AtomRegistry
 from effect.core.computation import Effect, EffectConstruction, Exit, HasMemory
-from effect.core.outcome import Outcome, FailureReason, PrimaryOutcome, Defect
+from effect.core.outcome import (
+    Outcome,
+    FailureReason,
+    PrimaryOutcome,
+    Defect,
+    LibraryDefect,
+)
 from effect.core.capture import UnsafeAuditedCapture
 from effect.concurrent.pub_sub import PubSubOverflow, PayloadView
 from effect.concurrent.queue import BoundedQueueCapacity
@@ -119,7 +125,7 @@ def dropped_lane(var outcome: Exit[NoneType, AtomRefError]) -> Bool:
     except reason:
         try:
             var defect = reason^.take_defect()
-            return defect.code == 4201
+            return defect.code == LibraryDefect.RunDriverDropped.code()
         except other:
             return False
     return False

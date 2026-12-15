@@ -5,7 +5,7 @@ from std.testing import assert_false
 
 
 def main() raises:
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var contexts: Array[DeviceContext.CPU, 0] = []
     # expected-error: parallel width must be positive
     var provider = MAXCPUProvider[0](contexts^, memory)

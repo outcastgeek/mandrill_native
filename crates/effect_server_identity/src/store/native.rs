@@ -23,7 +23,7 @@ use identity_rs::identity::{
 use time::OffsetDateTime;
 
 use super::error::provider_category;
-use super::executor::{StoreConnection, StoreRows, UuidText};
+use super::executor::{CursorUuidText, ProtectedUserName, StoreConnection, StoreRows, UuidText};
 use effect_sql::{SqlError, kernel::NativeOperation, sql};
 use identity_rs::identity::store::{BrowserContext, BrowserContextStore, RolePage, UserPage};
 use sqlx::Row;
@@ -200,7 +200,7 @@ impl UserStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -240,7 +240,7 @@ impl UserStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<Option<IdentityUser>> for Operation<'input> {
+        impl NativeOperation<Option<IdentityUser>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -251,9 +251,11 @@ impl UserStore for SqlxIdentityStore {
             {
                 let Self { security, id } = self;
                 let connection = StoreConnection::new(native, security);
-                let result: Result<Option<IdentityUser>, StoreError> =
-                    find_user_by_id(&connection, id).await;
-                result.map_err(|error| connection.command_error(error))
+                let result = find_user_by_id(&connection, id)
+                    .await
+                    .map_err(|error| connection.command_error(error));
+                drop(connection);
+                result
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -272,7 +274,7 @@ impl UserStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             normalized_name: &'input NormalizedUserName,
         }
-        impl<'input> NativeOperation<Option<IdentityUser>> for Operation<'input> {
+        impl NativeOperation<Option<IdentityUser>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -317,7 +319,7 @@ impl UserStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             normalized_email: &'input NormalizedEmailAddress,
         }
-        impl<'input> NativeOperation<Option<IdentityUser>> for Operation<'input> {
+        impl NativeOperation<Option<IdentityUser>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -387,14 +389,11 @@ impl QueryableUserStore for SqlxIdentityStore {
                         return Err(StoreError::ConstraintViolation);
                     }
 
-                    let after_text = after.map(|id| UuidText::from_uuid(id.as_uuid()));
+                    let after_text = CursorUuidText::from_option(after.as_ref().map(UserId::as_uuid));
                     let mut rows = connection
                         .query(
                             "SELECT payload FROM effect_identity_users WHERE id > ?1 ORDER BY id LIMIT ?2",
-                            (
-                                after_text.as_ref().map_or("", UuidText::as_str),
-                                i64::from(limit.get()) + 1,
-                            ),
+                            (after_text, i64::from(limit.get()) + 1),
                         )
                         .await
                         .map_err(provider_category)?;
@@ -426,7 +425,7 @@ impl UserEmailStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<Option<EmailAddress>> for Operation<'input> {
+        impl NativeOperation<Option<EmailAddress>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -473,7 +472,7 @@ impl UserEmailStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<Option<NormalizedEmailAddress>> for Operation<'input> {
+        impl NativeOperation<Option<NormalizedEmailAddress>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -511,7 +510,7 @@ impl UserEmailStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             normalized_email: &'input NormalizedEmailAddress,
         }
-        impl<'input> NativeOperation<Option<IdentityUser>> for Operation<'input> {
+        impl NativeOperation<Option<IdentityUser>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -565,7 +564,7 @@ impl UserEmailStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<bool> for Operation<'input> {
+        impl NativeOperation<bool> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -614,7 +613,7 @@ impl UserPhoneNumberStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<Option<PhoneNumber>> for Operation<'input> {
+        impl NativeOperation<Option<PhoneNumber>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -658,7 +657,7 @@ impl UserPhoneNumberStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<bool> for Operation<'input> {
+        impl NativeOperation<bool> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -713,7 +712,7 @@ impl UserRoleStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             normalized_role_name: NormalizedUserName,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -783,7 +782,7 @@ impl UserRoleStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             normalized_role_name: &'input NormalizedUserName,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -846,7 +845,7 @@ impl UserRoleStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<Vec<NormalizedUserName>> for Operation<'input> {
+        impl NativeOperation<Vec<NormalizedUserName>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -913,7 +912,7 @@ impl UserRoleStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             normalized_role_name: &'input NormalizedUserName,
         }
-        impl<'input> NativeOperation<bool> for Operation<'input> {
+        impl NativeOperation<bool> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -983,7 +982,7 @@ impl UserRoleStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             limit: std::num::NonZeroU16,
         }
-        impl<'input> NativeOperation<identity_rs::identity::store::UserPage> for Operation<'input> {
+        impl NativeOperation<identity_rs::identity::store::UserPage> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1004,13 +1003,13 @@ impl UserRoleStore for SqlxIdentityStore {
                         return Err(StoreError::ConstraintViolation);
                     }
 
-                    let after_text = after.map(|id| UuidText::from_uuid(id.as_uuid()));
+                    let after_text = CursorUuidText::from_option(after.as_ref().map(UserId::as_uuid));
                     let mut rows = connection
                         .query(
                             "SELECT u.payload FROM effect_identity_user_roles ur JOIN effect_identity_roles r ON r.id=ur.role_id JOIN effect_identity_users u ON u.id=ur.user_id WHERE r.normalized_name=?1 AND u.id > ?2 ORDER BY u.id LIMIT ?3",
                             (
                                 normalized_role_name.as_str(),
-                                after_text.as_ref().map_or("", UuidText::as_str),
+                                after_text,
                                 i64::from(limit.get()) + 1,
                             ),
                         )
@@ -1051,7 +1050,7 @@ impl UserClaimStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<Vec<IdentityClaim>> for Operation<'input> {
+        impl NativeOperation<Vec<IdentityClaim>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1105,7 +1104,7 @@ impl UserClaimStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             claims: Vec<IdentityClaim>,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1137,7 +1136,9 @@ impl UserClaimStore for SqlxIdentityStore {
                         .map_err(provider_category)?;
                     let count_row = count_rows.next().ok_or(StoreError::CorruptStoredData)?;
                     let count = row_integer_at(&count_row, 0)?;
-                    if !(0..=super::schema::NATIVE_COLLECTION_LIMIT as i64).contains(&count)
+                    let collection_limit = i64::try_from(super::schema::NATIVE_COLLECTION_LIMIT)
+                        .map_err(|_| StoreError::ConstraintViolation)?;
+                    if !(0..=collection_limit).contains(&count)
                         || usize::try_from(count).map_err(|_| StoreError::CorruptStoredData)?
                             + claims.len()
                             > super::schema::NATIVE_COLLECTION_LIMIT
@@ -1176,7 +1177,7 @@ impl UserClaimStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             replacement: IdentityClaim,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1247,7 +1248,7 @@ impl UserClaimStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             claims: &'input [IdentityClaim],
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1317,7 +1318,7 @@ impl UserClaimStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             limit: std::num::NonZeroU16,
         }
-        impl<'input> NativeOperation<identity_rs::identity::store::UserPage> for Operation<'input> {
+        impl NativeOperation<identity_rs::identity::store::UserPage> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1338,14 +1339,14 @@ impl UserClaimStore for SqlxIdentityStore {
                         return Err(StoreError::ConstraintViolation);
                     }
 
-                    let after_text = after.map(|id| UuidText::from_uuid(id.as_uuid()));
+                    let after_text = CursorUuidText::from_option(after.as_ref().map(UserId::as_uuid));
                     let mut rows = connection
                         .query(
                             "SELECT DISTINCT u.payload, u.id FROM effect_identity_user_claims uc JOIN effect_identity_users u ON u.id=uc.user_id WHERE uc.claim_type=?1 AND uc.claim_value=?2 AND u.id > ?3 ORDER BY u.id LIMIT ?4",
                             (
                                 claim.claim_type().as_str(),
                                 claim.claim_value().as_str(),
-                                after_text.as_ref().map_or("", UuidText::as_str),
+                                after_text,
                                 i64::from(limit.get()) + 1,
                             ),
                         )
@@ -1388,7 +1389,7 @@ impl UserLoginStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             login: UserLoginInfo,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1456,7 +1457,7 @@ impl UserLoginStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             provider_key: &'input ProviderKey,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1522,7 +1523,7 @@ impl UserLoginStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<Vec<UserLoginInfo>> for Operation<'input> {
+        impl NativeOperation<Vec<UserLoginInfo>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1576,7 +1577,7 @@ impl UserLoginStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             provider_key: &'input ProviderKey,
         }
-        impl<'input> NativeOperation<Option<IdentityUser>> for Operation<'input> {
+        impl NativeOperation<Option<IdentityUser>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1642,7 +1643,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             name: &'input AuthTokenName,
         }
-        impl<'input> NativeOperation<Option<AuthTokenValue>> for Operation<'input> {
+        impl NativeOperation<Option<AuthTokenValue>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1725,7 +1726,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             value: Option<AuthTokenValue>,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1819,7 +1820,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             new_value: AuthTokenValue,
         }
-        impl<'input> NativeOperation<bool> for Operation<'input> {
+        impl NativeOperation<bool> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1897,7 +1898,7 @@ impl UserAuthenticationTokenStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             name: &'input AuthTokenName,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1966,7 +1967,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             passkey: UserPasskeyInfo,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -1981,8 +1982,11 @@ impl UserPasskeyStore for SqlxIdentityStore {
                     passkey,
                 } = self;
                 let connection = StoreConnection::new(native, security);
-                let result = upsert_passkey(&connection, id, passkey).await;
-                result.map_err(|error| connection.command_error(error))
+                let result = upsert_passkey(&connection, id, passkey)
+                    .await
+                    .map_err(|error| connection.command_error(error));
+                drop(connection);
+                result
             }
         }
         let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, passkey }, }
@@ -2008,7 +2012,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             updated: UserPasskeyInfo,
         }
-        impl<'input> NativeOperation<bool> for Operation<'input> {
+        impl NativeOperation<bool> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2083,7 +2087,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             credential_id: &'input PasskeyCredentialId,
         }
-        impl<'input> NativeOperation<Option<UserPasskeyInfo>> for Operation<'input> {
+        impl NativeOperation<Option<UserPasskeyInfo>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2133,7 +2137,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<Vec<UserPasskeyInfo>> for Operation<'input> {
+        impl NativeOperation<Vec<UserPasskeyInfo>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2184,7 +2188,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             credential_id: &'input PasskeyCredentialId,
         }
-        impl<'input> NativeOperation<Option<IdentityUser>> for Operation<'input> {
+        impl NativeOperation<Option<IdentityUser>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2237,7 +2241,7 @@ impl UserPasskeyStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             credential_id: &'input PasskeyCredentialId,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2394,7 +2398,7 @@ impl PasskeyChallengeStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             now: OffsetDateTime,
         }
-        impl<'input> NativeOperation<Option<PasskeyChallengeState>> for Operation<'input> {
+        impl NativeOperation<Option<PasskeyChallengeState>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2518,7 +2522,7 @@ impl UserLockoutStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<Option<OffsetDateTime>> for Operation<'input> {
+        impl NativeOperation<Option<OffsetDateTime>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2562,7 +2566,7 @@ impl UserLockoutStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<u32> for Operation<'input> {
+        impl NativeOperation<u32> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2609,7 +2613,7 @@ impl UserLockoutStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<u32> for Operation<'input> {
+        impl NativeOperation<u32> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2644,7 +2648,7 @@ impl UserLockoutStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<bool> for Operation<'input> {
+        impl NativeOperation<bool> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2690,7 +2694,7 @@ impl UserTwoFactorStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<bool> for Operation<'input> {
+        impl NativeOperation<bool> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2762,7 +2766,7 @@ impl UserAuthenticatorKeyStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             key: AuthenticatorKey,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2830,7 +2834,7 @@ impl UserAuthenticatorKeyStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2891,7 +2895,7 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             recovery_code_hashes: Vec<RecoveryCodeHash>,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -2974,7 +2978,7 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             recovery_code: &'input RecoveryCode,
         }
-        impl<'input> NativeOperation<bool> for Operation<'input> {
+        impl NativeOperation<bool> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -3056,7 +3060,7 @@ impl UserTwoFactorRecoveryCodeStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input> NativeOperation<usize> for Operation<'input> {
+        impl NativeOperation<usize> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -3228,7 +3232,7 @@ impl RoleStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input RoleId,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -3267,7 +3271,7 @@ impl RoleStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input RoleId,
         }
-        impl<'input> NativeOperation<Option<IdentityRole>> for Operation<'input> {
+        impl NativeOperation<Option<IdentityRole>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -3278,9 +3282,11 @@ impl RoleStore for SqlxIdentityStore {
             {
                 let Self { security, id } = self;
                 let connection = StoreConnection::new(native, security);
-                let result: Result<Option<IdentityRole>, StoreError> =
-                    find_role_by_id(&connection, id).await;
-                result.map_err(|error| connection.command_error(error))
+                let result = find_role_by_id(&connection, id)
+                    .await
+                    .map_err(|error| connection.command_error(error));
+                drop(connection);
+                result
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -3299,7 +3305,7 @@ impl RoleStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             normalized_name: &'input NormalizedUserName,
         }
-        impl<'input> NativeOperation<Option<IdentityRole>> for Operation<'input> {
+        impl NativeOperation<Option<IdentityRole>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -3369,14 +3375,11 @@ impl QueryableRoleStore for SqlxIdentityStore {
                         return Err(StoreError::ConstraintViolation);
                     }
 
-                    let after_text = after.map(|id| UuidText::from_uuid(id.as_uuid()));
+                    let after_text = CursorUuidText::from_option(after.as_ref().map(RoleId::as_uuid));
                     let mut rows = connection
                         .query(
                             "SELECT payload FROM effect_identity_roles WHERE id > ?1 ORDER BY id LIMIT ?2",
-                            (
-                                after_text.as_ref().map_or("", UuidText::as_str),
-                                i64::from(limit.get()) + 1,
-                            ),
+                            (after_text, i64::from(limit.get()) + 1),
                         )
                         .await
                         .map_err(provider_category)?;
@@ -3408,7 +3411,7 @@ impl RoleClaimStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             id: &'input RoleId,
         }
-        impl<'input> NativeOperation<Vec<IdentityClaim>> for Operation<'input> {
+        impl NativeOperation<Vec<IdentityClaim>> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -3458,7 +3461,7 @@ impl RoleClaimStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             claim: IdentityClaim,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -3521,7 +3524,7 @@ impl RoleClaimStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             claim: &'input IdentityClaim,
         }
-        impl<'input> NativeOperation<()> for Operation<'input> {
+        impl NativeOperation<()> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -3615,7 +3618,7 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
                             "INSERT INTO effect_identity_users(id, normalized_user_name, normalized_email, concurrency_stamp, payload) VALUES (?1, ?2, NULL, ?3, ?4)",
                             (
                                 id_text,
-                                format!("protected:{}", record.id()),
+                                ProtectedUserName::from_uuid(record.id().as_uuid()),
                                 record.metadata().concurrency_stamp().as_str(),
                                 connection.encode_security(record.metadata())?,
                             ),
@@ -3661,9 +3664,8 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
             /// Native method input retained by borrow or moved exactly once.
             expected: &'input ConcurrencyStamp,
         }
-        impl<'input>
-            NativeOperation<identity_rs::identity::protection::storage::ProtectedUserRecord>
-            for Operation<'input>
+        impl NativeOperation<identity_rs::identity::protection::storage::ProtectedUserRecord>
+            for Operation<'_>
         {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
@@ -3679,8 +3681,11 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
                     expected,
                 } = self;
                 let connection = StoreConnection::new(native, security);
-                let result = apply_protected_user_update(&connection, record, expected).await;
-                result.map_err(|error| connection.command_error(error))
+                let result = apply_protected_user_update(&connection, record, expected)
+                    .await
+                    .map_err(|error| connection.command_error(error));
+                drop(connection);
+                result
             }
         }
         let outcome = sql! { transaction_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, record, expected }, }
@@ -3701,9 +3706,9 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
             /// Native method input retained by borrow or moved exactly once.
             id: &'input UserId,
         }
-        impl<'input>
+        impl
             NativeOperation<Option<identity_rs::identity::protection::storage::ProtectedUserRecord>>
-            for Operation<'input>
+            for Operation<'_>
         {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
@@ -3718,11 +3723,11 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
             {
                 let Self { security, id } = self;
                 let connection = StoreConnection::new(native, security);
-                let result: Result<
-                    Option<identity_rs::identity::protection::storage::ProtectedUserRecord>,
-                    StoreError,
-                > = read_protected_user(&connection, id).await;
-                result.map_err(|error| connection.command_error(error))
+                let result = read_protected_user(&connection, id)
+                    .await
+                    .map_err(|error| connection.command_error(error));
+                drop(connection);
+                result
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id }, }
@@ -3742,9 +3747,8 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
             /// Native method input retained by borrow or moved exactly once.
             indexes: &'input [identity_rs::identity::protection::storage::ProtectedLookupKey],
         }
-        impl<'input>
-            NativeOperation<Vec<identity_rs::identity::protection::storage::ProtectedUserRecord>>
-            for Operation<'input>
+        impl NativeOperation<Vec<identity_rs::identity::protection::storage::ProtectedUserRecord>>
+            for Operation<'_>
         {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
@@ -3767,7 +3771,7 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
                         return Err(StoreError::ConstraintViolation);
                     }
 
-                    let mut ids = std::collections::HashSet::new();
+                    let mut matched_id: Option<UserId> = None;
                     for index in indexes {
                         let mut rows = connection
                             .query(
@@ -3781,17 +3785,18 @@ impl identity_rs::identity::protection::storage::EncryptedPersonalDataStore for 
                             .await
                             .map_err(provider_category)?;
                         while let Some(row) = rows.next() {
-                            ids.insert(
-                                UserId::parse(row_str_at(&row, 0)?)
-                                    .map_err(|_| StoreError::CorruptStoredData)?,
-                            );
-                            if ids.len() > 1 {
+                            let id = UserId::parse(row_str_at(&row, 0)?)
+                                .map_err(|_| StoreError::CorruptStoredData)?;
+                            if let Some(previous) = matched_id
+                                && previous != id
+                            {
                                 return Err(StoreError::ConstraintViolation);
                             }
+                            matched_id = Some(id);
                         }
                     }
                     let mut records = Vec::new();
-                    for id in ids {
+                    if let Some(id) = matched_id {
                         records.push(
                             read_protected_user(&connection, &id)
                                 .await?
@@ -3928,9 +3933,11 @@ impl BrowserContextStore for SqlxIdentityStore {
             {
                 let Self { security, id, now } = self;
                 let connection = StoreConnection::new(native, security);
-                let result: Result<Option<BrowserContext>, StoreError> =
-                    find_browser_context(&connection, id, now).await;
-                result.map_err(|error| connection.command_error(error))
+                let result = find_browser_context(&connection, id, now)
+                    .await
+                    .map_err(|error| connection.command_error(error));
+                drop(connection);
+                result
             }
         }
         sql! { connection_operation; kernel: self.kernel, operation: Operation { security: self.security_scope()?, id, now }, }
@@ -3961,7 +3968,7 @@ impl BrowserContextStore for SqlxIdentityStore {
             /// Native method input retained by borrow or moved exactly once.
             now: OffsetDateTime,
         }
-        impl<'input> NativeOperation<bool> for Operation<'input> {
+        impl NativeOperation<bool> for Operation<'_> {
             /// Execute under the shared kernel owner without cloning inputs or opening another runtime.
             async fn run<'lease>(
                 self,
@@ -4479,7 +4486,7 @@ pub(super) fn row_integer_at(row: &sqlx::TursoRow, column: usize) -> Result<i64,
         .map_err(|_| StoreError::CorruptStoredData)
 }
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-pub(super) fn ensure_rows_changed(changed: u64, error: StoreError) -> Result<(), StoreError> {
+pub(super) const fn ensure_rows_changed(changed: u64, error: StoreError) -> Result<(), StoreError> {
     if changed == 0 {
         return Err(error);
     }
@@ -4494,7 +4501,7 @@ fn read_passkey(rows: &StoreRows<'_>, row: &sqlx::TursoRow) -> Result<StoredPass
 }
 
 /// Validate native persisted state or bind its fields inside the caller's owned SQL operation.
-fn passkey_challenge_purpose_text(purpose: PasskeyChallengePurpose) -> &'static str {
+const fn passkey_challenge_purpose_text(purpose: PasskeyChallengePurpose) -> &'static str {
     match purpose {
         PasskeyChallengePurpose::Registration => "registration",
         PasskeyChallengePurpose::Assertion => "assertion",
@@ -4727,11 +4734,11 @@ pub(super) struct StoredPasskey {
 }
 impl StoredPasskey {
     /// Move a validated native credential into the private security envelope.
-    pub(super) fn new(user_id: UserId, info: UserPasskeyInfo) -> Self {
+    pub(super) const fn new(user_id: UserId, info: UserPasskeyInfo) -> Self {
         Self { user_id, info }
     }
     /// Return the stable owner without interpreting credential bytes as proof.
-    fn user_id(&self) -> UserId {
+    const fn user_id(&self) -> UserId {
         self.user_id
     }
     /// Move native credential data out of the persistence envelope without copying blobs.
@@ -4745,7 +4752,7 @@ impl StoredPasskey {
         self
     }
 }
-/// Borrowed serialization shape identical to StoredPasskey, used for full-value CAS.
+/// Borrowed serialization shape identical to `StoredPasskey`, used for full-value CAS.
 #[derive(serde::Serialize)]
 struct ExpectedPasskey<'a> {
     /// Account ID participating in the persisted envelope comparison.
@@ -4929,6 +4936,10 @@ pub(super) fn serialize_refreshed_user(
     stamp: &ConcurrencyStamp,
 ) -> Result<super::schema::SecurityText, StoreError> {
     #[derive(serde::Serialize)]
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "mirrors IdentityUser's serialized wire schema fields"
+    )]
     /// Borrowed private v1 account persistence representation, separate from views.
     struct Persistence<'a> {
         /// Stable native account identity.

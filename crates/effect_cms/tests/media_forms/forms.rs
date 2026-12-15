@@ -6,10 +6,9 @@ use effect_cms::{
     forms::*,
     validation::ValidationIssueVM,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::PoisonError};
 #[test]
-fn disabled_field_state_preserves_rejected_draft_issues_and_help()
--> Result<(), Box<dyn std::error::Error>> {
+fn disabled_field_state_preserves_rejected_draft_issues_and_help() -> Result<(), String> {
     let definition = ResourceFormDefinition {
         sections: SharedList::new(vec![ResourceFormSectionDefinition {
             fields: SharedList::new(vec![ResourceFormFieldDefinition {
@@ -21,7 +20,6 @@ fn disabled_field_state_preserves_rejected_draft_issues_and_help()
             }]),
             ..Default::default()
         }]),
-        ..Default::default()
     };
     for disabled in [false, true] {
         let state = ResourceFormFieldState {
@@ -43,7 +41,10 @@ fn disabled_field_state_preserves_rejected_draft_issues_and_help()
             &[("reference".into(), state.clone())].into(),
             None,
         );
-        let field = &sections[0].fields[0];
+        let field = sections
+            .first()
+            .and_then(|section| section.fields.first())
+            .ok_or("missing rendered field")?;
         assert_eq!(field.disabled, disabled);
         assert_eq!(field.value, state.value);
         assert!(field.error);
@@ -60,7 +61,7 @@ fn disabled_field_state_preserves_rejected_draft_issues_and_help()
     Ok(())
 }
 #[test]
-fn localized_validation_marks_only_target_language_tab() {
+fn localized_validation_marks_only_target_language_tab() -> Result<(), String> {
     let sections = vec![ResourceFormSectionVM {
         fields: vec![ResourceFieldVM {
             key: ResourceFieldKey::new("description"),
@@ -97,16 +98,25 @@ fn localized_validation_marks_only_target_language_tab() {
             ..Default::default()
         }],
     );
-    let field = &sections[0].fields[0];
+    let field = sections
+        .first()
+        .and_then(|section| section.fields.first())
+        .ok_or("missing localized field")?;
     assert!(field.error);
     assert_eq!(field.error_message, "Portuguese description required");
-    let tabs = &field.localized_tabs.as_ref().unwrap().tabs;
-    assert!(!tabs[0].error);
-    assert!(tabs[1].error);
-    assert_eq!(tabs[1].errors.len(), 1);
+    let tabs = &field
+        .localized_tabs
+        .as_ref()
+        .ok_or("missing localized tabs")?
+        .tabs;
+    assert!(!tabs.first().ok_or("missing en tab")?.error);
+    let pt_tab = tabs.get(1).ok_or("missing pt tab")?;
+    assert!(pt_tab.error);
+    assert_eq!(pt_tab.errors.len(), 1);
+    Ok(())
 }
-fn authoring(widget: &str) -> Arc<LocalizedTabsAuthoringProps> {
-    Arc::new(new_localized_tabs_authoring_props(
+fn authoring(widget: &str) -> Result<Arc<LocalizedTabsAuthoringProps>, String> {
+    Ok(Arc::new(new_localized_tabs_authoring_props(
         &request("/")?,
         LocalizedTabsAuthoringOptions {
             scope: "primary".into(),
@@ -117,12 +127,12 @@ fn authoring(widget: &str) -> Arc<LocalizedTabsAuthoringProps> {
             translation_available: true,
             ..Default::default()
         },
-    ))
+    )))
 }
-fn tabs(widget: &str, field: &str) -> LocalizedTabsProps {
-    LocalizedTabsProps {
+fn tabs(widget: &str, field: &str) -> Result<LocalizedTabsProps, String> {
+    Ok(LocalizedTabsProps {
         default_value: "en".into(),
-        authoring: Some(authoring(widget)),
+        authoring: Some(authoring(widget)?),
         tabs: vec![
             LocalizedTab {
                 value: "en".into(),
@@ -139,19 +149,19 @@ fn tabs(widget: &str, field: &str) -> LocalizedTabsProps {
             },
         ],
         ..Default::default()
-    }
+    })
 }
 #[test]
-fn authoring_widgets_merge_scoped_signals_without_submit_capture() {
+fn authoring_widgets_merge_scoped_signals_without_submit_capture() -> Result<(), String> {
     let props = vec![
-        tabs("primary_summary", "description"),
-        tabs("primary_body", "content"),
+        tabs("primary_summary", "description")?,
+        tabs("primary_body", "content")?,
     ];
     let attrs = localized_authoring_form_attributes_for_widgets(
         &props,
         [("id".into(), "content-form".into())].into(),
     );
-    assert_eq!(attrs["id"], "content-form");
+    assert_eq!(attrs.get("id").map(String::as_str), Some("content-form"));
     for key in [
         "data-localized-authoring",
         "data-on:input__capture",
@@ -159,9 +169,10 @@ fn authoring_widgets_merge_scoped_signals_without_submit_capture() {
         "data-submit-blocked-text",
         "data-submit-translating-text",
     ] {
-        assert!(attrs.contains_key(key), "{key}")
+        assert!(attrs.contains_key(key), "{key}");
     }
     assert!(!attrs.contains_key("data-on:submit__capture"));
+    let signals = attrs.get("data-signals").ok_or("missing data-signals")?;
     for marker in [
         "locautotranslate_primary_summary",
         "locautotranslate_primary_body",
@@ -169,22 +180,37 @@ fn authoring_widgets_merge_scoped_signals_without_submit_capture() {
         "loc_has_en_primary_body",
         "locActiveTranslationWidget",
     ] {
-        assert!(attrs["data-signals"].contains(marker), "{marker}")
+        assert!(signals.contains(marker), "{marker}");
     }
-    assert!(attrs["data-attr:aria-busy"].contains("$loctranslating_primary_summary"));
-    assert!(attrs["data-attr:aria-busy"].contains("$loctranslating_primary_body"));
+    let aria_busy = attrs
+        .get("data-attr:aria-busy")
+        .ok_or("missing data-attr:aria-busy")?;
+    assert!(aria_busy.contains("$loctranslating_primary_summary"));
+    assert!(aria_busy.contains("$loctranslating_primary_body"));
+    Ok(())
 }
 #[test]
-fn localized_submit_guard_and_delayed_translation_retain_client_protocol()
--> Result<(), Box<dyn std::error::Error>> {
+fn localized_submit_guard_and_delayed_translation_retain_client_protocol() -> Result<(), String> {
     let attrs = localized_submit_control_attributes(BTreeMap::new());
-    assert!(attrs["data-on:click"].contains("form.reportValidity"));
-    assert!(attrs["data-class:cursor-not-allowed"].contains("$locSubmitBlocked"));
-    assert!(attrs["data-attr:disabled"].contains("$locSubmitBlocked"));
+    assert!(
+        attrs
+            .get("data-on:click")
+            .is_some_and(|value| value.contains("form.reportValidity"))
+    );
+    assert!(
+        attrs
+            .get("data-class:cursor-not-allowed")
+            .is_some_and(|value| value.contains("$locSubmitBlocked"))
+    );
+    assert!(
+        attrs
+            .get("data-attr:disabled")
+            .is_some_and(|value| value.contains("$locSubmitBlocked"))
+    );
     let html = localized_tabs(
         &request("/")?,
         None,
-        &tabs("document_summary", "description"),
+        &tabs("document_summary", "description")?,
     )
     .into_string();
     for marker in [
@@ -194,13 +220,12 @@ fn localized_submit_guard_and_delayed_translation_retain_client_protocol()
         "auto_translate_document_summary-en",
         "auto_translate_document_summary-fr",
     ] {
-        assert!(html.contains(marker), "missing {marker}: {html}")
+        assert!(html.contains(marker), "missing {marker}: {html}");
     }
     Ok(())
 }
 #[test]
-fn runtime_builds_authoring_and_media_mounts_in_localized_props()
--> Result<(), Box<dyn std::error::Error>> {
+fn runtime_builds_authoring_and_media_mounts_in_localized_props() -> Result<(), String> {
     let props = new_localized_tabs_props(
         &request("/")?,
         LocalizedTabsPropsOptions {
@@ -239,18 +264,19 @@ fn runtime_builds_authoring_and_media_mounts_in_localized_props()
             }],
             ..Default::default()
         },
-    );
+    )
+    .map_err(|error| error.to_string())?;
     assert_eq!(props.default_value, "pt");
-    let authoring = props.authoring.as_ref().unwrap();
+    let authoring = props.authoring.as_ref().ok_or("missing authoring props")?;
     assert_eq!(authoring.stream_url, "/translate");
     assert!(authoring.checkbox_checked);
-    let tools = props.media_tools.as_ref().unwrap();
+    let tools = props.media_tools.as_ref().ok_or("missing media tools")?;
     assert_eq!(tools.open_url, "/shortcodes");
     assert_eq!(tools.owner_form_id.as_bytes(), b"content-form");
     Ok(())
 }
 #[test]
-fn explicit_submit_action_precedes_status_and_fallback() {
+fn explicit_submit_action_precedes_status_and_fallback() -> Result<(), String> {
     use effect_cms::resourcepages::requested_content_status;
     use effect_server::ByteFormData;
     for (action, status, fallback, want) in [
@@ -276,10 +302,11 @@ fn explicit_submit_action_precedes_status_and_fallback() {
                     form_policy()
                 ),
                 Arc::new(())
-            ),
+            )?,
             want
         );
     }
+    Ok(())
 }
 #[test]
 fn publication_actions_suppress_generic_save_and_non_submit_actions() {
@@ -304,8 +331,7 @@ fn publication_actions_suppress_generic_save_and_non_submit_actions() {
     assert!(props.iter().all(|a| a.name == "submit_action"));
 }
 #[test]
-fn slug_select_failure_observes_current_invalid_error_and_parent_loader()
--> Result<(), Box<dyn std::error::Error>> {
+fn slug_select_failure_observes_current_invalid_error_and_parent_loader() -> Result<(), String> {
     let invalid = Arc::new(std::sync::Mutex::new("original"));
     let selected = invalid.clone();
     let input = CommandInput {
@@ -325,10 +351,10 @@ fn slug_select_failure_observes_current_invalid_error_and_parent_loader()
             Ok(vec![1])
         }),
         Some(&move |_: &[i32]| {
-            *selected.lock().unwrap() = "changed";
+            *selected.lock().unwrap_or_else(PoisonError::into_inner) = "changed";
             None
         }),
-        &|| *invalid.lock().unwrap(),
+        &|| *invalid.lock().unwrap_or_else(PoisonError::into_inner),
     );
     assert_eq!(result, Err("changed"));
     let result = resolve_parent_slug_update_target(
@@ -345,41 +371,56 @@ fn slug_select_failure_observes_current_invalid_error_and_parent_loader()
     Ok(())
 }
 #[test]
-fn draft_render_state_parses_once_then_projects_row_drafts_media_and_extra()
--> Result<(), Box<dyn std::error::Error>> {
+fn draft_render_state_parses_once_then_projects_row_drafts_media_and_extra() -> Result<(), String> {
     let registry = Arc::new(new_definition_registry([ResourceDefinition {
         kind: ResourceKind::new("sample"),
         ..Default::default()
     }]));
-    let queries =
-        effect_cms::queries::new_query_service(registry, effect_cms::queries::Options::default());
+    let queries = effect_cms::queries::new_query_service(
+        registry,
+        effect_cms::queries::Options {
+            default_page_size: nz(20),
+            max_filter_values: None,
+            max_query_segments: None,
+            parse_named_page: None,
+            request_language: None,
+            detail_params: effect_cms::queries::CanonicalRouteParams::default(),
+        },
+    );
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
-    let req = effect_server::Request::from_native(
-        http::Request::builder()
-            .method("POST")
-            .uri("/sample")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(effect_server::native::axum::body::Body::from(
-                "title=Draft+title",
-            ))
-            .unwrap(),
-        effect::Cancellation::try_new()?,
-    );
+    let native = http::Request::builder()
+        .method("POST")
+        .uri("/sample")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(effect_server::native::axum::body::Body::from(
+            "title=Draft+title",
+        ))
+        .map_err(|error| error.to_string())?;
+    let cancel = effect::Cancellation::try_new().map_err(|error| error.to_string())?;
+    let req =
+        effect_server::Request::from_native(native, cancel).map_err(|error| error.to_string())?;
+    let policy = form_policy();
     let options = ResourceDraftRenderStateOptions {
         queries,
         kind: ResourceKind::new("sample"),
         is_edit: true,
         fallback: "fallback-row".to_owned(),
-        form_policy: form_policy().urlencoded,
+        form_policy: effect_cms::validation::ActionFormPolicy {
+            urlencoded: policy.urlencoded,
+            query_segments: policy.query_segments,
+            body_segments: policy.body_segments,
+        },
         build: Some(Arc::new(
             move |_, input: &mut CommandInput, fallback: String| {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 assert_eq!(input.action.as_str(), "update");
                 assert_eq!(fallback, "fallback-row");
-                Ok::<_, String>(
-                    input.form_values[&effect_cms::commands::InputBytes::from("title")].clone(),
-                )
+                input
+                    .form_values
+                    .get(&effect_cms::commands::InputBytes::from("title"))
+                    .cloned()
+                    .ok_or_else(|| "missing title".to_owned())
             },
         )),
         row: Some(Arc::new(
@@ -401,18 +442,25 @@ fn draft_render_state_parses_once_then_projects_row_drafts_media_and_extra()
         "invalid".to_owned()
     });
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    let state = success(program, Arc::new(()));
+    let state = success(program, Arc::new(()))?;
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(state.is_edit);
     assert_eq!(state.row, "fallback-row:Draft title");
     assert_eq!(state.drafts, vec!["en", "fr"]);
-    assert_eq!(state.attachments[0].asset_id.as_bytes(), b"media-1");
+    assert_eq!(
+        state
+            .attachments
+            .first()
+            .ok_or("missing attachment")?
+            .asset_id
+            .as_bytes(),
+        b"media-1"
+    );
     assert_eq!(state.extra, "resolved");
     Ok(())
 }
 #[test]
-fn localized_content_tabs_keep_normalized_names_labels_and_format_helper()
--> Result<(), Box<dyn std::error::Error>> {
+fn localized_content_tabs_keep_normalized_names_labels_and_format_helper() -> Result<(), String> {
     let runtime = LocalizedTabsRuntime {
         default_value: "en".into(),
         normalize_language: Some(Arc::new(|lang| {
@@ -456,18 +504,18 @@ fn localized_content_tabs_keep_normalized_names_labels_and_format_helper()
                         label_key: "format.org".into(),
                     },
                 ],
-                ..Default::default()
             }),
             ..Default::default()
         },
     );
     assert_eq!(tabs.len(), 1);
-    assert_eq!(tabs[0].value, "fr");
-    assert_eq!(tabs[0].label, "Francais");
-    assert_eq!(tabs[0].field_id, "content-fr");
-    assert_eq!(tabs[0].format_value, "org");
-    assert!(tabs[0].required && tabs[0].has_content);
-    assert!(tabs[0].panel.is_some());
-    assert!(tabs[0].after_helpers.is_some());
+    let first = tabs.first().ok_or("missing localized tab")?;
+    assert_eq!(first.value, "fr");
+    assert_eq!(first.label, "Francais");
+    assert_eq!(first.field_id, "content-fr");
+    assert_eq!(first.format_value, "org");
+    assert!(first.required && first.has_content);
+    assert!(first.panel.is_some());
+    assert!(first.after_helpers.is_some());
     Ok(())
 }

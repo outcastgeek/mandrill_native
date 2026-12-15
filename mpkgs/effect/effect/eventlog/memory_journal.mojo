@@ -18,7 +18,7 @@ from .provider import (
     AppendReceipt,
 )
 from ..runtime.poll import PendingOperation, RunContext
-from ..core.outcome import Outcome, FailureReason, Defect
+from ..core.outcome import Outcome, FailureReason, Defect, LibraryDefect
 from .retention import (
     MemoryRetentionAuthority,
     CompactionPermit,
@@ -503,9 +503,7 @@ struct FixedMemoryJournalOperation[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect(5121, "volatile journal operation abandoned")
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def poll(
         mut self, mut context: RunContext
@@ -597,9 +595,7 @@ struct FixedMemoryCompactionOperation[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect(5122, "volatile compaction operation abandoned")
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def poll(
         mut self, mut context: RunContext

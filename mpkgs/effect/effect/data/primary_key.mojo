@@ -17,6 +17,7 @@ from ..encoding.bytes import (
 )
 from ..memory.buffer import PreparedValues
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     BufferLease,
     SharedSlot,
@@ -680,7 +681,7 @@ struct PreparedKeyPool(Movable):
 
     @staticmethod
     def storage_bytes(
-        count: Int, bytes_per_key: Int, alignment: Int = 64
+        count: Int, bytes_per_key: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         """Physical standalone regions, including native headers and alignment.
 

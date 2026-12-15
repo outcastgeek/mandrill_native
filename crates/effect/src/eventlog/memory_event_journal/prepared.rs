@@ -8,13 +8,13 @@ use crate::eventlog::{
     MemoryRetentionAuthority,
 };
 use crate::memory::{
-    Buffer, BufferView, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SlotLease,
-    SlotPool,
+    Buffer, BufferView, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot,
+    SlotLease, SlotPool, WeakSlot,
 };
 use crate::stream::{PreparedChunkPool, PreparedChunkValues};
 use std::alloc::Layout;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Mutex;
 
 /// Physical storage and retained stable identity limits for the volatile journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,8 @@ pub struct PreparedMemoryJournalCapacity {
     pub pages: NonZeroUsize,
     /// Maximum journal entries in one page.
     pub entries_per_page: NonZeroUsize,
+    /// Maximum registered retention consumers tracked per journal stream.
+    pub retention_consumers_per_stream: usize,
 }
 
 type BytesLease = SlotLease<'static, Buffer<'static>>;
@@ -48,7 +50,7 @@ impl PreparedMemoryJournalCapacity {
     }
 
     /// Checked regional payload/control footprint before allocator headers and alignment.
-    /// Native identity roots and retention authority state are specified separately.
+    /// Includes the prepared journal state slot and regional retention authority tables.
     ///
     /// # Errors
     /// Returns an invalid-layout or arithmetic-overflow error if the requested backing cannot be represented.
@@ -56,7 +58,8 @@ impl PreparedMemoryJournalCapacity {
         let streams = self.journal.streams.get();
         let stream_entries = layout::<PreparedJournalEntry>(self.journal.entries_per_stream.get())?
             .checked_add(layout::<IdentityRecord>(self.identities_per_stream()?)?)?;
-        layout::<StreamRecord>(streams)?
+        SlotPool::<Mutex<PreparedState>>::storage_bytes(1)?
+            .checked_add(layout::<StreamRecord>(streams)?)?
             .checked_add(SlotPool::<Stream>::storage_bytes(streams)?)?
             .checked_add(stream_entries.checked_mul(streams)?)?
             .checked_add(SlotPool::<Buffer<'static>>::storage_bytes(
@@ -66,6 +69,10 @@ impl PreparedMemoryJournalCapacity {
             .checked_add(PreparedChunkPool::<PreparedJournalEntry>::storage_bytes(
                 self.pages,
                 self.entries_per_page,
+            )?)?
+            .checked_add(MemoryRetentionAuthority::storage_bytes(
+                streams,
+                self.retention_consumers_per_stream,
             )?)
     }
 }
@@ -127,7 +134,7 @@ impl PreparedEventHeader {
 
 /// A writer owning actual journal buffers before event encoding.
 pub struct PreparedEventAppend {
-    owner: Weak<Mutex<PreparedState>>,
+    owner: WeakSlot<'static, Mutex<PreparedState>>,
     payload: BytesLease,
     outcome: Option<BytesLease>,
 }
@@ -418,7 +425,7 @@ impl PreparedState {
 
 /// Volatile event journal with region-owned indexes, actual encoded bytes and read pages.
 pub struct PreparedMemoryEventJournal {
-    state: Arc<Mutex<PreparedState>>,
+    state: SharedSlot<'static, Mutex<PreparedState>>,
     streams: SlotPool<'static, Stream>,
     payloads: SlotPool<'static, Buffer<'static>>,
     pages: PreparedChunkPool<PreparedJournalEntry>,
@@ -452,14 +459,21 @@ impl PreparedMemoryEventJournal {
                 first_available: 1,
             })
         })?;
-        let state = PreparedState {
+        let mut state = Some(Mutex::new(PreparedState {
             streams: FixedVector::prepare(
                 memory.allocator(region)?,
                 capacity.journal.streams.get(),
             )?,
-        };
+        }));
+        let state_pool = memory.slots(region, 1, |_| state.take().ok_or(MemoryError::NoSlot))?;
+        let retention = MemoryRetentionAuthority::prepare(
+            memory,
+            region,
+            capacity.journal.streams.get(),
+            capacity.retention_consumers_per_stream,
+        )?;
         Ok(Self {
-            state: Arc::new(Mutex::new(state)),
+            state: state_pool.checkout()?.share(),
             streams,
             payloads: memory.buffers(
                 region,
@@ -472,7 +486,7 @@ impl PreparedMemoryEventJournal {
                 capacity.pages,
                 capacity.entries_per_page,
             )?,
-            retention: MemoryRetentionAuthority::new(),
+            retention,
             capacity,
         })
     }
@@ -497,10 +511,11 @@ impl PreparedMemoryEventJournal {
         &self,
         with_outcome: bool,
     ) -> Result<PreparedEventAppend, PreparedJournalError> {
+        let owner = self.state.downgrade()?;
         let payload = self.checkout_bytes()?;
         let outcome = with_outcome.then(|| self.checkout_bytes()).transpose()?;
         Ok(PreparedEventAppend {
-            owner: Arc::downgrade(&self.state),
+            owner,
             payload,
             outcome,
         })
@@ -517,7 +532,7 @@ impl PreparedMemoryEventJournal {
         bytes: PreparedEventAppend,
         kind: Option<EventOutcomeKind>,
     ) -> Result<PreparedAppendDecision, PreparedJournalError> {
-        if !bytes.owner.ptr_eq(&Arc::downgrade(&self.state)) {
+        if !bytes.owner.matches_shared(&self.state) {
             return Err(MemoryError::UnsupportedRunContract.into());
         }
         let outcome = match (kind, bytes.outcome) {
@@ -682,15 +697,11 @@ impl PreparedMemoryEventJournal {
         permit: impl std::borrow::Borrow<CompactionPermit>,
     ) -> Result<CompactionOutcome, PreparedJournalError> {
         let permit: &CompactionPermit = std::borrow::Borrow::borrow(&permit);
-        if !Arc::ptr_eq(&permit.state, &self.retention.state) {
+        if !permit.same_authority(&self.retention) {
             return Err(MemoryJournalError::WrongRetentionAuthority.into());
         }
         let retention = permit
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        retention
-            .validate(&permit.stream, permit.through)
+            .lock_and_validate()
             .map_err(MemoryJournalError::Retention)?;
         let mut state = self
             .state

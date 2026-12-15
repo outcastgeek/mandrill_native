@@ -75,7 +75,7 @@ mod result;
 pub(crate) use self::action_validation::PreparedValidationInput;
 pub(crate) use self::action_validation::trim_unicode_whitespace;
 pub use self::action_validation::{
-    ActionValidationAccepted, ActionValidationCause, ActionValidationError,
+    ActionFormPolicy, ActionValidationAccepted, ActionValidationCause, ActionValidationError,
     ActionValidationOutcome, ActionValidationRejected, ActionValidationService,
     ActionValidationStopped, PreparedActionValidationError, PreparedActionValidationOutcome,
     build_command_input, build_command_input_from_form, form_values, form_values_from_form,

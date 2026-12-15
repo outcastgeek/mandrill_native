@@ -13,6 +13,7 @@ from .validation import (
 )
 from ..cache.index import _row_bytes, _prepare_rows, CacheList
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     MemoryError,
     SlotPool,
@@ -38,7 +39,7 @@ struct PreparedJsonValidationCapacity(ImplicitlyCopyable):
         if self.checks < 0 or self.depth < 0:
             raise MemoryError(MemoryError.InvalidRange)
         return _checked_add(
-            PreparedMemory.storage_bytes(0, 0, 64),
+            PreparedMemory.storage_bytes(0, 0, CACHE_LINE_ALIGNMENT),
             _row_bytes[Int](self.checks, self.depth),
         )
 

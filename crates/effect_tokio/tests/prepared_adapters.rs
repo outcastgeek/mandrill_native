@@ -7,7 +7,7 @@ mod fixture;
 use effect::memory::{MemoryError, RunFrames};
 use effect::prepared_provider::{ProviderRefusal, ProviderSettlement};
 use effect::{Clock, ClockError, Effect, Exit, HasClock, PreparedCancellationPool};
-use effect_tokio::{PreparedTokioClockError, TokioBlocking, TokioClock, TokioTasks};
+use effect_tokio::{PreparedTokioClockError, RuntimeOwner, TokioBlocking, TokioClock, TokioTasks};
 use fixture::{Diagnostics, NATIVE, REGION, ScalarWork};
 use std::alloc::Layout;
 use std::future::{Future, poll_fn};
@@ -105,7 +105,9 @@ fn ordinary_tokio_clock_admits_before_registration_and_reuses_after_cancellation
     let mut pending = clock
         .sleep(
             Duration::from_secs(30),
-            cancellation.try_clone().unwrap(),
+            cancellation
+                .try_clone()
+                .map_err(|error| format!("{error:?}"))?,
             Some(&timer_frames),
         )
         .map_err(|error| format!("{error:?}"))?;
@@ -113,7 +115,9 @@ fn ordinary_tokio_clock_admits_before_registration_and_reuses_after_cancellation
     assert!(matches!(
         clock.sleep(
             Duration::ZERO,
-            cancellation.try_clone().unwrap(),
+            cancellation
+                .try_clone()
+                .map_err(|error| format!("{error:?}"))?,
             Some(&timer_frames)
         ),
         Err(MemoryError::NoSlot)
@@ -215,8 +219,156 @@ fn dedicated_tokio_task_and_blocking_workers_keep_accepted_work() -> TestResult 
         output.settlement(),
         Some(ProviderSettlement::Returned(17))
     ));
+    drop(output);
     assert!(tasks.worker_panics().payloads().is_empty());
     assert!(blocking.worker_panics().payloads().is_empty());
     assert_eq!(diagnostics.deliveries(), 0);
+    Ok(())
+}
+
+/// Reserve a caller-owned Tokio runtime directly inside a prepared region frame.
+fn regional_runtime(
+    memory: &effect::memory::PreparedMemory<'static>,
+) -> Result<RuntimeOwner, String> {
+    let raw_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .map_err(|err| err.to_string())?;
+    let runtime_frames = memory
+        .frames(REGION, 1, Layout::new::<tokio::runtime::Runtime>())
+        .map_err(|error| format!("{error:?}"))?;
+    let shared_runtime = runtime_frames
+        .reserve::<tokio::runtime::Runtime>()
+        .map_err(|error| format!("{error:?}"))?
+        .initialize_shared(raw_runtime);
+    Ok(RuntimeOwner::from(shared_runtime))
+}
+
+#[test]
+/// Verify regional `RuntimeOwner` (no `Arc<Runtime>`) and exact `TokioClock::sleep_frame_layout()`.
+fn regional_runtime_owner_and_exact_sleep_frame_layout() -> TestResult {
+    let memory = fixture::memory().map_err(|error| format!("{error:?}"))?;
+    let regional_owner = regional_runtime(&memory)?;
+    let timer_frames = memory
+        .frames(REGION, 1, TokioClock::sleep_frame_layout())
+        .map_err(|error| format!("{error:?}"))?;
+    let cancellation = PreparedCancellationPool::prepare(&memory, REGION, 1, 2)
+        .and_then(|pool| pool.reserve())
+        .map_err(|error| format!("{error:?}"))?;
+    let prepared_clock = TokioClock::prepare(
+        regional_owner
+            .try_clone()
+            .map_err(|error| format!("{error:?}"))?,
+        &memory,
+        REGION,
+        NonZeroUsize::MIN,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let ordinary_clock = TokioClock::new(
+        regional_owner
+            .try_clone()
+            .map_err(|error| format!("{error:?}"))?,
+    );
+    let _sealed = memory.seal();
+
+    let sleep = ordinary_clock
+        .sleep(
+            Duration::ZERO,
+            cancellation
+                .try_clone()
+                .map_err(|error| format!("{error:?}"))?,
+            Some(&timer_frames),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(timer_frames.active(), 1);
+    regional_owner
+        .block_on(sleep)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(timer_frames.active(), 0);
+
+    let deadline = prepared_clock
+        .deadline_after(Duration::ZERO)
+        .map_err(|error| format!("{error:?}"))?;
+    let deadline_sleep = prepared_clock
+        .reserve_sleep_until(&deadline)
+        .map_err(|error| format!("{error:?}"))?;
+    regional_owner
+        .block_on(deadline_sleep)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(())
+}
+
+#[test]
+/// Verify regional `RuntimeOwner` works with `TokioTasks::prepare` and `TokioBlocking::prepare`.
+fn regional_runtime_owner_for_tasks_and_blocking() -> TestResult {
+    let memory = fixture::memory().map_err(|error| format!("{error:?}"))?;
+    let regional_owner = regional_runtime(&memory)?;
+    let diagnostics = Diagnostics::prepare(&memory).map_err(|error| format!("{error:?}"))?;
+    let mut tasks = TokioTasks::prepare::<_, _, ScalarWork>(
+        regional_owner
+            .try_clone()
+            .map_err(|error| format!("{error:?}"))?,
+        &memory,
+        REGION,
+        1,
+        NATIVE,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let mut blocking =
+        TokioBlocking::prepare::<_, _, ScalarWork>(regional_owner, &memory, REGION, 1, NATIVE)
+            .map_err(|error| format!("{error:?}"))?;
+    let _sealed = memory.seal();
+
+    let task_submitter = tasks.submitter().map_err(|error| format!("{error:?}"))?;
+    let task_slot = task_submitter
+        .reserve()
+        .map_err(|error| format!("{error:?}"))?;
+    let task = task_slot
+        .submit(
+            || diagnostics.budget(ScalarWork),
+            |_, _| async {
+                assert!(tokio::runtime::Handle::try_current().is_ok());
+                23
+            },
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    tasks.join();
+    let task_output = task
+        .result()
+        .ok_or_else(|| "task completion missing".to_owned())?;
+    assert!(matches!(
+        task_output.settlement(),
+        Some(ProviderSettlement::Returned(23))
+    ));
+    drop(task_output);
+
+    let blocking_submitter = blocking.submitter().map_err(|error| format!("{error:?}"))?;
+    let blocking_slot = blocking_submitter
+        .reserve()
+        .map_err(|error| format!("{error:?}"))?;
+    let job = blocking_slot
+        .submit(
+            || diagnostics.budget(ScalarWork),
+            |_, cancel| {
+                effect::prepared_provider::SynchronousJob::new(
+                    |_| {
+                        assert!(tokio::runtime::Handle::try_current().is_ok());
+                        29
+                    },
+                    cancel,
+                )
+            },
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    blocking.join();
+    let job_output = job
+        .result()
+        .ok_or_else(|| "blocking completion missing".to_owned())?;
+    assert!(matches!(
+        job_output.settlement(),
+        Some(ProviderSettlement::Returned(29))
+    ));
+    drop(job_output);
     Ok(())
 }

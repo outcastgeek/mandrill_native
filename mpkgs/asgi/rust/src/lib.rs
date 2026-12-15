@@ -6,6 +6,8 @@
 //! dedicated Rust segment + disjoint partitions passed via `AsgiAllocatorVTable` and
 //! `AsgiRustSegmentBudget`.
 
+pub use mojo_effect_bridge;
+
 pub mod abi;
 pub mod bytes_bridge;
 pub mod demand;
@@ -27,12 +29,14 @@ use crate::abi::{
     AsgiRustDemand, AsgiRustMemoryReport, AsgiRustSegmentBudget, AsgiScopeHeaderView, AsgiSlice,
     AsgiStatus, AsgiTokioConfig, AsgiWakeFn,
 };
-use crate::bytes_bridge::release_foreign_bytes;
-use crate::demand::compute_rust_demand;
+use crate::bytes_bridge::{
+    regional_as_mut, regional_as_ref, regional_from_raw, regional_into_raw, release_foreign_bytes,
+};
+use crate::demand::{compute_rust_demand, map_config_or_memory};
 use crate::extension_hooks::{AsgiExtensionList, DemoHeaderTagHook};
 use crate::host_runner::{AsgiRustHost, run_mojo_effect_blocking};
 use crate::http_bridge::{AsgiInvocation, InvocationBody, InvocationTag, SyncFastInvocation};
-use crate::memory_bridge::snapshot_rust_memory;
+use crate::memory_bridge::{REGION_BRIDGE, REGION_TOKIO, snapshot_rust_memory};
 use crate::tokio_runtime::{AsgiRustBlocking, AsgiRustRuntime, AsgiRustTimer};
 use native_interop::catch_ffi;
 use std::ffi::c_void;
@@ -65,7 +69,7 @@ pub unsafe extern "C" fn asgi_rust_demand(
                 unsafe { out_demand.write(demand) };
                 Ok(AsgiStatus::Ok.as_i32())
             }
-            Err(err) => Ok(AsgiStatus::from_memory(err).as_i32()),
+            Err(err) => Ok(map_config_or_memory(err).as_i32()),
         }
     })
     .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
@@ -99,10 +103,10 @@ pub unsafe extern "C" fn asgi_tokio_runtime_create(
         }
         // SAFETY: validated non-null pointers.
         let (vtable, seg_budget, tcfg) = unsafe { (*rust_segment_allocator, *budget, *tokio_cfg) };
-        match AsgiRustRuntime::create(vtable, seg_budget, tcfg) {
+        match AsgiRustRuntime::create_raw(vtable, seg_budget, tcfg) {
             Ok(rt) => {
                 write_status(AsgiStatus::Ok);
-                Ok(Box::into_raw(Box::new(rt)))
+                Ok(rt)
             }
             Err(status) => {
                 write_status(status);
@@ -129,8 +133,10 @@ pub unsafe extern "C" fn asgi_tokio_runtime_memory_report(
         if rt.is_null() || out_report.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: validated non-null pointers.
-        let runtime = unsafe { &*rt };
+        // SAFETY: validated non-null regional handle pointer.
+        let Some(runtime) = (unsafe { regional_as_ref::<AsgiRustRuntime>(rt.cast()) }) else {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
         match snapshot_rust_memory(&runtime.memory) {
             Ok(report) => {
                 // SAFETY: caller supplied writable `out_report`.
@@ -150,9 +156,9 @@ pub unsafe extern "C" fn asgi_tokio_runtime_memory_report(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn asgi_tokio_runtime_request_cancel(rt: *mut AsgiRustRuntime) {
     let _ = catch_ffi(|| {
-        if !rt.is_null() {
-            // SAFETY: caller guarantees `rt` is live.
-            unsafe { (*rt).request_cancel() };
+        // SAFETY: caller guarantees `rt` is live when non-null.
+        if let Some(runtime) = unsafe { regional_as_ref::<AsgiRustRuntime>(rt.cast()) } {
+            runtime.request_cancel();
         }
         Ok(())
     });
@@ -164,14 +170,16 @@ pub unsafe extern "C" fn asgi_tokio_runtime_request_cancel(rt: *mut AsgiRustRunt
 /// `rt` must be null or a live pointer returned by `asgi_tokio_runtime_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn asgi_tokio_runtime_is_cancelled(rt: *const AsgiRustRuntime) -> i32 {
-    catch_ffi(|| {
-        if rt.is_null() {
+    let Some(val) = catch_ffi(|| {
+        // SAFETY: caller guarantees `rt` is live when non-null.
+        let Some(runtime) = (unsafe { regional_as_ref::<AsgiRustRuntime>(rt.cast()) }) else {
             return Ok(0);
-        }
-        // SAFETY: caller guarantees `rt` is live.
-        Ok(i32::from(unsafe { (*rt).is_cancelled() }))
-    })
-    .unwrap_or(0)
+        };
+        Ok(i32::from(runtime.is_cancelled()))
+    }) else {
+        return 0;
+    };
+    val
 }
 
 /// Drain `effect_tokio` providers and destroy `AsgiRustRuntime`.
@@ -182,9 +190,8 @@ pub unsafe extern "C" fn asgi_tokio_runtime_is_cancelled(rt: *const AsgiRustRunt
 pub unsafe extern "C" fn asgi_tokio_runtime_destroy(rt: *mut AsgiRustRuntime) {
     let _ = catch_ffi(|| {
         if !rt.is_null() {
-            // SAFETY: caller transfers sole ownership for final destruction.
-            let runtime = unsafe { Box::from_raw(rt) };
-            drop(runtime);
+            // SAFETY: caller transfers sole ownership of the regional `AsgiRustRuntime`.
+            drop(unsafe { regional_from_raw::<AsgiRustRuntime>(rt.cast()) });
         }
         Ok(())
     });
@@ -212,7 +219,9 @@ pub unsafe extern "C" fn asgi_run_mojo_effect_blocking(
             return Ok(AsgiStatus::Invalid.as_i32());
         }
         // SAFETY: caller guarantees `rt` is live for the duration of `block_on`.
-        let runtime = unsafe { &*rt };
+        let Some(runtime) = (unsafe { regional_as_ref::<AsgiRustRuntime>(rt.cast()) }) else {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
         Ok(run_mojo_effect_blocking(
             runtime,
             mojo_driver,
@@ -230,7 +239,7 @@ pub unsafe extern "C" fn asgi_run_mojo_effect_blocking(
 // 4. effect_tokio timer & blocking pool bridges
 // ---------------------------------------------------------------------------
 
-/// Start a non-blocking Tokio timer waking Mojo via `mojo_wake_fn(mojo_wake_ctx)`.
+/// Start a non-blocking regional `TokioClock` timer waking Mojo via `mojo_wake_fn(mojo_wake_ctx)`.
 ///
 /// # Safety
 /// `rt` must be valid and non-null.
@@ -249,15 +258,35 @@ pub unsafe extern "C" fn asgi_tokio_sleep_start(
         }
     };
     catch_ffi(|| {
-        if rt.is_null() {
+        // SAFETY: caller guarantees `rt` is live when non-null.
+        let Some(runtime) = (unsafe { regional_as_ref::<AsgiRustRuntime>(rt.cast()) }) else {
             write_status(AsgiStatus::Invalid);
             return Ok(core::ptr::null_mut());
+        };
+        let timer = match AsgiRustTimer::start(runtime, duration_ms, mojo_wake_ctx, mojo_wake_fn) {
+            Ok(t) => t,
+            Err(status) => {
+                write_status(status);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let alloc = match runtime.memory.allocator(REGION_TOKIO) {
+            Ok(a) => a,
+            Err(err) => {
+                write_status(AsgiStatus::from_memory(err));
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        match regional_into_raw(timer, alloc, REGION_TOKIO) {
+            Ok(raw) => {
+                write_status(AsgiStatus::Ok);
+                Ok(raw.cast::<AsgiRustTimer>())
+            }
+            Err(err) => {
+                write_status(AsgiStatus::from_memory(err));
+                Ok(core::ptr::null_mut())
+            }
         }
-        // SAFETY: caller guarantees `rt` is live.
-        let runtime = unsafe { &*rt };
-        let timer = AsgiRustTimer::start(runtime, duration_ms, mojo_wake_ctx, mojo_wake_fn);
-        write_status(AsgiStatus::Ok);
-        Ok(Box::into_raw(Box::new(timer)))
     })
     .unwrap_or_else(|| {
         write_status(AsgiStatus::Defect);
@@ -272,11 +301,11 @@ pub unsafe extern "C" fn asgi_tokio_sleep_start(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn asgi_tokio_sleep_poll(timer: *mut AsgiRustTimer) -> i32 {
     catch_ffi(|| {
-        if timer.is_null() {
+        // SAFETY: caller guarantees `timer` is live when non-null.
+        let Some(timer_ref) = (unsafe { regional_as_ref::<AsgiRustTimer>(timer.cast()) }) else {
             return Ok(AsgiStatus::Invalid.as_i32());
-        }
-        // SAFETY: caller guarantees `timer` is live.
-        Ok(unsafe { &*timer }.poll_status().as_i32())
+        };
+        Ok(timer_ref.poll_status().as_i32())
     })
     .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
 }
@@ -288,9 +317,9 @@ pub unsafe extern "C" fn asgi_tokio_sleep_poll(timer: *mut AsgiRustTimer) -> i32
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn asgi_tokio_sleep_cancel(timer: *mut AsgiRustTimer) {
     let _ = catch_ffi(|| {
-        if !timer.is_null() {
-            // SAFETY: caller guarantees exclusive access to `timer`.
-            unsafe { (*timer).cancel() };
+        // SAFETY: caller guarantees exclusive access to `timer` when non-null.
+        if let Some(timer_mut) = unsafe { regional_as_mut::<AsgiRustTimer>(timer.cast()) } {
+            timer_mut.cancel();
         }
         Ok(())
     });
@@ -304,14 +333,14 @@ pub unsafe extern "C" fn asgi_tokio_sleep_cancel(timer: *mut AsgiRustTimer) {
 pub unsafe extern "C" fn asgi_tokio_sleep_destroy(timer: *mut AsgiRustTimer) {
     let _ = catch_ffi(|| {
         if !timer.is_null() {
-            // SAFETY: caller transfers sole ownership.
-            drop(unsafe { Box::from_raw(timer) });
+            // SAFETY: caller transfers sole ownership of the regional `AsgiRustTimer`.
+            drop(unsafe { regional_from_raw::<AsgiRustTimer>(timer.cast()) });
         }
         Ok(())
     });
 }
 
-/// Spawn a blocking callback on `effect_tokio`'s blocking thread pool.
+/// Spawn a blocking callback under `TokioBlocking` admission on the runtime's blocking pool.
 ///
 /// # Safety
 /// `rt` must be valid and non-null.
@@ -331,15 +360,36 @@ pub unsafe extern "C" fn asgi_tokio_blocking_start(
         }
     };
     catch_ffi(|| {
-        if rt.is_null() {
+        // SAFETY: caller guarantees `rt` is live when non-null.
+        let Some(runtime) = (unsafe { regional_as_ref::<AsgiRustRuntime>(rt.cast()) }) else {
             write_status(AsgiStatus::Invalid);
             return Ok(core::ptr::null_mut());
+        };
+        let job =
+            match AsgiRustBlocking::start(runtime, job_ctx, job_fn, mojo_wake_ctx, mojo_wake_fn) {
+                Ok(j) => j,
+                Err(status) => {
+                    write_status(status);
+                    return Ok(core::ptr::null_mut());
+                }
+            };
+        let alloc = match runtime.memory.allocator(REGION_TOKIO) {
+            Ok(a) => a,
+            Err(err) => {
+                write_status(AsgiStatus::from_memory(err));
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        match regional_into_raw(job, alloc, REGION_TOKIO) {
+            Ok(raw) => {
+                write_status(AsgiStatus::Ok);
+                Ok(raw.cast::<AsgiRustBlocking>())
+            }
+            Err(err) => {
+                write_status(AsgiStatus::from_memory(err));
+                Ok(core::ptr::null_mut())
+            }
         }
-        // SAFETY: caller guarantees `rt` is live.
-        let runtime = unsafe { &*rt };
-        let job = AsgiRustBlocking::start(runtime, job_ctx, job_fn, mojo_wake_ctx, mojo_wake_fn);
-        write_status(AsgiStatus::Ok);
-        Ok(Box::into_raw(Box::new(job)))
     })
     .unwrap_or_else(|| {
         write_status(AsgiStatus::Defect);
@@ -357,11 +407,14 @@ pub unsafe extern "C" fn asgi_tokio_blocking_poll(
     out_job_result: *mut i32,
 ) -> i32 {
     catch_ffi(|| {
-        if job.is_null() || out_job_result.is_null() {
+        if out_job_result.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: caller guarantees `job` is live.
-        unsafe { &*job }.poll_result().map_or_else(
+        // SAFETY: caller guarantees `job` is live when non-null.
+        let Some(job_ref) = (unsafe { regional_as_ref::<AsgiRustBlocking>(job.cast()) }) else {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
+        job_ref.poll_result().map_or_else(
             || Ok(AsgiStatus::Pending.as_i32()),
             |val| {
                 // SAFETY: caller supplied writable `out_job_result`.
@@ -381,8 +434,8 @@ pub unsafe extern "C" fn asgi_tokio_blocking_poll(
 pub unsafe extern "C" fn asgi_tokio_blocking_destroy(job: *mut AsgiRustBlocking) {
     let _ = catch_ffi(|| {
         if !job.is_null() {
-            // SAFETY: caller transfers sole ownership.
-            drop(unsafe { Box::from_raw(job) });
+            // SAFETY: caller transfers sole ownership of the regional `AsgiRustBlocking`.
+            drop(unsafe { regional_from_raw::<AsgiRustBlocking>(job.cast()) });
         }
         Ok(())
     });
@@ -395,8 +448,10 @@ pub unsafe extern "C" fn asgi_tokio_blocking_destroy(job: *mut AsgiRustBlocking)
 /// Create an empty `AsgiExtensionList` handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn asgi_extensions_new() -> *mut AsgiExtensionList {
-    catch_ffi(|| Ok(Box::into_raw(Box::new(AsgiExtensionList::new()))))
-        .unwrap_or(core::ptr::null_mut())
+    let Some(ptr) = catch_ffi(|| Ok(Box::into_raw(Box::new(AsgiExtensionList::new())))) else {
+        return core::ptr::null_mut();
+    };
+    ptr
 }
 
 /// Attach a demo response-header + scope-extension hook for testing/exercising the extension seam.
@@ -423,6 +478,76 @@ pub unsafe extern "C" fn asgi_extensions_add_demo_tag(
         if let Some(hook) = DemoHeaderTagHook::new(extension_id, name, tag) {
             // SAFETY: exclusive mutable access to `list`.
             unsafe { (*list).push(Arc::new(hook)) };
+        }
+        Ok(())
+    });
+}
+
+/// Borrow a cloneable `SharedTokioHandle` from `AsgiRustRuntime`.
+///
+/// Allocated directly inside the runtime's consumer-owned `REGION_TOKIO` partition via
+/// `regional_into_raw` so `mojo_bridge_shared_tokio_destroy` reclaims it via `regional_from_raw`.
+///
+/// # Safety
+/// `rt` must be a valid pointer returned by `asgi_tokio_runtime_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_tokio_runtime_shared_handle(
+    rt: *const AsgiRustRuntime,
+) -> *mut mojo_effect_bridge::tokio_runtime::SharedTokioHandle {
+    let Some(ptr) = catch_ffi(|| {
+        // SAFETY: caller guarantees `rt` is a live regional handle from `asgi_tokio_runtime_create`.
+        let Some(runtime) = (unsafe { regional_as_ref::<AsgiRustRuntime>(rt.cast()) }) else {
+            return Ok(core::ptr::null_mut());
+        };
+        let Ok(handle) = runtime.shared_tokio_handle() else {
+            return Ok(core::ptr::null_mut());
+        };
+        let Ok(alloc) = runtime.memory.allocator(REGION_TOKIO) else {
+            return Ok(core::ptr::null_mut());
+        };
+        Ok(regional_into_raw(handle, alloc, REGION_TOKIO).map_or(
+            core::ptr::null_mut(),
+            <*mut c_void>::cast::<mojo_effect_bridge::tokio_runtime::SharedTokioHandle>,
+        ))
+    }) else {
+        return core::ptr::null_mut();
+    };
+    ptr
+}
+
+/// Enable opt-in `PreparedEndpointBytePools` inside `REGION_BODIES` for sibling extensions
+/// (`Csp::header_prepared`, `PreparedWorkflowGroup`, etc.) without breaking `AsgiHostCapacities`.
+///
+/// # Safety
+/// `list` must be a valid mutable pointer returned by `asgi_extensions_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_extensions_enable_endpoint_byte_pools(
+    list: *mut AsgiExtensionList,
+    encoded_buffers: usize,
+    encoded_bytes: usize,
+    decoded_buffers: usize,
+    decoded_bytes: usize,
+    output_buffers: usize,
+    output_bytes: usize,
+    response_header_buffers: usize,
+    response_header_bytes: usize,
+) {
+    let _ = catch_ffi(|| {
+        if list.is_null() {
+            return Ok(());
+        }
+        // SAFETY: caller holds exclusive mutable access to `list` before `asgi_host_start`.
+        unsafe {
+            (*list).set_endpoint_byte_pools(crate::extension_hooks::EndpointBytePoolConfig {
+                encoded_buffers,
+                encoded_bytes,
+                decoded_buffers,
+                decoded_bytes,
+                output_buffers,
+                output_bytes,
+                response_header_buffers,
+                response_header_bytes,
+            });
         }
         Ok(())
     });
@@ -476,8 +601,11 @@ pub unsafe extern "C" fn asgi_host_start(
             return Ok(core::ptr::null_mut());
         }
         // SAFETY: validated non-null pointers and slice.
-        let (runtime, cap, vtable, addr_bytes) =
-            unsafe { (&*rt, *capacities, *app, (*bind_addr).as_bytes()) };
+        let Some(runtime) = (unsafe { regional_as_ref::<AsgiRustRuntime>(rt.cast()) }) else {
+            write_status(AsgiStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let (cap, vtable, addr_bytes) = unsafe { (*capacities, *app, (*bind_addr).as_bytes()) };
         let Some(addr_bytes) = addr_bytes else {
             write_status(AsgiStatus::Invalid);
             return Ok(core::ptr::null_mut());
@@ -507,7 +635,7 @@ pub unsafe extern "C" fn asgi_host_start(
             unsafe { (*extensions).clone() }
         };
 
-        match AsgiRustHost::start(
+        let host = match AsgiRustHost::start(
             runtime,
             cap,
             vtable,
@@ -517,12 +645,26 @@ pub unsafe extern "C" fn asgi_host_start(
             mojo_wake_ctx,
             mojo_wake_fn,
         ) {
-            Ok(host) => {
-                write_status(AsgiStatus::Ok);
-                Ok(Box::into_raw(Box::new(host)))
-            }
+            Ok(host) => host,
             Err(status) => {
                 write_status(status);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let alloc = match runtime.memory.allocator(REGION_BRIDGE) {
+            Ok(a) => a,
+            Err(err) => {
+                write_status(AsgiStatus::from_memory(err));
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        match regional_into_raw(host, alloc, REGION_BRIDGE) {
+            Ok(raw) => {
+                write_status(AsgiStatus::Ok);
+                Ok(raw.cast::<AsgiRustHost>())
+            }
+            Err(err) => {
+                write_status(AsgiStatus::from_memory(err));
                 Ok(core::ptr::null_mut())
             }
         }
@@ -543,12 +685,15 @@ pub unsafe extern "C" fn asgi_host_poll_ready(
     out_addr: *mut AsgiBoundAddr,
 ) -> i32 {
     catch_ffi(|| {
-        if host.is_null() || out_addr.is_null() {
+        if out_addr.is_null() {
             return Ok(AsgiStatus::Invalid.as_i32());
         }
-        // SAFETY: validated non-null pointers.
+        // SAFETY: validated non-null regional handle pointer.
+        let Some(host_ref) = (unsafe { regional_as_ref::<AsgiRustHost>(host.cast()) }) else {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
         let mut addr = AsgiBoundAddr::default();
-        let status = unsafe { &*host }.poll_ready(&mut addr);
+        let status = host_ref.poll_ready(&mut addr);
         if status == AsgiStatus::Ok {
             // SAFETY: caller supplied writable `out_addr`.
             unsafe { out_addr.write(addr) };
@@ -565,9 +710,9 @@ pub unsafe extern "C" fn asgi_host_poll_ready(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn asgi_host_request_shutdown(host: *mut AsgiRustHost) {
     let _ = catch_ffi(|| {
-        if !host.is_null() {
-            // SAFETY: caller guarantees `host` is live.
-            unsafe { (*host).request_shutdown() };
+        // SAFETY: caller guarantees `host` is live when non-null.
+        if let Some(host_ref) = unsafe { regional_as_ref::<AsgiRustHost>(host.cast()) } {
+            host_ref.request_shutdown();
         }
         Ok(())
     });
@@ -584,13 +729,11 @@ pub unsafe extern "C" fn asgi_host_poll_shutdown(
     mojo_wake_fn: AsgiWakeFn,
 ) -> i32 {
     catch_ffi(|| {
-        if host.is_null() {
+        // SAFETY: caller guarantees `host` is live when non-null.
+        let Some(host_ref) = (unsafe { regional_as_ref::<AsgiRustHost>(host.cast()) }) else {
             return Ok(AsgiStatus::Invalid.as_i32());
-        }
-        // SAFETY: caller guarantees `host` is live.
-        Ok(unsafe { &*host }
-            .poll_shutdown(mojo_wake_ctx, mojo_wake_fn)
-            .as_i32())
+        };
+        Ok(host_ref.poll_shutdown(mojo_wake_ctx, mojo_wake_fn).as_i32())
     })
     .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
 }
@@ -603,8 +746,8 @@ pub unsafe extern "C" fn asgi_host_poll_shutdown(
 pub unsafe extern "C" fn asgi_host_destroy(host: *mut AsgiRustHost) {
     let _ = catch_ffi(|| {
         if !host.is_null() {
-            // SAFETY: caller transfers sole ownership.
-            drop(unsafe { Box::from_raw(host) });
+            // SAFETY: caller transfers sole ownership of the regional `AsgiRustHost`.
+            drop(unsafe { regional_from_raw::<AsgiRustHost>(host.cast()) });
         }
         Ok(())
     });
@@ -735,7 +878,7 @@ pub unsafe extern "C" fn asgi_invocation_extension_find(
 /// `rust_invocation` must be null or a live `&AsgiInvocation` / `&SyncFastInvocation`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn asgi_invocation_is_committed(rust_invocation: *mut c_void) -> i32 {
-    catch_ffi(|| {
+    let Some(val) = catch_ffi(|| {
         if rust_invocation.is_null() {
             return Ok(0);
         }
@@ -747,8 +890,10 @@ pub unsafe extern "C" fn asgi_invocation_is_committed(rust_invocation: *mut c_vo
             InvocationTag::SyncFast => false,
         };
         Ok(i32::from(committed))
-    })
-    .unwrap_or(0)
+    }) else {
+        return 0;
+    };
+    val
 }
 
 // ---------------------------------------------------------------------------

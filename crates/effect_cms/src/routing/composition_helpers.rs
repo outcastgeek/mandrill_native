@@ -28,6 +28,9 @@ use std::sync::Arc;
 use effect_server::Request;
 
 use crate::commands::{ActionLabelKeys, ActionLabelResolver, new_action_label_resolver};
+
+/// Exact parameter count corresponding to the four fields of [`CanonicalRouteParams`].
+const CANONICAL_ROUTE_PARAM_COUNT: usize = 4;
 use crate::definitions::{
     RESOURCE_ID_PATH_PARAM, RESOURCE_PARENT_NAME_PATH_PARAM, RESOURCE_PARENT_PATH_PARAM,
     RESOURCE_SLUG_PATH_PARAM, RESOURCE_VIEW_MODE_DETAIL, RESOURCE_VIEW_MODE_LIST,
@@ -259,7 +262,7 @@ pub fn canonical_route_path(
         path_value.map_or_else(String::new, |read| read(request, key))
     };
 
-    let mut values: Vec<(String, String)> = Vec::with_capacity(4);
+    let mut values: Vec<(String, String)> = Vec::with_capacity(CANONICAL_ROUTE_PARAM_COUNT);
     let id = first_non_blank(&[
         captured_value(id_param.as_str()),
         request_value(id_param.as_str()),

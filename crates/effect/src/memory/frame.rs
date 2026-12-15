@@ -360,6 +360,89 @@ impl RunFrames {
         );
         Ok(self)
     }
+    /// Payload and metadata storage bytes for `with_cancellation`.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the demand cannot be represented.
+    pub fn cancellation_storage_bytes(
+        runs: usize,
+        listeners_per_run: usize,
+    ) -> Result<Bytes, MemoryError> {
+        crate::cancellation::PreparedCancellationBank::detached_storage_bytes(
+            runs,
+            listeners_per_run,
+        )
+    }
+    /// Exact partition bytes (including region allocator headers/padding) for `with_cancellation`.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the demand cannot be represented.
+    pub fn cancellation_partition_bytes(
+        runs: usize,
+        listeners_per_run: usize,
+    ) -> Result<Bytes, MemoryError> {
+        crate::cancellation::PreparedCancellationBank::detached_partition_bytes(
+            runs,
+            listeners_per_run,
+        )
+    }
+    /// Payload and metadata storage bytes for `with_child_cancellation`.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the demand cannot be represented.
+    pub fn child_cancellation_storage_bytes(
+        children: usize,
+        listeners_per_child: usize,
+    ) -> Result<Bytes, MemoryError> {
+        crate::cancellation::PreparedCancellationBank::storage_bytes(children, listeners_per_child)
+    }
+    /// Exact partition bytes (including region allocator headers/padding) for `with_child_cancellation`.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the demand cannot be represented.
+    pub fn child_cancellation_partition_bytes(
+        children: usize,
+        listeners_per_child: usize,
+    ) -> Result<Bytes, MemoryError> {
+        crate::cancellation::PreparedCancellationBank::partition_bytes(
+            children,
+            listeners_per_child,
+        )
+    }
+    /// Payload and metadata storage bytes for `with_child_cancellation_groups`.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the demand cannot be represented.
+    pub fn child_cancellation_groups_storage_bytes(
+        states: usize,
+        listeners_per_child: usize,
+        parent_groups: std::num::NonZeroUsize,
+        links_per_parent: std::num::NonZeroUsize,
+    ) -> Result<Bytes, MemoryError> {
+        crate::cancellation::PreparedCancellationBank::group_storage_bytes(
+            states,
+            listeners_per_child,
+            parent_groups.get(),
+            links_per_parent.get(),
+        )
+    }
+    /// Exact partition bytes (including region allocator headers/padding) for `with_child_cancellation_groups`.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the demand cannot be represented.
+    pub fn child_cancellation_groups_partition_bytes(
+        states: usize,
+        listeners_per_child: usize,
+        parent_groups: std::num::NonZeroUsize,
+        links_per_parent: std::num::NonZeroUsize,
+    ) -> Result<Bytes, MemoryError> {
+        crate::cancellation::PreparedCancellationBank::group_partition_bytes(
+            states,
+            listeners_per_child,
+            parent_groups.get(),
+            links_per_parent.get(),
+        )
+    }
     /// Provision linked children for native owners using the existing loader
     /// cancellation tree. One owner retains the physical link list until its
     /// last child retires; exhaustion never selects an ordinary child instead.
@@ -626,7 +709,10 @@ pub struct WeakFrameValue<T: Send + Sync + 'static> {
 
 impl<T: Send + Sync + 'static> WeakFrameValue<T> {
     /// Retain another counted owner, returning `OwnerLimit` before publishing an alias if the reference count is exhausted.
-    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if the pool reference count cannot grow.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             cell: self.cell.try_clone()?,
             value: PhantomData,
@@ -634,7 +720,8 @@ impl<T: Send + Sync + 'static> WeakFrameValue<T> {
     }
 
     /// Retain a strong owner only if the exact slot generation is still live and shared.
-    pub(crate) fn upgrade(&self) -> Option<SharedFrameValue<T>> {
+    #[must_use]
+    pub fn upgrade(&self) -> Option<SharedFrameValue<T>> {
         self.cell.upgrade().map(|cell| SharedFrameValue {
             owner: SharedRuntimeFrame {
                 cell: ManuallyDrop::new(cell),
@@ -644,24 +731,30 @@ impl<T: Send + Sync + 'static> WeakFrameValue<T> {
     }
 
     /// Compare backing identity, slot index, and generation with the supplied shared owner.
-    pub(crate) fn matches_owner(&self, other: &SharedFrameValue<T>) -> bool {
+    #[must_use]
+    pub fn matches_owner(&self, other: &SharedFrameValue<T>) -> bool {
         self.cell.matches_shared(&other.owner.cell)
     }
 
     /// Compare backing identity without relying on possibly identical zero-sized payload addresses.
-    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+    #[must_use]
+    pub fn same_owner(&self, other: &Self) -> bool {
         self.cell.same_slot(&other.cell)
     }
 
     /// Check whether the weak owner still refers to the live published slot generation.
-    pub(crate) fn is_live(&self) -> bool {
+    #[must_use]
+    pub fn is_live(&self) -> bool {
         self.cell.is_live()
     }
 }
 
 impl<T: Send + Sync + 'static> SharedFrameValue<T> {
     /// Create a generation-aware weak owner without extending the payload’s strong lifetime.
-    pub(crate) fn downgrade(&self) -> Result<WeakFrameValue<T>, MemoryError> {
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if the pool reference count cannot retain a weak handle.
+    pub fn downgrade(&self) -> Result<WeakFrameValue<T>, MemoryError> {
         Ok(WeakFrameValue {
             cell: self.owner.cell.downgrade()?,
             value: PhantomData,
@@ -1415,6 +1508,9 @@ mod scoped_future_retirement_tests {
             record(&self.0, 1);
             std::panic::panic_any("worker entry panic");
         }
+        fn try_clone(&self) -> Result<Self, MemoryError> {
+            Ok(self.clone())
+        }
     }
     impl Drop for PanicWorker {
         /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
@@ -1493,6 +1589,9 @@ mod scoped_future_retirement_tests {
             /// Enter the test worker scope and return its restoration guard.
             fn enter(&self) -> Guard {
                 Guard(Arc::clone(&self.0))
+            }
+            fn try_clone(&self) -> Result<Self, MemoryError> {
+                Ok(self.clone())
             }
         }
         /// Test future deliberately panicking from poll to preserve that primary failure during cleanup.

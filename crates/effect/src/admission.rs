@@ -3,8 +3,8 @@
 use crate::internal::destruction::MetadataLock;
 use crate::internal::notification::notify_all;
 use crate::memory::{
-    FrameReservation, MemoryError, PreparedMemory, RegionId, RegionalOwner, SharedFrameValue,
-    prepared_notification,
+    Bytes, FramePool, FrameReservation, MemoryError, PreparedMemory, RegionId, RegionalOwner,
+    SharedFrameValue, prepared_notification,
 };
 use event_listener::Event;
 use std::alloc::{Global, Layout};
@@ -164,6 +164,17 @@ impl ProviderAdmission {
         Ok(Self {
             inner: AdmissionOwner::Ordinary(inner),
         })
+    }
+
+    /// Checked regional storage demand for `ProviderAdmission::prepare` or `ProviderAdmission::reserve`
+    /// with `drain_observers` shutdown listeners, excluding allocator headers and padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the admission frame or drain-listener backing cannot be sized.
+    pub fn storage_bytes(drain_observers: usize) -> Result<Bytes, MemoryError> {
+        FramePool::storage_bytes(1, Layout::new::<Inner>())?.checked_add(
+            prepared_notification::Event::storage_bytes(drain_observers)?,
+        )
     }
 
     /// Prepare the admission owner and a bounded set of shutdown observers in

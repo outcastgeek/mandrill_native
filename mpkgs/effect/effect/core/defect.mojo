@@ -102,6 +102,18 @@ struct LibraryDefect(Equatable, ImplicitlyCopyable, Movable, Writable):
     comptime FutureFactoryConsumed = Self(unsafe_code=59)
     comptime ExternalIoFailure = Self(unsafe_code=60)
     comptime InvalidUtf8 = Self(unsafe_code=61)
+    comptime OrdinaryLoggingRoleUnavailable = Self(unsafe_code=62)
+    comptime PreparedLoggingRoleUnavailable = Self(unsafe_code=63)
+    comptime TracingRedactorUnavailable = Self(unsafe_code=64)
+    comptime TelemetryContextOwnerLost = Self(unsafe_code=65)
+    comptime InvalidConsoleChannel = Self(unsafe_code=66)
+    comptime HttpReadInterrupted = Self(unsafe_code=67)
+    comptime HttpReadsClosed = Self(unsafe_code=68)
+    comptime HttpConstructionCancelled = Self(unsafe_code=69)
+    comptime NativeChildFailed = Self(unsafe_code=70)
+    comptime ChildResultMissing = Self(unsafe_code=71)
+    comptime CleanupAllocationRootChanged = Self(unsafe_code=72)
+    comptime ScopeChildCompletionUnavailable = Self(unsafe_code=73)
 
     def code(self) -> Int:
         return self._unsafe_code
@@ -250,6 +262,30 @@ struct LibraryDefect(Equatable, ImplicitlyCopyable, Movable, Writable):
                 return "An external I/O operation failed"
             case 61:
                 return "Input is not valid UTF-8"
+            case 62:
+                return "Ordinary logging role unavailable"
+            case 63:
+                return "Prepared logging role unavailable"
+            case 64:
+                return "Tracing redactor unavailable"
+            case 65:
+                return "Telemetry context owner lost"
+            case 66:
+                return "Invalid console channel"
+            case 67:
+                return "HTTP read interrupted"
+            case 68:
+                return "HTTP reads closed"
+            case 69:
+                return "HTTP construction cancelled"
+            case 70:
+                return "Native Effect child failed"
+            case 71:
+                return "Effect child result missing"
+            case 72:
+                return "Cleanup allocation root changed"
+            case 73:
+                return "Scope child completion unavailable"
             case _:
                 return "Unknown library defect"
 
@@ -379,6 +415,30 @@ struct LibraryDefect(Equatable, ImplicitlyCopyable, Movable, Writable):
                 return "ExternalIoFailure"
             case 61:
                 return "InvalidUtf8"
+            case 62:
+                return "OrdinaryLoggingRoleUnavailable"
+            case 63:
+                return "PreparedLoggingRoleUnavailable"
+            case 64:
+                return "TracingRedactorUnavailable"
+            case 65:
+                return "TelemetryContextOwnerLost"
+            case 66:
+                return "InvalidConsoleChannel"
+            case 67:
+                return "HttpReadInterrupted"
+            case 68:
+                return "HttpReadsClosed"
+            case 69:
+                return "HttpConstructionCancelled"
+            case 70:
+                return "NativeChildFailed"
+            case 71:
+                return "ChildResultMissing"
+            case 72:
+                return "CleanupAllocationRootChanged"
+            case 73:
+                return "ScopeChildCompletionUnavailable"
             case _:
                 return "Unknown"
 
@@ -512,6 +572,30 @@ struct LibraryDefect(Equatable, ImplicitlyCopyable, Movable, Writable):
             return Self(unsafe_code=60, omitted=0, saturated=False)
         if name == "InvalidUtf8":
             return Self(unsafe_code=61, omitted=0, saturated=False)
+        if name == "OrdinaryLoggingRoleUnavailable":
+            return Self(unsafe_code=62, omitted=0, saturated=False)
+        if name == "PreparedLoggingRoleUnavailable":
+            return Self(unsafe_code=63, omitted=0, saturated=False)
+        if name == "TracingRedactorUnavailable":
+            return Self(unsafe_code=64, omitted=0, saturated=False)
+        if name == "TelemetryContextOwnerLost":
+            return Self(unsafe_code=65, omitted=0, saturated=False)
+        if name == "InvalidConsoleChannel":
+            return Self(unsafe_code=66, omitted=0, saturated=False)
+        if name == "HttpReadInterrupted":
+            return Self(unsafe_code=67, omitted=0, saturated=False)
+        if name == "HttpReadsClosed":
+            return Self(unsafe_code=68, omitted=0, saturated=False)
+        if name == "HttpConstructionCancelled":
+            return Self(unsafe_code=69, omitted=0, saturated=False)
+        if name == "NativeChildFailed":
+            return Self(unsafe_code=70, omitted=0, saturated=False)
+        if name == "ChildResultMissing":
+            return Self(unsafe_code=71, omitted=0, saturated=False)
+        if name == "CleanupAllocationRootChanged":
+            return Self(unsafe_code=72, omitted=0, saturated=False)
+        if name == "ScopeChildCompletionUnavailable":
+            return Self(unsafe_code=73, omitted=0, saturated=False)
         return None
 
     def write_to(self, mut writer: Some[Writer]):

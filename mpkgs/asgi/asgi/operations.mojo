@@ -4,18 +4,32 @@ from std.collections import Array
 from std.ffi import c_size_t
 from std.memory import unsafe_memcpy
 from effect import (
+    Clock,
+    ClockError,
+    ClockTick,
     Defect,
+    Duration,
     Effect,
     EffectConstruction,
     FailureReason,
+    LibraryDefect,
     MemoryError,
+    MonotonicClock,
     Outcome,
     PendingOperation,
     PreparedMemory,
     Refusal,
     RunContext,
+    SleepingClock,
 )
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
+from effect.memory.ffi_bridge import (
+    MojoWakeBox,
+    pin_in_memory,
+    pinned_ptr,
+    unpin_and_drop,
+    wake_mojo_from_rust,
+)
 from .bytes import (
     ASGI_BYTES_MOJO_OWNED,
     ASGI_BYTES_STATIC,
@@ -54,18 +68,17 @@ from .ffi import (
     ffi_tokio_sleep_poll,
     ffi_tokio_sleep_start,
 )
-from .memory import pin_in_memory, pinned_ptr, unpin_and_drop
-from .runtime import HasTokioRuntime, _MojoWakeBox, _wake_mojo_from_rust
+from .runtime import AsgiTokioRuntime, HasTokioRuntime
 from .static_http import StaticHeader
 from .types import AsgiEvent
 
 
 # ---------------------------------------------------------------------------
-# Zero-heap inline header buffer (comptime-parameterized capacity, default 16)
+# Zero-heap inline header buffer (consumer-explicit comptime capacity)
 # ---------------------------------------------------------------------------
 
 
-struct HeaderBuf[MaxHeaders: Int = 16](Copyable, Movable, UnsafeAuditedCapture):
+struct HeaderBuf[MaxHeaders: Int](Copyable, Movable, UnsafeAuditedCapture):
     """Fixed-capacity inline ASGI header list (zero heap allocations)."""
 
     comptime MAX_HEADERS = Self.MaxHeaders
@@ -204,7 +217,7 @@ struct _ReceiveOp[Err: Movable & Deinitable](
 
     def driver_lost(self) -> FailureReason[Self.Err]:
         return FailureReason[Self.Err].defected(
-            Defect(500, "asgi receive lost")
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 
@@ -250,7 +263,7 @@ def asgi_receive[
 # ---------------------------------------------------------------------------
 
 
-struct _SendHttpStartOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
+struct _SendHttpStartOp[Err: Movable & Deinitable, MaxHeaders: Int](
     PendingOperation, UnsafeAuditedCapture
 ):
     comptime A = NoneType
@@ -306,11 +319,13 @@ struct _SendHttpStartOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
         return FailureReason[Self.Err].interrupted()
 
     def driver_lost(self) -> FailureReason[Self.Err]:
-        return FailureReason[Self.Err].defected(Defect(500, "http start lost"))
+        return FailureReason[Self.Err].defected(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
 
 @fieldwise_init
-struct _HttpStartCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
+struct _HttpStartCapture[Err: Movable & Deinitable, MaxHeaders: Int](
     Copyable, Movable, UnsafeAuditedCapture
 ):
     var status: UInt16
@@ -326,7 +341,7 @@ struct _HttpStartCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
 def _make_http_start_op[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](
     cap: _HttpStartCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
 ) raises MemoryError -> _SendHttpStartOp[Err, MaxHeaders]:
@@ -345,7 +360,7 @@ def _make_http_start_op[
 def asgi_send_http_start[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
@@ -435,7 +450,9 @@ struct _SendHttpBodyOp[Err: Movable & Deinitable](
         return FailureReason[Self.Err].interrupted()
 
     def driver_lost(self) -> FailureReason[Self.Err]:
-        return FailureReason[Self.Err].defected(Defect(500, "http body lost"))
+        return FailureReason[Self.Err].defected(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
 
 struct _HttpBodyCapture[Err: Movable & Deinitable](
@@ -463,17 +480,12 @@ struct _HttpBodyCapture[Err: Movable & Deinitable](
 def _make_http_body_op[
     Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
 ](
-    cap: _HttpBodyCapture[Err], mut env: R, ctx: RunContext
+    var cap: _HttpBodyCapture[Err], mut env: R, ctx: RunContext
 ) raises MemoryError -> _SendHttpBodyOp[Err]:
     var inv = c_size_t(0)
     if case .some(conn) = env.asgi_connection():
         inv = conn.invocation_handle()
-    var mut_cap = Pointer[_HttpBodyCapture[Err], MutUntrackedOrigin](
-        unsafe_from_address=Int(Pointer(to=cap))
-    )
-    var chunk = AsgiBytes.empty()
-    if mut_cap[].body:
-        chunk = mut_cap[].body.take()
+    var chunk = cap.body.take() if cap.body else AsgiBytes.empty()
     return _SendHttpBodyOp[Err](inv, chunk^, cap.more_body, cap.native_error)
 
 
@@ -485,14 +497,14 @@ def asgi_send_http_body[
     var body: AsgiBytes,
     more_body: Bool,
 ) -> Effect[NoneType, Err, R]:
-    return Effect[NoneType, Err, R].pending_reason_with_storage[
+    return Effect[NoneType, Err, R].pending_once_reason_with_storage[
         _HttpBodyCapture[Err],
         _SendHttpBodyOp[Err],
         _make_http_body_op[Err, R],
     ](construction, _HttpBodyCapture[Err](body^, more_body, native_error))
 
 
-struct _SendHttpTrailersOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
+struct _SendHttpTrailersOp[Err: Movable & Deinitable, MaxHeaders: Int](
     PendingOperation, UnsafeAuditedCapture
 ):
     comptime A = NoneType
@@ -545,12 +557,12 @@ struct _SendHttpTrailersOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
 
     def driver_lost(self) -> FailureReason[Self.Err]:
         return FailureReason[Self.Err].defected(
-            Defect(500, "http trailers lost")
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 
 @fieldwise_init
-struct _HttpTrailersCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
+struct _HttpTrailersCapture[Err: Movable & Deinitable, MaxHeaders: Int](
     Copyable, Movable, UnsafeAuditedCapture
 ):
     var headers: HeaderBuf[Self.MaxHeaders]
@@ -565,7 +577,7 @@ struct _HttpTrailersCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
 def _make_http_trailers_op[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](
     cap: _HttpTrailersCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
 ) raises MemoryError -> _SendHttpTrailersOp[Err, MaxHeaders]:
@@ -580,7 +592,7 @@ def _make_http_trailers_op[
 def asgi_send_http_trailers[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
@@ -602,7 +614,7 @@ def asgi_send_http_trailers[
 # --- Atomic single-shot HTTP response fast path (1 FFI call, 0 copies) ---
 
 
-struct _SendHttpCompleteOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
+struct _SendHttpCompleteOp[Err: Movable & Deinitable, MaxHeaders: Int](
     PendingOperation, UnsafeAuditedCapture
 ):
     comptime A = NoneType
@@ -691,11 +703,11 @@ struct _SendHttpCompleteOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
 
     def driver_lost(self) -> FailureReason[Self.Err]:
         return FailureReason[Self.Err].defected(
-            Defect(500, "http complete lost")
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 
-struct _HttpCompleteCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
+struct _HttpCompleteCapture[Err: Movable & Deinitable, MaxHeaders: Int](
     Movable, UnsafeAuditedCapture
 ):
     var status: UInt16
@@ -723,19 +735,14 @@ struct _HttpCompleteCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
 def _make_http_complete_op[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](
-    cap: _HttpCompleteCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
+    var cap: _HttpCompleteCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
 ) raises MemoryError -> _SendHttpCompleteOp[Err, MaxHeaders]:
     var inv = c_size_t(0)
     if case .some(conn) = env.asgi_connection():
         inv = conn.invocation_handle()
-    var mut_cap = Pointer[
-        _HttpCompleteCapture[Err, MaxHeaders], MutUntrackedOrigin
-    ](unsafe_from_address=Int(Pointer(to=cap)))
-    var payload = AsgiBytes.empty()
-    if mut_cap[].body:
-        payload = mut_cap[].body.take()
+    var payload = cap.body.take() if cap.body else AsgiBytes.empty()
     return _SendHttpCompleteOp[Err, MaxHeaders](
         inv, cap.status, cap.headers.copy(), payload^, cap.native_error
     )
@@ -744,7 +751,7 @@ def _make_http_complete_op[
 def asgi_send_http_complete[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
@@ -752,7 +759,7 @@ def asgi_send_http_complete[
     headers: HeaderBuf[MaxHeaders],
     var body: AsgiBytes,
 ) -> Effect[NoneType, Err, R]:
-    return Effect[NoneType, Err, R].pending_reason_with_storage[
+    return Effect[NoneType, Err, R].pending_once_reason_with_storage[
         _HttpCompleteCapture[Err, MaxHeaders],
         _SendHttpCompleteOp[Err, MaxHeaders],
         _make_http_complete_op[Err, R, MaxHeaders],
@@ -769,7 +776,7 @@ def asgi_send_http_complete[
 # ---------------------------------------------------------------------------
 
 
-struct _SendWsAcceptOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
+struct _SendWsAcceptOp[Err: Movable & Deinitable, MaxHeaders: Int](
     PendingOperation, UnsafeAuditedCapture
 ):
     comptime A = NoneType
@@ -821,11 +828,13 @@ struct _SendWsAcceptOp[Err: Movable & Deinitable, MaxHeaders: Int = 16](
         return FailureReason[Self.Err].interrupted()
 
     def driver_lost(self) -> FailureReason[Self.Err]:
-        return FailureReason[Self.Err].defected(Defect(500, "ws accept lost"))
+        return FailureReason[Self.Err].defected(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
 
 @fieldwise_init
-struct _WsAcceptCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
+struct _WsAcceptCapture[Err: Movable & Deinitable, MaxHeaders: Int](
     Copyable, Movable, UnsafeAuditedCapture
 ):
     var subprotocol: CAsgiSlice
@@ -840,7 +849,7 @@ struct _WsAcceptCapture[Err: Movable & Deinitable, MaxHeaders: Int = 16](
 def _make_ws_accept_op[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](
     cap: _WsAcceptCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
 ) raises MemoryError -> _SendWsAcceptOp[Err, MaxHeaders]:
@@ -855,7 +864,7 @@ def _make_ws_accept_op[
 def asgi_send_ws_accept[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int = 1,
 ](
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
@@ -943,7 +952,9 @@ struct _SendWsFrameOp[Err: Movable & Deinitable](
         return FailureReason[Self.Err].interrupted()
 
     def driver_lost(self) -> FailureReason[Self.Err]:
-        return FailureReason[Self.Err].defected(Defect(500, "ws frame lost"))
+        return FailureReason[Self.Err].defected(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
 
 struct _WsFrameCapture[Err: Movable & Deinitable](
@@ -971,17 +982,12 @@ struct _WsFrameCapture[Err: Movable & Deinitable](
 def _make_ws_frame_op[
     Err: Movable & Deinitable, R: HasAsgiRequest & Deinitable
 ](
-    cap: _WsFrameCapture[Err], mut env: R, ctx: RunContext
+    var cap: _WsFrameCapture[Err], mut env: R, ctx: RunContext
 ) raises MemoryError -> _SendWsFrameOp[Err]:
     var inv = c_size_t(0)
     if case .some(conn) = env.asgi_connection():
         inv = conn.invocation_handle()
-    var mut_cap = Pointer[_WsFrameCapture[Err], MutUntrackedOrigin](
-        unsafe_from_address=Int(Pointer(to=cap))
-    )
-    var payload = AsgiBytes.empty()
-    if mut_cap[].body:
-        payload = mut_cap[].body.take()
+    var payload = cap.body.take() if cap.body else AsgiBytes.empty()
     return _SendWsFrameOp[Err](inv, cap.is_text, payload^, cap.native_error)
 
 
@@ -993,7 +999,7 @@ def asgi_send_ws_frame[
     is_text: Bool,
     var body: AsgiBytes,
 ) -> Effect[NoneType, Err, R]:
-    return Effect[NoneType, Err, R].pending_reason_with_storage[
+    return Effect[NoneType, Err, R].pending_once_reason_with_storage[
         _WsFrameCapture[Err],
         _SendWsFrameOp[Err],
         _make_ws_frame_op[Err, R],
@@ -1049,7 +1055,9 @@ struct _SendWsCloseOp[Err: Movable & Deinitable](
         return FailureReason[Self.Err].interrupted()
 
     def driver_lost(self) -> FailureReason[Self.Err]:
-        return FailureReason[Self.Err].defected(Defect(500, "ws close lost"))
+        return FailureReason[Self.Err].defected(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
 
 @fieldwise_init
@@ -1081,7 +1089,7 @@ def asgi_send_ws_close[
 ](
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
-    code: UInt16 = UInt16(1000),
+    code: UInt16,
     reason: StaticString = "",
 ) -> Effect[NoneType, Err, R]:
     return Effect[NoneType, Err, R].pending_reason_with_storage[
@@ -1142,7 +1150,7 @@ struct _SendLifespanOp[Err: Movable & Deinitable](
 
     def driver_lost(self) -> FailureReason[Self.Err]:
         return FailureReason[Self.Err].defected(
-            Defect(500, "lifespan send lost")
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 
@@ -1235,7 +1243,7 @@ struct _TokioSleepOp[Err: Movable & Deinitable](
             ffi_tokio_sleep_destroy(self.timer_handle)
             self.timer_handle = c_size_t(0)
         if self.wake_ctx != c_size_t(0):
-            unpin_and_drop[_MojoWakeBox](self.wake_ctx)
+            unpin_and_drop[MojoWakeBox](self.wake_ctx)
             self.wake_ctx = c_size_t(0)
 
     def __deinit__(deinit self):
@@ -1259,8 +1267,8 @@ struct _TokioSleepOp[Err: Movable & Deinitable](
         if self.timer_handle == c_size_t(0):
             try:
                 var maybe_waker = context.arm_return_waker()
-                self.wake_ctx = pin_in_memory[_MojoWakeBox](
-                    self.mem, _MojoWakeBox(maybe_waker^)
+                self.wake_ctx = pin_in_memory[MojoWakeBox](
+                    self.mem, MojoWakeBox(maybe_waker^)
                 )
             except err:
                 self.done = True
@@ -1272,7 +1280,7 @@ struct _TokioSleepOp[Err: Movable & Deinitable](
                 self.rt_handle,
                 self.duration_ms,
                 self.wake_ctx,
-                _wake_mojo_from_rust,
+                wake_mojo_from_rust,
                 st,
             )
             if self.timer_handle == c_size_t(0) or st != ASGI_OK:
@@ -1286,9 +1294,15 @@ struct _TokioSleepOp[Err: Movable & Deinitable](
             try:
                 var maybe_waker = context.arm_return_waker()
                 if case .some(var w) = maybe_waker^:
-                    pinned_ptr[_MojoWakeBox](self.wake_ctx)[].install(w^)
-            except:
-                pass
+                    pinned_ptr[MojoWakeBox](self.wake_ctx)[].install(w^)
+            except mem_err:
+                self.done = True
+                self._cleanup()
+                return Outcome[NoneType, FailureReason[Self.Err]].failure(
+                    FailureReason[Self.Err].refused(
+                        Refusal.from_memory(mem_err)
+                    )
+                )
             return None
         self.done = True
         self._cleanup()
@@ -1302,7 +1316,9 @@ struct _TokioSleepOp[Err: Movable & Deinitable](
         return FailureReason[Self.Err].interrupted()
 
     def driver_lost(self) -> FailureReason[Self.Err]:
-        return FailureReason[Self.Err].defected(Defect(500, "tokio sleep lost"))
+        return FailureReason[Self.Err].defected(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
 
 @fieldwise_init
@@ -1387,7 +1403,7 @@ struct _TokioBlockingOp[Err: Movable & Deinitable](
             ffi_tokio_blocking_destroy(self.job_handle)
             self.job_handle = c_size_t(0)
         if self.wake_ctx != c_size_t(0):
-            unpin_and_drop[_MojoWakeBox](self.wake_ctx)
+            unpin_and_drop[MojoWakeBox](self.wake_ctx)
             self.wake_ctx = c_size_t(0)
 
     def __deinit__(deinit self):
@@ -1406,8 +1422,8 @@ struct _TokioBlockingOp[Err: Movable & Deinitable](
                 )
             try:
                 var maybe_waker = context.arm_return_waker()
-                self.wake_ctx = pin_in_memory[_MojoWakeBox](
-                    self.mem, _MojoWakeBox(maybe_waker^)
+                self.wake_ctx = pin_in_memory[MojoWakeBox](
+                    self.mem, MojoWakeBox(maybe_waker^)
                 )
             except err:
                 self.done = True
@@ -1420,7 +1436,7 @@ struct _TokioBlockingOp[Err: Movable & Deinitable](
                 self.job_ctx,
                 self.job_fn,
                 self.wake_ctx,
-                _wake_mojo_from_rust,
+                wake_mojo_from_rust,
                 st,
             )
             if self.job_handle == c_size_t(0) or st != ASGI_OK:
@@ -1435,9 +1451,15 @@ struct _TokioBlockingOp[Err: Movable & Deinitable](
             try:
                 var maybe_waker = context.arm_return_waker()
                 if case .some(var w) = maybe_waker^:
-                    pinned_ptr[_MojoWakeBox](self.wake_ctx)[].install(w^)
-            except:
-                pass
+                    pinned_ptr[MojoWakeBox](self.wake_ctx)[].install(w^)
+            except mem_err:
+                self.done = True
+                self._cleanup()
+                return Outcome[Int32, FailureReason[Self.Err]].failure(
+                    FailureReason[Self.Err].refused(
+                        Refusal.from_memory(mem_err)
+                    )
+                )
             return None
         self.done = True
         self._cleanup()
@@ -1456,7 +1478,7 @@ struct _TokioBlockingOp[Err: Movable & Deinitable](
 
     def driver_lost(self) -> FailureReason[Self.Err]:
         return FailureReason[Self.Err].defected(
-            Defect(500, "tokio blocking lost")
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 
@@ -1502,3 +1524,164 @@ def asgi_tokio_blocking[
         _TokioBlockingOp[Err],
         _make_blocking_op[Err, R],
     ](construction, _BlockingCapture[Err](job_ctx, job_fn, native_error))
+
+
+# ---------------------------------------------------------------------------
+# Genuine `effect.time.SleepingClock` backed by `effect_tokio::TokioClock`
+# ---------------------------------------------------------------------------
+
+
+struct TokioClockSleep(PendingOperation, UnsafeAuditedCapture):
+    """0%-idle-CPU `PendingOperation` implementing `SleepingClock.Sleep` on Tokio.
+    """
+
+    comptime A = ClockTick
+    comptime E = ClockError
+
+    var rt: AsgiTokioRuntime
+    var duration_ms: UInt64
+    var mem: PreparedMemory
+    var timer_handle: c_size_t
+    var wake_ctx: c_size_t
+    var done: Bool
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(
+        out self,
+        var rt: AsgiTokioRuntime,
+        duration_ms: UInt64,
+        var mem: PreparedMemory,
+    ):
+        self.rt = rt^
+        self.duration_ms = duration_ms
+        self.mem = mem^
+        self.timer_handle = c_size_t(0)
+        self.wake_ctx = c_size_t(0)
+        self.done = False
+
+    def _cleanup(mut self):
+        if self.timer_handle != c_size_t(0):
+            ffi_tokio_sleep_destroy(self.timer_handle)
+            self.timer_handle = c_size_t(0)
+        if self.wake_ctx != c_size_t(0):
+            unpin_and_drop[MojoWakeBox](self.wake_ctx)
+            self.wake_ctx = c_size_t(0)
+
+    def __deinit__(deinit self):
+        self._cleanup()
+
+    def request_interrupt(mut self):
+        if self.timer_handle != c_size_t(0):
+            ffi_tokio_sleep_cancel(self.timer_handle)
+
+    def poll(
+        mut self, mut context: RunContext
+    ) -> Optional[Outcome[ClockTick, ClockError]]:
+        if self.done:
+            return None
+        if context.interrupted():
+            self.done = True
+            self._cleanup()
+            return Outcome[ClockTick, ClockError].failure(
+                ClockError.interrupted()
+            )
+        if self.timer_handle == c_size_t(0):
+            try:
+                var maybe_waker = context.arm_return_waker()
+                self.wake_ctx = pin_in_memory[MojoWakeBox](
+                    self.mem, MojoWakeBox(maybe_waker^)
+                )
+            except err:
+                self.done = True
+                return Outcome[ClockTick, ClockError].failure(
+                    ClockError.defect(Defect.from_memory(err))
+                )
+            var st = Int32(-1)
+            self.timer_handle = ffi_tokio_sleep_start(
+                self.rt.raw_handle(),
+                self.duration_ms,
+                self.wake_ctx,
+                wake_mojo_from_rust,
+                st,
+            )
+            if self.timer_handle == c_size_t(0) or st != ASGI_OK:
+                self.done = True
+                self._cleanup()
+                if st == ASGI_ERR_CANCELLED:
+                    return Outcome[ClockTick, ClockError].failure(
+                        ClockError.interrupted()
+                    )
+                return Outcome[ClockTick, ClockError].failure(
+                    ClockError.defect(
+                        Defect.library(LibraryDefect.ExternalIoFailure)
+                    )
+                )
+        var poll_st = ffi_tokio_sleep_poll(self.timer_handle)
+        if poll_st == ASGI_PENDING:
+            try:
+                var maybe_waker = context.arm_return_waker()
+                if case .some(var w) = maybe_waker^:
+                    pinned_ptr[MojoWakeBox](self.wake_ctx)[].install(w^)
+            except mem_err:
+                self.done = True
+                self._cleanup()
+                return Outcome[ClockTick, ClockError].failure(
+                    ClockError.defect(Defect.from_memory(mem_err))
+                )
+            return None
+        self.done = True
+        self._cleanup()
+        if poll_st == ASGI_OK:
+            return Outcome[ClockTick, ClockError].success(ClockTick())
+        if poll_st == ASGI_ERR_CANCELLED:
+            return Outcome[ClockTick, ClockError].failure(
+                ClockError.interrupted()
+            )
+        return Outcome[ClockTick, ClockError].failure(
+            ClockError.defect(Defect.library(LibraryDefect.ExternalIoFailure))
+        )
+
+    def cancelled(self) -> ClockError:
+        return ClockError.interrupted()
+
+    def driver_lost(self) -> ClockError:
+        return ClockError.defect(Defect.library(LibraryDefect.RunDriverDropped))
+
+
+struct TokioSleepingClock(SleepingClock, UnsafeAuditedCapture):
+    """Genuine `effect.time.SleepingClock` backed by `AsgiTokioRuntime` (`effect_tokio::TokioClock`).
+
+    Enables `effect.time.timeout`, `retry`, `repeat`, `Schedule`, and `sleep_with_storage`
+    to park natively at 0% idle CPU on the consumer's shared Tokio runtime.
+    """
+
+    comptime Sleep = TokioClockSleep
+
+    var _rt: AsgiTokioRuntime
+    var _monotonic: MonotonicClock
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(out self, var rt: AsgiTokioRuntime):
+        self._rt = rt^
+        self._monotonic = MonotonicClock()
+
+    def now(self) -> Duration:
+        return self._monotonic.now()
+
+    def try_clone(self) raises MemoryError -> Self:
+        return Self(self._rt.try_clone())
+
+    def sleep(
+        self, duration: Duration, context: RunContext, memory: PreparedMemory
+    ) raises MemoryError -> TokioClockSleep:
+        return TokioClockSleep(
+            self._rt.try_clone(),
+            duration.as_milliseconds(),
+            memory.try_clone(),
+        )

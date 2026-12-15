@@ -2,6 +2,10 @@
 
 use super::{BorrowedProviders, LifecyclePhase, ShutdownPolicy, Signal, TERMINAL_SIGNALS};
 use crate::NativeError;
+use crate::demand::{
+    PartitionDemand, fixed_vector_demand, frame_pool_demand, slot_pool_demand,
+    word_aligned_slabs_demand,
+};
 use effect::memory::{
     Bytes, FixedVector, FramePool, FrameReservation, MemoryError, PreparedMemory, RegionId,
     SharedSlot, SlotLease, SlotPool,
@@ -376,6 +380,10 @@ pub struct PreparedShutdownWorkers<D: ProviderWorkingSet> {
 }
 
 impl<D: ProviderWorkingSet> PreparedShutdownWorkers<D> {
+    /// Exact parked panic slot count reserved per installation from the supplied
+    /// [`PreparedPanicPool`] (`NATIVE_PANICS + 1 = 7`).
+    pub const PARKED_SHUTDOWN_PANICS: usize = PARKED_SHUTDOWN_PANICS;
+
     /// Checked owner layouts, excluding allocator headers and separately budgeted native storage.
     /// Each installation additionally holds up to seven slots from the selected panic pool.
     ///
@@ -402,6 +410,62 @@ impl<D: ProviderWorkingSet> PreparedShutdownWorkers<D> {
                 installations,
                 Layout::new::<Publish>(),
             )?)
+    }
+
+    /// Exact fresh-partition demand for [`Self::prepare`], including region allocator
+    /// headers, block rounding, and worst-case sequential alignment padding for
+    /// reports, working sets, report guards, staging, publishers, and the dedicated
+    /// shutdown worker provider.
+    ///
+    /// Separately provisioned panic pool slots ([`Self::PARKED_SHUTDOWN_PANICS`] per
+    /// installation) and diagnostic sinks are accounted for by their own demand APIs.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if worker, report, working-set,
+    /// staging, or publisher backing cannot be represented.
+    pub fn partition_demand(
+        installations: NonZeroUsize,
+        workers: usize,
+    ) -> Result<PartitionDemand, MemoryError> {
+        // `PreparedProvider::prepare` allocates 5 fixed word-aligned slabs
+        // (`cancellations`, `cells`, `controls`, `entries`, `StartupHandshake`),
+        // 2 worker vectors (`workers`, `worker_panics`) when `workers > 0`, and
+        // 1 `WakeSignal` per installation slot.
+        const WORKER_FIXED_SLABS: usize = 5;
+        const WORKER_VECTOR_SLABS: usize = 2;
+
+        let count = installations.get();
+        let reports = slot_pool_demand::<ReportStorage>(count)?.checked_add(
+            fixed_vector_demand::<PreparedLifecycleFailure>(FAILURE_RECORDS)?.checked_mul(count)?,
+        )?;
+        let working_sets = slot_pool_demand::<WorkingSetSlot<D>>(count)?;
+        let report_guards = frame_pool_demand(count, Layout::new::<WorkingSet<D>>())?;
+        let staging = slot_pool_demand::<Staging>(count)?;
+        let publisher = frame_pool_demand(count, Layout::new::<Publish>())?;
+        let worker_allocs = WORKER_FIXED_SLABS
+            .checked_add(if workers == 0 { 0 } else { WORKER_VECTOR_SLABS })
+            .and_then(|allocs| allocs.checked_add(count))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let worker =
+            word_aligned_slabs_demand(Worker::<D>::storage_bytes(count, workers)?, worker_allocs)?;
+        reports
+            .checked_add(working_sets)?
+            .checked_add(report_guards)?
+            .checked_add(staging)?
+            .checked_add(publisher)?
+            .checked_add(worker)
+    }
+
+    /// Exact fresh-partition byte capacity for [`Self::prepare`].
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if worker, report, working-set,
+    /// staging, or publisher backing cannot be represented.
+    pub fn partition_bytes(
+        installations: NonZeroUsize,
+        workers: usize,
+    ) -> Result<Bytes, MemoryError> {
+        Ok(Self::partition_demand(installations, workers)?.partition_bytes)
     }
 
     /// Prepare an independent native blocking lane and its typed report backing.

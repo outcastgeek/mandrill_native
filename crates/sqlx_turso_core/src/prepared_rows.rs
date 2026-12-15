@@ -7,22 +7,247 @@ use sqlx_core::{HashMap, column::Column, ext::ustr::UStr};
 use std::{
     alloc::{AllocError, Allocator, Layout},
     ptr::NonNull,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering, fence},
+    },
 };
 
-#[derive(Clone)]
-/// Cloneable allocator authority retained by each prepared vector and owner header.
-pub struct SharedAllocator(
-    /// The allocator handle shared by vectors and ownership headers.
-    Arc<dyn Allocator + Send + Sync>,
-);
-// SAFETY: every operation delegates to the same retained allocator owner.
+/// Erased allocation callback signature for a self-hosted allocator block.
+type ErasedAllocateFn =
+    unsafe fn(NonNull<SharedAllocatorHeader>, Layout) -> Result<NonNull<[u8]>, AllocError>;
+/// Erased deallocation callback signature for a self-hosted allocator block.
+type ErasedDeallocateFn = unsafe fn(NonNull<SharedAllocatorHeader>, NonNull<u8>, Layout);
+/// Erased grow/shrink callback signature for a self-hosted allocator block.
+type ErasedResizeFn = unsafe fn(
+    NonNull<SharedAllocatorHeader>,
+    NonNull<u8>,
+    Layout,
+    Layout,
+) -> Result<NonNull<[u8]>, AllocError>;
+/// Erased final release callback signature for a self-hosted allocator block.
+type ErasedReleaseFn = unsafe fn(NonNull<SharedAllocatorHeader>);
+
+/// Type-erased allocator operations for a self-hosted regional control block.
+struct SharedAllocatorVTable {
+    /// Allocate using the concrete allocator retained inside the self-hosted block.
+    allocate: ErasedAllocateFn,
+    /// Deallocate using the concrete allocator retained inside the self-hosted block.
+    deallocate: ErasedDeallocateFn,
+    /// Grow an existing allocation through the concrete allocator retained inside the block.
+    grow: ErasedResizeFn,
+    /// Shrink an existing allocation through the concrete allocator retained inside the block.
+    shrink: ErasedResizeFn,
+    /// Move the concrete allocator out onto the stack, free the self-hosted block, and drop it.
+    release: ErasedReleaseFn,
+}
+
+/// Common header prefix stored at offset zero of every self-hosted `SharedAllocatorBlock<A>`.
+#[repr(C)]
+struct SharedAllocatorHeader {
+    /// Counted strong owners retaining this self-hosted allocator block.
+    references: AtomicUsize,
+    /// Static dispatch table specialized for the concrete allocator type `A`.
+    vtable: &'static SharedAllocatorVTable,
+}
+
+/// Self-hosted control and concrete allocator allocated directly from `A`.
+#[repr(C)]
+struct SharedAllocatorBlock<A> {
+    /// Common counted header prefix; must remain first for `#[repr(C)]` pointer casts.
+    header: SharedAllocatorHeader,
+    /// Concrete allocator retained alive until after this block itself is deallocated.
+    allocator: A,
+}
+
+impl<A: Allocator + Send + Sync + 'static> SharedAllocatorBlock<A> {
+    /// Static type-erased operations specialized for allocator `A`.
+    const VTABLE: SharedAllocatorVTable = SharedAllocatorVTable {
+        allocate: Self::allocate_erased,
+        deallocate: Self::deallocate_erased,
+        grow: Self::grow_erased,
+        shrink: Self::shrink_erased,
+        release: Self::release_erased,
+    };
+
+    /// Delegate allocation to the concrete `A` stored inside the self-hosted block.
+    unsafe fn allocate_erased(
+        header: NonNull<SharedAllocatorHeader>,
+        layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: `header` points to the first `#[repr(C)]` field of a live `SharedAllocatorBlock<A>`.
+        let block = unsafe { header.cast::<Self>().as_ref() };
+        block.allocator.allocate(layout)
+    }
+
+    /// Delegate deallocation to the concrete `A` stored inside the self-hosted block.
+    unsafe fn deallocate_erased(
+        header: NonNull<SharedAllocatorHeader>,
+        ptr: NonNull<u8>,
+        layout: Layout,
+    ) {
+        // SAFETY: `header` points to the first `#[repr(C)]` field of a live `SharedAllocatorBlock<A>`.
+        let block = unsafe { header.cast::<Self>().as_ref() };
+        // SAFETY: caller upholds `Allocator::deallocate` preconditions for `ptr` and `layout`.
+        unsafe { block.allocator.deallocate(ptr, layout) };
+    }
+
+    /// Delegate allocation growth to the concrete `A` stored inside the self-hosted block.
+    unsafe fn grow_erased(
+        header: NonNull<SharedAllocatorHeader>,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: `header` points to the first `#[repr(C)]` field of a live `SharedAllocatorBlock<A>`.
+        let block = unsafe { header.cast::<Self>().as_ref() };
+        // SAFETY: caller upholds `Allocator::grow` preconditions.
+        unsafe { block.allocator.grow(ptr, old, new) }
+    }
+
+    /// Delegate allocation shrink to the concrete `A` stored inside the self-hosted block.
+    unsafe fn shrink_erased(
+        header: NonNull<SharedAllocatorHeader>,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: `header` points to the first `#[repr(C)]` field of a live `SharedAllocatorBlock<A>`.
+        let block = unsafe { header.cast::<Self>().as_ref() };
+        // SAFETY: caller upholds `Allocator::shrink` preconditions.
+        unsafe { block.allocator.shrink(ptr, old, new) }
+    }
+
+    /// Move `A` out onto the stack, return this block to `A`, and then drop `A`.
+    unsafe fn release_erased(header: NonNull<SharedAllocatorHeader>) {
+        let block = header.cast::<Self>();
+        // SAFETY: final owner; no other handles remain. Moving `allocator` out keeps the
+        // underlying region backing alive while deallocating `block` with its exact layout.
+        let allocator = unsafe { std::ptr::addr_of!((*block.as_ptr()).allocator).read() };
+        unsafe {
+            allocator.deallocate(block.cast::<u8>(), Layout::new::<Self>());
+        }
+        drop(allocator);
+    }
+}
+
+/// Self-hosted cloneable allocator authority retained by each prepared vector and owner header.
+///
+/// Allocates its own counted control block inside the supplied allocator `A` so preparation
+/// requires zero global-heap `Arc` allocations. If infallible `Clone` ever encounters reference
+/// saturation (`isize::MAX`), it yields a deferred refused handle (`None`) whose allocations
+/// fail cleanly with `AllocError` without panicking or aborting.
+pub struct SharedAllocator {
+    /// Non-null pointer to the self-hosted header, or `None` after deferred clone refusal.
+    pointer: Option<NonNull<SharedAllocatorHeader>>,
+}
+
+// SAFETY: `SharedAllocatorBlock<A>` requires `A: Send + Sync + 'static`, reference counts use
+// atomic synchronization, and final release runs only after observing the last strong reference.
+unsafe impl Send for SharedAllocator {}
+// SAFETY: shared handles only access immutable `vtable`, atomic `references`, and `&A` (`A: Sync`).
+unsafe impl Sync for SharedAllocator {}
+
+impl SharedAllocator {
+    /// Exact self-hosted control and allocator block layout charged to `A`.
+    #[must_use]
+    pub const fn layout<A>() -> Layout {
+        Layout::new::<SharedAllocatorBlock<A>>()
+    }
+
+    /// Allocate and initialize the self-hosted control block directly inside `allocator`.
+    ///
+    /// # Errors
+    /// Returns `PreparedTursoRowMemoryError::Allocation` if `allocator` refuses the block.
+    pub fn try_new<A: Allocator + Send + Sync + 'static>(
+        allocator: A,
+    ) -> Result<Self, PreparedTursoRowMemoryError> {
+        let layout = Self::layout::<A>();
+        let raw = allocator
+            .allocate(layout)
+            .map_err(|_| PreparedTursoRowMemoryError::Allocation)?;
+        let block = raw.cast::<SharedAllocatorBlock<A>>();
+        // SAFETY: `raw` is a fresh unique allocation with `Layout::new::<SharedAllocatorBlock<A>>()`.
+        unsafe {
+            block.as_ptr().write(SharedAllocatorBlock {
+                header: SharedAllocatorHeader {
+                    references: AtomicUsize::new(1),
+                    vtable: &SharedAllocatorBlock::<A>::VTABLE,
+                },
+                allocator,
+            });
+        }
+        Ok(Self {
+            pointer: Some(block.cast::<SharedAllocatorHeader>()),
+        })
+    }
+
+    /// Fallibly retain another counted reference to this self-hosted allocator.
+    ///
+    /// # Errors
+    /// Returns `PreparedTursoRowMemoryError::Allocation` if the handle is already refused or the
+    /// reference count cannot grow past `isize::MAX`.
+    pub fn try_clone(&self) -> Result<Self, PreparedTursoRowMemoryError> {
+        let pointer = self
+            .pointer
+            .ok_or(PreparedTursoRowMemoryError::Allocation)?;
+        // SAFETY: `self` retains a live strong reference to `pointer`.
+        unsafe { pointer.as_ref() }
+            .references
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                count
+                    .checked_add(1)
+                    .filter(|next| *next <= isize::MAX.cast_unsigned())
+            })
+            .map_err(|_| PreparedTursoRowMemoryError::Allocation)?;
+        Ok(Self {
+            pointer: Some(pointer),
+        })
+    }
+}
+
+impl Clone for SharedAllocator {
+    fn clone(&self) -> Self {
+        self.try_clone().unwrap_or(Self { pointer: None })
+    }
+}
+
+impl Drop for SharedAllocator {
+    fn drop(&mut self) {
+        let Some(pointer) = self.pointer else {
+            return;
+        };
+        // SAFETY: `self` owns one strong reference to `pointer`.
+        if unsafe { pointer.as_ref() }
+            .references
+            .fetch_sub(1, Ordering::Release)
+            != 1
+        {
+            return;
+        }
+        fence(Ordering::Acquire);
+        // SAFETY: final reference acquired all prior accesses; release frees the self-hosted block.
+        let release = unsafe { pointer.as_ref().vtable.release };
+        unsafe { release(pointer) };
+    }
+}
+
+// SAFETY: every operation delegates to the same retained self-hosted allocator owner; deferred
+// refused clones (`pointer: None`) never allocate and refuse all allocation/growth requests.
 unsafe impl Allocator for SharedAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.0.allocate(layout)
+        let pointer = self.pointer.ok_or(AllocError)?;
+        // SAFETY: `self` retains a live strong reference to `pointer`.
+        let allocate = unsafe { pointer.as_ref().vtable.allocate };
+        unsafe { allocate(pointer, layout) }
     }
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        unsafe { self.0.deallocate(ptr, layout) }
+        let Some(pointer) = self.pointer else {
+            return;
+        };
+        // SAFETY: `self` retains a live strong reference to `pointer` and caller upholds contract.
+        let deallocate = unsafe { pointer.as_ref().vtable.deallocate };
+        unsafe { deallocate(pointer, ptr, layout) };
     }
     unsafe fn grow(
         &self,
@@ -30,7 +255,10 @@ unsafe impl Allocator for SharedAllocator {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        unsafe { self.0.grow(ptr, old, new) }
+        let pointer = self.pointer.ok_or(AllocError)?;
+        // SAFETY: `self` retains a live strong reference to `pointer` and caller upholds contract.
+        let grow = unsafe { pointer.as_ref().vtable.grow };
+        unsafe { grow(pointer, ptr, old, new) }
     }
     unsafe fn shrink(
         &self,
@@ -38,7 +266,10 @@ unsafe impl Allocator for SharedAllocator {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        unsafe { self.0.shrink(ptr, old, new) }
+        let pointer = self.pointer.ok_or(AllocError)?;
+        // SAFETY: `self` retains a live strong reference to `pointer` and caller upholds contract.
+        let shrink = unsafe { pointer.as_ref().vtable.shrink };
+        unsafe { shrink(pointer, ptr, old, new) }
     }
 }
 
@@ -195,11 +426,11 @@ pub struct PreparedTursoRowsDemand {
     pub byte_payload: Layout,
     /// Startup shared registry payload layout.
     pub registry_payload: Layout,
-    /// Startup shared allocator payload layout.
+    /// Startup self-hosted shared allocator block layout charged to the selected allocator.
     pub allocator_payload: Layout,
-    /// Number of standard `Arc` control allocations prepared at startup.
+    /// Number of standard `Arc` control allocations prepared at startup (always `0`).
     pub startup_arc_controls: usize,
-    /// Requested region bytes for vectors, metadata and their owner headers.
+    /// Requested region bytes for vectors, metadata, owner headers, and the self-hosted allocator block.
     pub requested_vector_bytes: usize,
     /// Per-snapshot column/name vectors and both allocator-owned control headers.
     pub metadata_bytes_per_row: usize,
@@ -222,6 +453,7 @@ impl PreparedTursoRowsCapacity {
             self.column_name_bytes,
             self.column_type_bytes,
         )?;
+        let allocator_payload = SharedAllocator::layout::<A>();
         let requested_vector_bytes = values_per_row
             .size()
             .checked_add(descriptors_per_row.size())
@@ -232,6 +464,7 @@ impl PreparedTursoRowsCapacity {
             .and_then(|n| n.checked_mul(self.rows))
             .and_then(|n| n.checked_add(registry.size()))
             .and_then(|n| n.checked_add(Owner::<Registry>::layout().size()))
+            .and_then(|n| n.checked_add(allocator_payload.size()))
             .ok_or(PreparedTursoRowMemoryError::ArithmeticOverflow)?;
         Ok(PreparedTursoRowsDemand {
             registry,
@@ -239,13 +472,51 @@ impl PreparedTursoRowsCapacity {
             descriptors_per_row,
             bytes_per_row,
             registry_payload: Layout::new::<Registry>(),
-            allocator_payload: Layout::new::<A>(),
+            allocator_payload,
             requested_vector_bytes,
             metadata_bytes_per_row,
             row_payload: Layout::new::<RowValues>(),
             byte_payload: Layout::new::<RowBytes>(),
-            startup_arc_controls: 1,
+            startup_arc_controls: 0,
         })
+    }
+
+    /// Computes exact allocator-charged partition bytes across every allocation performed by
+    /// [`PreparedTursoRowsPool::prepare`] by passing each exact allocation [`Layout`] to `charge`.
+    ///
+    /// # Errors
+    /// Returns `ArithmeticOverflow` if any layout or summed charge overflows, or propagates any
+    /// error returned by `charge`.
+    pub fn partition_demand<A: Allocator + Send + Sync + 'static>(
+        self,
+        mut charge: impl FnMut(Layout) -> Result<usize, PreparedTursoRowMemoryError>,
+    ) -> Result<usize, PreparedTursoRowMemoryError> {
+        let overflow = || PreparedTursoRowMemoryError::ArithmeticOverflow;
+        let err = |_| overflow();
+        let allocator_block = SharedAllocator::layout::<A>();
+        let registry = Layout::array::<Option<Cell>>(self.rows).map_err(err)?;
+        let values = Layout::array::<TursoValue>(self.max_columns).map_err(err)?;
+        let descriptors = Layout::array::<Pending>(self.max_columns).map_err(err)?;
+        let bytes = Layout::array::<u8>(self.bytes_per_row).map_err(err)?;
+        let metadata_per_row = Metadata::partition_demand(
+            self.max_columns,
+            self.column_name_bytes,
+            self.column_type_bytes,
+            &mut charge,
+        )?;
+        let per_row = charge(values)?
+            .checked_add(charge(descriptors)?)
+            .and_then(|n| n.checked_add(charge(Owner::<RowValues>::layout()).ok()?))
+            .and_then(|n| n.checked_add(charge(bytes).ok()?))
+            .and_then(|n| n.checked_add(charge(Owner::<RowBytes>::layout()).ok()?))
+            .and_then(|n| n.checked_add(metadata_per_row))
+            .ok_or_else(overflow)?;
+        let all_rows = per_row.checked_mul(self.rows).ok_or_else(overflow)?;
+        charge(allocator_block)?
+            .checked_add(charge(registry)?)
+            .and_then(|n| n.checked_add(all_rows))
+            .and_then(|n| n.checked_add(charge(Owner::<Registry>::layout()).ok()?))
+            .ok_or_else(overflow)
     }
 }
 /// Prepare an empty allocator-backed vector with its complete fixed capacity reserved up front.
@@ -267,9 +538,20 @@ pub struct PreparedTursoRowsPool {
     capacity: PreparedTursoRowsCapacity,
 }
 impl PreparedTursoRowsPool {
-    /// Allocates all registry, value, descriptor and byte backing using the supplied allocator.
-    /// The allocator owner adds one startup `Arc` with payload `Layout::new::<A>()`;
-    /// `Arc` control overhead and allocator rounding are separate from requested vector bytes.
+    /// Computes exact allocator-charged partition bytes for `capacity` using `charge`.
+    ///
+    /// # Errors
+    /// Returns `ArithmeticOverflow` if any layout or summed charge overflows, or propagates any
+    /// error returned by `charge`.
+    pub fn partition_demand<A: Allocator + Send + Sync + 'static>(
+        capacity: PreparedTursoRowsCapacity,
+        charge: impl FnMut(Layout) -> Result<usize, PreparedTursoRowMemoryError>,
+    ) -> Result<usize, PreparedTursoRowMemoryError> {
+        capacity.partition_demand::<A>(charge)
+    }
+
+    /// Allocates all registry, value, descriptor, byte, and self-hosted allocator backing
+    /// using the supplied allocator with zero global-heap `Arc` controls.
     ///
     /// # Errors
     /// Returns a row memory error if demand overflows or any selected allocator reservation fails.
@@ -278,23 +560,23 @@ impl PreparedTursoRowsPool {
         capacity: PreparedTursoRowsCapacity,
     ) -> Result<Self, PreparedTursoRowMemoryError> {
         capacity.demand::<A>()?;
-        let allocator = SharedAllocator(Arc::new(allocator));
-        let mut cells = vector(allocator.clone(), capacity.rows)?;
+        let allocator = SharedAllocator::try_new(allocator)?;
+        let mut cells = vector(allocator.try_clone()?, capacity.rows)?;
         for _ in 0..capacity.rows {
             cells.push(Some(Cell {
                 row: Owner::try_new(
                     RowValues {
-                        values: vector(allocator.clone(), capacity.max_columns)?,
-                        pending: vector(allocator.clone(), capacity.max_columns)?,
+                        values: vector(allocator.try_clone()?, capacity.max_columns)?,
+                        pending: vector(allocator.try_clone()?, capacity.max_columns)?,
                     },
-                    allocator.clone(),
+                    allocator.try_clone()?,
                 )?,
                 bytes: Owner::try_new(
-                    RowBytes(vector(allocator.clone(), capacity.bytes_per_row)?),
-                    allocator.clone(),
+                    RowBytes(vector(allocator.try_clone()?, capacity.bytes_per_row)?),
+                    allocator.try_clone()?,
                 )?,
                 metadata: Metadata::prepare(
-                    allocator.clone(),
+                    allocator.try_clone()?,
                     capacity.max_columns,
                     capacity.column_name_bytes,
                     capacity.column_type_bytes,

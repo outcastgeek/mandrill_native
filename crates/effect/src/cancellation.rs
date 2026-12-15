@@ -221,6 +221,10 @@ impl Drop for Node {
         let mut last = unsafe { ManuallyDrop::take(state) }.into_last();
         while let Some(state) = last {
             let parent = state.detach();
+            // Clear any remaining prepared child-link vector and expired weak links
+            // before resetting the recycled slot for reuse.
+            let remaining_children = std::mem::take(&mut *state.children.lock());
+            drop(remaining_children);
             state.requested.store(false, Ordering::Relaxed);
             drop(state);
             // Direct links can form a chain of selected states. Transfer the
@@ -317,6 +321,16 @@ impl Propagation {
             .filter_map(Link::upgrade)
         {
             if !child.state.requested.swap(true, Ordering::AcqRel) {
+                // Prepared anchors no longer need to retain their parent once this
+                // parent's child links have been drained for propagation.
+                if let ParentLink::Linked(gate) = &child.state.parent {
+                    let mut guard = gate.lock();
+                    if matches!(*guard, Some(Parent::Anchor(_))) {
+                        let parent = guard.take();
+                        drop(guard);
+                        drop(parent);
+                    }
+                }
                 self.push_pending(child);
             }
         }
@@ -591,22 +605,21 @@ impl Cancellation {
     }
 
     /// Registration precedes the flag check, so an intervening request cannot be lost.
-    /// The listener lives inline in the returned future; the event's native
-    /// state and the future owner's storage remain separately accounted.
+    /// Prepared tokens reserve an observer from their prepared notification bank and
+    /// never fall back to global-heap `event_listener` storage on exhaustion.
     ///
-    /// # Returns
-    /// Type: `()`.
-    pub async fn cancelled(&self) {
-        match self.try_cancelled() {
-            Ok(wait) => wait.await,
-            // Arbitrary ordinary callbacks retain the infallible API.
-            // Selected callers preadmit through try_cancelled.
-            Err(_) => self.wait_ordinary().await,
-        }
+    /// # Errors
+    /// Returns a memory error if a prepared token cannot admit an observer slot.
+    pub async fn cancelled(&self) -> Result<(), MemoryError> {
+        self.try_cancelled()?.await;
+        Ok(())
     }
 
     /// Admits a prepared observer when necessary and returns a borrowed wait.
-    pub(crate) fn try_cancelled(&self) -> Result<impl Future<Output = ()> + '_, MemoryError> {
+    ///
+    /// # Errors
+    /// Returns a memory error if a prepared token cannot admit an observer slot.
+    pub fn try_cancelled(&self) -> Result<impl Future<Output = ()> + '_, MemoryError> {
         let observer = if self.is_requested() {
             None
         } else {
@@ -619,7 +632,7 @@ impl Cancellation {
         Ok(async move {
             if let Some(observer) = observer {
                 self.wait_prepared(&observer).await;
-            } else if !self.is_requested() {
+            } else if self.state.observers.is_none() && !self.is_requested() {
                 self.wait_ordinary().await;
             }
         })
@@ -706,6 +719,36 @@ enum CancellationWait {
 }
 
 impl OwnedCancellationWait {
+    /// Poll this preadmitted cancellation observer without creating a nested async state machine.
+    pub fn poll_wait(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        match &mut self.wait {
+            CancellationWait::Ready => std::task::Poll::Ready(()),
+            CancellationWait::Ordinary(listener) => {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if self.cancellation.is_requested() {
+                    self.wait = CancellationWait::Ready;
+                    return std::task::Poll::Ready(());
+                }
+                if std::pin::Pin::new(listener).poll(context).is_ready() {
+                    self.wait = CancellationWait::Ready;
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            CancellationWait::Prepared(observer) => loop {
+                observer.reset();
+                if self.cancellation.is_requested() {
+                    return std::task::Poll::Ready(());
+                }
+                match observer.poll(context) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(()) => {}
+                }
+            },
+        }
+    }
+
     /// Wait using this preadmitted observer and release it after completion.
     pub async fn wait(mut self) {
         self.wait_ref().await;
@@ -714,16 +757,7 @@ impl OwnedCancellationWait {
     /// Borrow the same observer, retaining it if another select branch wins.
     /// Exclusive access serializes callers; cancellation remains ready forever.
     pub async fn wait_ref(&mut self) {
-        match &mut self.wait {
-            CancellationWait::Ready => {}
-            CancellationWait::Ordinary(listener) => {
-                std::sync::atomic::fence(Ordering::SeqCst);
-                if !self.cancellation.is_requested() {
-                    listener.await;
-                }
-            }
-            CancellationWait::Prepared(observer) => self.cancellation.wait_prepared(observer).await,
-        }
+        std::future::poll_fn(|context| self.poll_wait(context)).await;
     }
 }
 
@@ -731,8 +765,12 @@ impl OwnedCancellationWait {
 pub struct PreparedCancellationBank {
     /// Pool of cancellation generations and their observer backing.
     children: SlotPool<'static, State>,
+    /// Optional pool of prepared anchor roots bound to parent tokens without heap allocation.
+    roots: Option<SlotPool<'static, State>>,
     /// Optional pool of bounded child link vectors.
     links: Option<SlotPool<'static, FixedVector<'static, Link>>>,
+    /// Optional pool of parent link vectors attaching bound anchor roots to their parents.
+    parent_links: Option<SlotPool<'static, FixedVector<'static, Link>>>,
 }
 
 /// Caller-provisioned independent cancellation states.
@@ -796,38 +834,103 @@ impl PreparedCancellationPool {
 }
 impl PreparedCancellationBank {
     /// Reports the current usage of cancellation state slots.
-    pub(crate) fn usage(&self) -> SlotPoolUsage {
+    #[must_use]
+    pub fn usage(&self) -> SlotPoolUsage {
         self.children.usage()
     }
+
     /// Measures state slots and their per-state observers for detached operation.
-    pub(crate) fn detached_storage_bytes(
-        nodes: usize,
-        listeners: usize,
-    ) -> Result<Bytes, MemoryError> {
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested storage cannot be represented.
+    pub fn detached_storage_bytes(nodes: usize, listeners: usize) -> Result<Bytes, MemoryError> {
         SlotPool::<State>::storage_bytes(nodes)?.checked_add(
             prepared_notification::Event::storage_bytes(listeners)?.checked_mul(nodes)?,
         )
     }
 
-    /// Measures a bank with one link vector sized for all configured nodes.
-    pub(crate) fn storage_bytes(nodes: usize, listeners: usize) -> Result<Bytes, MemoryError> {
+    /// Measures exact partition bytes (including region allocator headers/padding) for detached operation.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested storage cannot be represented.
+    pub fn detached_partition_bytes(nodes: usize, listeners: usize) -> Result<Bytes, MemoryError> {
+        RegionAllocator::fresh_partition_capacity(SlotPool::<State>::storage_layout(nodes)?)?
+            .checked_add(
+                prepared_notification::Event::partition_bytes(listeners)?.checked_mul(nodes)?,
+            )
+    }
+
+    /// Measures a linked bank with one child link group sized for all configured nodes.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested storage cannot be represented.
+    pub fn storage_bytes(nodes: usize, listeners: usize) -> Result<Bytes, MemoryError> {
         Self::group_storage_bytes(nodes, listeners, 1, nodes)
     }
 
-    /// Measures state, observer, and grouped link storage with checked arithmetic.
-    fn group_storage_bytes(
+    /// Measures exact partition bytes (including region allocator headers/padding) for a single-group linked bank.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested storage cannot be represented.
+    pub fn partition_bytes(nodes: usize, listeners: usize) -> Result<Bytes, MemoryError> {
+        Self::group_partition_bytes(nodes, listeners, 1, nodes)
+    }
+
+    /// Measures state, observer, anchor root, and grouped link storage with checked arithmetic.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested storage cannot be represented.
+    pub fn group_storage_bytes(
         nodes: usize,
         listeners: usize,
         groups: usize,
         links_per_group: usize,
     ) -> Result<Bytes, MemoryError> {
-        let links = std::alloc::Layout::array::<Link>(links_per_group)
-            .map_err(|_| MemoryError::InvalidLayout)?;
+        let links =
+            Layout::array::<Link>(links_per_group).map_err(|_| MemoryError::InvalidLayout)?;
+        let parent_links = Layout::array::<Link>(groups).map_err(|_| MemoryError::InvalidLayout)?;
         Self::detached_storage_bytes(nodes, listeners)?
+            .checked_add(SlotPool::<State>::storage_bytes(groups)?)?
             .checked_add(SlotPool::<FixedVector<'static, Link>>::storage_bytes(
                 groups,
             )?)?
-            .checked_add(Bytes::new(links.size()).checked_mul(groups)?)
+            .checked_add(Bytes::new(links.size()).checked_mul(groups)?)?
+            .checked_add(SlotPool::<FixedVector<'static, Link>>::storage_bytes(
+                groups,
+            )?)?
+            .checked_add(Bytes::new(parent_links.size()).checked_mul(groups)?)
+    }
+
+    /// Measures exact partition bytes (including region allocator headers/padding) for a grouped linked bank.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested storage cannot be represented.
+    pub fn group_partition_bytes(
+        nodes: usize,
+        listeners: usize,
+        groups: usize,
+        links_per_group: usize,
+    ) -> Result<Bytes, MemoryError> {
+        let links_layout =
+            Layout::array::<Link>(links_per_group).map_err(|_| MemoryError::InvalidLayout)?;
+        let parent_links_layout =
+            Layout::array::<Link>(groups).map_err(|_| MemoryError::InvalidLayout)?;
+        let link_pool =
+            RegionAllocator::fresh_partition_capacity(
+                SlotPool::<FixedVector<'static, Link>>::storage_layout(groups)?,
+            )?;
+        let root_pool =
+            RegionAllocator::fresh_partition_capacity(SlotPool::<State>::storage_layout(groups)?)?;
+        let links_vecs =
+            RegionAllocator::fresh_partition_capacity(links_layout)?.checked_mul(groups)?;
+        let parent_vecs =
+            RegionAllocator::fresh_partition_capacity(parent_links_layout)?.checked_mul(groups)?;
+        Self::detached_partition_bytes(nodes, listeners)?
+            .checked_add(root_pool)?
+            .checked_add(link_pool)?
+            .checked_add(links_vecs)?
+            .checked_add(link_pool)?
+            .checked_add(parent_vecs)
     }
 
     /// Prepares a bank whose generations cannot be linked to parents.
@@ -857,7 +960,9 @@ impl PreparedCancellationBank {
                 }
                 Ok(state)
             })?,
+            roots: None,
             links: None,
+            parent_links: None,
         })
     }
 
@@ -871,7 +976,7 @@ impl PreparedCancellationBank {
         Self::prepare_groups(memory, region, nodes, listeners, 1, nodes)
     }
 
-    /// Prepares a linked bank and the configured pool of child vectors.
+    /// Prepares a linked bank and the configured pool of anchor roots and child link vectors.
     pub(crate) fn prepare_groups(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -882,23 +987,83 @@ impl PreparedCancellationBank {
     ) -> Result<Self, MemoryError> {
         Self::group_storage_bytes(nodes, listeners, groups, links_per_group)?;
         let mut bank = Self::prepare_nodes(memory, region, nodes, listeners, true)?;
+        bank.roots = Some(memory.slots(region, groups, |_| {
+            let mut state = State::new(None, None, None);
+            state.parent = ParentLink::Linked(Gate::new(None, true));
+            Ok(state)
+        })?);
         bank.links = Some(memory.slots(region, groups, |_| {
             FixedVector::prepare(memory.allocator(region)?, links_per_group)
+        })?);
+        bank.parent_links = Some(memory.slots(region, groups, |_| {
+            FixedVector::prepare(memory.allocator(region)?, groups)
         })?);
         Ok(bank)
     }
 
-    /// Reserves a link vector and binds it to an ordinary loader root.
+    /// Reserves a prepared anchor root and link vector, linking strictly within prepared storage.
     pub(crate) fn bind(&self, parent: &Cancellation) -> Result<LoaderCancellation, MemoryError> {
         let children = self.children.try_clone()?;
+        let roots = self
+            .roots
+            .as_ref()
+            .ok_or(MemoryError::UnsupportedRunContract)?;
         let links = self
             .links
             .as_ref()
-            .ok_or(MemoryError::UnsupportedRunContract)?
-            .checkout()?;
+            .ok_or(MemoryError::UnsupportedRunContract)?;
+        let parent_links = self
+            .parent_links
+            .as_ref()
+            .ok_or(MemoryError::UnsupportedRunContract)?;
+        let root_links = links.checkout()?;
+        let root_slot = roots.checkout()?.share();
+        let link = Link {
+            address: root_slot.address(),
+            child: Child::Prepared(root_slot.downgrade()?),
+        };
+        let root = Cancellation {
+            state: Node::prepared(root_slot),
+        };
+        {
+            let mut root_children = root.state.children.lock();
+            root_children.prepared = Some(root_links);
+            root_children.return_when_empty = false;
+        }
+        let ParentLink::Linked(root_parent) = &root.state.parent else {
+            return Err(MemoryError::UnsupportedRunContract);
+        };
+        let previous = root_parent
+            .lock()
+            .replace(Parent::Anchor(parent.try_clone()?));
+        drop(previous);
+        let requested = {
+            let mut children_gate = parent.state.children.lock();
+            if parent.is_requested() {
+                true
+            } else {
+                if children_gate.prepared.is_none() {
+                    children_gate.prepared = Some(parent_links.checkout()?);
+                    children_gate.return_when_empty = true;
+                }
+                children_gate
+                    .prepared
+                    .as_mut()
+                    .ok_or(MemoryError::ConstructionUnbound)?
+                    .push(link)
+                    .map_err(|_| MemoryError::NoSlot)?;
+                false
+            }
+        };
+        if requested {
+            // Release parent anchor and link list immediately since parent is already requested.
+            let _ = root.request();
+            let detached = root.state.detach();
+            drop(detached);
+        }
         Ok(LoaderCancellation {
             children: LoaderChildren::Provisioned(children),
-            root: parent.ordinary_child(Some(links))?,
+            root,
         })
     }
 
@@ -991,11 +1156,17 @@ impl PreparedCancellationBank {
         Ok(child)
     }
 
-    /// Retains the state and optional link pools without copying their contents.
+    /// Retains the state, anchor root, and optional link pools without copying their contents.
     pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             children: self.children.try_clone()?,
+            roots: self.roots.as_ref().map(SlotPool::try_clone).transpose()?,
             links: self.links.as_ref().map(SlotPool::try_clone).transpose()?,
+            parent_links: self
+                .parent_links
+                .as_ref()
+                .map(SlotPool::try_clone)
+                .transpose()?,
         })
     }
 }

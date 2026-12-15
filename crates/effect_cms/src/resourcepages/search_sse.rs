@@ -1,13 +1,65 @@
 //! Search replacement and ordered pagination patches over the native reply body.
-use crate::rendering::datastar::{component_patch_event, event_stream_reply, signal_patch_event};
+use crate::rendering::{
+    PaginationError,
+    datastar::{component_patch_event, event_stream_reply, signal_patch_event},
+};
 use crate::{
     commands::InputBytes,
     definitions::{Registry, ResourceKind},
     routing::RoutePathBuilder,
 };
+use effect::{JsonWriter, JsonWriterPolicy, SchemaIssue, SchemaIssueKind, memory::MemoryError};
 use effect_server::{Reply, Request};
 use maud::Markup;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+
+/// Typed failure validating pagination parameters or encoding Datastar search SSE signal JSON.
+#[derive(Debug)]
+pub enum SearchSseError {
+    /// Pagination inputs were invalid or out of range.
+    Pagination(
+        /// Underlying pagination validation failure.
+        PaginationError,
+    ),
+    /// Encoding signal JSON through [`JsonWriter`] failed.
+    SignalEncoding(
+        /// Underlying schema/memory error from JSON serialization.
+        SchemaIssue,
+    ),
+}
+
+impl fmt::Display for SearchSseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pagination(error) => fmt::Display::fmt(error, formatter),
+            Self::SignalEncoding(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for SearchSseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pagination(error) => Some(error),
+            Self::SignalEncoding(error) => Some(error),
+        }
+    }
+}
+
+impl From<PaginationError> for SearchSseError {
+    fn from(error: PaginationError) -> Self {
+        Self::Pagination(error)
+    }
+}
+
+impl From<SchemaIssue> for SearchSseError {
+    fn from(error: SchemaIssue) -> Self {
+        Self::SignalEncoding(error)
+    }
+}
 /// Query parameter selecting search replacement behavior.
 pub const RESOURCE_SEARCH_PATCH_MODE_QUERY: &str = "patch";
 /// Query value requesting replacement rather than appended results.
@@ -68,8 +120,11 @@ pub fn is_resource_search_replace_request(request: Option<&Request>) -> bool {
             .eq_ignore_ascii_case(RESOURCE_SEARCH_PATCH_MODE_REPLACE.as_bytes())
     })
 }
-#[must_use]
 /// Publish an outer component replacement followed by updated pagination/loading signals.
+///
+/// # Errors
+///
+/// Returns [`SchemaIssue`] if the signal JSON exceeds representable [`JsonWriter`] bounds.
 pub fn write_resource_search_replacement<E: Send + 'static, R: Send + Sync + 'static>(
     selector: &str,
     component: Markup,
@@ -78,7 +133,7 @@ pub fn write_resource_search_replacement<E: Send + 'static, R: Send + Sync + 'st
     loading_signal: &str,
     has_more_signal: &str,
     has_more: bool,
-) -> Reply<E, R> {
+) -> Result<Reply<E, R>, SchemaIssue> {
     write_resource_search_replacement_with_mode(
         selector,
         component,
@@ -106,68 +161,89 @@ pub struct ResourceSearchReplacementSignals<'a> {
     /// Whether more pages are available.
     pub has_more: bool,
 }
-/// Borrowed signal value serialized directly into a JSON object without DOM allocation.
+/// Borrowed signal value serialized directly into a JSON object via [`JsonWriter`].
 #[derive(Clone, Copy)]
 enum ReplacementSignalValue<'a> {
-    Text(&'a str),
-    Bool(bool),
+    /// Borrowed string signal value.
+    Text(
+        /// String payload written with JSON escaping.
+        &'a str,
+    ),
+    /// Boolean signal value.
+    Bool(
+        /// Boolean payload written as `true` or `false`.
+        bool,
+    ),
 }
 
-impl serde::Serialize for ReplacementSignalValue<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Text(value) => serializer.serialize_str(value),
-            Self::Bool(value) => serializer.serialize_bool(*value),
+/// Compute the exact UTF-8 byte length emitted by [`JsonWriter::string`] for one string.
+fn json_quoted_bytes(value: &str) -> Option<usize> {
+    let mut bytes = 2_usize;
+    for character in value.chars() {
+        let encoded = match character {
+            '"' | '\\' | '\n' | '\r' | '\t' => 2,
+            c if c <= '\u{001f}' => 6,
+            c => c.len_utf8(),
+        };
+        bytes = bytes.checked_add(encoded)?;
+    }
+    Some(bytes)
+}
+
+/// Exact byte length of one JSON boolean token (`true` or `false`).
+const fn json_bool_bytes(value: bool) -> usize {
+    if value { 4 } else { 5 }
+}
+
+/// Encode a flat slice of `(key, value)` signal entries using [`JsonWriter`] with exact capacity.
+fn encode_signal_entries(
+    entries: &[(&str, ReplacementSignalValue<'_>)],
+) -> Result<String, SchemaIssue> {
+    let overflow = || SchemaIssue::new(SchemaIssueKind::Memory(MemoryError::ArithmeticOverflow));
+    let mut exact = 2_usize;
+    for (index, &(key, value)) in entries.iter().enumerate() {
+        if index > 0 {
+            exact = exact.checked_add(1).ok_or_else(overflow)?;
+        }
+        let key_bytes = json_quoted_bytes(key).ok_or_else(overflow)?;
+        let value_bytes = match value {
+            ReplacementSignalValue::Text(text) => json_quoted_bytes(text).ok_or_else(overflow)?,
+            ReplacementSignalValue::Bool(flag) => json_bool_bytes(flag),
+        };
+        exact = exact
+            .checked_add(key_bytes)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(value_bytes))
+            .ok_or_else(overflow)?;
+    }
+    let bytes = NonZeroUsize::new(exact).ok_or_else(overflow)?;
+    let depth = NonZeroUsize::MIN.saturating_add(1);
+    let mut writer = JsonWriter::new(JsonWriterPolicy { bytes, depth });
+    writer.begin_object()?;
+    for &(key, value) in entries {
+        writer.property(key)?;
+        match value {
+            ReplacementSignalValue::Text(text) => writer.string(text)?,
+            ReplacementSignalValue::Bool(flag) => writer.boolean(flag)?,
         }
     }
+    writer.end_object()?;
+    let encoded = writer.finish()?;
+    String::from_utf8(encoded)
+        .map_err(|_| SchemaIssue::new(SchemaIssueKind::Memory(MemoryError::UnsupportedRunContract)))
 }
 
-/// Direct sorted-key JSON serializer matching `BTreeMap` overwrite semantics for 3 replacement signals.
-struct ReplacementSignalsJson<'a> {
-    entries: [(&'a str, ReplacementSignalValue<'a>); 3],
-}
-
-impl serde::Serialize for ReplacementSignalsJson<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        // Preserve `BTreeMap::insert` last-write-wins order before sorting keys.
-        let mut ordered: [Option<(&str, ReplacementSignalValue<'_>)>; 3] = [None, None, None];
-        let mut count = 0usize;
-        for &(key, value) in &self.entries {
-            if let Some(existing) = ordered
-                .iter_mut()
-                .take(count)
-                .flatten()
-                .find(|(existing_key, _)| *existing_key == key)
-            {
-                existing.1 = value;
-            } else if let Some(slot) = ordered.get_mut(count) {
-                *slot = Some((key, value));
-                count += 1;
-            }
-        }
-        let active = ordered.get_mut(..count).unwrap_or_default();
-        active.sort_unstable_by(|left, right| {
-            let left_key = left.map_or("", |(key, _)| key);
-            let right_key = right.map_or("", |(key, _)| key);
-            left_key.cmp(right_key)
-        });
-        let mut map = serializer.serialize_map(Some(count))?;
-        for (key, value) in active.iter().flatten() {
-            map.serialize_entry(key, value)?;
-        }
-        map.end()
-    }
-}
-
-#[must_use]
 /// Publish the selected component patch mode before JSON-encoded pagination/loading signals.
+///
+/// # Errors
+///
+/// Returns [`SchemaIssue`] if the signal JSON exceeds representable [`JsonWriter`] bounds.
 pub fn write_resource_search_replacement_with_mode<E: Send + 'static, R: Send + Sync + 'static>(
     selector: &str,
     component: impl std::borrow::Borrow<Markup>,
     signals: &ResourceSearchReplacementSignals<'_>,
     mode: &str,
-) -> Reply<E, R> {
+) -> Result<Reply<E, R>, SchemaIssue> {
     let ResourceSearchReplacementSignals {
         url_signal,
         next_url,
@@ -177,21 +253,23 @@ pub fn write_resource_search_replacement_with_mode<E: Send + 'static, R: Send + 
     } = *signals;
     let component: &Markup = std::borrow::Borrow::borrow(&component);
     let append_url = resource_append_sse_url(next_url);
-    let signals_json = ReplacementSignalsJson {
-        entries: [
-            (url_signal, ReplacementSignalValue::Text(&append_url)),
-            (loading_signal, ReplacementSignalValue::Bool(false)),
-            (has_more_signal, ReplacementSignalValue::Bool(has_more)),
-        ],
-    };
-    let payload = serde_json::to_string(&signals_json).unwrap_or_default();
-    event_stream_reply(vec![
+    let mut ordered = BTreeMap::new();
+    ordered.insert(url_signal, ReplacementSignalValue::Text(&append_url));
+    ordered.insert(loading_signal, ReplacementSignalValue::Bool(false));
+    ordered.insert(has_more_signal, ReplacementSignalValue::Bool(has_more));
+    let entries: Vec<_> = ordered.into_iter().collect();
+    let payload = encode_signal_entries(&entries)?;
+    Ok(event_stream_reply(vec![
         component_patch_event(selector, mode, component),
         signal_patch_event(&payload),
-    ])
+    ]))
 }
-#[must_use]
+
 /// Append components in order, then update the next URL or clear the remaining-page flag and loading state.
+///
+/// # Errors
+///
+/// Returns [`SchemaIssue`] if the signal JSON exceeds representable [`JsonWriter`] bounds.
 pub fn write_paginated_component_stream<E: Send + 'static, R: Send + Sync + 'static>(
     selector: &str,
     components: &[Markup],
@@ -200,18 +278,24 @@ pub fn write_paginated_component_stream<E: Send + 'static, R: Send + Sync + 'sta
     loading_signal: &str,
     has_more_signal: &str,
     has_more: bool,
-) -> Reply<E, R> {
-    let mut events = Vec::with_capacity(components.len() + 1);
+) -> Result<Reply<E, R>, SchemaIssue> {
+    let mut events = Vec::with_capacity(components.len().saturating_add(1));
     for component in components {
         events.push(component_patch_event(selector, "append", component));
     }
     let payload = if has_more {
-        format!("{{\"{url_signal}\":\"{next_url}\",\"{loading_signal}\":false}}")
+        encode_signal_entries(&[
+            (url_signal, ReplacementSignalValue::Text(next_url)),
+            (loading_signal, ReplacementSignalValue::Bool(false)),
+        ])?
     } else {
-        format!("{{\"{has_more_signal}\":false,\"{loading_signal}\":false}}")
+        encode_signal_entries(&[
+            (has_more_signal, ReplacementSignalValue::Bool(false)),
+            (loading_signal, ReplacementSignalValue::Bool(false)),
+        ])?
     };
     events.push(signal_patch_event(&payload));
-    event_stream_reply(events)
+    Ok(event_stream_reply(events))
 }
 /// Rendered page fragments, route inputs, and client signal names for append-stream publication.
 pub struct ResourcePaginatedComponentStreamOptions {
@@ -223,11 +307,11 @@ pub struct ResourcePaginatedComponentStreamOptions {
     pub kind: ResourceKind,
     /// Whether to use management routes for pagination.
     pub manage: bool,
-    /// Current page number, clamped to at least one for next-page calculation.
+    /// Validated 1-based current page number within `1..=total_pages`.
     pub page: i64,
-    /// Item count per page; a nonpositive size yields one total page.
+    /// Positive item count per page.
     pub page_size: i64,
-    /// Total matching row count used for ceiling page calculation.
+    /// Non-negative total matching row count used for ceiling page calculation.
     pub total: i64,
     /// Component selector targeted by each append patch.
     pub selector: String,
@@ -242,32 +326,45 @@ pub struct ResourcePaginatedComponentStreamOptions {
     /// Optional resolver of named resource pagination routes.
     pub route_path: Option<RoutePathBuilder>,
 }
-#[must_use]
+
 /// Compute the next page destination and publish ordered append patches with pagination signals.
+///
+/// # Errors
+///
+/// Returns [`SearchSseError::Pagination`] when `page_size <= 0`, `total < 0`, `page` is outside
+/// `1..=total_pages`, or page arithmetic overflows, or [`SearchSseError::SignalEncoding`] if
+/// encoding signal JSON fails.
 pub fn write_resource_paginated_component_stream<E: Send + 'static, R: Send + Sync + 'static>(
     options: impl std::borrow::Borrow<ResourcePaginatedComponentStreamOptions>,
-) -> Reply<E, R> {
+) -> Result<Reply<E, R>, SearchSseError> {
     let options: &ResourcePaginatedComponentStreamOptions = std::borrow::Borrow::borrow(&options);
-    let page = options.page.max(1);
-    let pages = if options.total <= 0 || options.page_size <= 0 {
-        1
-    } else {
-        options.total / options.page_size + i64::from(options.total % options.page_size != 0)
-    };
-    let has_more = page < pages;
+    let pages = crate::rendering::calc_total_pages(options.total, options.page_size)?;
+    if options.page < 1 || options.page > pages {
+        return Err(SearchSseError::Pagination(
+            PaginationError::PageOutOfRange {
+                page: options.page,
+                total_pages: pages,
+            },
+        ));
+    }
+    let has_more = options.page < pages;
     let next = if has_more {
+        let next_page = options
+            .page
+            .checked_add(1)
+            .ok_or(PaginationError::Overflow)?;
         resource_append_sse_url(&crate::routing::build_resource_sse_url_for_kind(
             &options.request,
             options.resources.as_deref(),
             &options.kind,
             options.manage,
-            page.wrapping_add(1),
+            next_page,
             options.route_path.as_ref(),
         ))
     } else {
         String::new()
     };
-    write_paginated_component_stream(
+    Ok(write_paginated_component_stream(
         &options.selector,
         &options.components,
         &next,
@@ -275,13 +372,17 @@ pub fn write_resource_paginated_component_stream<E: Send + 'static, R: Send + Sy
         &options.loading_signal,
         &options.has_more_signal,
         has_more,
-    )
+    )?)
 }
-#[must_use]
+
 /// Publish a resource list page through the canonical paginated append-stream writer.
+///
+/// # Errors
+///
+/// Returns [`SearchSseError`] on invalid pagination inputs or signal JSON encoding failure.
 pub fn write_resource_list_component_stream<E: Send + 'static, R: Send + Sync + 'static>(
     options: ResourcePaginatedComponentStreamOptions,
-) -> Reply<E, R> {
+) -> Result<Reply<E, R>, SearchSseError> {
     write_resource_paginated_component_stream(options)
 }
 

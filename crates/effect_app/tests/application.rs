@@ -99,13 +99,19 @@ fn app(directory: &Directory) -> Result<LiveApp, String> {
 fn run(
     app: &LiveApp,
     scopes: &scope_memory::ScopeMemory<AppError>,
-) -> Exit<effect_app::Report, effect::SharedValue<AppError>> {
+) -> Result<Exit<effect_app::Report, effect::SharedValue<AppError>>, String> {
+    let frames = scopes
+        .frames
+        .try_clone()
+        .map_err(|error| format!("scope frames clone failed: {error:?}"))?;
     app.runtime.block_on(async {
         let outcome = application(&scopes.storage, &scopes.execution)
-            .run_cancellable_with_frames(Arc::clone(&app.env), scopes.frames.try_clone().unwrap())
+            .run_cancellable_with_frames(Arc::clone(&app.env), frames)
             .await;
-        app.drain().await.expect("application providers drain");
-        outcome
+        app.drain()
+            .await
+            .map_err(|error| format!("application providers drain failed: {error:?}"))?;
+        Ok(outcome)
     })
 }
 
@@ -210,6 +216,7 @@ fn managed_startup_refuses_an_arena_smaller_than_its_required_workspaces() -> Re
     Ok(())
 }
 #[test]
+#[allow(clippy::too_many_lines)]
 /// Verify that actual file application commits result and telemetry failure preserves success.
 fn actual_file_application_commits_result_and_telemetry_failure_preserves_success()
 -> Result<(), String> {
@@ -252,7 +259,7 @@ fn actual_file_application_commits_result_and_telemetry_failure_preserves_succes
         |event| Ok(Some(effect::SpanId::new(Arc::clone(&event.name)))),
         |_| Err(Defect::from(LibraryDefect::ProviderClosed)),
     );
-    let outcome = run(&app, &scopes);
+    let outcome = run(&app, &scopes)?;
     assert!(matches!(outcome,Exit::Success(report) if report.sum==6));
     assert_eq!(
         std::fs::read_to_string(&app.env.files.output)
@@ -283,16 +290,14 @@ fn actual_file_application_commits_result_and_telemetry_failure_preserves_succes
             effect: effect::Effect::trace_context(),
         },
     };
-    let outcome = app
-        .runtime
-        .block_on(annotated.clone().run(Arc::clone(&app.env)));
+    let outcome = app.runtime.block_on(annotated.run(Arc::clone(&app.env)));
     assert!(
         matches!(outcome, Exit::Fail(error) if error.with(|error| matches!(
         error,
         AppError::Memory(effect::memory::MemoryError::MissingRuntimeStorage)
     )).unwrap_or(false))
     );
-    assert!(diagnostics.drain().is_empty());
+    assert_eq!(diagnostics.drain().len(), 0);
     let frames = scopes
         .frames
         .try_clone()
@@ -327,7 +332,7 @@ fn actual_file_application_commits_result_and_telemetry_failure_preserves_succes
     std::fs::write(&files.input, r#"{"samples":[1,2,3]}"#).map_err(|error| error.to_string())?;
     std::fs::create_dir(&files.output).map_err(|error| error.to_string())?;
     assert!(
-        matches!(run(&failure_app, &scopes), Exit::Fail(error) if error
+        matches!(run(&failure_app, &scopes)?, Exit::Fail(error) if error
         .with(|error| matches!(error, AppError::Io(_)))
         .unwrap_or(false))
     );
@@ -361,7 +366,7 @@ fn malformed_domain_input_exhausted_io_and_precancellation_start_no_commit() -> 
             std::fs::write(&app.env.files.input, text)
                 .map_err(|error| format!("fixture failed: {error:?}"))?;
         }
-        let outcome = run(&app, &scopes);
+        let outcome = run(&app, &scopes)?;
         match outcome {
             Exit::Fail(error) => assert!(
                 error
@@ -389,7 +394,7 @@ fn malformed_domain_input_exhausted_io_and_precancellation_start_no_commit() -> 
     let directory = Directory::new()?;
     let app = start(&directory)?;
     assert!(app.env.cancellation.request());
-    assert!(matches!(run(&app, &scopes), Exit::Interrupted));
+    assert!(matches!(run(&app, &scopes)?, Exit::Interrupted));
     assert!(!app.env.files.output.exists());
     Ok(())
 }
@@ -401,10 +406,15 @@ fn provider_child_failure_is_reported_and_every_cleanup_detail_is_rendered() -> 
     let app = app(&directory)?;
     std::fs::write(&app.env.files.input, r#"{"samples":[1]}"#)
         .map_err(|error| format!("fixture failed: {error:?}"))?;
+    let drain = app
+        .env
+        .cpu
+        .stop()
+        .map_err(|error| format!("provider stop failed: {error:?}"))?;
     app.runtime
-        .block_on(app.env.cpu.stop().wait())
-        .expect("provider drains");
-    let outcome = run(&app, &scopes);
+        .block_on(drain.wait())
+        .map_err(|error| format!("provider drain failed: {error:?}"))?;
+    let outcome = run(&app, &scopes)?;
     assert!(
         matches!(outcome,Exit::Die(defect) if defect.kind()==effect::DefectKind::Library(LibraryDefect::ProviderClosed))
     );

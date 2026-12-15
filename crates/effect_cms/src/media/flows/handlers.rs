@@ -11,6 +11,7 @@ use crate::attachments::{
     InitializeForm, attach_asset_ids_to_attachment_inputs, initialize_media_form,
     media_selected_asset_ids, promote_attachment_input, remove_attachment_input,
 };
+use crate::media::MediaError;
 use crate::media::surface::{MediaPatch, media_datastar_request, media_query_from_request};
 use effect_server::{BodyStatus, reply};
 use http::{HeaderName, HeaderValue, StatusCode};
@@ -29,36 +30,84 @@ pub fn resolve_media_flow_surface(
     resolve.map_or_default(|resolve| resolve(request, form))
 }
 /// Invokes the configured error renderer or sends plain text containing the status reason.
+///
+/// # Errors
+/// Returns [`MediaError::InvalidStatus`] if `status` is not a valid body-bearing HTTP status code.
 pub fn render_media_flow_error<E: Send + 'static, R: Send + Sync + 'static>(
     request: &Request,
     status: u16,
     message: &str,
     render: Option<&MediaFlowErrorRenderer<E, R>>,
-) -> Effect<Reply<E, R>, E, R> {
+) -> Result<Effect<Reply<E, R>, E, R>, MediaError> {
+    let code = StatusCode::from_u16(status).map_err(|_| MediaError::InvalidStatus(status))?;
+    let body_status = BodyStatus::new(code).map_err(|_| MediaError::InvalidStatus(status))?;
     if let Some(render) = render {
-        return render(request, status, message.trim());
+        return Ok(render(request, status, message.trim()));
     }
-    effect_sync! { body: move || {
-        let code=StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        reply! { status(BodyStatus::new(code).unwrap_or(BodyStatus::Ok));
+    Ok(effect_sync! { body: move || {
+        reply! { status(body_status);
             header(HeaderName::from_static("x-content-type-options"),HeaderValue::from_static("nosniff"));
-            text(format!("{}\n",code.canonical_reason().unwrap_or_default())); }
-    }}
+            text(format!("{}\n",code.canonical_reason().map_or("", |reason| reason))); }
+    }})
 }
+
 /// Builds a redirect to the trimmed path through the request's access policy.
+///
+/// # Errors
+/// Returns [`MediaError::InvalidStatus`] if `303 See Other` is rejected as a body-bearing HTTP status.
 pub fn redirect<E: Send + 'static, R: Send + Sync + 'static>(
     request: &Request,
     path: &str,
-) -> Effect<Reply<E, R>, E, R> {
+) -> Result<Effect<Reply<E, R>, E, R>, MediaError> {
+    let status = BodyStatus::new(StatusCode::SEE_OTHER)
+        .map_err(|_| MediaError::InvalidStatus(StatusCode::SEE_OTHER.as_u16()))?;
     let path = path.trim().to_owned();
     let resolve =
         Arc::new(move |request: &Request| crate::access::resolved_redirect_target(request, &path))
             as crate::access::AccessPathBuilder;
-    crate::access::new_redirect_access_response(
+    Ok(crate::access::new_redirect_access_response(
         Some(resolve),
-        BodyStatus::new(StatusCode::SEE_OTHER).unwrap_or(BodyStatus::Ok),
-    )(request)
+        status,
+    )(request))
 }
+
+/// Fail a media flow effect by converting a [`MediaError`] through `io.on_form_error`.
+fn fail_media_error<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    io: &MediaFlowIO<E, R>,
+    error: &MediaError,
+) -> Effect<A, E, R> {
+    let error = error.clone();
+    let on_error = io.on_form_error.clone();
+    effect::effect_fail! {
+        error: on_error(error.to_server_error()),
+    }
+}
+
+/// Render a media flow error reply, failing via `io.on_form_error` if `status` is invalid.
+fn flow_error<E: Send + 'static, R: Send + Sync + 'static>(
+    request: &Request,
+    status: u16,
+    message: &str,
+    io: &MediaFlowIO<E, R>,
+) -> Effect<Reply<E, R>, E, R> {
+    match render_media_flow_error(request, status, message, io.write_error.as_ref()) {
+        Ok(program) => program,
+        Err(error) => fail_media_error(io, &error),
+    }
+}
+
+/// Render a media flow redirect reply, failing via `io.on_form_error` if status validation fails.
+fn flow_redirect<E: Send + 'static, R: Send + Sync + 'static>(
+    request: &Request,
+    path: &str,
+    io: &MediaFlowIO<E, R>,
+) -> Effect<Reply<E, R>, E, R> {
+    match redirect(request, path) {
+        Ok(program) => program,
+        Err(error) => fail_media_error(io, &error),
+    }
+}
+
 /// Runs a continuation with supplied or parsed form values, or renders a bad-request reply for a parse diagnostic.
 pub fn form_flow<E: Send + 'static, R: Send + Sync + 'static>(
     request: &Request,
@@ -77,10 +126,9 @@ pub fn form_flow<E: Send + 'static, R: Send + Sync + 'static>(
             Some(form) => run(&request, form)?,
             None => {
                 let on_error = io.on_form_error.clone();
-                let write_error = io.write_error.clone();
                 let initialized = initialize_media_form(&request, io.form_policy, InitializeForm::ParseForm, move |error| on_error(error))?;
                 if initialized.1.is_some() {
-                    render_media_flow_error(&request, 400, &bad, write_error.as_ref())?
+                    flow_error(&request, 400, &bad, &io)?
                 } else {
                     run(&request, Arc::new(initialized.0))?
                 }
@@ -108,7 +156,7 @@ fn with_default_role(
         .into_iter()
         .map(|role| role.trim())
         .find(|role| !role.is_empty())
-        .unwrap_or_default();
+        .unwrap_or_else(InputBytes::default);
     surface
 }
 fn value(request: &Request, form: &ByteFormData, key: &str) -> InputBytes {
@@ -126,7 +174,7 @@ pub fn handle_media_picker_search<E: Send + 'static, R: Send + Sync + 'static>(
     options: MediaPickerSearchFlowOptions<E, R>,
 ) -> Effect<Reply<E, R>, E, R> {
     if !media_datastar_request(request) {
-        return redirect(request, &options.redirect_path);
+        return flow_redirect(request, &options.redirect_path, &options.io);
     }
     let io = options.io.clone();
     let bad = options.bad_request_message.clone();
@@ -143,15 +191,27 @@ pub fn handle_media_picker_search<E: Send + 'static, R: Send + Sync + 'static>(
             effect! {
                 let request_capture = request.try_clone();let form=form.clone();let options=options.clone();
                 let request = crate::media::assets::checked_media_capture(request_capture)?;
-                match (options.build_page,options.render_picker,options.io.write_patch) {
+                match (options.build_page.clone(),options.render_picker.clone(),options.io.write_patch.clone()) {
                     (Some(build),Some(render),Some(write))=>{
-                        let page=effect! { either; program: build(&request,media_query_from_request(&request,Some(&form),options.page_size),String::new(),form), }?;
-                        match page {
-                            Ok(page)=>write(&request,page.root_id.clone().into(),"inner".into(),render(page))?,
-                            Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                        match media_query_from_request(&request,Some(&form),options.page_size) {
+                            Err(MediaError::InvalidPage(_) | MediaError::Overflow(_)) => flow_error(&request,400,&options.bad_request_message,&options.io)?,
+                            Err(error) => fail_media_error(&options.io,&error)?,
+                            Ok(query) => {
+                                let page=effect! { either; program: build(&request,query,String::new(),form), }?;
+                                match page {
+                                    Ok(page)=>{
+                                        let root_id: InputBytes = page.root_id.clone().into();
+                                        match render(page) {
+                                            Ok(markup)=>write(&request,root_id,"inner".into(),markup)?,
+                                            Err(error)=>fail_media_error(&options.io,&error)?,
+                                        }
+                                    }
+                                    Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
+                                }
+                            }
                         }
                     }
-                    _=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                    _=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                 }
             }
         }),
@@ -178,27 +238,41 @@ pub fn handle_media_picker_attach<E: Send + 'static, R: Send + Sync + 'static>(
             effect! {
                 let request_capture = request.try_clone();let form=form.clone();let options=options.clone();
                 let request = crate::media::assets::checked_media_capture(request_capture)?;
-                match (options.build_page,options.render_picker,options.current_inputs,options.preview_items,
-                    options.build_manager,options.render_manager,options.io.write_patch,options.io.write_patches) {
+                match (options.build_page.clone(),options.render_picker.clone(),options.current_inputs.clone(),options.preview_items.clone(),
+                    options.build_manager.clone(),options.render_manager.clone(),options.io.write_patch.clone(),options.io.write_patches.clone()) {
                     (Some(build),Some(render_picker),Some(current),Some(preview),Some(manager),Some(render),Some(write),Some(writes))=>{
                         let surface=with_default_role(&request,resolve_media_flow_surface(&request,&form,options.surface.as_ref()),options.default_role.as_ref());
                         let requested=effect! { either; program: current(&request,surface.clone(),form.clone()), }?;
                         match requested {
-                            Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                            Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                             Ok(inputs)=>{
                                 let selected=media_selected_asset_ids(Some(&form));
                                 if selected.is_empty() {
-                                    let page=effect! { either; program: build(&request,media_query_from_request(&request,Some(&form),options.page_size),options.no_selection_message,form), }?;
-                                    match page { Ok(page)=>write(&request,page.root_id.clone().into(),"inner".into(),render_picker(page))?,
-                                        Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())? }
+                                    match media_query_from_request(&request,Some(&form),options.page_size) {
+                                        Err(MediaError::InvalidPage(_) | MediaError::Overflow(_)) => flow_error(&request,400,&options.bad_request_message,&options.io)?,
+                                        Err(error) => fail_media_error(&options.io,&error)?,
+                                        Ok(query) => {
+                                            let page=effect! { either; program: build(&request,query,options.no_selection_message,form), }?;
+                                            match page {
+                                                Ok(page)=>{
+                                                    let root_id: InputBytes = page.root_id.clone().into();
+                                                    match render_picker(page) {
+                                                        Ok(markup)=>write(&request,root_id,"inner".into(),markup)?,
+                                                        Err(error)=>fail_media_error(&options.io,&error)?,
+                                                    }
+                                                }
+                                                Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
+                                            }
+                                        }
+                                    }
                                 } else {
                                     let roles = roles_with_normalizer(options.role_options, options.normalize_role.as_ref());
                                     let next=attach_asset_ids_to_attachment_inputs(&inputs,&selected,role(&surface.role,options.normalize_role.as_ref()),&roles);
                                     let items=effect! { either; program: preview(&request,next), }?;
                                     match items {
-                                        Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                                        Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                                         Ok(items)=>match manager(&request,&form,surface.clone(),items) {
-                                            None=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                                            None=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                                             Some(manager)=>{
                                                 let section=manager.mounts.section_id.clone();let root=manager.mounts.picker_root_id.clone();
                                                 let component=render(manager);
@@ -211,7 +285,7 @@ pub fn handle_media_picker_attach<E: Send + 'static, R: Send + Sync + 'static>(
                             }
                         }
                     }
-                    _=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                    _=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                 }
             }
         }),
@@ -238,12 +312,12 @@ pub fn handle_media_attachment_mutation<E: Send + 'static, R: Send + Sync + 'sta
             effect! {
                 let request_capture = request.try_clone();let form=form.clone();let options=options.clone();
                 let request = crate::media::assets::checked_media_capture(request_capture)?;
-                match (options.current_inputs,options.preview_items,options.build_manager,options.render_manager,options.io.write_patch) {
+                match (options.current_inputs.clone(),options.preview_items.clone(),options.build_manager.clone(),options.render_manager.clone(),options.io.write_patch.clone()) {
                     (Some(current),Some(preview),Some(manager),Some(render),Some(write))=>{
                         let surface=resolve_media_flow_surface(&request,&form,options.surface.as_ref());
                         let requested=effect! { either; program: current(&request,surface.clone(),form.clone()), }?;
                         match requested {
-                            Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                            Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                             Ok(inputs)=>{
                                 let roles = roles_with_normalizer(options.role_options, options.normalize_role.as_ref());
                                 let id=value(&request,&form,"asset_id");
@@ -254,16 +328,16 @@ pub fn handle_media_attachment_mutation<E: Send + 'static, R: Send + Sync + 'sta
                                 };
                                 let items=effect! { either; program: preview(&request,next), }?;
                                 match items {
-                                    Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                                    Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                                     Ok(items)=>match manager(&request,&form,surface,items) {
                                         Some(manager)=>write(&request,manager.mounts.section_id.clone(),"outer".into(),render(manager))?,
-                                        None=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                                        None=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                                     }
                                 }
                             }
                         }
                     }
-                    _=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                    _=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                 }
             }
         }),
@@ -312,7 +386,7 @@ pub fn handle_media_inline_create<
             effect! {
                 let request_capture = request.try_clone();let form=form.clone();let options=options.clone();
                 let request = crate::media::assets::checked_media_capture(request_capture)?;
-                if !valid_media_inline_create_flow(&options) { render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())? }
+                if !valid_media_inline_create_flow(&options) { flow_error(&request,500,&options.internal_error_message,&options.io)? }
                 else { run_inline_create(&request,form,options)? }
             }
         }),
@@ -339,11 +413,11 @@ fn run_inline_create<I: Clone + Send + 'static, E: Send + 'static, R: Send + Syn
                 let surface=resolve_media_flow_surface(&request,&form,options.surface.as_ref());
                 let current=effect! { either; program: current_inputs(&request,surface.clone(),form.clone()), }?;
                 match current {
-                    Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                    Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                     Ok(inputs)=>{
                         let preview=effect! { either; program: preview_items(&request,inputs.clone()), }?;
                         match preview {
-                            Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                            Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                             Ok(current_items)=>{
                                 let input=parse_input(&request,&form);
                                 let message=validate_input(&request,&input).trim().to_owned();
@@ -363,9 +437,9 @@ fn run_inline_create<I: Clone + Send + 'static, E: Send + 'static, R: Send + Syn
                                             let next=attach_asset_ids_to_attachment_inputs(&inputs,&[id.trim()],role(&surface.role,options.normalize_role.as_ref()),&roles);
                                             let preview=effect! { either; program: preview_items(&request,next), }?;
                                             match preview {
-                                                Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                                                Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                                                 Ok(items)=>match build_manager(&request,&form,surface.clone(),items) {
-                                                    None=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                                                    None=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                                                     Some(manager)=>{
                                                         let section=manager.mounts.section_id.clone();
                                                         let component=render_manager(manager);
@@ -384,7 +458,7 @@ fn run_inline_create<I: Clone + Send + 'static, E: Send + 'static, R: Send + Syn
                     }
                 }
             }
-            _ => render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+            _ => flow_error(&request,500,&options.internal_error_message,&options.io)?,
         }
     }
 }
@@ -403,12 +477,12 @@ fn write_inline_render<E: Send + 'static, R: Send + Sync + 'static>(
                 "inner".into(),
                 rendered.component,
             ),
-            None => render_media_flow_error(request, 500, message, io.write_error.as_ref()),
+            None => flow_error(request, 500, message, io),
         }
     } else {
         match io.write_html_status.as_ref() {
             Some(write) => write(request, status, rendered.component),
-            None => render_media_flow_error(request, 500, message, io.write_error.as_ref()),
+            None => flow_error(request, 500, message, io),
         }
     }
 }
@@ -437,16 +511,16 @@ pub fn handle_media_inline_preview<
             effect! {
                 let request_capture = request.try_clone();let form=form.clone();let options=options.clone();
                 let request = crate::media::assets::checked_media_capture(request_capture)?;
-                match (options.parse_input,options.render_preview) {
+                match (options.parse_input.clone(),options.render_preview.clone()) {
                     (Some(parse),Some(render))=>{
                         let rendered=render(&request,&form,parse(&request,&form));
                         if media_datastar_request(&request) {
-                            match options.io.write_patch {Some(write)=>write(&request,rendered.root_id,"outer".into(),rendered.component)?,None=>render_media_flow_error(&request,500,"",options.io.write_error.as_ref())?}
+                            match options.io.write_patch.clone() {Some(write)=>write(&request,rendered.root_id,"outer".into(),rendered.component)?,None=>flow_error(&request,500,"",&options.io)?}
                         } else {
-                            match options.io.write_html {Some(write)=>write(&request,rendered.component)?,None=>render_media_flow_error(&request,500,"",options.io.write_error.as_ref())?}
+                            match options.io.write_html.clone() {Some(write)=>write(&request,rendered.component)?,None=>flow_error(&request,500,"",&options.io)?}
                         }
                     }
-                    _=>render_media_flow_error(&request,500,"",options.io.write_error.as_ref())?,
+                    _=>flow_error(&request,500,"",&options.io)?,
                 }
             }
         }),
@@ -459,7 +533,7 @@ pub fn handle_media_shortcode_modal<E: Send + 'static, R: Send + Sync + 'static>
     options: MediaShortcodeModalFlowOptions<E, R>,
 ) -> Effect<Reply<E, R>, E, R> {
     if !media_datastar_request(request) {
-        return redirect(request, &options.redirect_path);
+        return flow_redirect(request, &options.redirect_path, &options.io);
     }
     let io = options.io.clone();
     let bad = options.bad_request_message.clone();
@@ -476,31 +550,47 @@ pub fn handle_media_shortcode_modal<E: Send + 'static, R: Send + Sync + 'static>
             effect! {
                 let request_capture = request.try_clone();let form=form.clone();let options=options.clone();
                 let request = crate::media::assets::checked_media_capture(request_capture)?;
-                match (options.load_items,options.render_modal,options.io.write_patch) {
+                match (options.load_items.clone(),options.render_modal.clone(),options.io.write_patch.clone()) {
                     (Some(load),Some(render),Some(write))=>{
-                        let surface=resolve_media_flow_surface(&request,&form,options.surface.as_ref());
-                        let query=media_query_from_request(&request,Some(&form),options.page_size);
-                        let result=effect! { either; program: load(&request,query.clone()), }?;
-                        match result {
-                            Err(_)=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
-                            Ok((items,total))=>{
-                                let root=crate::queries::first_non_blank(&[crate::byte_text::encoding_text(surface.root_id.as_bytes()),options.default_root_id]);
-                                let dialog=crate::queries::first_non_blank(&[crate::byte_text::encoding_text(value(&request,&form,"dialog_id").as_bytes()),format!("{root}-dialog")]);
-                                let field=crate::byte_text::encoding_text(value(&request,&form,"field_id").as_bytes());
-                                let label=crate::queries::first_non_blank(&[crate::byte_text::encoding_text(value(&request,&form,"field_label").as_bytes()),field.clone()]);
-                                let mounts=options.mounts_for_scope.map_or_default(|resolve|resolve(surface.scope.as_bytes()));
-                                let owner=crate::queries::first_non_blank(&[crate::byte_text::encoding_text(surface.owner_form_id.as_bytes()),crate::byte_text::encoding_text(mounts.owner_form_id.as_bytes())]);
-                                let limit=if query.limit>0{query.limit}else{[options.default_page_size,options.page_size,1].into_iter().find(|value|*value>0).unwrap_or(1)};
-                                let pages=options.total_pages.map_or(0, |resolve|resolve(total,limit));
-                                let vm=ShortcodeToolsProps{root_id:root.clone(),dialog_id:dialog,scope:crate::byte_text::encoding_text(surface.scope.as_bytes()),owner_form_id:owner,
-                                    library_url:options.library_url.trim().into(),target_field_id:field,target_label:label,items,
-                                    search:crate::byte_text::encoding_text(query.search.as_bytes()),kind:crate::byte_text::encoding_text(query.kind.as_bytes()),sort:crate::byte_text::encoding_text(query.sort.as_bytes()),
-                                    page:crate::rendering::resource_list_current_page(query.offset,limit,options.default_page_size),page_size:query.limit,total,pages,..ShortcodeToolsProps::default()};
-                                write(&request,root.into(),"inner".into(),render(vm))?
+                        if options.default_page_size <= 0 {
+                            fail_media_error(&options.io, &MediaError::InvalidPageSize(options.default_page_size))?
+                        } else {
+                            let surface=resolve_media_flow_surface(&request,&form,options.surface.as_ref());
+                            match media_query_from_request(&request,Some(&form),options.page_size) {
+                                Err(MediaError::InvalidPage(_) | MediaError::Overflow(_)) => flow_error(&request,400,&options.bad_request_message,&options.io)?,
+                                Err(error) => fail_media_error(&options.io,&error)?,
+                                Ok(query) => {
+                                    let result=effect! { either; program: load(&request,query.clone()), }?;
+                                    match result {
+                                        Err(_)=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
+                                        Ok((items,total))=>{
+                                            let root=crate::queries::first_non_blank(&[crate::byte_text::encoding_text(surface.root_id.as_bytes()),options.default_root_id]);
+                                            let dialog=crate::queries::first_non_blank(&[crate::byte_text::encoding_text(value(&request,&form,"dialog_id").as_bytes()),format!("{root}-dialog")]);
+                                            let field=crate::byte_text::encoding_text(value(&request,&form,"field_id").as_bytes());
+                                            let label=crate::queries::first_non_blank(&[crate::byte_text::encoding_text(value(&request,&form,"field_label").as_bytes()),field.clone()]);
+                                            let mounts=options.mounts_for_scope.map_or_default(|resolve|resolve(surface.scope.as_bytes()));
+                                            let owner=crate::queries::first_non_blank(&[crate::byte_text::encoding_text(surface.owner_form_id.as_bytes()),crate::byte_text::encoding_text(mounts.owner_form_id.as_bytes())]);
+                                            let limit=query.limit;
+                                            let pages=options.total_pages.map_or(0, |resolve|resolve(total,limit));
+                                            let page = match crate::rendering::resource_list_current_page(query.offset, limit) {
+                                                Ok(page) => page,
+                                                Err(error) => fail_media_error(&options.io, &MediaError::from(error))?,
+                                            };
+                                            let vm=ShortcodeToolsProps{root_id:root.clone(),dialog_id:dialog,scope:crate::byte_text::encoding_text(surface.scope.as_bytes()),owner_form_id:owner,
+                                                library_url:options.library_url.trim().into(),target_field_id:field,target_label:label,items,
+                                                search:crate::byte_text::encoding_text(query.search.as_bytes()),kind:crate::byte_text::encoding_text(query.kind.as_bytes()),sort:crate::byte_text::encoding_text(query.sort.as_bytes()),
+                                                page,page_size:query.limit,total,pages,..ShortcodeToolsProps::default()};
+                                            match render(vm) {
+                                                Ok(markup)=>write(&request,root.into(),"inner".into(),markup)?,
+                                                Err(error)=>fail_media_error(&options.io,&error)?,
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    _=>render_media_flow_error(&request,500,&options.internal_error_message,options.io.write_error.as_ref())?,
+                    _=>flow_error(&request,500,&options.internal_error_message,&options.io)?,
                 }
             }
         }),

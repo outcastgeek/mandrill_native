@@ -6,8 +6,8 @@ use crate::{
     ServerError,
 };
 use crate::{
-    effect_blocking, effect_die, effect_from_result, effect_future, effect_map, effect_resource,
-    effect_sync, effect_try_blocking, effect_try_future, stream,
+    effect_blocking, effect_die, effect_from_result, effect_map, effect_resource, effect_sync,
+    effect_try_blocking, effect_try_future, stream,
 };
 use axum::body::Body;
 use bytes::Bytes;
@@ -58,6 +58,7 @@ fn choose_response_body<E: Send + 'static, R: Send + Sync + 'static>(
 }
 
 /// Prepares a native body and converts admission failure to the endpoint's typed error.
+#[allow(clippy::too_many_arguments)]
 fn prepare_native_response<E: Send + 'static, R: Send + Sync + 'static>(
     body: Body,
     status: StatusCode,
@@ -65,9 +66,12 @@ fn prepare_native_response<E: Send + 'static, R: Send + Sync + 'static>(
     request: Request,
     map_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     admission: Option<BodyAdmission<E>>,
+    storage: Option<&effect::EffectConstruction<R, E>>,
     on_error: &Arc<dyn Fn(ServerError) -> E + Send + Sync>,
 ) -> Exit<PreparedReply<E, R>, E> {
-    match native_prepared(body, status, headers, request, map_error, admission) {
+    match native_prepared(
+        body, status, headers, request, map_error, admission, storage,
+    ) {
         Ok(prepared) => Exit::Success(prepared),
         Err(error) => Exit::Fail(on_error(ServerError::Memory(error))),
     }
@@ -81,6 +85,7 @@ async fn finish_native_work<E: Send + 'static, R: Send + Sync + 'static>(
     scope: &Scope<E>,
     env: &Arc<R>,
     context: effect::NativeContext,
+    storage: Option<&effect::EffectConstruction<R, E>>,
 ) -> Exit<PreparedReply<E, R>, E> {
     #[cfg(not(feature = "websocket"))]
     let _ = (scope, env, &context);
@@ -106,16 +111,24 @@ async fn finish_native_work<E: Send + 'static, R: Send + Sync + 'static>(
             .extensions_mut()
             .insert(crate::host::PendingUpgradeExtension(Ok(pending)));
     }
-    prepared.finish = effect! {
-    bind;
-    program: prepared.finish,
-    body: move |()| work.clone(),
+    prepared.finish = if let Some(storage) = storage {
+        effect! {
+            bind; storage: storage,
+            program: prepared.finish,
+            body: move |()| work.clone(),
+        }
+    } else {
+        effect! {
+            bind;
+            program: prepared.finish,
+            body: move |()| work.clone(),
+        }
     };
     Exit::Success(prepared)
 }
 
 /// Borrowed reply state used when preparing a response body producer.
-struct ProgramReplyPreparation<'a, E: Send + 'static> {
+struct ProgramReplyPreparation<'a, E: Send + 'static, R: Send + Sync + 'static> {
     /// Request whose method and cancellation determine body behavior.
     request: &'a Request,
     /// Scope that owns the body producer until delivery settles.
@@ -132,12 +145,14 @@ struct ProgramReplyPreparation<'a, E: Send + 'static> {
     status: StatusCode,
     /// Native header map being prepared for publication.
     headers: &'a mut HeaderMap,
+    /// Optional prepared effect construction storage for framing body effects.
+    storage: Option<&'a effect::EffectConstruction<R, E>>,
 }
 
 /// Chooses a body producer path based on whether channel capacity was admitted.
 fn prepare_body_program<E: Send + 'static, R: Send + Sync + 'static>(
     program: &BodyProgram<E, R>,
-    setup: &mut ProgramReplyPreparation<'_, E>,
+    setup: &mut ProgramReplyPreparation<'_, E, R>,
 ) -> Exit<PreparedReply<E, R>, E> {
     if setup
         .admission
@@ -153,7 +168,7 @@ fn prepare_body_program<E: Send + 'static, R: Send + Sync + 'static>(
 /// Builds a producer using its preadmitted channel and typed cleanup controls.
 fn prepare_admitted_body_program<E: Send + 'static, R: Send + Sync + 'static>(
     program: &BodyProgram<E, R>,
-    setup: &mut ProgramReplyPreparation<'_, E>,
+    setup: &mut ProgramReplyPreparation<'_, E, R>,
 ) -> Exit<PreparedReply<E, R>, E> {
     let Some(BodyAdmission {
         completion,
@@ -181,34 +196,67 @@ fn prepare_admitted_body_program<E: Send + 'static, R: Send + Sync + 'static>(
         Ok(scope) => scope,
         Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
     };
-    let (body, writer, raw_writer, settlement) = crate::body::prepared_channel(
+    let writer_cleanup = match resources.config.try_clone() {
+        Ok(cleanup) => cleanup,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
+    let writer_storage = match setup
+        .storage
+        .map(effect::EffectConstruction::try_clone)
+        .transpose()
+    {
+        Ok(storage) => storage,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
+    let (body, writer, raw_writer, settlement) = match crate::body::prepared_channel(
         setup.policy,
         setup.map_error.clone(),
         channel_completion,
         channel,
-        resources.config.clone(),
-    );
+        writer_cleanup,
+        writer_storage,
+    ) {
+        Ok(channel) => channel,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
+    let close_writer = match raw_writer.try_clone() {
+        Ok(writer) => writer,
+        Err(error) => return Exit::Fail((setup.map_error)(ServerError::Memory(error))),
+    };
     let trailers = std::mem::take(setup.trailers);
     let trailer_writer = writer.clone();
-    let production = effect! { bind; program: program.execute(writer, program_scope), body: move |()| trailer_writer.trailers(trailers.clone()), };
+    let production = if let Some(storage) = setup.storage {
+        effect! {
+            bind; storage: storage,
+            program: program.execute(writer, program_scope),
+            body: move |()| trailer_writer.trailers(trailers.clone()),
+        }
+    } else {
+        effect! {
+            bind;
+            program: program.execute(writer, program_scope),
+            body: move |()| trailer_writer.trailers(trailers.clone()),
+        }
+    };
     let finish_map = setup.map_error.clone();
-    let close = std::mem::DropGuard::new(raw_writer.clone(), |writer| writer.finish());
-    let finish = crate::endpoint::native_once(move |environment, context| async move {
-        let produced = effect::effect! {
-            run_in_context;
-            context: context,
-            program: production,
-            environment: environment,
-        }
-        .await;
-        if !matches!(produced, Exit::Success(())) {
-            finish_completion.fail();
-        }
-        drop(close);
-        let body_outcome = BodySignalWait::Prepared(wait).wait().await;
-        settlement.await;
-        finish_prepared_channel(produced, body_outcome, raw_writer, resources, &finish_map)
-    });
+    let close = std::mem::DropGuard::new(close_writer, |writer| writer.finish());
+    let finish =
+        crate::endpoint::native_once_in(setup.storage, move |environment, context| async move {
+            let produced = effect::effect! {
+                run_in_context;
+                context: context,
+                program: production,
+                environment: environment,
+            }
+            .await;
+            if !matches!(produced, Exit::Success(())) {
+                finish_completion.fail();
+            }
+            drop(close);
+            let body_outcome = BodySignalWait::Prepared(wait).wait().await;
+            settlement.await;
+            finish_prepared_channel(produced, body_outcome, raw_writer, resources, &finish_map)
+        });
     let mut response = http::Response::new(body);
     *response.status_mut() = setup.status;
     *response.headers_mut() = std::mem::take(setup.headers);
@@ -223,7 +271,7 @@ fn prepare_admitted_body_program<E: Send + 'static, R: Send + Sync + 'static>(
 /// Builds the ordinary native producer and completion gate.
 fn prepare_ordinary_body_program<E: Send + 'static, R: Send + Sync + 'static>(
     program: &BodyProgram<E, R>,
-    setup: &mut ProgramReplyPreparation<'_, E>,
+    setup: &mut ProgramReplyPreparation<'_, E, R>,
 ) -> Exit<PreparedReply<E, R>, E> {
     let (completion, wait) = crate::body::admitted_signal(
         match setup.request.cancellation().try_clone() {
@@ -267,7 +315,7 @@ fn prepare_ordinary_body_program<E: Send + 'static, R: Send + Sync + 'static>(
             }
         },
     };
-    let wait = completion_wait_effect(wait, setup.map_error.clone());
+    let wait = completion_wait_effect(wait, setup.map_error.clone(), setup.storage);
     let finish = effect! {
         bind; program: finish,
         body: move |()| wait.clone(),
@@ -369,69 +417,77 @@ fn file_body<E: Send + 'static, R: Send + Sync + 'static>(
         body: move |writer| {
         let file = file.clone();
         let map = map.clone();
-        effect_future! {
-            exit_with_context; body: move |env: Arc<R>, context| {
-                let file = file.clone();
-                let writer = writer.clone();
-                let map = map.clone();
-                async move {
-                    let Some(mut file) = file
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    else {
-                        return Exit::Die(effect::Defect::static_message(
-                            "file reply already consumed",
-                        ));
-                    };
-                    if let Err(error) =
-                        file.seek(std::io::SeekFrom::Start(start)).await
-                    {
-                        return Exit::Fail(map(ServerError::Io(error)));
-                    }
-                    let mut remaining = remaining;
-                    while remaining > 0 {
-                        let size = usize::try_from(remaining)
-                            .unwrap_or(usize::MAX)
-                            .min(policy.chunk_bytes.get());
-                        let mut bytes = Vec::new();
-                        if bytes.try_reserve_exact(size).is_err() {
-                            return Exit::Fail(map(ServerError::Memory(
-                                effect::memory::MemoryError::CollectionReservationFailed,
-                            )));
-                        }
-                        bytes.resize(size, 0);
-                        let read =
-                            match file.read(&mut bytes).await {
-                                Ok(0) => return Exit::Fail(map(
-                                    ServerError::Invalid(
-                                        "file truncated during delivery"
-                                            .into(),
-                                    ),
-                                )),
-                                Ok(read) => read,
-                                Err(error) => {
-                                    return Exit::Fail(map(
-                                        ServerError::Io(error),
-                                    ));
-                                }
-                            };
-                        bytes.truncate(read);
-                        remaining = remaining.saturating_sub(read as u64);
-                        let result = effect::effect! {
-                            run_in_context;
-                            context: context,
-                            program: crate::stream! { write; writer: writer, bytes: Bytes::from(bytes), },
-                            environment: env.clone(),
-                        }
-                            .await;
-                        if !matches!(result, Exit::Success(())) {
-                            return result;
-                        }
-                    }
-                    Exit::Success(())
+        let storage = match writer.storage().map(effect::EffectConstruction::try_clone).transpose() {
+            Ok(storage) => storage,
+            Err(error) => {
+                return crate::endpoint::from_result_in(
+                    writer.storage(),
+                    Err(map(ServerError::Memory(error))),
+                );
+            }
+        };
+        crate::endpoint::native_once_in(storage.as_ref(), move |env: Arc<R>, context| {
+            let file = file.clone();
+            let writer = writer.clone();
+            let map = map.clone();
+            async move {
+                let Some(mut file) = file
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                else {
+                    return Exit::Die(effect::Defect::static_message(
+                        "file reply already consumed",
+                    ));
+                };
+                if let Err(error) =
+                    file.seek(std::io::SeekFrom::Start(start)).await
+                {
+                    return Exit::Fail(map(ServerError::Io(error)));
                 }
-            }, }
+                let mut remaining = remaining;
+                while remaining > 0 {
+                    let size = usize::try_from(remaining)
+                        .unwrap_or(usize::MAX)
+                        .min(policy.chunk_bytes.get());
+                    let mut bytes = Vec::new();
+                    if bytes.try_reserve_exact(size).is_err() {
+                        return Exit::Fail(map(ServerError::Memory(
+                            effect::memory::MemoryError::CollectionReservationFailed,
+                        )));
+                    }
+                    bytes.resize(size, 0);
+                    let read =
+                        match file.read(&mut bytes).await {
+                            Ok(0) => return Exit::Fail(map(
+                                ServerError::Invalid(
+                                    "file truncated during delivery"
+                                        .into(),
+                                ),
+                            )),
+                            Ok(read) => read,
+                            Err(error) => {
+                                return Exit::Fail(map(
+                                    ServerError::Io(error),
+                                ));
+                            }
+                        };
+                    bytes.truncate(read);
+                    remaining = remaining.saturating_sub(read as u64);
+                    let result = effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: crate::stream! { write; writer: writer, bytes: Bytes::from(bytes), },
+                        environment: env.clone(),
+                    }
+                        .await;
+                    if !matches!(result, Exit::Success(())) {
+                        return result;
+                    }
+                }
+                Exit::Success(())
+            }
+        })
         },
     }
 }
@@ -441,31 +497,44 @@ pub struct HtmlContent(
     /// Markup escaped on input or explicitly attested as trusted.
     String,
 );
+/// Return the HTML entity for an escaped ASCII character, if any.
+const fn html_entity(byte: u8) -> Option<&'static str> {
+    match byte {
+        b'&' => Some("&amp;"),
+        b'<' => Some("&lt;"),
+        b'>' => Some("&gt;"),
+        b'"' => Some("&quot;"),
+        b'\'' => Some("&#39;"),
+        _ => None,
+    }
+}
 impl HtmlContent {
     /// Escape untrusted text for HTML text/attribute contexts.
     pub fn text(text: impl AsRef<str>) -> Self {
         let text = text.as_ref();
         let bytes = text.as_bytes();
-        let Some(first) = bytes
-            .iter()
-            .position(|&byte| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\''))
-        else {
+        let Some(first) = bytes.iter().position(|&byte| html_entity(byte).is_some()) else {
             return Self(text.to_owned());
         };
-        let mut escaped = String::with_capacity(text.len().saturating_add(8));
+        let mut escaped_len = text.len();
+        if let Some(tail) = bytes.get(first..) {
+            for &byte in tail {
+                if let Some(entity) = html_entity(byte)
+                    && let Some(next) = escaped_len.checked_add(entity.len() - 1)
+                {
+                    escaped_len = next;
+                }
+            }
+        }
+        let mut escaped = String::with_capacity(escaped_len);
         if let Some(prefix) = text.get(..first) {
             escaped.push_str(prefix);
         }
         let mut start = first;
         if let Some(tail) = bytes.get(first..) {
             for (offset, &byte) in tail.iter().enumerate() {
-                let entity = match byte {
-                    b'&' => "&amp;",
-                    b'<' => "&lt;",
-                    b'>' => "&gt;",
-                    b'"' => "&quot;",
-                    b'\'' => "&#39;",
-                    _ => continue,
+                let Some(entity) = html_entity(byte) else {
+                    continue;
                 };
                 let index = first + offset;
                 if let Some(chunk) = text.get(start..index) {
@@ -484,6 +553,10 @@ impl HtmlContent {
     #[must_use]
     pub const fn trusted(html: String) -> Self {
         Self(html)
+    }
+    #[cfg(test)]
+    pub(crate) const fn as_str(&self) -> &str {
+        self.0.as_str()
     }
 }
 /// A validated serialized Set-Cookie field, preserving one field per cookie.
@@ -1288,6 +1361,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
             }
         }
     }
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn prepare(
         self,
         request: Request,
@@ -1295,48 +1369,68 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
         policy: BodyPolicy,
         map_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
         body_admission: Option<BodyAdmission<E>>,
+        storage: Option<&effect::EffectConstruction<R, E>>,
     ) -> Effect<PreparedReply<E, R>, E, R> {
-        let owned = Arc::new(std::sync::Mutex::new(Some((self, body_admission))));
-        effect_future! {
-            exit_with_context; body: move |env: Arc<R>, context| {
-            let retained = scope.try_clone().and_then(|scope| Ok((scope, request.try_clone()?)));
-            let reply = retained.as_ref().ok().and_then(|_| owned
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take());
-            let map_error = map_error.clone();
-            async move {
-                let (scope, request) = match retained { Ok(retained) => retained, Err(error) => return Exit::Fail(map_error(ServerError::Memory(error))) };
-                let Some((mut reply, mut body_admission)) = reply else {
-                    return Exit::Die(effect::Defect::static_message("reply already consumed"));
-                };
-                loop {
-                    if let Err(error) = reply.prepare_response_headers(&request) {
-                        return Exit::Fail(map_error(error));
+        let storage_owned = match storage
+            .map(effect::EffectConstruction::try_clone)
+            .transpose()
+        {
+            Ok(owned) => owned,
+            Err(error) => {
+                return crate::endpoint::from_result_in(
+                    storage,
+                    Err(map_error(ServerError::Memory(error))),
+                );
+            }
+        };
+        crate::endpoint::native_once_in(storage, move |env: Arc<R>, context| async move {
+            let mut reply = self;
+            let mut body_admission = body_admission;
+            let storage = storage_owned.as_ref();
+            loop {
+                if let Err(error) = reply.prepare_response_headers(&request) {
+                    return Exit::Fail(map_error(error));
+                }
+                match reply.body {
+                    ReplyBody::Render(render) => match effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: render,
+                        environment: env.clone(),
                     }
-                    match reply.body {
-                        ReplyBody::Render(render) => match effect::effect! {
-                            run_in_context;
-                            context: context,
-                            program: render,
-                            environment: env.clone(),
-                        }.await.into_failure() {
-                            Ok(mut selected) => {
-                                if let Err(error) = selected.apply_rendered_overlay(&reply.headers, &reply.trailers, &mut reply.fields, reply.status, reply.status_override) {
-                                    return Exit::Fail(map_error(error));
-                                }
-                                reply = selected;
+                    .await
+                    .into_failure()
+                    {
+                        Ok(mut selected) => {
+                            if let Err(error) = selected.apply_rendered_overlay(
+                                &reply.headers,
+                                &reply.trailers,
+                                &mut reply.fields,
+                                reply.status,
+                                reply.status_override,
+                            ) {
+                                return Exit::Fail(map_error(error));
                             }
-                            Err(failure) => return failure,
-                        },
-                        ReplyBody::Choose(select) => {
-                            reply.body = match choose_response_body(select, &request, &mut reply.status, &mut reply.headers, &map_error) {
-                                Ok(body) => body,
-                                Err(error) => return Exit::Fail(error),
-                            };
+                            reply = selected;
                         }
-                        ReplyBody::Program(program) => {
-                            return prepare_body_program(&program, &mut ProgramReplyPreparation {
+                        Err(failure) => return failure,
+                    },
+                    ReplyBody::Choose(select) => {
+                        reply.body = match choose_response_body(
+                            select,
+                            &request,
+                            &mut reply.status,
+                            &mut reply.headers,
+                            &map_error,
+                        ) {
+                            Ok(body) => body,
+                            Err(error) => return Exit::Fail(error),
+                        };
+                    }
+                    ReplyBody::Program(program) => {
+                        return prepare_body_program(
+                            &program,
+                            &mut ProgramReplyPreparation {
                                 request: &request,
                                 scope: &scope,
                                 policy,
@@ -1345,57 +1439,93 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Reply<E, R> {
                                 trailers: &mut reply.trailers,
                                 status: reply.status,
                                 headers: &mut reply.headers,
-                            });
-                        }
-                        ReplyBody::File(path) => {
-                            match prepare_file(path, &request, policy, &map_error, &mut FileReplyFields {
+                                storage,
+                            },
+                        );
+                    }
+                    ReplyBody::File(path) => {
+                        match prepare_file(
+                            path,
+                            &request,
+                            policy,
+                            &map_error,
+                            &mut FileReplyFields {
                                 status: &mut reply.status,
                                 headers: &mut reply.headers,
-                            }).await {
-                                std::ops::ControlFlow::Break(exit) => return exit,
-                                std::ops::ControlFlow::Continue(FileReplyBody::Stream(program)) => {
-                                    reply.body = ReplyBody::Program(program);
-                                }
-                                std::ops::ControlFlow::Continue(FileReplyBody::Empty(_file)) => {
-                                    return prepare_native_response(Body::empty(), reply.status, reply.headers, request, map_error.clone(), body_admission.take(), &map_error);
-                                }
+                            },
+                        )
+                        .await
+                        {
+                            std::ops::ControlFlow::Break(exit) => return exit,
+                            std::ops::ControlFlow::Continue(FileReplyBody::Stream(program)) => {
+                                reply.body = ReplyBody::Program(program);
+                            }
+                            std::ops::ControlFlow::Continue(FileReplyBody::Empty(_file)) => {
+                                return prepare_native_response(
+                                    Body::empty(),
+                                    reply.status,
+                                    reply.headers,
+                                    request,
+                                    map_error.clone(),
+                                    body_admission.take(),
+                                    storage,
+                                    &map_error,
+                                );
                             }
                         }
-                        ReplyBody::Finite(bytes) => {
-                            let body =
-                                crate::body::with_trailers(Body::from(bytes), reply.trailers);
-                            return prepare_native_response(
-                                body,
-                                reply.status,
-                                reply.headers,
-                                request,
-                                map_error.clone(),
-                                    body_admission.take(), &map_error);
-                        }
-                        ReplyBody::Native(body) => {
-                            return prepare_native_response(
-                                crate::body::with_trailers(body, reply.trailers),
-                                reply.status,
-                                reply.headers,
-                                request,
-                                map_error.clone(),
-                                    body_admission.take(), &map_error);
-                        }
-                        ReplyBody::NativeOwned(body, work, publication) => {
-                            let prepared = match native_prepared(
-                                crate::body::with_trailers(body, reply.trailers),
-                                reply.status,
-                                reply.headers,
-                                request,
-                                map_error.clone(),
-                                    body_admission.take(),
-                            ) { Ok(prepared) => prepared, Err(error) => return Exit::Fail(map_error(ServerError::Memory(error))) };
-                            return finish_native_work(work, publication, prepared, &scope, &env, context).await;
-                        }
+                    }
+                    ReplyBody::Finite(bytes) => {
+                        let body = crate::body::with_trailers(Body::from(bytes), reply.trailers);
+                        return prepare_native_response(
+                            body,
+                            reply.status,
+                            reply.headers,
+                            request,
+                            map_error.clone(),
+                            body_admission.take(),
+                            storage,
+                            &map_error,
+                        );
+                    }
+                    ReplyBody::Native(body) => {
+                        return prepare_native_response(
+                            crate::body::with_trailers(body, reply.trailers),
+                            reply.status,
+                            reply.headers,
+                            request,
+                            map_error.clone(),
+                            body_admission.take(),
+                            storage,
+                            &map_error,
+                        );
+                    }
+                    ReplyBody::NativeOwned(body, work, publication) => {
+                        let prepared = match native_prepared(
+                            crate::body::with_trailers(body, reply.trailers),
+                            reply.status,
+                            reply.headers,
+                            request,
+                            map_error.clone(),
+                            body_admission.take(),
+                            storage,
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err(error) => return Exit::Fail(map_error(ServerError::Memory(error))),
+                        };
+                        return finish_native_work(
+                            work,
+                            publication,
+                            prepared,
+                            &scope,
+                            &env,
+                            context,
+                            storage,
+                        )
+                        .await;
                     }
                 }
             }
-        }, }
+        })
     }
 }
 /// Redirect codes are selected explicitly and validated separately from body statuses.
@@ -1952,6 +2082,7 @@ fn native_prepared<E: Send + 'static, R: Send + Sync + 'static>(
     request: impl std::borrow::Borrow<Request>,
     map: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     body_admission: Option<BodyAdmission<E>>,
+    storage: Option<&effect::EffectConstruction<R, E>>,
 ) -> Result<PreparedReply<E, R>, effect::memory::MemoryError> {
     let request: &Request = request.borrow();
     let (completion, wait) =
@@ -1967,7 +2098,7 @@ fn native_prepared<E: Send + 'static, R: Send + Sync + 'static>(
     let mut response = http::Response::new(Body::new(observed));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
-    let finish = completion_wait_effect(wait, map);
+    let finish = completion_wait_effect(wait, map, storage);
     Ok(PreparedReply {
         response,
         finish,
@@ -2069,6 +2200,7 @@ fn finish_prepared_channel<E: Send + 'static>(
 fn completion_wait_effect<E: Send + 'static, R: Send + Sync + 'static>(
     wait: BodySignalWait,
     map: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    storage: Option<&effect::EffectConstruction<R, E>>,
 ) -> Effect<(), E, R> {
     match wait {
         BodySignalWait::Ordinary(gate) => effect_try_future! {
@@ -2076,11 +2208,21 @@ fn completion_wait_effect<E: Send + 'static, R: Send + Sync + 'static>(
                 match gate.wait().await { crate::BodyOutcome::Completed => Ok(()), crate::BodyOutcome::Open | crate::BodyOutcome::Failed | crate::BodyOutcome::Disconnected => Err(ServerError::Disconnected) }
             } }, on_error: move |error| map(error),
         },
-        BodySignalWait::Prepared(wait) => effect_try_future! {
-            once; body: move |_| async move {
-                match wait.await { crate::BodyOutcome::Completed => Ok(()), crate::BodyOutcome::Open | crate::BodyOutcome::Failed | crate::BodyOutcome::Disconnected => Err(ServerError::Disconnected) }
-            }, on_error: move |error| map(error),
-        },
+        BodySignalWait::Prepared(wait) => {
+            if let Some(storage) = storage {
+                effect_try_future! {
+                    once; storage: storage, body: move |_| async move {
+                        match wait.await { crate::BodyOutcome::Completed => Ok(()), crate::BodyOutcome::Open | crate::BodyOutcome::Failed | crate::BodyOutcome::Disconnected => Err(ServerError::Disconnected) }
+                    }, on_error: move |error| map(error),
+                }
+            } else {
+                effect_try_future! {
+                    once; body: move |_| async move {
+                        match wait.await { crate::BodyOutcome::Completed => Ok(()), crate::BodyOutcome::Open | crate::BodyOutcome::Failed | crate::BodyOutcome::Disconnected => Err(ServerError::Disconnected) }
+                    }, on_error: move |error| map(error),
+                }
+            }
+        }
     }
 }
 /// Resolve a native validated single byte range, including suffix/clamping/If-Range.
@@ -2223,7 +2365,15 @@ where
                         effect::effect! { run_in_context; context: context, program: encode, environment: env, }.await
                     });
                 }
-                crate::endpoint::native_once(move |env: Arc<R>, context| async move {
+                let storage = match writer.storage().map(effect::EffectConstruction::try_clone).transpose() {
+                    Ok(storage) => storage,
+                    Err(error) => {
+                        return crate::endpoint::native_once_in(writer.storage(), move |env: Arc<R>, _| async move {
+                            Exit::Fail(env.server_error(ServerError::Memory(error)))
+                        });
+                    }
+                };
+                crate::endpoint::native_once_in(storage.as_ref(), move |env: Arc<R>, context| async move {
                     let reservation = match writer.reserve_json_writer(policy) {
                         Ok(reservation) => reservation,
                         Err(error) => return Exit::Fail(env.server_error(ServerError::Memory(error))),
@@ -2416,7 +2566,15 @@ where
         let body = stream! {
             body: move |writer| {
                 let problem = problem.clone();
-                crate::endpoint::native_once(move |env: Arc<R>, context| async move {
+                let storage = match writer.storage().map(effect::EffectConstruction::try_clone).transpose() {
+                    Ok(storage) => storage,
+                    Err(error) => {
+                        return crate::endpoint::native_once_in(writer.storage(), move |env: Arc<R>, _| async move {
+                            Exit::Fail(env.server_error(ServerError::Memory(error)))
+                        });
+                    }
+                };
+                crate::endpoint::native_once_in(storage.as_ref(), move |env: Arc<R>, context| async move {
                     let Some(problem) = problem
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2485,13 +2643,22 @@ where
     }
     /// Write selected field messages as a validation problem through an incremental body program.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn validation(problem: ValidationProblem) -> Self {
         let status = problem.status.0;
         let problem = Arc::new(std::sync::Mutex::new(Some(problem)));
         let body = stream! {
             body: move |writer| {
                 let problem = problem.clone();
-                crate::endpoint::native_once(move |env: Arc<R>, context| async move {
+                let storage = match writer.storage().map(effect::EffectConstruction::try_clone).transpose() {
+                    Ok(storage) => storage,
+                    Err(error) => {
+                        return crate::endpoint::native_once_in(writer.storage(), move |env: Arc<R>, _| async move {
+                            Exit::Fail(env.server_error(ServerError::Memory(error)))
+                        });
+                    }
+                };
+                crate::endpoint::native_once_in(storage.as_ref(), move |env: Arc<R>, context| async move {
                     let Some(problem) = problem
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)

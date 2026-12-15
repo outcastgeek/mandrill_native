@@ -9,6 +9,7 @@ from effect.core.outcome import (
     Refusal,
     ProviderFailure,
     Defect,
+    LibraryDefect,
     Finalization,
 )
 from effect.runtime.poll import RunContext
@@ -81,7 +82,7 @@ def main() raises:
                 waiting.driver_lost()
             )
         ),
-        4001,
+        4000 + LibraryDefect.RunDriverDropped.code(),
     )
     env.queue().shutdown_now(.drain)
     var closed_operation = env.queue().take(env.queue_operations())

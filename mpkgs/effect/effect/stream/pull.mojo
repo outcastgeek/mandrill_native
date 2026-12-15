@@ -2,6 +2,7 @@
 from std.collections import Array
 from ..memory.storage import PreparedMemory, MemoryError, Reservation, SlotLease
 from ..core.outcome import (
+    LibraryDefect,
     Outcome,
     FailureReason,
     Refusal,
@@ -313,7 +314,7 @@ struct CollectOperation[P: PreparedStreamPull, capacity: Int, take_only: Bool](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(7101, "stream driver lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if case .some(ref stream) = self._stream:
@@ -382,7 +383,9 @@ struct CollectOperation[P: PreparedStreamPull, capacity: Int, take_only: Bool](
                 self._stream.value().begin_close(
                     Exit[NoneType, Self.P.Error].failure(
                         Self.E.defected(
-                            Defect(7102, "stream collection limit exceeded")
+                            Defect.library(
+                                LibraryDefect.StreamCollectionLimitExceeded
+                            )
                         )
                     )
                 )

@@ -8,6 +8,7 @@ from effect.services.telemetry import (
     Tracing,
     TelemetryText,
     SpanStart,
+    PreparedSpanStart,
     SpanFinish,
     SpanOutcome,
 )
@@ -114,6 +115,7 @@ struct Prepared(Logging):
 @fieldwise_init
 struct Spans(Tracing):
     comptime redacts = True
+    comptime prepared = False
     var counts: SharedSlot[Counts]
 
     def redact(self, source: SharedAnnotations) raises Defect -> Annotations:
@@ -137,6 +139,40 @@ struct Spans(Tracing):
         _ = self.counts
         if fail:
             raise Defect(95, "finish failed")
+
+
+@fieldwise_init
+struct PreparedSpans(Tracing):
+    comptime redacts = True
+    comptime prepared = True
+    var counts: SharedSlot[Counts]
+
+    def redact_prepared(
+        self,
+        source: PreparedTraceContext,
+        mut output: PreparedTraceAnnotations,
+    ) raises Defect:
+        self.counts._unsafe_mut_pointer()[].redactions += 1
+        _ = self.counts
+        try:
+            output.push("safe", "prepared-span")
+        except error:
+            raise Defect.from_memory(error)
+
+    def start_prepared[
+        name_origin: ImmOrigin, context_origin: ImmOrigin
+    ](
+        self, event: PreparedSpanStart[name_origin, context_origin]
+    ) raises Defect -> Optional[SpanId]:
+        self.counts._unsafe_mut_pointer()[].starts += 1
+        _ = self.counts
+        if event.context().get("safe").value() != "prepared-span":
+            raise Defect(96, "prepared span redaction missing")
+        return SpanId.from_u64(2)
+
+    def finish(self, event: SpanFinish) raises Defect:
+        self.counts._unsafe_mut_pointer()[].finishes += 1
+        _ = self.counts
 
 
 struct TraceSlots:
@@ -242,6 +278,21 @@ def main() raises:
     tracer.end(SpanFinish(id.take(), .succeeded, False, Duration()))
     assert_equal(counts.value().starts, 1)
     assert_equal(counts.value().finishes, 1)
+    var prepared_tracer = Tracer.new_prepared(
+        controls,
+        diagnostics.try_clone(),
+        pool_alias.try_clone(),
+        PreparedSpans(counts.try_clone()),
+    )
+    var prepared_id = prepared_tracer.begin_prepared(
+        "prepared-span", TraceContext(), empty, Duration()
+    )
+    assert_equal(Bool(prepared_id), True)
+    prepared_tracer.end(
+        SpanFinish(prepared_id.take(), .succeeded, False, Duration())
+    )
+    assert_equal(counts.value().starts, 2)
+    assert_equal(counts.value().finishes, 2)
     counts._unsafe_mut_pointer()[].fail = True
     var failed = tracer.begin(
         SpanStart(TelemetryText("fail"), None, SharedAnnotations(), Duration())

@@ -1,6 +1,7 @@
 """Reusable occurrence pages prepared before calendar evaluation."""
 from std.sys import size_of
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     Region,
     RegionKey,
@@ -73,7 +74,7 @@ struct PreparedOccurrencePool(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def storage_bytes(
-        batches: Int, items: Int, alignment: Int = 64
+        batches: Int, items: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         """Two native regions with matching control and payload slot geometry.
         """

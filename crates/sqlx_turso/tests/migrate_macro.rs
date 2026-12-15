@@ -23,5 +23,6 @@ async fn ordinary_sqlx_migrate_macro_runs_on_turso() -> sqlx::Result<()> {
     assert_eq!(row.try_get::<String, _>("value")?, "migrated");
 
     pool.close().await;
+    drop(pool);
     Ok(())
 }

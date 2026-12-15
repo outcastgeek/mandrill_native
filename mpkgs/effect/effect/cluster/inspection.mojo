@@ -62,9 +62,9 @@ def inspect_message[
 ) -> Effect[
     Optional[SavedMessage[_ErasedIdentity]], PreparedClusterStoreError, R
 ]:
-    var identity = _ErasedIdentity.from_stable[ClusterRequestId.RoleType, 24](
-        request^
-    )
+    var identity = _ErasedIdentity.from_stable[
+        ClusterRequestId.RoleType, ClusterRequestId.RoleType.ROLE_TAG
+    ](request^)
     return store.inspect(construction, address^._erase(), identity^)
 
 
@@ -90,9 +90,9 @@ def inspect_prepared_message[
     PreparedClusterStoreError,
     R,
 ]:
-    var identity = _ErasedIdentity.from_stable[ClusterRequestId.RoleType, 24](
-        request^
-    )
+    var identity = _ErasedIdentity.from_stable[
+        ClusterRequestId.RoleType, ClusterRequestId.RoleType.ROLE_TAG
+    ](request^)
     return store.inspect_prepared(construction, address^._erase(), identity^)
 
 

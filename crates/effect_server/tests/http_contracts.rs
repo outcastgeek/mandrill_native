@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 /// Caller-owned fixture policies bound these short responses and the test's graceful shutdown.
-fn policies() -> (BodyPolicy, HostPolicy) {
+const fn policies() -> (BodyPolicy, HostPolicy) {
     (
         BodyPolicy {
             frames: NonZeroUsize::MIN,
@@ -122,7 +122,7 @@ fn with_cafe<F: std::future::Future<Output = Result<(), Box<dyn std::error::Erro
     };
     let root = cafe::environment(
         runtime.clone(),
-        providers,
+        providers?,
         cafe::order_policy(NonZeroUsize::MIN.saturating_add(127)),
         capacity,
     )?;
@@ -289,6 +289,7 @@ fn http2_request_and_drain() -> Result<(), Box<dyn std::error::Error>> {
 /// This fixture does not claim support for an ingress's HTTP/2 extended-CONNECT configuration.
 #[cfg(all(feature = "http1", feature = "websocket"))]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn websocket_native_session_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     with_cafe(|root, funding| async move {
         fn memory_error(error: effect::memory::MemoryError) -> cafe::CafeError {
@@ -428,14 +429,14 @@ fn websocket_native_session_lifecycle() -> Result<(), Box<dyn std::error::Error>
             let close_calls = close_calls.clone();
             let socket=socket.try_clone();
             let socket=effect::effect_from_result! { once; result: socket.map_err(memory_error), }?;
-            let receiving=effect_try_sync! { once; body: { let __dsl_result = socket.with(|connection|connection.receive::<cafe::Cafe>()).map_err(|error|cafe::CafeError::Http(effect_server::ServerError::Invalid(format!("live owner: {error:?}")))); move || __dsl_result }, on_error: ::core::convert::identity, }?;
+            let receiving=effect_try_sync! { once; body: { let __dsl_result = socket.with(effect::WebSocketConnection::receive::<cafe::Cafe>).map_err(|error|cafe::CafeError::Http(effect_server::ServerError::Invalid(format!("live owner: {error:?}")))); move || __dsl_result }, on_error: ::core::convert::identity, }?;
             let received=effect_map_error! { program: receiving, map: |error|cafe::CafeError::Http(effect_server::ServerError::Invalid(format!("{error:?}"))), }?;
             if let effect::WebSocketReceive::Message(message)=received {
                 let sending=effect_try_sync! { once; body: { let __dsl_result = socket.with(|connection|connection.send::<cafe::Cafe>(message)).map_err(|error|cafe::CafeError::Http(effect_server::ServerError::Invalid(format!("live owner: {error:?}")))); move || __dsl_result }, on_error: ::core::convert::identity, }?;
                 effect_map_error! { program: sending, map: |error|cafe::CafeError::Http(effect_server::ServerError::Invalid(format!("{error:?}"))), }?;
                 echo_calls.fetch_add(1, Ordering::SeqCst);
             }
-            let receiving=effect_try_sync! { once; body: { let __dsl_result = socket.with(|connection|connection.receive::<cafe::Cafe>()).map_err(|error|cafe::CafeError::Http(effect_server::ServerError::Invalid(format!("live owner: {error:?}")))); move || __dsl_result }, on_error: ::core::convert::identity, }?;
+            let receiving=effect_try_sync! { once; body: { let __dsl_result = socket.with(effect::WebSocketConnection::receive::<cafe::Cafe>).map_err(|error|cafe::CafeError::Http(effect_server::ServerError::Invalid(format!("live owner: {error:?}")))); move || __dsl_result }, on_error: ::core::convert::identity, }?;
             let closed=effect_map_error! { program: receiving, map: |error|cafe::CafeError::Http(effect_server::ServerError::Invalid(format!("{error:?}"))), }?;
             assert!(matches!(closed,effect::WebSocketReceive::Closed(_)));
             close_calls.fetch_add(1, Ordering::SeqCst);
@@ -496,7 +497,7 @@ fn websocket_native_session_lifecycle() -> Result<(), Box<dyn std::error::Error>
         let host_cancellations = host_frames
             .usage()
             .child_cancellations
-            .expect("the host has a selected child-cancellation bank");
+            .ok_or("the host has a selected child-cancellation bank")?;
         assert!(
             host_cancellations.high_water_active > 0,
             "native request did not use its supplied cancellation storage"

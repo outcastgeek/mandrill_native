@@ -590,7 +590,7 @@ def _reason[E: Movable & Deinitable](error: ClockWaitError) -> FailureReason[E]:
         return FailureReason[E].interrupted()
     if error.code == ClockWaitError.Overflow:
         return FailureReason[E].defected(
-            Defect.library(LibraryDefect.ClockDeadlineOverflow, code=2)
+            Defect.library(LibraryDefect.ClockDeadlineOverflow)
         )
     return FailureReason[E].defected(
         Defect(error.code, "clock wait lifecycle violation")
@@ -646,7 +646,7 @@ struct ClockSleep[Domain: Movable & Deinitable](
 
     def driver_lost(self) -> Self.E:
         return FailureReason[Self.Domain].defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
     def poll(

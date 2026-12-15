@@ -33,6 +33,32 @@ impl PreparedIdentityCrypto {
         >::storage_bytes(managers.get())?)
     }
 
+    /// Exact fresh-partition demand (including `RegionAllocator::fresh_partition_capacity` headers
+    /// and sequential alignment padding) for [`Self::prepare`] with `managers` retained permits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an arithmetic or layout error if the demand cannot be represented.
+    pub fn partition_demand(
+        managers: NonZeroUsize,
+    ) -> Result<crate::demand::PartitionDemand, MemoryError> {
+        let payload = Self::storage_bytes(managers)?;
+        let word = crate::demand::word_allocation_overhead()?;
+        let align = std::mem::align_of::<u64>().max(std::mem::align_of::<usize>());
+        let align_slack = align.saturating_sub(std::mem::align_of::<usize>());
+        // `PreparedSemaphore::prepare(..., waiters = 0)` performs 3 SlotPool allocations
+        // (`Event::listeners(0)`, `Event::State(1)`, `Semaphore::State(1)`); `PreparedWaiting::prepare(..., 0)`
+        // allocates 0 bytes; `PreparedSharedValuePool::prepare` performs 1 SlotPool allocation = 4 total.
+        let bytes = payload
+            .checked_add(word.checked_mul(4)?)?
+            .checked_add(Bytes::new(align_slack))?;
+        Ok(crate::demand::PartitionDemand {
+            bytes,
+            alignment: align,
+            allocations: 4,
+        })
+    }
+
     /// Provision the combined worker quota and affine invocation records.
     /// Share the same owner across definitions using this native worker budget.
     ///

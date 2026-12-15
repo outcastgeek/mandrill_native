@@ -9,6 +9,7 @@
 //! no store, database, backend, pool or schema: consumers own all data access and
 //! the queries owner performs none.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use effect::Effect;
@@ -22,14 +23,18 @@ use super::detail_query::{
 };
 use super::list_query::{
     CanonicalRouteParams, ListOptions, ListService, ParseNamedPageFunc, PreparedListLimits,
-    RequestLanguageFunc, ResourceListQuery,
+    QueryError, RequestLanguageFunc, ResourceListQuery,
 };
 
 /// Configures query admission.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Options {
-    /// Configured default page size.
-    pub default_page_size: i64,
+    /// Configured default page size (strictly positive; never silently clamped).
+    pub default_page_size: NonZeroUsize,
+    /// Optional maximum number of distinct values admitted per multi-value filter.
+    pub max_filter_values: Option<NonZeroUsize>,
+    /// Optional maximum number of encoded query segments examined per request.
+    pub max_query_segments: Option<NonZeroUsize>,
     /// Optional named-page parser.
     pub parse_named_page: Option<ParseNamedPageFunc>,
     /// Optional request-language resolver.
@@ -41,22 +46,23 @@ pub struct Options {
 /// The query admission service.
 #[derive(Clone)]
 pub struct QueryService {
+    /// List-query admission delegate.
     list: ListService,
+    /// Detail-query admission delegate.
     detail: DetailService,
 }
 
 impl QueryService {
     /// Admit the list query for a request and kind.
     ///
-    /// The returned effect is lazy and carries the caller's error family and
-    /// environment unchanged; admission performs no I/O.
-    pub fn list_query<E, R>(
+    /// The returned effect is lazy and surfaces explicit query limit or memory
+    /// refusals via [`QueryError`].
+    pub fn list_query<R>(
         &self,
         request: &Request,
         kind: &ResourceKind,
-    ) -> Effect<ResourceListQuery, E, R>
+    ) -> Effect<ResourceListQuery, QueryError, R>
     where
-        E: Send + 'static,
         R: Send + Sync + 'static,
     {
         self.list.list_query(request, kind)
@@ -76,15 +82,14 @@ impl QueryService {
 
     /// Admit the detail query for a request and kind.
     ///
-    /// The returned effect is lazy and carries the caller's error family and
-    /// environment unchanged; admission performs no I/O.
-    pub fn detail_query<E, R>(
+    /// The returned effect is lazy and surfaces explicit query limit or memory
+    /// refusals via [`QueryError`].
+    pub fn detail_query<R>(
         &self,
         request: &Request,
         kind: &ResourceKind,
-    ) -> Effect<ResourceDetailQuery, E, R>
+    ) -> Effect<ResourceDetailQuery, QueryError, R>
     where
-        E: Send + 'static,
         R: Send + Sync + 'static,
     {
         self.detail.detail_query(request, kind)
@@ -100,6 +105,7 @@ impl QueryService {
         self.detail.detail_query_prepared(request, storage, limits)
     }
 
+    /// Admit both list and detail queries from already prepared merged form fields.
     pub(crate) fn admit_prepared(
         &self,
         request: &Request,
@@ -128,11 +134,14 @@ pub fn new_query_service(
             resources,
             ListOptions {
                 default_page_size: options.default_page_size,
+                max_filter_values: options.max_filter_values,
+                max_query_segments: options.max_query_segments,
                 parse_named_page: options.parse_named_page,
                 request_language: options.request_language.clone(),
             },
         ),
         detail: DetailService::new(DetailOptions {
+            max_query_segments: options.max_query_segments,
             request_language: options.request_language,
             detail_params: options.detail_params,
         }),

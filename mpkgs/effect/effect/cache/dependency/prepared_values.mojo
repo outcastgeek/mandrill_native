@@ -3,6 +3,7 @@ from std.sys import size_of, align_of
 from ...core.capture import UnsafeAuditedCapture, require_owned_capture
 from ...memory.buffer import PreparedValues
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     PreparedMemory,
     Partition,
@@ -55,7 +56,7 @@ struct PreparedDependencyPool[D: Movable & Deinitable](
             raise MemoryError(MemoryError.InvalidRange)
         var width = max(1, _checked_mul(identities, size_of[Self.D]()))
         var items = PreparedMemory.storage_bytes(
-            slots, width, max(64, align_of[Self.D]())
+            slots, width, max(CACHE_LINE_ALIGNMENT, align_of[Self.D]())
         )
         return _checked_add(
             items,
@@ -74,7 +75,7 @@ struct PreparedDependencyPool[D: Movable & Deinitable](
             Partition[_DependencyBytes](
                 slots,
                 max(1, _checked_mul(identities, size_of[Self.D]())),
-                max(64, align_of[Self.D]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[Self.D]()),
             )
         )
         var rows = plan.partition(

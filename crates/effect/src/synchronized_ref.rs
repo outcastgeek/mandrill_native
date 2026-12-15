@@ -40,6 +40,18 @@ pub struct SynchronizedRefMemory<A: Send + Sync + 'static> {
     value: std::marker::PhantomData<fn() -> A>,
 }
 impl<A: Send + Sync + 'static> SynchronizedRefMemory<A> {
+    /// Checked regional storage demand for `instances` references and `versions` retained snapshots,
+    /// excluding allocator headers, padding, and caller-supplied semaphore storage.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the instance or version frame pools cannot be sized.
+    pub fn storage_bytes(
+        instances: usize,
+        versions: usize,
+    ) -> Result<crate::memory::Bytes, MemoryError> {
+        FramePool::storage_bytes(instances, Layout::new::<Inner<A>>())?
+            .checked_add(FramePool::storage_bytes(versions, Layout::new::<A>())?)
+    }
     /// Prepare control and immutable snapshot cells before sealing. `versions`
     /// includes current values and every simultaneously escaped snapshot.
     ///

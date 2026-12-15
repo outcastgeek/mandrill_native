@@ -1,6 +1,12 @@
 """Prepared cache backing with an independent shared-value inventory."""
 from ...core.capture import UnsafeAuditedCapture, require_owned_capture
-from ...memory.storage import MemoryPlan, Partition, MemoryError, _checked_add
+from ...memory.storage import (
+    MemoryPlan,
+    Partition,
+    MemoryError,
+    _checked_add,
+    CACHE_LINE_ALIGNMENT,
+)
 from ..storage import PreparedCacheStorage, PreparedCacheIndex
 from ..prepared import PreparedCacheCapacity
 from ..loader_layout import CacheLoaderDemand
@@ -78,7 +84,9 @@ struct PreparedDependencyStorage[
         var layout = PreparedSharedValuePool[Self.A].layout()
         var region = plan.partition(
             Partition[_ValueCells](
-                values, layout.size(), max(64, layout.alignment())
+                values,
+                layout.size(),
+                max(CACHE_LINE_ALIGNMENT, layout.alignment()),
             )
         )
         return Self(backing^, PreparedSharedValuePool[Self.A](region._memory))

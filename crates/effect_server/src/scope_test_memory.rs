@@ -4,7 +4,7 @@ use effect::memory::{
     Bytes, MemoryError, MemoryPlan, Partition, PreparedMemory, RegionId, RunFrames,
 };
 /// Prepared construction, execution and run-frame authority for native contract fixtures.
-pub(super) struct ScopeMemory<R: Send + Sync + 'static> {
+pub struct ScopeMemory<R: Send + Sync + 'static> {
     /// Bounded recipe construction authority for fixture request programs.
     pub storage: effect::EffectConstruction<R, ServerError>,
     /// Prepared scope execution and cleanup authority for fixture runs.

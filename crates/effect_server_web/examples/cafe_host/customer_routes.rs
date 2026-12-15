@@ -112,8 +112,9 @@ fn pickup_failure(
 pub(super) fn error_reply(
     error: CafeError,
 ) -> Effect<Reply<CafeError, Environment>, CafeError, Environment> {
+    let error = Arc::new(error);
     effect! {
-        let error = error.clone();
+        let error = Arc::clone(&error);
         let (status, error_page) = match error.with(pickup_failure) {
             Ok(reply) => reply,
             Err(defect) => effect_die! { defect: defect, }?,

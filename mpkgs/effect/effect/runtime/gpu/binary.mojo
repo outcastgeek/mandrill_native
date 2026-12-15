@@ -27,6 +27,9 @@ struct BinaryInputs[dtype: DType, count: Int](Movable):
     var right: SharedSlot[Array[Scalar[Self.dtype], Self.count]]
 
 
+comptime DEFAULT_BINARY_BLOCK_DIM: Int = 64
+
+
 struct _BinaryWork[
     dtype: DType,
     count: Int,
@@ -36,6 +39,7 @@ struct _BinaryWork[
         MutTileTensor[dtype, type_of(row_major[count]()), MutUntrackedOrigin],
         Int32,
     ) thin -> None,
+    block_dim: Int = DEFAULT_BINARY_BLOCK_DIM,
 ](GPUWork, UnsafeAuditedCapture):
     comptime A = SlotLease[Array[Scalar[Self.dtype], Self.count]]
     comptime E = GPUError
@@ -73,13 +77,14 @@ struct _BinaryWork[
         context.enqueue_copy(
             self._right.value(), Span(self._inputs.right.value())
         )
+        comptime assert Self.block_dim > 0, "GPU block_dim must be positive"
         context.enqueue_function[Self.kernel](
             TileTensor(self._left.value(), row_major[Self.count]()).as_imm(),
             TileTensor(self._right.value(), row_major[Self.count]()).as_imm(),
             TileTensor(self._result.value(), row_major[Self.count]()),
             Int32(Self.count),
-            grid_dim=ceildiv(Self.count, 64),
-            block_dim=64,
+            grid_dim=ceildiv(Self.count, Self.block_dim),
+            block_dim=Self.block_dim,
         )
         # SAFETY: output is exactly count initialized scalars. The generic
         # operation retains this lease until its accepted job receipt is terminal.
@@ -102,16 +107,19 @@ def _binary_factory[
         MutTileTensor[dtype, type_of(row_major[count]()), MutUntrackedOrigin],
         Int32,
     ) thin -> None,
+    block_dim: Int = DEFAULT_BINARY_BLOCK_DIM,
 ](inputs: BinaryInputs[dtype, count], mut env: R) raises MemoryError -> Outcome[
-    _BinaryWork[dtype, count, kernel], GPUError
+    _BinaryWork[dtype, count, kernel, block_dim], GPUError
 ]:
     var output = (
         env.gpu_memory()
         .reserve[Array[Scalar[dtype], count]]()
         .initialize(Array[Scalar[dtype], count](fill=0))
     )
-    return Outcome[_BinaryWork[dtype, count, kernel], GPUError].success(
-        _BinaryWork[dtype, count, kernel](
+    return Outcome[
+        _BinaryWork[dtype, count, kernel, block_dim], GPUError
+    ].success(
+        _BinaryWork[dtype, count, kernel, block_dim](
             BinaryInputs(inputs.left.try_clone(), inputs.right.try_clone()),
             output^,
         )
@@ -133,6 +141,7 @@ def submit_binary[
         Int32,
     ) thin -> None,
     on_memory: def(MemoryError) thin -> GPUError,
+    block_dim: Int = DEFAULT_BINARY_BLOCK_DIM,
 ](
     var inputs: BinaryInputs[dtype, count], mut construction: PreparedMemory
 ) -> Effect[SlotLease[Array[Scalar[dtype], count]], GPUError, R]:
@@ -142,6 +151,7 @@ def submit_binary[
     output host lease is physically admitted through R before any GPU submission.
     The kernel must obey its typed buffer bounds, like any native Mojo kernel.
     """
+    comptime assert block_dim > 0, "GPU block_dim must be positive"
     comptime assert count > 0 and count <= Int(
         Int32.max
     ), "GPU buffer length must fit positive Int32"
@@ -150,9 +160,9 @@ def submit_binary[
     ), "GPU byte demand overflow"
     return submit[
         BinaryInputs[dtype, count],
-        _BinaryWork[dtype, count, kernel],
+        _BinaryWork[dtype, count, kernel, block_dim],
         R,
-        _binary_factory[dtype, count, R, kernel],
+        _binary_factory[dtype, count, R, kernel, block_dim],
         _same_error,
         on_memory,
     ](inputs^, 3 * count * size_of[Scalar[dtype]](), construction)

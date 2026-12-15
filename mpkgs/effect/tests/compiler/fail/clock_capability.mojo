@@ -16,6 +16,6 @@ def memory_error(error: MemoryError) -> Int:
 
 
 def main() raises:
-    var storage = PreparedMemory(2)
+    var storage = PreparedMemory(2, 512)
     # expected-error: parameter 'R' has 'HasMemory & HasClock' type, but value has type 'AnyStruct[MemoryOnly]'
     _ = clock_now[MemoryOnly, Int, memory_error](storage)

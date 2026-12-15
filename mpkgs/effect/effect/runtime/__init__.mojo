@@ -156,3 +156,11 @@ from .prepared_runtime import (
     LeasedRunFuture,
     LeasedRunResult,
 )
+from .ffi_runner import (
+    FfiBlockingDriveFn,
+    FfiDriverCancelFn,
+    FfiDriverDestroyFn,
+    FfiDriverInstallWakerFn,
+    FfiDriverPollFn,
+    run_ffi_effect_exit,
+)

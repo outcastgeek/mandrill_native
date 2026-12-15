@@ -1,13 +1,21 @@
 //! Validated culture identities and bounded JSON catalogue resources.
 
+use super::message::{
+    PreparedPart, parse_prepared_template, template_from_prepared, write_prepared_parts,
+};
 use super::{ArgumentList, LocalizationError, MessageContract, Template};
 use crate::{effect_future, effect_try_blocking};
 use bytes::Bytes;
 use effect::memory::{
-    Buffer, BufferView, Bytes as MemoryBytes, FixedVector, MemoryError, PreparedMemory, RegionId,
-    SlotLease, SlotPool,
+    Buffer, BufferView, Bytes as MemoryBytes, FixedVector, FramePool, MemoryError, PreparedMemory,
+    RegionId, SlotLease, SlotPool,
 };
-use effect::{Effect, Exit};
+use effect::{
+    Effect, EffectConstruction, Exit, ParseLimits, PreparedIssueMemory,
+    PreparedIssueMemoryCapacity, PreparedJsonArrayCapacity, PreparedJsonKind,
+    PreparedJsonParserCapacity, PreparedJsonParserPool, PreparedJsonReaderPool, PreparedJsonValue,
+    SchemaIssue, SchemaIssueKind, SchemaResource,
+};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -375,7 +383,7 @@ impl<R: effect::HasBlockingExecutor + Send + Sync + 'static> CatalogResource<R> 
         culture: CultureId,
         path: std::path::PathBuf,
         maximum: NonZeroUsize,
-        buffers: Arc<SlotPool<'static, Buffer<'static>>>,
+        buffers: SlotPool<'static, Buffer<'static>>,
     ) -> Self {
         let identity = identity.into();
         let source_identity = identity.clone();
@@ -386,9 +394,12 @@ impl<R: effect::HasBlockingExecutor + Send + Sync + 'static> CatalogResource<R> 
             load: Arc::new(move || {
                 let path = path.clone();
                 let identity = source_identity.clone();
-                let buffers = buffers.clone();
+                let buffers = buffers.try_clone();
                 effect_try_blocking! {
-                    body: move |_| read_prepared_file(&path, &identity, maximum, &buffers),
+                    body: move |_| {
+                        let buffers = buffers.as_ref().map_err(|error| LocalizationError::Memory(*error))?;
+                        read_prepared_file(&path, &identity, maximum, buffers)
+                    },
                     on_error: |error| error,
                 }
             }),
@@ -396,7 +407,9 @@ impl<R: effect::HasBlockingExecutor + Send + Sync + 'static> CatalogResource<R> 
     }
 }
 
-/// Read at most the selected byte ceiling plus one lookahead byte into admitted backing; reject oversize files before returning a retained byte owner.
+/// Read at most the selected byte ceiling directly into admitted buffer backing,
+/// then verify EOF with a single sentinel byte so oversize files fail without
+/// any hardcoded intermediate stack buffer.
 fn read_prepared_file(
     path: &std::path::Path,
     identity: &str,
@@ -406,33 +419,31 @@ fn read_prepared_file(
     use std::io::Read;
     let mut output = buffers.checkout().map_err(LocalizationError::Memory)?;
     let maximum = maximum.get();
-    let ceiling = maximum
-        .checked_add(1)
-        .ok_or_else(|| LocalizationError::Limit("file read bytes".into()))?;
+    let capacity = output.capacity();
+    if maximum > capacity.get() {
+        return Err(LocalizationError::Memory(MemoryError::ValueTooLarge {
+            requested: MemoryBytes::new(maximum),
+            capacity,
+        }));
+    }
     let mut file =
         std::fs::File::open(path).map_err(|_| LocalizationError::Load(identity.into()))?;
-    let mut scratch = [0u8; 4096];
     output.clear();
-    loop {
-        let available = ceiling - output.len();
-        let count = available.min(scratch.len());
-        let window = scratch
-            .get_mut(..count)
-            .ok_or_else(|| LocalizationError::Limit("file read bytes".into()))?;
-        match file.read(window) {
+    while output.len() < maximum {
+        let remaining = maximum - output.len();
+        match output.read_append(&mut file, remaining) {
             Ok(0) => return Ok(Bytes::from_owner(BufferView::new(output.share()))),
-            Ok(read) => {
-                let chunk = window
-                    .get(..read)
-                    .ok_or_else(|| LocalizationError::Load(identity.into()))?;
-                if read > maximum - output.len() {
-                    return Err(LocalizationError::Limit("resource bytes".into()));
-                }
-                output
-                    .extend_from_slice(chunk)
-                    .map_err(LocalizationError::Memory)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(LocalizationError::Load(identity.into())),
+        }
+    }
+    let mut sentinel = [0u8; 1];
+    loop {
+        match file.read(&mut sentinel) {
+            Ok(0) => return Ok(Bytes::from_owner(BufferView::new(output.share()))),
+            Ok(_) => return Err(LocalizationError::Limit("resource bytes".into())),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return Err(LocalizationError::Load(identity.into())),
         }
     }
@@ -549,57 +560,89 @@ impl<C: Send + Sync + 'static, R: Send + Sync + 'static> CatalogDefinition<C, R>
     /// Read and validate every source before returning one replacement. No partial
     /// catalogue is published; ownership/cleanup failures remain Effect outcomes.
     pub fn load(&self) -> Effect<Catalog<C>, LocalizationError, R> {
-        self.load_with(None)
+        self.load_with(None, None)
     }
 
-    /// Load every resource into one ordinary or admitted prepared catalog generation, preserving Effect failure, interruption and cleanup channels.
+    /// Load every resource into one ordinary or admitted prepared catalog generation,
+    /// framing the loader effect in `storage` when supplied and preserving Effect failure,
+    /// interruption, and cleanup channels.
     pub(super) fn load_with(
         &self,
-        prepared: Option<Arc<effect::memory::SlotPool<'static, PreparedCatalogData>>>,
+        storage: Option<&EffectConstruction<R, LocalizationError>>,
+        prepared: Option<SlotPool<'static, PreparedCatalogData>>,
     ) -> Effect<Catalog<C>, LocalizationError, R> {
         let definition = self.clone();
-        effect_future! {
-            exit_with_context; body: move |env: Arc<R>, context| {
-            let definition = definition.clone();
-            let prepared = prepared.clone();
-            async move {
-                let mut entries = match prepared {
-                    Some(pool) => match pool.checkout() {
-                        Ok(slot) => CatalogEntries::Prepared(PreparedCatalogLease(slot)),
-                        Err(error) => return Exit::Fail(LocalizationError::Memory(error)),
-                    },
-                    None => CatalogEntries::Ordinary(BTreeMap::new()),
-                };
-                for resource in definition.resources.iter() {
-                    let bytes = match effect::effect! {
-                        run_in_context;
-                        context: context,
-                        program: (resource.load)(),
-                        environment: env.clone(),
-                    }.await {
-                        Exit::Success(bytes) => bytes,
-                        Exit::Fail(error) => return Exit::Fail(error),
-                        Exit::Die(defect) => return Exit::Die(defect),
-                        Exit::Interrupted => return Exit::Interrupted,
-                        Exit::FinalizationFailed(failure) => {
-                            return Exit::FinalizationFailed(failure);
-                        }
-                    };
-                    if let Err(error) = entries.parse(
-                        &resource.culture, &bytes, definition.limits, &definition.contracts,
-                    ) {
-                        return Exit::Fail(error);
-                    }
-                }
-                Exit::Success(Catalog {
-                    identity: definition.identity.clone(),
-                    entries,
-                    limits: definition.limits,
-                    marker: PhantomData,
-                })
+        if let Some(storage) = storage {
+            effect_future! {
+                exit_with_context;
+                storage: storage,
+                body: move |env: Arc<R>, context| {
+                    let definition = definition.clone();
+                    let prepared = prepared.as_ref().map(SlotPool::try_clone).transpose();
+                    load_catalog_entries(definition, prepared, env, context)
+                },
             }
-        }, }
+        } else {
+            effect_future! {
+                exit_with_context;
+                body: move |env: Arc<R>, context| {
+                    let definition = definition.clone();
+                    let prepared = prepared.as_ref().map(SlotPool::try_clone).transpose();
+                    load_catalog_entries(definition, prepared, env, context)
+                },
+            }
+        }
     }
+}
+
+/// Execute every configured resource loader into one ordinary or prepared catalog generation.
+async fn load_catalog_entries<C: Send + Sync + 'static, R: Send + Sync + 'static>(
+    definition: CatalogDefinition<C, R>,
+    prepared: Result<Option<SlotPool<'static, PreparedCatalogData>>, MemoryError>,
+    env: Arc<R>,
+    context: effect::NativeContext,
+) -> Exit<Catalog<C>, LocalizationError> {
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return Exit::Fail(LocalizationError::Memory(error)),
+    };
+    let mut entries = match prepared {
+        Some(pool) => match pool.checkout() {
+            Ok(slot) => CatalogEntries::Prepared(PreparedCatalogLease(slot)),
+            Err(error) => return Exit::Fail(LocalizationError::Memory(error)),
+        },
+        None => CatalogEntries::Ordinary(BTreeMap::new()),
+    };
+    for resource in definition.resources.iter() {
+        let bytes = match effect::effect! {
+            run_in_context;
+            context: context,
+            program: (resource.load)(),
+            environment: env.clone(),
+        }
+        .await
+        {
+            Exit::Success(bytes) => bytes,
+            Exit::Fail(error) => return Exit::Fail(error),
+            Exit::Die(defect) => return Exit::Die(defect),
+            Exit::Interrupted => return Exit::Interrupted,
+            Exit::FinalizationFailed(failure) => return Exit::FinalizationFailed(failure),
+        };
+        if let Err(error) = entries.parse(
+            &resource.culture,
+            &bytes,
+            definition.limits,
+            &definition.contracts,
+        ) {
+            return Exit::Fail(error);
+        }
+    }
+    Exit::Success(Catalog {
+        identity: definition.identity.clone(),
+        entries,
+        limits: definition.limits,
+        marker: PhantomData,
+    })
 }
 /// Complete immutable prepared catalogue generation. Equality compares content,
 /// permitting unchanged reloads to retain their generation counter.
@@ -615,46 +658,272 @@ pub struct Catalog<C: Send + Sync + 'static> {
     marker: PhantomData<fn() -> C>,
 }
 
-/// Validated culture/key contract paired with its pre-parsed template and raw source range.
+/// Validated culture/key contract paired with its regional pre-parsed template parts and raw source range.
 struct PreparedCatalogEntry {
     /// Exact supported culture owning this template entry.
     culture: CultureId,
     /// Static flattened message key validated against the catalog contract.
     key: &'static str,
-    /// Pre-parsed template validated during catalog load.
-    template: Template,
+    /// Half-open range into generation backing's regional pre-parsed template parts.
+    parts: Range<usize>,
     /// Immutable template source bytes range within generation backing.
     source: Range<usize>,
 }
 
-/// Bounded template source storage and sorted culture/key index for one generation.
+/// Derived regional capacities for one prepared catalog generation.
+struct PreparedCatalogCapacities {
+    /// Maximum indexed entries across all resources.
+    entries: usize,
+    /// Maximum aggregate template source bytes across all resources.
+    source_bytes: MemoryBytes,
+    /// Maximum pre-parsed template parts across all resources.
+    parts: usize,
+    /// Flattened key scratch bytes per resource.
+    key_bytes: MemoryBytes,
+    /// Managed JSON reader document capacity for syntax-only parsing.
+    parser: PreparedJsonParserCapacity,
+    /// Managed diagnostic storage capacity for the JSON reader.
+    issues: PreparedIssueMemoryCapacity,
+}
+
+/// Bounded template source storage, pre-parsed template parts, zero-heap JSON reader,
+/// and sorted culture/key index for one generation.
 pub(super) struct PreparedCatalogData {
-    /// Immutable template source bytes or its checked range within generation backing.
+    /// Immutable validated UTF-8 template source bytes retained by this generation.
     source: Buffer<'static>,
+    /// Pre-parsed regional template parts referencing `source` and static contract field names.
+    parts: FixedVector<'static, PreparedPart>,
     /// Sorted finite culture/key template index for this generation.
     entries: FixedVector<'static, PreparedCatalogEntry>,
+    /// Reusable regional flattened-key scratch buffer bounded by `CatalogLimits.key_bytes`.
+    path: Buffer<'static>,
+    /// Regional syntax-only JSON reader pool for zero-heap catalog parsing.
+    reader: PreparedJsonReaderPool,
+    /// Regional diagnostic backing paired with `reader`.
+    issues: PreparedIssueMemory,
 }
 impl PreparedCatalogData {
-    /// Compute fixed catalog index and source backing with checked layout arithmetic.
-    pub(super) fn storage_bytes(
-        entries: usize,
-        bytes: MemoryBytes,
-    ) -> Result<MemoryBytes, MemoryError> {
-        let layout = std::alloc::Layout::array::<PreparedCatalogEntry>(entries)
-            .map_err(|_| MemoryError::InvalidLayout)?;
-        MemoryBytes::new(layout.size()).checked_add(bytes)
+    /// Derive exact entry, source, template-part, key-scratch, and JSON parser capacities
+    /// purely from caller-selected [`CatalogLimits`] and resource count.
+    fn capacities(
+        limits: CatalogLimits,
+        resources: NonZeroUsize,
+    ) -> Result<PreparedCatalogCapacities, MemoryError> {
+        let entries = limits
+            .keys
+            .get()
+            .checked_mul(resources.get())
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let source_bytes = MemoryBytes::new(limits.bytes.get()).checked_mul(resources.get())?;
+        // Each PreparedPart maps to a pairwise-disjoint non-empty subrange of its template source
+        // (>= 1 byte for Literal, >= 3 bytes for Field), and total template bytes per resource
+        // cannot exceed either `limits.bytes` or `limits.keys * limits.value_bytes`.
+        let max_template_bytes_per_resource =
+            match limits.keys.get().checked_mul(limits.value_bytes.get()) {
+                Some(bound) if bound < limits.bytes.get() => bound,
+                Some(_) | None => limits.bytes.get(),
+            };
+        let parts = max_template_bytes_per_resource
+            .checked_mul(resources.get())
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let parser_depth = limits
+            .depth
+            .get()
+            .checked_add(1)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let nodes_per_document = limits
+            .keys
+            .get()
+            .checked_add(1)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let parser = PreparedJsonParserCapacity {
+            documents: 1,
+            nodes_per_document,
+            text_bytes_per_document: limits.bytes.get(),
+            depth_per_document: parser_depth,
+        };
+        let diagnostic_bytes =
+            PreparedJsonParserPool::diagnostic_text_bytes(limits.bytes).max(limits.key_bytes.get());
+        let text_slots = parser_depth
+            .checked_add(1)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let issues = PreparedIssueMemoryCapacity {
+            paths: PreparedJsonArrayCapacity {
+                arrays: 1,
+                elements: parser_depth,
+            },
+            children: PreparedJsonArrayCapacity {
+                arrays: 0,
+                elements: 0,
+            },
+            text: PreparedJsonArrayCapacity {
+                arrays: text_slots,
+                elements: diagnostic_bytes,
+            },
+            match_lists: 0,
+            matches_per_list: 0,
+            records: 1,
+        };
+        Ok(PreparedCatalogCapacities {
+            entries,
+            source_bytes,
+            parts,
+            key_bytes: MemoryBytes::new(limits.key_bytes.get()),
+            parser,
+            issues,
+        })
     }
 
-    /// Prepare empty bounded source bytes and catalog index in the selected region.
+    /// Compute fixed catalog index, template parts, source, key-scratch, and JSON parser backing
+    /// with checked layout arithmetic.
+    pub(super) fn storage_bytes(
+        limits: CatalogLimits,
+        resources: NonZeroUsize,
+    ) -> Result<MemoryBytes, MemoryError> {
+        let cap = Self::capacities(limits, resources)?;
+        let parser_demand = cap.parser.demand()?;
+        let issue_demand = cap.issues.demand()?;
+        FixedVector::<PreparedCatalogEntry>::storage_bytes(cap.entries)?
+            .checked_add(FixedVector::<PreparedPart>::storage_bytes(cap.parts)?)?
+            .checked_add(cap.source_bytes)?
+            .checked_add(cap.key_bytes)?
+            .checked_add(parser_demand.region_bytes)?
+            .checked_add(issue_demand.region_bytes)?
+            .checked_add(FramePool::storage_bytes(
+                issue_demand.paths.frames,
+                issue_demand.paths.frame_layout,
+            )?)?
+            .checked_add(FramePool::storage_bytes(
+                issue_demand.children.frames,
+                issue_demand.children.frame_layout,
+            )?)?
+            .checked_add(FramePool::storage_bytes(
+                issue_demand.text.frames,
+                issue_demand.text.frame_layout,
+            )?)
+    }
+
+    /// Compute exact fresh-partition demand for one prepared catalog generation,
+    /// including `RegionAllocator` headers and alignment padding.
+    pub(super) fn partition_demand(
+        limits: CatalogLimits,
+        resources: NonZeroUsize,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        let cap = Self::capacities(limits, resources)?;
+        let parser_demand = cap.parser.demand()?;
+        let issue_demand = cap.issues.demand()?;
+        let word_align = std::mem::align_of::<usize>();
+        let word_overhead = crate::word_allocation_overhead()?;
+        let source_layout = std::alloc::Layout::array::<u8>(cap.source_bytes.get())
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let path_layout = std::alloc::Layout::array::<u8>(cap.key_bytes.get())
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let parser_slots =
+            std::alloc::Layout::from_size_align(parser_demand.slot_bytes.get(), word_align)
+                .map_err(|_| MemoryError::InvalidLayout)?;
+        let parser_nodes =
+            std::alloc::Layout::from_size_align(parser_demand.node_bytes.get(), word_align)
+                .map_err(|_| MemoryError::InvalidLayout)?;
+        let parser_text = std::alloc::Layout::array::<u8>(parser_demand.text_bytes.get())
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let parser_stack =
+            std::alloc::Layout::from_size_align(parser_demand.stack_bytes.get(), word_align)
+                .map_err(|_| MemoryError::InvalidLayout)?;
+        let text_array_slots =
+            crate::slot_pool_partition_demand::<FixedVector<'static, u8>>(cap.issues.text.arrays)?;
+        let text_element_layout = std::alloc::Layout::array::<u8>(cap.issues.text.elements)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let text_arrays =
+            text_array_slots.checked_add(crate::PartitionDemand::for_repeated_layout(
+                text_element_layout,
+                cap.issues.text.arrays,
+            )?)?;
+        // Remaining PreparedIssueMemory pools: `paths` (slot pool + 1 element vector),
+        // `children` (empty slot pool), `records` (1-slot pool), and `matches` (empty slot pool).
+        // All 5 are word-aligned slabs.
+        let other_issue_payload = issue_demand
+            .region_bytes
+            .get()
+            .checked_sub(issue_demand.text.region_bytes.get())
+            .ok_or(MemoryError::InvalidLayout)?;
+        let other_issue_allocs = 5_usize;
+        let other_issue_rounding = (word_align - 1)
+            .checked_mul(other_issue_allocs)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let other_issue_bytes = MemoryBytes::new(other_issue_payload)
+            .checked_add(word_overhead.checked_mul(other_issue_allocs)?)?
+            .checked_add(MemoryBytes::new(other_issue_rounding))?;
+        let other_issues = crate::PartitionDemand {
+            bytes: other_issue_bytes,
+            alignment: word_align,
+            allocations: other_issue_allocs,
+        };
+        crate::fixed_vector_partition_demand::<PreparedCatalogEntry>(cap.entries)?
+            .checked_add(crate::fixed_vector_partition_demand::<PreparedPart>(
+                cap.parts,
+            )?)?
+            .checked_add(crate::PartitionDemand::for_layout(source_layout)?)?
+            .checked_add(crate::PartitionDemand::for_layout(path_layout)?)?
+            .checked_add(crate::PartitionDemand::for_layout(parser_slots)?)?
+            .checked_add(crate::PartitionDemand::for_layout(parser_nodes)?)?
+            .checked_add(crate::PartitionDemand::for_layout(parser_text)?)?
+            .checked_add(crate::PartitionDemand::for_layout(parser_stack)?)?
+            .checked_add(text_arrays)?
+            .checked_add(other_issues)?
+            .checked_add(crate::frame_pool_partition_demand(
+                issue_demand.paths.frames,
+                issue_demand.paths.frame_layout,
+            )?)?
+            .checked_add(crate::frame_pool_partition_demand(
+                issue_demand.children.frames,
+                issue_demand.children.frame_layout,
+            )?)?
+            .checked_add(crate::frame_pool_partition_demand(
+                issue_demand.text.frames,
+                issue_demand.text.frame_layout,
+            )?)
+    }
+
+    /// Prepare empty bounded source bytes, template parts, JSON parser scratch, and catalog index
+    /// in the selected region.
     pub(super) fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
-        entries: usize,
-        bytes: MemoryBytes,
+        limits: CatalogLimits,
+        resources: NonZeroUsize,
     ) -> Result<Self, MemoryError> {
+        let cap = Self::capacities(limits, resources)?;
+        let issue_demand = cap.issues.demand()?;
+        let path_frames = memory.frames(
+            region,
+            issue_demand.paths.frames,
+            issue_demand.paths.frame_layout,
+        )?;
+        let child_frames = memory.frames(
+            region,
+            issue_demand.children.frames,
+            issue_demand.children.frame_layout,
+        )?;
+        let text_frames = memory.frames(
+            region,
+            issue_demand.text.frames,
+            issue_demand.text.frame_layout,
+        )?;
         Ok(Self {
-            source: memory.buffer(region, bytes)?,
-            entries: FixedVector::prepare(memory.allocator(region)?, entries)?,
+            source: memory.buffer(region, cap.source_bytes)?,
+            parts: FixedVector::prepare(memory.allocator(region)?, cap.parts)?,
+            entries: FixedVector::prepare(memory.allocator(region)?, cap.entries)?,
+            path: memory.buffer(region, cap.key_bytes)?,
+            reader: PreparedJsonReaderPool::prepare(memory, region, cap.parser)?,
+            issues: effect::memory! {
+                issues;
+                memory: memory,
+                region: region,
+                capacity: cap.issues,
+                path_frames: path_frames,
+                child_frames: child_frames,
+                text_frames: text_frames,
+            }?,
         })
     }
 
@@ -663,6 +932,17 @@ impl PreparedCatalogData {
         self.source
             .as_slice()
             .get(entry.source.clone())
+            .ok_or(LocalizationError::Memory(MemoryError::InvalidRange))
+    }
+
+    /// Borrow the pre-parsed regional template parts for an indexed entry.
+    fn entry_parts(
+        &self,
+        entry: &PreparedCatalogEntry,
+    ) -> Result<&[PreparedPart], LocalizationError> {
+        self.parts
+            .as_slice()
+            .get(entry.parts.clone())
             .ok_or(LocalizationError::Memory(MemoryError::InvalidRange))
     }
 
@@ -679,10 +959,12 @@ impl PreparedCatalogData {
 /// Generation data lease returned only after all readers of that generation retire.
 struct PreparedCatalogLease(SlotLease<'static, PreparedCatalogData>);
 impl Drop for PreparedCatalogLease {
-    /// Clear indexed entries and source bytes before returning the prepared generation slot.
+    /// Clear indexed entries, template parts, path scratch, and source bytes before returning the slot.
     fn drop(&mut self) {
         self.0.entries.clear();
+        self.0.parts.clear();
         self.0.source.clear();
+        self.0.path.clear();
     }
 }
 
@@ -720,23 +1002,7 @@ impl CatalogEntries {
                 }
             }
             Self::Prepared(PreparedCatalogLease(data)) => {
-                parse_resource(bytes, limits, contracts, |key, fields, source| {
-                    let template = Template::parse(source, fields)?;
-                    let start = data.source.len();
-                    data.source
-                        .extend_from_slice(source.as_bytes())
-                        .map_err(LocalizationError::Memory)?;
-                    let end = data.source.len();
-                    data.entries
-                        .push(PreparedCatalogEntry {
-                            culture: culture.clone(),
-                            key,
-                            template,
-                            source: start..end,
-                        })
-                        .map_err(|_| LocalizationError::Memory(MemoryError::NoSlot))?;
-                    Ok(())
-                })?;
+                parse_prepared_resource(culture, bytes, limits, contracts, data)?;
                 let entries = data.entries.as_mut_slice();
                 entries.sort_unstable_by(|left, right| {
                     (&left.culture, left.key).cmp(&(&right.culture, right.key))
@@ -814,7 +1080,15 @@ impl<C: Send + Sync + 'static> Catalog<C> {
                 let Some(entry) = data.find(culture, key) else {
                     return Ok(false);
                 };
-                entry.template.write(arguments, formatting, maximum, emit)?;
+                let parts = data.entry_parts(entry)?;
+                write_prepared_parts(
+                    data.source.as_slice(),
+                    parts,
+                    arguments,
+                    formatting,
+                    maximum,
+                    emit,
+                )?;
             }
         }
         Ok(true)
@@ -835,10 +1109,320 @@ impl<C: Send + Sync + 'static> Catalog<C> {
                 let start = entries.partition_point(|entry| entry.culture < *culture);
                 if let Some(tail) = entries.get(start..) {
                     for entry in tail.iter().take_while(|entry| entry.culture == *culture) {
-                        output.insert(entry.key.into(), entry.template.clone());
+                        if let Ok(parts) = data.entry_parts(entry)
+                            && let Ok(template) =
+                                template_from_prepared(data.source.as_slice(), parts)
+                        {
+                            output.insert(entry.key.into(), template);
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+/// Parse one finite catalog resource directly through `effect::PreparedJsonReaderPool`,
+/// flattening keys into `data.path` and storing pre-parsed template parts inside regional storage.
+fn parse_prepared_resource(
+    culture: &CultureId,
+    bytes: &[u8],
+    limits: CatalogLimits,
+    contracts: &BTreeMap<&'static str, &'static [&'static str]>,
+    data: &mut PreparedCatalogData,
+) -> Result<(), LocalizationError> {
+    if bytes.len() > limits.bytes.get() {
+        return Err(LocalizationError::Limit("resource bytes".into()));
+    }
+    let parser_depth = limits
+        .depth
+        .get()
+        .checked_add(1)
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| LocalizationError::Limit("catalogue depth".into()))?;
+    let max_nodes = limits
+        .keys
+        .get()
+        .checked_add(1)
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| LocalizationError::Limit("catalogue key count".into()))?;
+    let parse_limits = ParseLimits {
+        bytes: limits.bytes,
+        depth: parser_depth,
+        nodes: max_nodes,
+        collection: limits.keys,
+        issues: NonZeroUsize::MIN,
+    };
+    let document = data
+        .reader
+        .read_bytes(bytes, parse_limits, &data.issues)
+        .map_err(|issue| map_schema_issue(&issue))?;
+    data.path.clear();
+    let mut keys_used = 0_usize;
+    let result = walk_prepared_json(
+        document.root(),
+        0,
+        &mut keys_used,
+        culture,
+        limits,
+        contracts,
+        data,
+    );
+    data.path.clear();
+    result
+}
+
+/// Traverse one managed JSON node under caller-selected depth/key/value bounds without heap allocation.
+fn walk_prepared_json(
+    node: PreparedJsonValue<'_>,
+    depth: usize,
+    keys_used: &mut usize,
+    culture: &CultureId,
+    limits: CatalogLimits,
+    contracts: &BTreeMap<&'static str, &'static [&'static str]>,
+    data: &mut PreparedCatalogData,
+) -> Result<(), LocalizationError> {
+    if depth > limits.depth.get() {
+        return Err(LocalizationError::Limit("catalogue depth".into()));
+    }
+    match node.kind() {
+        Some(PreparedJsonKind::String) => {
+            let value = node
+                .as_str()
+                .ok_or_else(|| LocalizationError::Resource("JSON syntax/leaf type".into()))?;
+            store_prepared_leaf(value, culture, limits, contracts, data)
+        }
+        Some(PreparedJsonKind::Object) => {
+            walk_prepared_object(node, depth, keys_used, culture, limits, contracts, data)
+        }
+        Some(PreparedJsonKind::Array) => {
+            walk_prepared_array(node, depth, keys_used, culture, limits, contracts, data)
+        }
+        Some(PreparedJsonKind::Null | PreparedJsonKind::Bool(_) | PreparedJsonKind::Number)
+        | None => Err(LocalizationError::Resource("JSON syntax/leaf type".into())),
+    }
+}
+
+/// Validate a flattened string leaf and append its source bytes and regional template parts.
+fn store_prepared_leaf(
+    value: &str,
+    culture: &CultureId,
+    limits: CatalogLimits,
+    contracts: &BTreeMap<&'static str, &'static [&'static str]>,
+    data: &mut PreparedCatalogData,
+) -> Result<(), LocalizationError> {
+    if value.len() > limits.value_bytes.get() || data.path.len() > limits.key_bytes.get() {
+        return Err(LocalizationError::Limit("catalogue key/value bytes".into()));
+    }
+    let path = std::str::from_utf8(data.path.as_slice())
+        .map_err(|_| LocalizationError::Memory(MemoryError::InvalidUtf8Boundary))?;
+    let Some((&key, &fields)) = contracts.get_key_value(path) else {
+        return Err(LocalizationError::Template(path.into()));
+    };
+    let source_start = data.source.len();
+    data.source
+        .extend_from_slice(value.as_bytes())
+        .map_err(LocalizationError::Memory)?;
+    let source_end = data.source.len();
+    let parts_start = data.parts.len();
+    parse_prepared_template(value, source_start, fields, &mut data.parts)?;
+    let parts_end = data.parts.len();
+    data.entries
+        .push(PreparedCatalogEntry {
+            culture: culture.clone(),
+            key,
+            parts: parts_start..parts_end,
+            source: source_start..source_end,
+        })
+        .map_err(|_| LocalizationError::Memory(MemoryError::NoSlot))
+}
+
+/// Flatten object keys into regional `data.path` while rejecting duplicate or ambiguous keys.
+fn walk_prepared_object(
+    node: PreparedJsonValue<'_>,
+    depth: usize,
+    keys_used: &mut usize,
+    culture: &CultureId,
+    limits: CatalogLimits,
+    contracts: &BTreeMap<&'static str, &'static [&'static str]>,
+    data: &mut PreparedCatalogData,
+) -> Result<(), LocalizationError> {
+    let next_depth = depth
+        .checked_add(1)
+        .ok_or_else(|| LocalizationError::Limit("catalogue depth".into()))?;
+    let mut seen_count = 0_usize;
+    let mut child = node.first_child();
+    while let Some(member) = child {
+        let name = member
+            .property_name()
+            .ok_or_else(|| LocalizationError::Resource("JSON syntax/leaf type".into()))?;
+        let current_path = std::str::from_utf8(data.path.as_slice())
+            .map_err(|_| LocalizationError::Memory(MemoryError::InvalidUtf8Boundary))?;
+        if name.is_empty()
+            || name.contains(['.', '[', ']', '\\'])
+            || has_earlier_sibling_name(node, seen_count, name)
+        {
+            return Err(LocalizationError::Key(current_path.into()));
+        }
+        *keys_used = keys_used
+            .checked_add(1)
+            .ok_or_else(|| LocalizationError::Limit("catalogue key count".into()))?;
+        let saved_len = data.path.len();
+        let next_len = saved_len
+            .checked_add(name.len())
+            .and_then(|length| length.checked_add(usize::from(saved_len > 0)));
+        if *keys_used > limits.keys.get()
+            || next_len.is_none_or(|length| length > limits.key_bytes.get())
+        {
+            return Err(LocalizationError::Limit("catalogue key bound".into()));
+        }
+        if saved_len > 0 {
+            data.path
+                .extend_from_slice(b".")
+                .map_err(LocalizationError::Memory)?;
+        }
+        data.path
+            .extend_from_slice(name.as_bytes())
+            .map_err(LocalizationError::Memory)?;
+        let step = walk_prepared_json(
+            member, next_depth, keys_used, culture, limits, contracts, data,
+        );
+        data.path.truncate(saved_len);
+        step?;
+        seen_count = seen_count
+            .checked_add(1)
+            .ok_or_else(|| LocalizationError::Limit("catalogue key count".into()))?;
+        child = member.next_sibling();
+    }
+    Ok(())
+}
+
+/// Check whether `name` already appeared among the first `seen_count` siblings of `object`.
+fn has_earlier_sibling_name(object: PreparedJsonValue<'_>, seen_count: usize, name: &str) -> bool {
+    let mut earlier = object.first_child();
+    for _ in 0..seen_count {
+        let Some(candidate) = earlier else {
+            return false;
+        };
+        if candidate.property_name() == Some(name) {
+            return true;
+        }
+        earlier = candidate.next_sibling();
+    }
+    false
+}
+
+/// Flatten array elements as `[index]` into regional `data.path` without intermediate Strings.
+fn walk_prepared_array(
+    node: PreparedJsonValue<'_>,
+    depth: usize,
+    keys_used: &mut usize,
+    culture: &CultureId,
+    limits: CatalogLimits,
+    contracts: &BTreeMap<&'static str, &'static [&'static str]>,
+    data: &mut PreparedCatalogData,
+) -> Result<(), LocalizationError> {
+    let next_depth = depth
+        .checked_add(1)
+        .ok_or_else(|| LocalizationError::Limit("catalogue depth".into()))?;
+    let mut index = 0_usize;
+    let mut child = node.first_child();
+    while let Some(element) = child {
+        let mut digits_buffer = std::fmt::NumBuffer::new();
+        let digits = index.format_into(&mut digits_buffer);
+        let saved_len = data.path.len();
+        let next_len = saved_len
+            .checked_add(digits.len())
+            .and_then(|length| length.checked_add(2));
+        if next_len.is_none_or(|length| length > limits.key_bytes.get()) {
+            return Err(LocalizationError::Limit("catalogue key bytes".into()));
+        }
+        *keys_used = keys_used
+            .checked_add(1)
+            .ok_or_else(|| LocalizationError::Limit("catalogue key count".into()))?;
+        if *keys_used > limits.keys.get() {
+            return Err(LocalizationError::Limit("catalogue key count".into()));
+        }
+        data.path
+            .extend_from_slice(b"[")
+            .map_err(LocalizationError::Memory)?;
+        data.path
+            .extend_from_slice(digits.as_bytes())
+            .map_err(LocalizationError::Memory)?;
+        data.path
+            .extend_from_slice(b"]")
+            .map_err(LocalizationError::Memory)?;
+        let step = walk_prepared_json(
+            element, next_depth, keys_used, culture, limits, contracts, data,
+        );
+        data.path.truncate(saved_len);
+        step?;
+        index = index
+            .checked_add(1)
+            .ok_or_else(|| LocalizationError::Limit("catalogue array index".into()))?;
+        child = element.next_sibling();
+    }
+    Ok(())
+}
+
+/// Map `effect::PreparedJsonReaderPool` issues onto the existing safe localization error categories.
+fn map_schema_issue(issue: &SchemaIssue) -> LocalizationError {
+    match issue.kind() {
+        SchemaIssueKind::Memory(error) => LocalizationError::Memory(*error),
+        SchemaIssueKind::LimitExceeded { resource } => match resource {
+            SchemaResource::Bytes => LocalizationError::Limit("resource bytes".into()),
+            SchemaResource::Depth | SchemaResource::JsonDepth => {
+                LocalizationError::Limit("catalogue depth".into())
+            }
+            SchemaResource::Steps | SchemaResource::Width => {
+                LocalizationError::Limit("catalogue key count".into())
+            }
+            SchemaResource::JsonDocuments
+            | SchemaResource::IssueTraversals
+            | SchemaResource::RepresentationChecks
+            | SchemaResource::ContextPaths
+            | SchemaResource::WriterBoundaries
+            | SchemaResource::Issues
+            | SchemaResource::IntegerDigits
+            | SchemaResource::StringLength
+            | SchemaResource::PatternSteps => {
+                LocalizationError::Limit("catalogue parser limit".into())
+            }
+        },
+        SchemaIssueKind::ResourceDemand { .. } => {
+            LocalizationError::Limit("catalogue parser limit".into())
+        }
+        SchemaIssueKind::TypeMismatch { .. }
+        | SchemaIssueKind::MissingField(_)
+        | SchemaIssueKind::StaticMissingField(_)
+        | SchemaIssueKind::UnknownField(_)
+        | SchemaIssueKind::PreparedUnknownField(_)
+        | SchemaIssueKind::DuplicateField(_)
+        | SchemaIssueKind::PreparedDuplicateField(_)
+        | SchemaIssueKind::LiteralMismatch
+        | SchemaIssueKind::PatternMismatch
+        | SchemaIssueKind::InvalidTag
+        | SchemaIssueKind::VersionMismatch { .. }
+        | SchemaIssueKind::LengthMismatch { .. }
+        | SchemaIssueKind::OutOfRange
+        | SchemaIssueKind::NonFinite
+        | SchemaIssueKind::InvalidValue { .. }
+        | SchemaIssueKind::JsonSyntax { .. }
+        | SchemaIssueKind::PreparedJsonSyntax { .. }
+        | SchemaIssueKind::JsonEncoding { .. }
+        | SchemaIssueKind::PreparedJsonEncoding { .. }
+        | SchemaIssueKind::UnsupportedRepresentation { .. }
+        | SchemaIssueKind::InvalidDefinition
+        | SchemaIssueKind::Multiple
+        | SchemaIssueKind::InputConsumed
+        | SchemaIssueKind::MissingValidator
+        | SchemaIssueKind::MissingWriter
+        | SchemaIssueKind::NoAlternative
+        | SchemaIssueKind::AmbiguousAlternatives { .. }
+        | SchemaIssueKind::Constraint { .. }
+        | SchemaIssueKind::PatternBudget
+        | SchemaIssueKind::MergeConflict => {
+            LocalizationError::Resource("JSON syntax/leaf type".into())
         }
     }
 }

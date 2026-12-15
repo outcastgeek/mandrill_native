@@ -46,6 +46,7 @@ async fn test_query_as_runtime() -> TestResult {
     let users: Vec<User> = sqlx::query_as::<Turso, User>("SELECT id, name FROM users ORDER BY id")
         .fetch_all(&mut conn)
         .await?;
+    drop(conn);
 
     assert_eq!(users.len(), 2);
     assert_eq!(users.first().map(|user| user.id), Some(1));
@@ -144,6 +145,7 @@ async fn test_query_scalar_runtime() -> TestResult {
     let count: i64 = sqlx::query_scalar::<Turso, i64>("SELECT 42")
         .fetch_one(&mut conn)
         .await?;
+    drop(conn);
 
     assert_eq!(count, 42);
     Ok(())
@@ -165,6 +167,7 @@ async fn test_query_bind_runtime() -> TestResult {
         .bind(2i32)
         .fetch_one(&mut conn)
         .await?;
+    drop(conn);
 
     let id: i64 = row.try_get("id")?;
     assert_eq!(id, 2);

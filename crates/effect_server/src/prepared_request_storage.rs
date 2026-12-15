@@ -1,5 +1,8 @@
 //! Startup-prepared request base and immutable metadata snapshot owners.
 use crate::input::{RequestBase, RequestState};
+use crate::partition_demand::{
+    PartitionDemand, fixed_vector_demand, regional_owner_demand, slot_pool_demand,
+};
 use effect::memory::{
     Admission, AdmissionBundle, Bytes, CapacityUnit, FixedVector, MemoryError, PreparedMemory,
     RegionAllocator, RegionId, RegionalOwner, SharedSlot, SlotPool,
@@ -55,6 +58,13 @@ impl<T: Send + Sync + 'static> Pool<T> {
                 RegionalOwner::<Control<T>, RegionAllocator<'static>>::storage_bytes()
                     .checked_mul(count)?,
             )
+    }
+    /// Exact fresh-partition demand (including allocator headers & alignment) for this pool.
+    pub(crate) fn partition_demand(count: usize) -> Result<PartitionDemand, MemoryError> {
+        slot_pool_demand::<Payload<T>>(count)?
+            .checked_add(fixed_vector_demand::<Cell<T>>(count)?)?
+            .checked_add(regional_owner_demand::<Control<T>>()?.checked_mul(count)?)?
+            .checked_add(slot_pool_demand::<Registry<T>>(1)?)
     }
     /// Prepare empty immutable-value slots and their regional control registry at startup.
     pub(crate) fn prepare(
@@ -282,6 +292,19 @@ impl PreparedRequestStoragePool {
             startup_arc_payload_bytes: Bytes::new(0),
         })
     }
+    /// Exact fresh-partition demand for preparing this request-storage pool inside a
+    /// `RegionAllocator` partition (including every sub-allocation header and alignment).
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout for unrepresentable capacities.
+    pub fn partition_demand(
+        capacity: PreparedRequestStorageCapacity,
+    ) -> Result<PartitionDemand, MemoryError> {
+        Pool::<RequestBase>::partition_demand(capacity.requests)?
+            .checked_add(Pool::<RequestState>::partition_demand(capacity.snapshots)?)?
+            .checked_add(regional_owner_demand::<Self>()?)
+    }
     ///
     /// # Errors
     ///
@@ -452,7 +475,7 @@ mod tests {
             );
             self.entered.store(true, Ordering::Release);
             if self.panic {
-                panic!("request loan destructor test");
+                std::panic::resume_unwind(Box::new("request loan destructor test"));
             }
             while !self.release.load(Ordering::Acquire) {
                 std::thread::yield_now();
@@ -514,7 +537,7 @@ mod tests {
             crate::prepared_native_bytes::tests::counted(|| drop(loan)).1
         });
         let release_on_failure = std::mem::DropGuard::new(release.clone(), |release| {
-            release.store(true, Ordering::Release)
+            release.store(true, Ordering::Release);
         });
         let mut observed = false;
         for _ in 0..1_000_000 {
@@ -533,13 +556,13 @@ mod tests {
         );
         release.store(true, Ordering::Release);
         drop(release_on_failure);
-        assert_eq!(child.join().unwrap(), 0);
+        assert_eq!(child.join().map_err(|_| MemoryError::InvalidLayout)?, 0);
         assert_eq!(admission.usage().available_work, [1]);
         drop(pool.reserve(Some(&admission))?);
 
         let value = Value {
             entered: Arc::new(AtomicBool::new(false)),
-            release: release.clone(),
+            release,
             saw_held_quota: held.clone(),
             admission: admission.try_clone()?,
             panic: true,

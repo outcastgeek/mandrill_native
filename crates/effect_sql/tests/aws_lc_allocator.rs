@@ -9,6 +9,10 @@ use effect_sql::native_allocator as adapter;
     target_os = "macos",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "isolated non-FIPS root proof installs global allocator once in main"
+)]
 fn main() -> Result<(), &'static str> {
     use effect::memory::{
         Bytes, Memory, MemoryPlan, MemoryPolicy, Partition, ProgramAllocator, RegionId,
@@ -92,21 +96,23 @@ fn main() -> Result<(), &'static str> {
         if value.is_null() {
             return Err("native allocation refused");
         }
-        if value.addr() % 64 != 0 {
+        if value.addr() % adapter::AWS_LC_REQUIRED_ALIGNMENT != 0 {
             return Err("native alignment incorrect");
         }
-        for offset in 0..32 {
+        for offset in 0..32_usize {
+            let byte = u8::try_from(offset).map_err(|_| "offset exceeded u8")?;
             if value.add(offset).read() != 0 {
                 return Err("native zalloc is not zeroed");
             }
-            value.add(offset).write(offset as u8);
+            value.add(offset).write(byte);
         }
         let grown = aws_lc_sys::OPENSSL_realloc(value.cast(), 96).cast::<u8>();
         if grown.is_null() {
             return Err("native growth refused");
         }
-        for offset in 0..32 {
-            if grown.add(offset).read() != offset as u8 {
+        for offset in 0..32_usize {
+            let byte = u8::try_from(offset).map_err(|_| "offset exceeded u8")?;
+            if grown.add(offset).read() != byte {
                 return Err("native growth lost payload");
             }
         }
@@ -114,8 +120,9 @@ fn main() -> Result<(), &'static str> {
         if !refused.is_null() {
             return Err("native growth escaped fixed budget");
         }
-        for offset in 0..32 {
-            if grown.add(offset).read() != offset as u8 {
+        for offset in 0..32_usize {
+            let byte = u8::try_from(offset).map_err(|_| "offset exceeded u8")?;
+            if grown.add(offset).read() != byte {
                 return Err("failed realloc changed original");
             }
         }
@@ -123,8 +130,9 @@ fn main() -> Result<(), &'static str> {
         if shrunk.is_null() {
             return Err("native shrink refused");
         }
-        for offset in 0..8 {
-            if shrunk.add(offset).read() != offset as u8 {
+        for offset in 0..8_usize {
+            let byte = u8::try_from(offset).map_err(|_| "offset exceeded u8")?;
+            if shrunk.add(offset).read() != byte {
                 return Err("native shrink lost payload");
             }
         }
@@ -222,12 +230,6 @@ async fn turso_tls_client_hello(capability: &adapter::AwsLcAllocator) -> Result<
     std::fs::create_dir(&directory)
         .map_err(|_| "Turso TLS fixture could not create an exclusive directory")?;
     let path = directory.join("local.db");
-    let options = TursoConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true)
-        .with_sync_options(
-            TursoSyncOptions::new(format!("https://{address}")).with_bootstrap_if_empty(true),
-        );
     let before = capability.native_allocation_calls();
     let peer = async {
         let (mut stream, _) = listener
@@ -247,7 +249,15 @@ async fn turso_tls_client_hello(capability: &adapter::AwsLcAllocator) -> Result<
     let connect = TursoPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(Duration::from_secs(3))
-        .connect_with(options);
+        .connect_with(
+            TursoConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .with_sync_options(
+                    TursoSyncOptions::new(format!("https://{address}"))
+                        .with_bootstrap_if_empty(true),
+                ),
+        );
     let observed = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(peer, connect)
     })

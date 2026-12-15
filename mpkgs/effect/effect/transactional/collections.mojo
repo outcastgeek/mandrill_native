@@ -327,6 +327,7 @@ struct TxChunk[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 from std.sys import size_of, align_of
 from .core import PreparedTxValuePool, TxValue
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     Partition,
     RegionKey,
@@ -409,21 +410,23 @@ struct PreparedTxQueueStorage[T: Movable & Deinitable](
             raise MemoryError(MemoryError.InvalidLayout)
         var total = PreparedMemory.storage_bytes(0, 0)
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             PreparedMemory.storage_bytes(
-                capacity.items, size_of[Self.T](), max(64, align_of[Self.T]())
+                capacity.items,
+                size_of[Self.T](),
+                max(CACHE_LINE_ALIGNMENT, align_of[Self.T]()),
             ),
         )
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             PreparedMemory.storage_bytes(
                 capacity.snapshots,
                 size_of[_QueueSnapshot[Self.T]](),
-                max(64, align_of[_QueueSnapshot[Self.T]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_QueueSnapshot[Self.T]]()),
             ),
         )
         return _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             _row_bytes[PreparedTxValue[Self.T]](
                 capacity.snapshots, capacity.items_per_snapshot
             ),
@@ -437,14 +440,16 @@ struct PreparedTxQueueStorage[T: Movable & Deinitable](
         _ = Self.storage_bytes(capacity)
         var items = plan.partition(
             Partition[_Items[Self.T]](
-                capacity.items, size_of[Self.T](), max(64, align_of[Self.T]())
+                capacity.items,
+                size_of[Self.T](),
+                max(CACHE_LINE_ALIGNMENT, align_of[Self.T]()),
             )
         )
         var versions = plan.partition(
             Partition[_Versions[Self.T]](
                 capacity.snapshots,
                 size_of[_QueueSnapshot[Self.T]](),
-                max(64, align_of[_QueueSnapshot[Self.T]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_QueueSnapshot[Self.T]]()),
             )
         )
         var rows = _prepare_rows[PreparedTxValue[Self.T], _Rows[Self.T]](

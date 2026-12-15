@@ -6,15 +6,17 @@ use crate::prepared_request_storage::{Pool, Vacancy};
 use crate::{PreparedRequestControlCapacity, Request, RoutingRequest};
 use axum::body::Body;
 use effect::memory::{
-    Admission, AdmissionBundle, Bytes, CapacityUnit, FixedVector, MemoryError, PreparedMemory,
-    RegionId, SharedSlot, SlotPool,
+    Admission, AdmissionBundle, Bytes, CapacityUnit, FixedVector, FramePool, MemoryError,
+    MetadataLock, PreparedMemory, RegionAllocator, RegionId, RegionalOwner, SharedFrameValue,
+    SharedSlot, SlotLease, SlotPool, WeakFrameValue,
 };
 use effect::{
     NativeContext, PreparedOneshotPool, PreparedReceiver, PreparedSender, PreparedWatchPool,
     PreparedWatchPublication, PreparedWatchReceiver, PreparedWatchSender,
 };
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Default)]
 /// Body signal and count of live aliases sharing its lifetime.
@@ -55,11 +57,11 @@ pub struct RequestShadow<E: Send + 'static, R: Send + Sync + 'static>(
     /// Outer request-control owner retaining the shadow allocation.
     RequestControlRef<E, R>,
 );
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RequestShadow<E, R> {
+impl<E: Send + 'static, R: Send + Sync + 'static> RequestShadow<E, R> {
     /// Retain the control and count another alias in the same shadow state.
-    fn clone(&self) -> Self {
-        let owner = self.0.clone();
-        // Each handle already owns an Arc-backed control loan, whose limit is
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let owner = self.0.try_clone()?;
+        // Each handle already owns a regional control loan, whose checked limit is
         // reached before the number of shadow handles can overflow.
         owner
             .control
@@ -68,7 +70,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RequestShadow<E, R> 
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .handles += 1;
-        Self(owner)
+        Ok(Self(owner))
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for RequestShadow<E, R> {
@@ -139,8 +141,8 @@ struct Record<E: Send + 'static, R: Send + Sync + 'static> {
     quota: Mutex<Option<AdmissionBundle<'static, 1>>>,
     /// Active queue claim held until the last response producer retires.
     queue_permit: Mutex<Option<effect::PreparedSemaphorePermit>>,
-    /// Independent loan gate retained through final control retirement.
-    loans: Arc<Mutex<usize>>,
+    /// Count of live request-control loans excluding registry reuse until retirement.
+    loans: AtomicUsize,
     /// Number of live output producers, separate from diagnostic control aliases.
     producers: Mutex<usize>,
     /// Native response handoff state protected independently of routing.
@@ -249,11 +251,15 @@ struct ContinuationCell<E: Send + 'static, R: Send + Sync + 'static> {
     /// Root request-control loan held while strong handles remain.
     root: Option<RequestControlRef<E, R>>,
 }
-/// Counted owner of a prepared inner request record.
+/// Counted owner of a prepared inner request record stored in a regional `FramePool`.
 struct InnerControl<E: Send + 'static, R: Send + Sync + 'static> {
-    /// Shared prepared slot containing the inner record.
-    record: SharedSlot<'static, InnerRecord<E, R>>,
+    /// Checked-out physical slot containing the inner record; returned when the frame retires.
+    record: SlotLease<'static, InnerRecord<E, R>>,
 }
+/// Regional counted strong handle to one `InnerControl`.
+type InnerControlRef<E, R> = SharedFrameValue<InnerControl<E, R>>;
+/// Generation-checked weak handle to one `InnerControl`.
+type WeakInnerControlRef<E, R> = WeakFrameValue<InnerControl<E, R>>;
 #[derive(Clone, Copy)]
 /// Selects one of the two continuation cells on an inner control.
 enum ContinuationIndex {
@@ -272,60 +278,85 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerControl<E, R> {
         }
     }
 }
-/// Strong prepared continuation retaining its inner run and request-control owners.
-pub struct PreparedReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
+/// Live strong continuation retaining its regional inner frame and cell generation.
+struct PreparedReplyContinuationLive<E: Send + 'static, R: Send + Sync + 'static> {
     /// Strong inner control owner retaining the continuation cell's backing storage.
-    inner: Arc<InnerControl<E, R>>,
+    inner: InnerControlRef<E, R>,
     /// Cell containing this retained delivery.
     index: ContinuationIndex,
     /// Generation identifying the retained delivery within its cell.
     generation: usize,
 }
-/// Weak continuation reference that avoids a cycle through request-owned callbacks.
-pub struct WeakPreparedReplyContinuation<E: Send + 'static, R: Send + Sync + 'static> {
+/// Strong prepared continuation retaining its inner run and request-control owners.
+/// Defers any `Clone` owner-limit refusal so infallible `Clone` never panics or aborts.
+pub struct PreparedReplyContinuation<E: Send + 'static, R: Send + Sync + 'static>(
+    Result<PreparedReplyContinuationLive<E, R>, MemoryError>,
+);
+/// Live weak continuation retaining a generation-checked weak frame handle.
+struct WeakPreparedReplyContinuationLive<E: Send + 'static, R: Send + Sync + 'static> {
     /// Weak inner control owner that does not retain the backing slot.
-    inner: std::sync::Weak<InnerControl<E, R>>,
+    inner: WeakInnerControlRef<E, R>,
     /// Cell to inspect if the inner owner is still live.
     index: ContinuationIndex,
     /// Generation required to match before borrowing the delivery.
     generation: usize,
 }
+/// Weak continuation reference that avoids a cycle through request-owned callbacks.
+pub struct WeakPreparedReplyContinuation<E: Send + 'static, R: Send + Sync + 'static>(
+    Result<WeakPreparedReplyContinuationLive<E, R>, MemoryError>,
+);
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for WeakPreparedReplyContinuation<E, R> {
-    /// Clone the weak inner owner and retain the same generation check.
+    /// Clone the weak inner owner and retain the same generation check, recording refusal if saturated.
     fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            index: self.index,
-            generation: self.generation,
+        Self(match &self.0 {
+            Ok(live) => live
+                .inner
+                .try_clone()
+                .map(|inner| WeakPreparedReplyContinuationLive {
+                    inner,
+                    index: live.index,
+                    generation: live.generation,
+                }),
+            Err(error) => Err(*error),
+        })
+    }
+}
+impl<E: Send + 'static, R: Send + Sync + 'static> PreparedReplyContinuation<E, R> {
+    /// Fallibly retain another strong continuation owner.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let live = self.0.as_ref().map_err(|error| *error)?;
+        let inner = live.inner.try_clone()?;
+        {
+            let mut cell = inner
+                .value()
+                .continuation(live.index)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cell.owners += 1;
         }
+        Ok(Self(Ok(PreparedReplyContinuationLive {
+            inner,
+            index: live.index,
+            generation: live.generation,
+        })))
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for PreparedReplyContinuation<E, R> {
-    /// Retain the inner owner and increment the strong count under the cell lock.
+    /// Retain the inner owner and increment the strong count, deferring any owner-limit refusal.
     fn clone(&self) -> Self {
-        let inner = self.inner.clone();
-        {
-            let mut cell = inner
-                .continuation(self.index)
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Each strong continuation retains an inner Arc, whose own count
-            // limit is reached before this count could overflow.
-            cell.owners += 1;
-        }
-        Self {
-            inner,
-            index: self.index,
-            generation: self.generation,
+        match self.try_clone() {
+            Ok(cloned) => cloned,
+            Err(error) => Self(Err(error)),
         }
     }
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Drop for PreparedReplyContinuation<E, R> {
+impl<E: Send + 'static, R: Send + Sync + 'static> Drop for PreparedReplyContinuationLive<E, R> {
     /// Retire delivery and root ownership on final release, outside the cell lock.
     fn drop(&mut self) {
         let retired = {
             let mut cell = self
                 .inner
+                .value()
                 .continuation(self.index)
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -342,18 +373,26 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for PreparedReplyContinua
 impl<E: Send + 'static, R: Send + Sync + 'static> PreparedReplyContinuation<E, R> {
     /// Make a weak reference that preserves the cell identity and generation.
     pub(crate) fn downgrade(&self) -> WeakPreparedReplyContinuation<E, R> {
-        WeakPreparedReplyContinuation {
-            inner: Arc::downgrade(&self.inner),
-            index: self.index,
-            generation: self.generation,
-        }
+        WeakPreparedReplyContinuation(match &self.0 {
+            Ok(live) => live
+                .inner
+                .downgrade()
+                .map(|inner| WeakPreparedReplyContinuationLive {
+                    inner,
+                    index: live.index,
+                    generation: live.generation,
+                }),
+            Err(error) => Err(*error),
+        })
     }
     /// Retain the current delivery if it is present, propagating owner-admission failure.
     pub(crate) fn delivery(
         &self,
     ) -> Result<Option<crate::host::ReplyDelivery<E, R>>, effect::memory::MemoryError> {
-        self.inner
-            .continuation(self.index)
+        let live = self.0.as_ref().map_err(|error| *error)?;
+        live.inner
+            .value()
+            .continuation(live.index)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .delivery
@@ -365,37 +404,44 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedReplyContinuation<E, R
 impl<E: Send + 'static, R: Send + Sync + 'static> WeakPreparedReplyContinuation<E, R> {
     /// Acquire a strong handle only while this specific generation has a live owner.
     pub(crate) fn upgrade(&self) -> Option<PreparedReplyContinuation<E, R>> {
-        let inner = self.inner.upgrade()?;
+        let live = match &self.0 {
+            Ok(live) => live,
+            Err(error) => return Some(PreparedReplyContinuation(Err(*error))),
+        };
+        let inner = live.inner.upgrade()?;
         {
             let mut cell = inner
-                .continuation(self.index)
+                .value()
+                .continuation(live.index)
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cell.owners == 0 || cell.generation != self.generation {
+            if cell.owners == 0 || cell.generation != live.generation {
                 return None;
             }
             cell.owners += 1;
         }
-        Some(PreparedReplyContinuation {
-            inner,
-            index: self.index,
-            generation: self.generation,
-        })
+        Some(PreparedReplyContinuation(Ok(
+            PreparedReplyContinuationLive {
+                inner,
+                index: live.index,
+                generation: live.generation,
+            },
+        )))
     }
 }
-/// Startup inner-control slots and separately reserved pipeline storage.
+/// Startup inner-control slots, regional frames, and separately reserved pipeline storage.
 struct InnerPool<E: Send + 'static, R: Send + Sync + 'static> {
-    /// Registry of counted slots claimed per-slot without a global lock.
-    controls: FixedVector<'static, crate::TryCell<Arc<InnerControl<E, R>>>>,
-    /// Rotating start index for O(1) amortized free-slot lookup.
-    cursor: AtomicUsize,
+    /// Fixed slot pool backing reusable inner records.
+    records: SlotPool<'static, InnerRecord<E, R>>,
+    /// Fixed frame pool backing generation-safe strong/weak `InnerControl` handles.
+    controls: FramePool<'static>,
     /// Pool that admits storage for the inner pipeline run.
     pipelines: Pool<PipelineRun<E, R>>,
 }
 /// Shared publisher for one inner response, tied to its request-control lifetime.
 pub struct InnerProducer<E: Send + 'static, R: Send + Sync + 'static> {
     /// Shared inner control containing the response sender and producer count.
-    inner: Arc<InnerControl<E, R>>,
+    inner: InnerControlRef<E, R>,
     /// Outer request loan held by this response producer.
     root: RequestControlRef<E, R>,
 }
@@ -404,29 +450,30 @@ pub struct InnerReceiver<E: Send + 'static, R: Send + Sync + 'static> {
     /// One-shot observer of the inner response.
     receiver: PreparedReceiver<http::Response<Body>>,
     /// Inner control retained until observation completes or is abandoned.
-    _inner: Arc<InnerControl<E, R>>,
+    _inner: InnerControlRef<E, R>,
     /// Outer request loan retained by the receiver.
     _root: RequestControlRef<E, R>,
 }
 /// Holds the inner physical record independently of producer authority.
 pub struct InnerBodyState<E: Send + 'static, R: Send + Sync + 'static> {
     /// Inner control containing the observed body outcome.
-    inner: Arc<InnerControl<E, R>>,
+    inner: InnerControlRef<E, R>,
     /// Outer request loan held independently of producer authority.
     root: RequestControlRef<E, R>,
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for InnerBodyState<E, R> {
+impl<E: Send + 'static, R: Send + Sync + 'static> InnerBodyState<E, R> {
     /// Retain both controls and count another inner body-state observer.
-    fn clone(&self) -> Self {
-        let inner = Arc::clone(&self.inner);
-        let root = self.root.clone();
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let inner = self.inner.try_clone()?;
+        let root = self.root.try_clone()?;
         inner
+            .value()
             .record
             .body_signal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .acquire();
-        Self { inner, root }
+        Ok(Self { inner, root })
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerBodyState<E, R> {
@@ -434,6 +481,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerBodyState<E, R> 
     fn drop(&mut self) {
         let signal = self
             .inner
+            .value()
             .record
             .body_signal
             .lock()
@@ -445,7 +493,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerBodyState<E, R> 
 impl<E: Send + 'static, R: Send + Sync + 'static> InnerBodyState<E, R> {
     /// Access the lock guarding inner body completion and observer count.
     fn state(&self) -> &Mutex<SignalState> {
-        &self.inner.record.body_signal
+        &self.inner.value().record.body_signal
     }
     /// Test whether the inner body signal has been installed.
     pub(crate) fn is_none(&self) -> bool {
@@ -480,10 +528,10 @@ pub struct OuterBodyState<E: Send + 'static, R: Send + Sync + 'static>(
     /// Outer request control containing this handle's body completion state.
     RequestControlRef<E, R>,
 );
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for OuterBodyState<E, R> {
+impl<E: Send + 'static, R: Send + Sync + 'static> OuterBodyState<E, R> {
     /// Count another outer body observer while retaining its control.
-    fn clone(&self) -> Self {
-        let owner = self.0.clone();
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let owner = self.0.try_clone()?;
         owner
             .control
             .record
@@ -491,7 +539,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for OuterBodyState<E, R>
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .acquire();
-        Self(owner)
+        Ok(Self(owner))
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for OuterBodyState<E, R> {
@@ -557,7 +605,7 @@ struct InnerReservation<E: Send + 'static, R: Send + Sync + 'static> {
     /// Reserved pipeline backing awaiting transfer to the published control.
     pipeline: Vacancy<PipelineRun<E, R>>,
     /// Selected inner slot retained while admission remains unpublished.
-    inner: Arc<InnerControl<E, R>>,
+    inner: InnerControlRef<E, R>,
     /// Sender reserved for the inner response channel.
     sender: PreparedSender<http::Response<Body>>,
     /// Receiver reserved for the inner response channel.
@@ -567,7 +615,7 @@ struct InnerReservation<E: Send + 'static, R: Send + Sync + 'static> {
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> InnerReservation<E, R> {
     /// Transfer the reservation into its control and publish the response halves.
-    fn publish(self, root: &RequestControlRef<E, R>) -> InnerPair<E, R> {
+    fn publish(self, root: &RequestControlRef<E, R>) -> Result<InnerPair<E, R>, MemoryError> {
         let Self {
             pipeline,
             inner,
@@ -575,63 +623,86 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerReservation<E, R> {
             receiver,
             resources,
         } = self;
+        let producer_inner = inner.try_clone()?;
+        let producer_root = root.try_clone()?;
+        let receiver_root = root.try_clone()?;
         let prepared = resources.is_some();
         if let Some(resources) = resources {
             *inner
+                .value()
                 .record
                 .outer_wait
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resources.outer_wait);
             *inner
+                .value()
                 .record
                 .body_vacancies
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = resources.vacancies;
         }
         *inner
+            .value()
             .record
             .sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
         *inner
+            .value()
             .record
             .pipeline
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pipeline);
         *inner
+            .value()
             .record
             .producers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = 1;
         let producer = InnerProducer {
-            inner: inner.clone(),
-            root: root.clone(),
+            inner: producer_inner,
+            root: producer_root,
         };
-        (
+        Ok((
             producer,
             InnerReceiver {
                 receiver,
                 _inner: inner,
-                _root: root.clone(),
+                _root: receiver_root,
             },
             prepared,
-        )
+        ))
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
-    /// Calculate the startup memory needed for the inner control registry and slots.
+    /// Compute exact fresh-partition bytes, alignment, and allocation count for `InnerPool`.
+    fn partition_demand(count: usize) -> Result<crate::PartitionDemand, MemoryError> {
+        use crate::partition_demand::{
+            frame_pool_demand, prepared_oneshot_demand, slot_pool_demand,
+        };
+        let _ = Self::storage_bytes(count)?;
+        slot_pool_demand::<InnerRecord<E, R>>(count)?
+            .checked_add(frame_pool_demand(
+                count,
+                std::alloc::Layout::new::<InnerControl<E, R>>(),
+            )?)?
+            .checked_add(prepared_oneshot_demand::<http::Response<Body>>(1)?.checked_mul(count)?)?
+            .checked_add(Pool::<PipelineRun<E, R>>::partition_demand(count)?)
+    }
+    /// Calculate the startup memory needed for the inner control frame pool and slots.
     fn storage_bytes(count: usize) -> Result<Bytes, MemoryError> {
-        let vector = std::alloc::Layout::array::<crate::TryCell<Arc<InnerControl<E, R>>>>(count)
-            .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<InnerRecord<E, R>>::storage_bytes(count)?
-            .checked_add(Bytes::new(vector.size()))?
+            .checked_add(FramePool::storage_bytes(
+                count,
+                std::alloc::Layout::new::<InnerControl<E, R>>(),
+            )?)?
             .checked_add(
                 PreparedOneshotPool::<http::Response<Body>>::storage_bytes(1)?
                     .checked_mul(count)?,
             )?
             .checked_add(Pool::<PipelineRun<E, R>>::storage_bytes(count)?)
     }
-    /// Prepare the fixed registry and pipeline storage in the selected region.
+    /// Prepare the fixed frame pool, slot pool, and pipeline storage in the selected region.
     fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -656,56 +727,28 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
                 pipeline: Mutex::new(None),
             })
         })?;
-        let mut controls = FixedVector::prepare(memory.allocator(region)?, count)?;
-        for _ in 0..count {
-            let control = Arc::new(InnerControl {
-                record: records.checkout()?.share(),
-            });
-            if let Err(cell) = controls.push(crate::TryCell::new(control)) {
-                drop(cell);
-                return Err(MemoryError::NoSlot);
-            }
-        }
+        let controls = memory.frames(
+            region,
+            count,
+            std::alloc::Layout::new::<InnerControl<E, R>>(),
+        )?;
         Ok(Self {
+            records,
             controls,
-            cursor: AtomicUsize::new(0),
             pipelines: Pool::prepare(memory, region, count)?,
         })
     }
     /// Reserve an inner slot and return its published response halves.
     fn reserve(&self, root: &RequestControlRef<E, R>) -> Result<InnerPair<E, R>, MemoryError> {
-        Ok(self.reserve_vacancy()?.publish(root))
+        self.reserve_vacancy()?.publish(root)
     }
-    /// Reserve a free control, response channel, and pipeline vacancy before publication.
+    /// Reserve a free control frame, record slot, response channel, and pipeline vacancy.
     fn reserve_vacancy(&self) -> Result<InnerReservation<E, R>, MemoryError> {
-        let inner = {
-            let slice = self.controls.as_slice();
-            if slice.is_empty() {
-                return Err(MemoryError::NoSlot);
-            }
-            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % slice.len();
-            let mut busy = false;
-            let mut selected = None;
-            if let Some((head, tail)) = slice.split_at_checked(start) {
-                for slot in tail.iter().chain(head.iter()) {
-                    let Some(mut cell) = slot.try_lock() else {
-                        busy = true;
-                        continue;
-                    };
-                    if Arc::get_mut(&mut *cell).is_some() {
-                        selected = Some(Arc::clone(&*cell));
-                        break;
-                    }
-                }
-            }
-            selected.ok_or(if busy {
-                MemoryError::Busy
-            } else {
-                MemoryError::NoSlot
-            })?
-        };
-        let (sender, receiver) = inner.record.channel.try_channel()?;
+        let record = self.records.checkout()?;
+        let frame = self.controls.reserve::<InnerControl<E, R>>()?;
+        let (sender, receiver) = record.channel.try_channel()?;
         let pipeline = self.pipelines.reserve(None)?;
+        let inner = frame.initialize_shared(InnerControl { record });
         Ok(InnerReservation {
             pipeline,
             inner,
@@ -715,27 +758,26 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerPool<E, R> {
         })
     }
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for InnerProducer<E, R> {
+impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
     /// Count another inner producer while retaining both request controls.
-    fn clone(&self) -> Self {
-        let inner = Arc::clone(&self.inner);
-        let root = self.root.clone();
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let inner = self.inner.try_clone()?;
+        let root = self.root.try_clone()?;
         {
             let mut producers = inner
+                .value()
                 .record
                 .producers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Every producer already owns an inner Arc; Arc's limit is reached first.
             *producers += 1;
         }
-        Self { inner, root }
+        Ok(Self { inner, root })
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
     /// Transfer the reserved pipeline vacancy out of the inner control.
     pub(crate) fn take_pipeline(&self) -> Option<Vacancy<PipelineRun<E, R>>> {
         self.inner
+            .value()
             .record
             .pipeline
             .lock()
@@ -748,12 +790,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
         &self,
         delivery: crate::host::ReplyDelivery<E, R>,
     ) -> Result<PreparedReplyContinuation<E, R>, MemoryError> {
-        let inner = self.inner.clone();
-        let root = self.root.clone();
+        let inner = self.inner.try_clone()?;
+        let root = self.root.try_clone()?;
         let mut exhausted = false;
         for index in [ContinuationIndex::First, ContinuationIndex::Second] {
             let generation = {
                 let mut cell = inner
+                    .value()
                     .continuation(index)
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -770,11 +813,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
                 cell.owners = 1;
                 generation
             };
-            return Ok(PreparedReplyContinuation {
-                inner,
-                index,
-                generation,
-            });
+            return Ok(PreparedReplyContinuation(Ok(
+                PreparedReplyContinuationLive {
+                    inner,
+                    index,
+                    generation,
+                },
+            )));
         }
         drop(delivery);
         Err(if exhausted {
@@ -784,16 +829,17 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
         })
     }
     /// Retain body observation without granting an extra response-producer claim.
-    pub(crate) fn body_state(&self) -> InnerBodyState<E, R> {
-        let inner = Arc::clone(&self.inner);
-        let root = self.root.clone();
+    pub(crate) fn body_state(&self) -> Result<InnerBodyState<E, R>, MemoryError> {
+        let inner = self.inner.try_clone()?;
+        let root = self.root.try_clone()?;
         inner
+            .value()
             .record
             .body_signal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .acquire();
-        InnerBodyState { inner, root }
+        Ok(InnerBodyState { inner, root })
     }
     /// Install the preadmitted completion vacancies for later reply bodies.
     pub(crate) fn install_body_vacancies(
@@ -802,6 +848,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
     ) {
         *self
             .inner
+            .value()
             .record
             .body_vacancies
             .lock()
@@ -813,6 +860,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
     ) -> Option<crate::prepared_body_completion::ReplyBodyVacancy<E>> {
         let mut vacancies = self
             .inner
+            .value()
             .record
             .body_vacancies
             .lock()
@@ -823,6 +871,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
     pub(crate) fn install_outer_wait(&self, wait: crate::body::BodySignalWait) {
         *self
             .inner
+            .value()
             .record
             .outer_wait
             .lock()
@@ -831,6 +880,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
     /// Transfer the listener for outer body completion to its waiting task.
     pub(crate) fn take_outer_wait(&self) -> Option<crate::body::BodySignalWait> {
         self.inner
+            .value()
             .record
             .outer_wait
             .lock()
@@ -838,9 +888,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
             .take()
     }
     /// Take the response sender once and release any unused body vacancies.
-    pub(crate) fn take(&self) -> Option<(PreparedSender<http::Response<Body>>, Self)> {
+    pub(crate) fn take(&self) -> Result<InnerSenderTake<E, R>, MemoryError> {
+        let cloned = self.try_clone()?;
         let sender = self
             .inner
+            .value()
             .record
             .sender
             .lock()
@@ -850,6 +902,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
             let vacancies = {
                 let mut vacancies = self
                     .inner
+                    .value()
                     .record
                     .body_vacancies
                     .lock()
@@ -857,12 +910,16 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerProducer<E, R> {
                 std::mem::take(&mut *vacancies)
             };
             drop(vacancies);
+            Ok(sender.map(|sender| (sender, cloned)))
+        } else {
+            drop(cloned);
+            Ok(None)
         }
-        sender.map(|sender| (sender, self.clone()))
     }
     /// Test whether the one-shot sender has already been taken.
     pub(crate) fn is_none(&self) -> bool {
         self.inner
+            .value()
             .record
             .sender
             .lock()
@@ -876,6 +933,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerProducer<E, R> {
         let last = {
             let mut producers = self
                 .inner
+                .value()
                 .record
                 .producers
                 .lock()
@@ -886,6 +944,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerProducer<E, R> {
         if last {
             let sender = self
                 .inner
+                .value()
                 .record
                 .sender
                 .lock()
@@ -893,6 +952,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerProducer<E, R> {
                 .take();
             let wait = self
                 .inner
+                .value()
                 .record
                 .outer_wait
                 .lock()
@@ -901,6 +961,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for InnerProducer<E, R> {
             let vacancies = {
                 let mut vacancies = self
                     .inner
+                    .value()
                     .record
                     .body_vacancies
                     .lock()
@@ -930,14 +991,103 @@ impl<E: Send + 'static, R: Send + Sync + 'static> std::future::Future for InnerR
         std::pin::Pin::new(&mut self.get_mut().receiver).poll(cx)
     }
 }
+/// Result of taking the one-shot inner response sender paired with its retained producer handle.
+pub type InnerSenderTake<E, R> =
+    Option<(PreparedSender<http::Response<Body>>, InnerProducer<E, R>)>;
+/// Regional lease for one fast-dispatch response transport origin slot.
+pub type FastOriginLease<E, R> = SlotLease<
+    'static,
+    MetadataLock<Option<crate::prepared_transport_body::FastTransportOrigin<E, R>>>,
+>;
+/// Reserved regional cell and one-shot receiver for a fast deferred reply.
+pub type FastDeferredReservation<E, R> = (
+    FastDeferredOwner<E, R>,
+    PreparedReceiver<http::Response<Body>>,
+);
+/// Pair of prepared watch producers for request classification and selection.
+pub type WatchProducers<E, R> = (ClassificationProducer<E, R>, SelectionProducer<E, R>);
+
+/// Regional cell holding the one-shot response sender and reply for fast deferred replies.
+pub struct FastDeferredCell<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Prepared response sender transferred to the deferred host task.
+    sender: Mutex<Option<PreparedSender<http::Response<Body>>>>,
+    /// Non-immediate reply transferred to the deferred host task.
+    reply: Mutex<Option<crate::Reply<E, R>>>,
+}
+/// Regional counted owner of one fast deferred-reply cell; clears both fields on final drop.
+pub struct FastDeferredOwner<E: Send + 'static, R: Send + Sync + 'static>(
+    ManuallyDrop<SharedSlot<'static, FastDeferredCell<E, R>>>,
+);
+impl<E: Send + 'static, R: Send + Sync + 'static> FastDeferredOwner<E, R> {
+    /// Fallibly retain another reference to the same deferred-reply cell.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self(ManuallyDrop::new(self.0.try_clone()?)))
+    }
+    /// Take the deferred reply once.
+    pub(crate) fn take_reply(&self) -> Option<crate::Reply<E, R>> {
+        self.0
+            .reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+    /// Take the prepared response sender once.
+    pub(crate) fn take_sender(&self) -> Option<PreparedSender<http::Response<Body>>> {
+        self.0
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+    /// Send a response on the prepared one-shot sender once.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn send_response(
+        &self,
+        response: http::Response<Body>,
+    ) -> Result<(), http::Response<Body>> {
+        match self.take_sender() {
+            Some(sender) => sender.send(response),
+            None => Err(response),
+        }
+    }
+}
+impl<E: Send + 'static, R: Send + Sync + 'static> Drop for FastDeferredOwner<E, R> {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is initialized once and taken only here.
+        let slot = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(slot) = slot.into_last() {
+            let sender = slot
+                .sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let reply = slot
+                .reply
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let mut failures = effect::__private::CleanupUnwinds::new();
+            failures.capture(|| drop(sender));
+            failures.capture(|| drop(reply));
+            failures.capture(|| drop(slot));
+            failures.finish();
+        }
+    }
+}
+
 /// Counted outer request-control slot shared by request loans.
 struct Control<E: Send + 'static, R: Send + Sync + 'static> {
     /// Shared slot containing the reusable outer request record.
     record: SharedSlot<'static, Record<E, R>>,
 }
+/// Regional strong owner of one outer request control.
+type ControlRef<E, R> = RegionalOwner<Control<E, R>, RegionAllocator<'static>>;
+/// Regional strong owner of the startup request-control pool.
+pub type RequestControlPoolOwner<E, R> =
+    RegionalOwner<RequestControlPool<E, R>, RegionAllocator<'static>>;
 /// Startup registry of outer control owners, claimed per-slot without a global lock.
-type Controls<E, R> = FixedVector<'static, crate::TryCell<Arc<Control<E, R>>>>;
-/// Fixed startup registry of reusable request channels, watches and inner-run resources.
+type Controls<E, R> = FixedVector<'static, crate::TryCell<ControlRef<E, R>>>;
+/// Fixed startup registry of reusable request channels, watches, fast-dispatch, and inner-run resources.
 pub struct RequestControlPool<E: Send + 'static, R: Send + Sync + 'static> {
     /// Registry whose entries are reused only after all external loans retire.
     controls: SharedSlot<'static, Controls<E, R>>,
@@ -945,14 +1095,29 @@ pub struct RequestControlPool<E: Send + 'static, R: Send + Sync + 'static> {
     cursor: AtomicUsize,
     /// Optional slot quota layered over the fixed backing registry.
     admission: Option<Admission<'static, 1>>,
+    /// Regional handoff slots for fast-dispatch request payloads.
+    fast_dispatch: SlotPool<'static, MetadataLock<Option<crate::host::FastDispatchPayload>>>,
+    /// Regional origin slots for fast-dispatch streaming response bodies.
+    fast_origins: SlotPool<
+        'static,
+        MetadataLock<Option<crate::prepared_transport_body::FastTransportOrigin<E, R>>>,
+    >,
+    /// Regional cells carrying reply + sender for fast deferred replies.
+    fast_deferred_cells: SlotPool<'static, FastDeferredCell<E, R>>,
+    /// Prepared one-shot response channels for fast deferred replies.
+    fast_deferred_channels: PreparedOneshotPool<http::Response<Body>>,
+    /// Regional upgrade-handoff slots for native WebSocket routes.
+    #[cfg(feature = "websocket")]
+    upgrade_slots: SlotPool<'static, Mutex<Option<axum::extract::ws::WebSocketUpgrade>>>,
 }
 /// Counted live request-control owner excluding registry reuse until retirement.
 pub struct RequestControlRef<E: Send + 'static, R: Send + Sync + 'static> {
     /// Owned loan that retires the request slot on final release.
     control: ControlOwner<E, R>,
 }
+impl<E: Send + 'static, R: Send + Sync + 'static> Unpin for RequestControlRef<E, R> {}
 /// Retained control whose drop callback releases the loan and final resources.
-type RetiringControl<E, R> = std::mem::DropGuard<Arc<Control<E, R>>, fn(Arc<Control<E, R>>)>;
+type RetiringControl<E, R> = std::mem::DropGuard<ControlRef<E, R>, fn(ControlRef<E, R>)>;
 /// Retires the request control when its counted loan is released.
 struct ControlOwner<E: Send + 'static, R: Send + Sync + 'static>(
     /// Wraps one outer request loan with its retirement callback.
@@ -960,7 +1125,7 @@ struct ControlOwner<E: Send + 'static, R: Send + Sync + 'static>(
 );
 impl<E: Send + 'static, R: Send + Sync + 'static> ControlOwner<E, R> {
     /// Arm request-control retirement for the newly retained loan.
-    fn new(control: Arc<Control<E, R>>) -> Self {
+    fn new(control: ControlRef<E, R>) -> Self {
         Self(std::mem::DropGuard::new(
             control,
             retire_request_control::<E, R>,
@@ -969,7 +1134,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ControlOwner<E, R> {
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> std::ops::Deref for ControlOwner<E, R> {
     /// Counted control backing the request loan.
-    type Target = Arc<Control<E, R>>;
+    type Target = ControlRef<E, R>;
     /// Borrow the retained control while its retirement guard remains armed.
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -1017,23 +1182,14 @@ fn take_request_output<E: Send + 'static, R: Send + Sync + 'static>(
 }
 
 /// Release the loan and retire request resources before returning admission claims.
-fn retire_request_control<E: Send + 'static, R: Send + Sync + 'static>(owned: Arc<Control<E, R>>) {
-    // The independent gate survives control retirement. Both admission
-    // claims release after the request's resources, including on unwind.
+fn retire_request_control<E: Send + 'static, R: Send + Sync + 'static>(control: ControlRef<E, R>) {
+    // Strong control ownership excludes registry reuse until every retiring loan drops
+    // its `ControlRef`; admission claims release after resources and control, even on unwind.
     let queue_permit;
     let quota;
-    let control = owned;
-    let gate = Arc::clone(&control.record.loans);
-    {
-        let mut loans = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *loans != 1 {
-            drop(control);
-            *loans -= 1;
-            return;
-        }
-        *loans = 0;
+    if control.record.loans.fetch_sub(1, Ordering::AcqRel) != 1 {
+        drop(control);
+        return;
     }
     (queue_permit, quota) = take_request_admission(&control.record);
     let first_inner = control
@@ -1131,27 +1287,96 @@ pub struct RequestChannels<E: Send + 'static, R: Send + Sync + 'static> {
     pub control: RequestControlRef<E, R>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
+    /// Compute exact fresh-partition bytes, alignment, and allocation count for preparing
+    /// a `RequestControlPoolOwner`.
+    pub(crate) fn partition_demand_with(
+        count: usize,
+        config: Option<PreparedRequestControlCapacity>,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        use crate::partition_demand::{
+            fixed_vector_demand, prepared_oneshot_demand, prepared_watch_demand,
+            regional_owner_demand, slot_pool_demand,
+        };
+        let _ = Self::storage_bytes_with(count, config)?;
+        let per_record = prepared_oneshot_demand::<NativeResponse<E, R>>(1)?
+            .checked_add(prepared_oneshot_demand::<NativeContext>(2)?)?
+            .checked_add(regional_owner_demand::<Control<E, R>>()?)?;
+        let per_record = if let Some(config) = config {
+            per_record
+                .checked_add(InnerPool::<E, R>::partition_demand(config.inner_responses)?)?
+                .checked_add(prepared_watch_demand::<Option<Request>>(
+                    1,
+                    config.classification_receivers,
+                    config.classification_versions,
+                )?)?
+                .checked_add(prepared_watch_demand::<Option<NativeSelection<R>>>(
+                    1,
+                    config.selection_receivers,
+                    config.selection_versions,
+                )?)?
+        } else {
+            per_record
+        };
+        let demand = slot_pool_demand::<Record<E, R>>(count)?
+            .checked_add(fixed_vector_demand::<crate::TryCell<ControlRef<E, R>>>(
+                count,
+            )?)?
+            .checked_add(slot_pool_demand::<Controls<E, R>>(1)?)?
+            .checked_add(per_record.checked_mul(count)?)?
+            .checked_add(slot_pool_demand::<
+                MetadataLock<Option<crate::host::FastDispatchPayload>>,
+            >(count)?)?
+            .checked_add(slot_pool_demand::<
+                MetadataLock<Option<crate::prepared_transport_body::FastTransportOrigin<E, R>>>,
+            >(count)?)?
+            .checked_add(slot_pool_demand::<FastDeferredCell<E, R>>(count)?)?
+            .checked_add(prepared_oneshot_demand::<http::Response<Body>>(count)?)?
+            .checked_add(regional_owner_demand::<Self>()?)?;
+        #[cfg(feature = "websocket")]
+        let demand = demand.checked_add(slot_pool_demand::<
+            Mutex<Option<axum::extract::ws::WebSocketUpgrade>>,
+        >(count)?)?;
+        Ok(demand)
+    }
     /// Calculate startup storage for the default request-control configuration.
     pub(crate) fn storage_bytes(count: usize) -> Result<Bytes, MemoryError> {
         Self::storage_bytes_with(count, None)
     }
-    /// Calculate startup storage for the selected request and inner-control capacities.
+    /// Calculate startup storage for the selected request, fast-dispatch, and inner-control capacities.
     pub(crate) fn storage_bytes_with(
         count: usize,
         config: Option<PreparedRequestControlCapacity>,
     ) -> Result<Bytes, MemoryError> {
-        let entries = std::alloc::Layout::array::<crate::TryCell<Arc<Control<E, R>>>>(count)
+        let entries = std::alloc::Layout::array::<crate::TryCell<ControlRef<E, R>>>(count)
             .map_err(|_| MemoryError::InvalidLayout)?;
         let mut bytes = SlotPool::<Record<E, R>>::storage_bytes(count)?
             .checked_add(SlotPool::<Controls<E, R>>::storage_bytes(1)?)?
             .checked_add(Bytes::new(entries.size()))?
+            .checked_add(ControlRef::<E, R>::storage_bytes().checked_mul(count)?)?
             .checked_add(
                 PreparedOneshotPool::<NativeResponse<E, R>>::storage_bytes(1)?
                     .checked_mul(count)?,
             )?
             .checked_add(
                 PreparedOneshotPool::<NativeContext>::storage_bytes(2)?.checked_mul(count)?,
-            )?;
+            )?
+            .checked_add(SlotPool::<
+                MetadataLock<Option<crate::host::FastDispatchPayload>>,
+            >::storage_bytes(count)?)?
+            .checked_add(SlotPool::<
+                MetadataLock<Option<crate::prepared_transport_body::FastTransportOrigin<E, R>>>,
+            >::storage_bytes(count)?)?
+            .checked_add(SlotPool::<FastDeferredCell<E, R>>::storage_bytes(count)?)?
+            .checked_add(PreparedOneshotPool::<http::Response<Body>>::storage_bytes(
+                count,
+            )?)?
+            .checked_add(RequestControlPoolOwner::<E, R>::storage_bytes())?;
+        #[cfg(feature = "websocket")]
+        {
+            bytes = bytes.checked_add(SlotPool::<
+                Mutex<Option<axum::extract::ws::WebSocketUpgrade>>,
+            >::storage_bytes(count)?)?;
+        }
         if let Some(config) = config {
             let extra = InnerPool::<E, R>::storage_bytes(config.inner_responses)?
                 .checked_add(PreparedWatchPool::<Option<Request>>::storage_bytes(
@@ -1170,6 +1395,16 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
         }
         Ok(bytes)
     }
+    /// Create request-control slots and their regional pool owner in the selected region.
+    pub(crate) fn prepare_owner(
+        memory: &PreparedMemory<'static>,
+        region: RegionId,
+        count: usize,
+        config: Option<PreparedRequestControlCapacity>,
+    ) -> Result<RequestControlPoolOwner<E, R>, MemoryError> {
+        let pool = Self::prepare(memory, region, count, config)?;
+        RegionalOwner::try_new_in(pool, memory.allocator(region)?)
+    }
     /// Create request-control slots and their channel backing in the selected region.
     pub(crate) fn prepare(
         memory: &PreparedMemory<'static>,
@@ -1183,7 +1418,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
                 configured: config.is_some(),
                 quota: Mutex::new(None),
                 queue_permit: Mutex::new(None),
-                loans: Arc::new(Mutex::new(0)),
+                loans: AtomicUsize::new(0),
                 producers: Mutex::new(0),
                 output: Mutex::new(NativeOutputState::empty()),
                 inner_driver: Mutex::new(None),
@@ -1234,9 +1469,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
         })?;
         let mut controls = FixedVector::prepare(memory.allocator(region)?, count)?;
         for _ in 0..count {
-            let control = Arc::new(Control {
-                record: records.checkout()?.share(),
-            });
+            let control = RegionalOwner::try_new_in(
+                Control {
+                    record: records.checkout()?.share(),
+                },
+                memory.allocator(region)?,
+            )?;
             if let Err(cell) = controls.push(crate::TryCell::new(control)) {
                 drop(cell);
                 return Err(MemoryError::NoSlot);
@@ -1244,11 +1482,78 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
         }
         let mut controls = Some(controls);
         let registry = memory.slots(region, 1, |_| controls.take().ok_or(MemoryError::NoSlot))?;
+        let fast_dispatch = memory.slots(region, count, |_| Ok(MetadataLock::new(None)))?;
+        let fast_origins = memory.slots(region, count, |_| Ok(MetadataLock::new(None)))?;
+        let fast_deferred_cells = memory.slots(region, count, |_| {
+            Ok(FastDeferredCell {
+                sender: Mutex::new(None),
+                reply: Mutex::new(None),
+            })
+        })?;
+        let fast_deferred_channels = PreparedOneshotPool::prepare(memory, region, count)?;
+        #[cfg(feature = "websocket")]
+        let upgrade_slots = memory.slots(region, count, |_| Ok(Mutex::new(None)))?;
         Ok(Self {
             controls: registry.checkout()?.share(),
             cursor: AtomicUsize::new(0),
             admission: None,
+            fast_dispatch,
+            fast_origins,
+            fast_deferred_cells,
+            fast_deferred_channels,
+            #[cfg(feature = "websocket")]
+            upgrade_slots,
         })
+    }
+    /// Reserve a regional slot for one fast-dispatch request handoff payload.
+    pub(crate) fn reserve_fast_dispatch(
+        &self,
+    ) -> Result<
+        SlotLease<'static, MetadataLock<Option<crate::host::FastDispatchPayload>>>,
+        MemoryError,
+    > {
+        self.fast_dispatch.checkout()
+    }
+    /// Reserve a regional slot for one fast-dispatch response transport origin.
+    pub(crate) fn reserve_fast_origin(&self) -> Result<FastOriginLease<E, R>, MemoryError> {
+        self.fast_origins.checkout()
+    }
+    /// Reserve a regional cell and prepared one-shot channel for a fast deferred reply.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn reserve_fast_deferred(
+        &self,
+        reply: crate::Reply<E, R>,
+    ) -> Result<FastDeferredReservation<E, R>, (MemoryError, crate::Reply<E, R>)> {
+        let cell = match self.fast_deferred_cells.checkout() {
+            Ok(cell) => cell,
+            Err(error) => return Err((error, reply)),
+        };
+        let (sender, receiver) = match self.fast_deferred_channels.try_channel() {
+            Ok(pair) => pair,
+            Err(error) => return Err((error, reply)),
+        };
+        let old_sender = cell
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(sender);
+        let old_reply = cell
+            .reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(reply);
+        drop(old_sender);
+        drop(old_reply);
+        Ok((FastDeferredOwner(ManuallyDrop::new(cell.share())), receiver))
+    }
+    /// Reserve a regional slot for one native WebSocket upgrade extraction.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn reserve_upgrade_slot(
+        &self,
+        upgrade: axum::extract::ws::WebSocketUpgrade,
+    ) -> Result<crate::websocket::UpgradeSlot, MemoryError> {
+        let slot = self.upgrade_slots.checkout()?;
+        Ok(crate::websocket::UpgradeSlot::prepared(slot, upgrade))
     }
     /// Install an optional admission quota expressed in slots.
     pub(crate) fn install_admission(
@@ -1306,16 +1611,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlPool<E, R> {
                     busy = true;
                     continue;
                 };
-                if Arc::get_mut(&mut *cell).is_some() {
-                    let mut loans = cell
-                        .record
-                        .loans
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *loans = 1;
-                    drop(loans);
+                if RegionalOwner::get_mut(&mut *cell).is_some() {
+                    let cloned = cell.try_clone()?;
+                    cloned.record.loans.store(1, Ordering::Release);
                     selected = Some(RequestControlRef {
-                        control: ControlOwner::new(Arc::clone(&*cell)),
+                        control: ControlOwner::new(cloned),
                     });
                     break;
                 }
@@ -1472,8 +1772,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
     }
     #[allow(clippy::result_large_err)] // Preserve the actual request on invariant failure.
     /// Install the request copy and return its first owning shadow handle.
-    pub(crate) fn request_shadow(&self, request: Request) -> Result<RequestShadow<E, R>, Request> {
-        let owner = self.clone();
+    pub(crate) fn request_shadow(
+        &self,
+        request: Request,
+    ) -> Result<RequestShadow<E, R>, (MemoryError, Request)> {
+        let owner = match self.try_clone() {
+            Ok(owner) => owner,
+            Err(error) => return Err((error, request)),
+        };
         {
             let mut state = owner
                 .control
@@ -1482,7 +1788,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.handles != 0 || state.request.is_some() {
-                return Err(request);
+                return Err((MemoryError::Busy, request));
             }
             state.handles = 1;
             state.request = Some(request);
@@ -1490,8 +1796,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
         Ok(RequestShadow(owner))
     }
     /// Retain outer body observation independently of response production.
-    pub(crate) fn body_state(&self) -> OuterBodyState<E, R> {
-        let owner = self.clone();
+    pub(crate) fn body_state(&self) -> Result<OuterBodyState<E, R>, MemoryError> {
+        let owner = self.try_clone()?;
         owner
             .control
             .record
@@ -1499,7 +1805,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .acquire();
-        OuterBodyState(owner)
+        Ok(OuterBodyState(owner))
     }
     /// Install only in the pre-admitted vacant record. Return the actual owner
     /// unchanged if the private one-shot invariant is violated.
@@ -1559,7 +1865,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
-                Some(first.map_or_else(|| pool.reserve(self), |first| Ok(first.publish(self))))
+                Some(first.map_or_else(|| pool.reserve(self), |first| first.publish(self)))
             }
             None if self.control.record.configured => {
                 Some(Err(MemoryError::UnsupportedRunContract))
@@ -1581,11 +1887,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
         self.control.record.configured
     }
     /// Retain the control and count one producer for each admitted watch.
-    pub(crate) fn watch_producers(
-        &self,
-    ) -> (ClassificationProducer<E, R>, SelectionProducer<E, R>) {
-        let classification = self.clone();
-        let selection = self.clone();
+    pub(crate) fn watch_producers(&self) -> Result<WatchProducers<E, R>, MemoryError> {
+        let classification = self.try_clone()?;
+        let selection = self.try_clone()?;
         *self
             .control
             .record
@@ -1598,10 +1902,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
             .selection_producers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-        (
+        Ok((
             ClassificationProducer(classification),
             SelectionProducer(selection),
-        )
+        ))
     }
     /// Keep the active queue permit alive in this request control.
     pub(crate) fn install_queue_permit(&self, permit: effect::PreparedSemaphorePermit) {
@@ -1704,6 +2008,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
 impl<E: Send + 'static, R: Send + Sync + 'static> ClassificationProducer<E, R> {
     /// Reserve a classification update, consuming its prepared first publication when available.
     pub(crate) fn reserve(&self) -> Result<ClassificationPublication<E, R>, MemoryError> {
+        let owner = self.0.try_clone()?;
         let record = &self.0.control.record;
         let first = record
             .classification_first
@@ -1720,12 +2025,24 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ClassificationProducer<E, R> {
                 .ok_or(MemoryError::Closed)?
                 .reserve_publication()?,
         };
-        Ok(ClassificationPublication(publication, self.0.clone()))
+        Ok(ClassificationPublication(publication, owner))
+    }
+    /// Retain the root loan and increment the classification producer count.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let root = self.0.try_clone()?;
+        *root
+            .control
+            .record
+            .classification_producers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        Ok(Self(root))
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> SelectionProducer<E, R> {
     /// Reserve a selection update, consuming its prepared first publication when available.
     pub(crate) fn reserve(&self) -> Result<SelectionPublication<E, R>, MemoryError> {
+        let owner = self.0.try_clone()?;
         let record = &self.0.control.record;
         let first = record
             .selection_first
@@ -1742,49 +2059,18 @@ impl<E: Send + 'static, R: Send + Sync + 'static> SelectionProducer<E, R> {
                 .ok_or(MemoryError::Closed)?
                 .reserve_publication()?,
         };
-        Ok(SelectionPublication(publication, self.0.clone()))
+        Ok(SelectionPublication(publication, owner))
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> ClassificationPublication<E, R> {
-    /// Publish the classified request while the root control remains retained.
-    pub(crate) fn publish(self, request: Request) {
-        let Self(publication, root) = self;
-        publication.publish(Some(request));
-        drop(root);
-    }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> SelectionPublication<E, R> {
-    /// Publish the selected request and environment while retaining the root control.
-    pub(crate) fn publish(self, selection: NativeSelection<R>) {
-        let Self(publication, root) = self;
-        publication.publish(Some(selection));
-        drop(root);
-    }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ClassificationProducer<E, R> {
-    /// Retain the root loan and increment the classification producer count.
-    fn clone(&self) -> Self {
-        let root = self.0.clone();
-        *root
-            .control
-            .record
-            .classification_producers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-        Self(root)
-    }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for SelectionProducer<E, R> {
     /// Retain the root loan and increment the selected-environment producer count.
-    fn clone(&self) -> Self {
-        let root = self.0.clone();
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let root = self.0.try_clone()?;
         *root
             .control
             .record
             .selection_producers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-        Self(root)
+        Ok(Self(root))
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for ClassificationProducer<E, R> {
@@ -1847,21 +2133,29 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Drop for SelectionProducer<E, 
         }
     }
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for RequestControlRef<E, R> {
-    /// Clone the counted backing and record another loan before returning the handle.
-    fn clone(&self) -> Self {
-        let control = Arc::clone(&self.control);
-        {
-            let mut loans = control
-                .record
-                .loans
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Arc cloning precedes this increment, and every loan owns an Arc.
-            *loans += 1;
-        }
-        Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> ClassificationPublication<E, R> {
+    /// Publish the classified request while the root control remains retained.
+    pub(crate) fn publish(self, request: Request) {
+        let Self(publication, root) = self;
+        publication.publish(Some(request));
+        drop(root);
+    }
+}
+impl<E: Send + 'static, R: Send + Sync + 'static> SelectionPublication<E, R> {
+    /// Publish the selected request and environment while retaining the root control.
+    pub(crate) fn publish(self, selection: NativeSelection<R>) {
+        let Self(publication, root) = self;
+        publication.publish(Some(selection));
+        drop(root);
+    }
+}
+impl<E: Send + 'static, R: Send + Sync + 'static> RequestControlRef<E, R> {
+    /// Clone the counted regional backing and record another loan before returning the handle.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let control = self.control.try_clone()?;
+        control.record.loans.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
             control: ControlOwner::new(control),
-        }
+        })
     }
 }

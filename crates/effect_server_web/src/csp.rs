@@ -191,7 +191,8 @@ pub struct ResponseNonce(NonceStorage);
 /// Validated nonce text or an inline hexadecimal nonce representation.
 enum NonceStorage {
     Shared(Arc<str>),
-    Hex([u8; 32]),
+    /// 128-bit (16-byte) CSP Level 3 §4.2 nonce encoded as 32 ASCII hexadecimal digits.
+    Hex([u8; ResponseNonce::HEX_NONCE_BYTES]),
 }
 impl std::fmt::Debug for ResponseNonce {
     /// Never expose the current nonce through generic diagnostics.
@@ -200,6 +201,10 @@ impl std::fmt::Debug for ResponseNonce {
     }
 }
 impl ResponseNonce {
+    /// Fixed byte length of an inline hexadecimal nonce: 128-bit (16-byte)
+    /// CSP Level 3 §4.2 minimum entropy encoded as 32 ASCII hex digits.
+    pub const HEX_NONCE_BYTES: usize = 32;
+
     /// Accept CSP base64/base64url characters and trailing padding only.
     ///
     /// # Errors
@@ -223,7 +228,7 @@ impl ResponseNonce {
     ///
     /// # Errors
     /// Returns a configuration error if any supplied byte is not an ASCII hexadecimal digit.
-    pub fn from_hex_bytes(value: [u8; 32]) -> Result<Self, WebError> {
+    pub fn from_hex_bytes(value: [u8; Self::HEX_NONCE_BYTES]) -> Result<Self, WebError> {
         if value.iter().all(u8::is_ascii_hexdigit) {
             Ok(Self(NonceStorage::Hex(value)))
         } else {
@@ -351,32 +356,74 @@ impl Csp {
         Ok(header)
     }
 
+    /// Exact rendered header byte count for prepared buffer sizing when every
+    /// nonce directive renders a nonce of `nonce_bytes` ASCII bytes.
+    ///
+    /// Pass `0` only when [`Self::needs_nonce`] is `false`; policies requiring a
+    /// nonce reject a zero nonce length as a configuration error.
+    ///
+    /// # Errors
+    /// Returns a configuration error if a nonce is required and `nonce_bytes` is
+    /// zero, or a memory arithmetic overflow if the encoded header length cannot
+    /// be represented.
+    pub fn prepared_header_bytes(
+        &self,
+        nonce_bytes: usize,
+    ) -> Result<effect::memory::Bytes, WebError> {
+        let nonce_len = (nonce_bytes != 0).then_some(nonce_bytes);
+        let (len, _) = self.encoded_len_for_nonce_bytes(nonce_len)?;
+        Ok(effect::memory::Bytes::new(len))
+    }
+
     /// Compute the exact rendered byte length and whether any directive consumed a nonce.
     fn encoded_len(&self, nonce: Option<&ResponseNonce>) -> Result<(usize, bool), WebError> {
+        self.encoded_len_for_nonce_bytes(nonce.map(|value| value.as_str().len()))
+    }
+
+    /// Checked rendered byte length for an optional nonce length in ASCII bytes.
+    fn encoded_len_for_nonce_bytes(
+        &self,
+        nonce_bytes: Option<usize>,
+    ) -> Result<(usize, bool), WebError> {
         let mut len = 0_usize;
         let mut used_nonce = false;
         for (index, (directive, sources)) in self.directives.iter().enumerate() {
             if index != 0 {
-                len = len.saturating_add(2);
+                len = len.checked_add(2).ok_or(WebError::Memory(
+                    effect::memory::MemoryError::ArithmeticOverflow,
+                ))?;
             }
-            len = len.saturating_add(directive.name().len());
+            len = len
+                .checked_add(directive.name().len())
+                .ok_or(WebError::Memory(
+                    effect::memory::MemoryError::ArithmeticOverflow,
+                ))?;
             for source in sources.values.iter() {
-                len = len.saturating_add(1);
+                len = len.checked_add(1).ok_or(WebError::Memory(
+                    effect::memory::MemoryError::ArithmeticOverflow,
+                ))?;
                 let token_len = match source {
                     CspSource::None => "'none'".len(),
                     CspSource::SelfOrigin => "'self'".len(),
                     CspSource::Nonce => {
-                        let nonce = nonce
+                        let nonce_len = nonce_bytes
                             .ok_or_else(|| WebError::Configuration("missing CSP nonce".into()))?;
                         used_nonce = true;
-                        "'nonce-'".len().saturating_add(nonce.as_str().len())
+                        "'nonce-'"
+                            .len()
+                            .checked_add(nonce_len)
+                            .ok_or(WebError::Memory(
+                                effect::memory::MemoryError::ArithmeticOverflow,
+                            ))?
                     }
                     CspSource::UnsafeInline => "'unsafe-inline'".len(),
                     CspSource::UnsafeEval => "'unsafe-eval'".len(),
                     CspSource::StrictDynamic => "'strict-dynamic'".len(),
                     CspSource::Native(value) => value.0.len(),
                 };
-                len = len.saturating_add(token_len);
+                len = len.checked_add(token_len).ok_or(WebError::Memory(
+                    effect::memory::MemoryError::ArithmeticOverflow,
+                ))?;
             }
         }
         Ok((len, used_nonce))

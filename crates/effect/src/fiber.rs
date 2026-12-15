@@ -512,12 +512,14 @@ impl FiberListener<'_> {
 async fn wait_for_notification(
     changed: impl Future<Output = ()>,
     cancellation: Option<&Cancellation>,
-) {
+) -> Result<(), MemoryError> {
     if let Some(cancellation) = cancellation {
-        let _ = select(pin!(changed), pin!(cancellation.cancelled())).await;
+        let cancelled = cancellation.try_cancelled()?;
+        let _ = select(pin!(changed), pin!(cancelled)).await;
     } else {
         changed.await;
     }
+    Ok(())
 }
 
 /// Frame authority and capacity policy for observing a regional fiber.
@@ -1126,8 +1128,17 @@ impl<A: Send + 'static, E: Send + 'static> Fiber<A, E> {
             if let Some(status) = self.settled_status() {
                 return Ok(status);
             }
-            self.wait_for_change(|| self.settled_status().is_some(), None)
-                .await?;
+            if let Some(listener) = self.listen() {
+                let listener = listener?;
+                if self.settled_status().is_none() {
+                    listener.wait().await;
+                }
+            } else {
+                event_listener::listener!(self.inner.changed => listener);
+                if self.settled_status().is_none() {
+                    listener.await;
+                }
+            }
         }
     }
 
@@ -1169,16 +1180,20 @@ impl<A: Send + 'static, E: Send + 'static> Fiber<A, E> {
         &self,
         ready: impl FnOnce() -> bool,
         cancellation: Option<&Cancellation>,
-    ) -> Result<(), E> {
+    ) -> Result<(), ObservationError<E>> {
         if let Some(listener) = self.listen() {
-            let listener = listener?;
+            let listener = listener.map_err(ObservationError::Capacity)?;
             if !ready() {
-                wait_for_notification(listener.wait(), cancellation).await;
+                wait_for_notification(listener.wait(), cancellation)
+                    .await
+                    .map_err(|error| self.observation_capacity_error(error))?;
             }
         } else {
             event_listener::listener!(self.inner.changed => listener);
             if !ready() {
-                wait_for_notification(listener, cancellation).await;
+                wait_for_notification(listener, cancellation)
+                    .await
+                    .map_err(|error| self.observation_capacity_error(error))?;
             }
         }
         Ok(())
@@ -1583,7 +1598,7 @@ impl<A: Send + 'static, E: Send + 'static> Fiber<A, E> {
             let listener = FiberListener::Framed(self.inner.framed_changed.listen(registration));
             if !ready() {
                 if let Some(cancellation) = interruptible {
-                    let waiter = match cancellation.reserve_wait_owned() {
+                    let waiter = match cancellation.reserve_prepared_wait_owned() {
                         Ok(waiter) => waiter,
                         Err(_) if ready() => return Ok(()),
                         Err(error) => return Err(storage_refused(error)),
@@ -1594,9 +1609,7 @@ impl<A: Send + 'static, E: Send + 'static> Fiber<A, E> {
                 }
             }
         } else {
-            self.wait_for_change(ready, interruptible)
-                .await
-                .map_err(ObservationError::Capacity)?;
+            self.wait_for_change(ready, interruptible).await?;
         }
         Ok(())
     }

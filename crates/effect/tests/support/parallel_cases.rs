@@ -32,7 +32,7 @@ pub async fn parallel_cases_in(
 
 async fn exercise(
     scope_memory: super::tasks::scope_memory::ScopeMemory<Payload>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), fx::memory::MemoryError> {
     let scope_storage = scope_memory
         .construction(|_| Payload(Cell::new(Marker::Error)))
         .unwrap();
@@ -98,7 +98,7 @@ async fn exercise(
         __dsl_program
     };
     let right = effect_future! { body: |token| async move {
-        token.cancelled().await;
+        let _ = token.cancelled().await;
         Payload(Cell::new(Marker::Value))
     }, };
     assert_eq!(

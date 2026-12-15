@@ -141,6 +141,9 @@ struct _HandleOpCapture[
         self.inner = inner^
         self.handle_inv = handle_inv
 
+    def into_parts(deinit self) -> Tuple[Self.InnerCap, c_size_t]:
+        return (self.inner^, self.handle_inv)
+
 
 def _make_handle_op[
     InnerCap: Movable & Deinitable & UnsafeAuditedCapture,
@@ -156,6 +159,23 @@ def _make_handle_op[
 ) raises MemoryError -> _HandlePendingOp[InnerOp, Out, mint]:
     var op = inner_factory(cap.inner, env, ctx)
     return _HandlePendingOp[InnerOp, Out, mint](op^, cap.handle_inv)
+
+
+def _make_handle_op_once[
+    InnerCap: Movable & Deinitable & UnsafeAuditedCapture,
+    InnerOp: PendingOperation & UnsafeAuditedCapture,
+    R: HasAsgiRequest & Deinitable,
+    inner_factory: def(
+        var InnerCap, mut R, RunContext
+    ) thin raises MemoryError -> InnerOp,
+    Out: Movable & Deinitable & UnsafeAuditedCapture,
+    mint: def(c_size_t) thin -> Out,
+](
+    var cap: _HandleOpCapture[InnerCap], mut env: R, ctx: RunContext
+) raises MemoryError -> _HandlePendingOp[InnerOp, Out, mint]:
+    var inner, inv = cap^.into_parts()
+    var op = inner_factory(inner^, env, ctx)
+    return _HandlePendingOp[InnerOp, Out, mint](op^, inv)
 
 
 def _mint_http_handle[
@@ -222,14 +242,14 @@ struct HttpResponseHandle[
         _ = headers.push_static["content-type", content_type]()
         var inv = self._invocation
         comptime Out = HttpResponseHandle[HTTP_DONE, False, True]
-        return Effect[Out, E, R].pending_reason_with_storage[
+        return Effect[Out, E, R].pending_once_reason_with_storage[
             _HandleOpCapture[_HttpCompleteCapture[E, 1]],
             _HandlePendingOp[
                 _SendHttpCompleteOp[E, 1],
                 Out,
                 _mint_http_handle[HTTP_DONE, False, True],
             ],
-            _make_handle_op[
+            _make_handle_op_once[
                 _HttpCompleteCapture[E, 1],
                 _SendHttpCompleteOp[E, 1],
                 R,
@@ -267,14 +287,14 @@ struct HttpResponseHandle[
         _ = headers.push_static["content-type", content_type]()
         var inv = self._invocation
         comptime Out = HttpResponseHandle[HTTP_DONE, False, True]
-        return Effect[Out, E, R].pending_reason_with_storage[
+        return Effect[Out, E, R].pending_once_reason_with_storage[
             _HandleOpCapture[_HttpCompleteCapture[E, 1]],
             _HandlePendingOp[
                 _SendHttpCompleteOp[E, 1],
                 Out,
                 _mint_http_handle[HTTP_DONE, False, True],
             ],
-            _make_handle_op[
+            _make_handle_op_once[
                 _HttpCompleteCapture[E, 1],
                 _SendHttpCompleteOp[E, 1],
                 R,
@@ -294,7 +314,7 @@ struct HttpResponseHandle[
         status: Int,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
-        MaxHeaders: Int = 16,
+        MaxHeaders: Int = 1,
     ](
         deinit self,
         construction: EffectConstruction[E, R],
@@ -308,14 +328,14 @@ struct HttpResponseHandle[
         var code = HttpStatus[status].raw()
         var inv = self._invocation
         comptime Out = HttpResponseHandle[HTTP_DONE, False, False]
-        return Effect[Out, E, R].pending_reason_with_storage[
+        return Effect[Out, E, R].pending_once_reason_with_storage[
             _HandleOpCapture[_HttpCompleteCapture[E, MaxHeaders]],
             _HandlePendingOp[
                 _SendHttpCompleteOp[E, MaxHeaders],
                 Out,
                 _mint_http_handle[HTTP_DONE, False, False],
             ],
-            _make_handle_op[
+            _make_handle_op_once[
                 _HttpCompleteCapture[E, MaxHeaders],
                 _SendHttpCompleteOp[E, MaxHeaders],
                 R,
@@ -338,7 +358,7 @@ struct HttpResponseHandle[
         trailers: Bool,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
-        MaxHeaders: Int = 16,
+        MaxHeaders: Int = 1,
     ](
         deinit self,
         construction: EffectConstruction[E, R],
@@ -403,14 +423,14 @@ struct HttpResponseHandle[
         comptime Out = HttpResponseHandle[
             HTTP_STREAMING, Self.has_trailers, True
         ]
-        return Effect[Out, E, R].pending_reason_with_storage[
+        return Effect[Out, E, R].pending_once_reason_with_storage[
             _HandleOpCapture[_HttpBodyCapture[E]],
             _HandlePendingOp[
                 _SendHttpBodyOp[E],
                 Out,
                 _mint_http_handle[HTTP_STREAMING, Self.has_trailers, True],
             ],
-            _make_handle_op[
+            _make_handle_op_once[
                 _HttpBodyCapture[E],
                 _SendHttpBodyOp[E],
                 R,
@@ -449,14 +469,14 @@ struct HttpResponseHandle[
         var inv = self._invocation
         comptime NextPhase = HTTP_AWAIT_TRAILERS if Self.has_trailers else HTTP_DONE
         comptime Out = HttpResponseHandle[NextPhase, Self.has_trailers, True]
-        return Effect[Out, E, R].pending_reason_with_storage[
+        return Effect[Out, E, R].pending_once_reason_with_storage[
             _HandleOpCapture[_HttpBodyCapture[E]],
             _HandlePendingOp[
                 _SendHttpBodyOp[E],
                 Out,
                 _mint_http_handle[NextPhase, Self.has_trailers, True],
             ],
-            _make_handle_op[
+            _make_handle_op_once[
                 _HttpBodyCapture[E],
                 _SendHttpBodyOp[E],
                 R,
@@ -474,7 +494,7 @@ struct HttpResponseHandle[
     def send_trailers[
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
-        MaxHeaders: Int = 16,
+        MaxHeaders: Int,
     ](
         deinit self,
         construction: EffectConstruction[E, R],
@@ -540,7 +560,7 @@ struct WsSessionHandle[phase: Int = WS_CONNECTING](
     def accept[
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
-        MaxHeaders: Int = 16,
+        MaxHeaders: Int = 1,
     ](
         deinit self,
         construction: EffectConstruction[E, R],
@@ -586,7 +606,7 @@ struct WsSessionHandle[phase: Int = WS_CONNECTING](
         deinit self,
         construction: EffectConstruction[E, R],
         native_error: def(AsgiError) thin -> E,
-        code: UInt16 = UInt16(1008),
+        code: UInt16,
         reason: StaticString = "",
     ) -> Effect[WsSessionHandle[WS_CLOSED], E, R] where (
         Self.phase == WS_CONNECTING
@@ -629,14 +649,14 @@ struct WsSessionHandle[phase: Int = WS_CONNECTING](
     ) -> Effect[WsSessionHandle[WS_OPEN], E, R] where (Self.phase == WS_OPEN):
         var inv = self._invocation
         comptime Out = WsSessionHandle[WS_OPEN]
-        return Effect[Out, E, R].pending_reason_with_storage[
+        return Effect[Out, E, R].pending_once_reason_with_storage[
             _HandleOpCapture[_WsFrameCapture[E]],
             _HandlePendingOp[
                 _SendWsFrameOp[E],
                 Out,
                 _mint_ws_handle[WS_OPEN],
             ],
-            _make_handle_op[
+            _make_handle_op_once[
                 _WsFrameCapture[E],
                 _SendWsFrameOp[E],
                 R,
@@ -662,14 +682,14 @@ struct WsSessionHandle[phase: Int = WS_CONNECTING](
     ) -> Effect[WsSessionHandle[WS_OPEN], E, R] where (Self.phase == WS_OPEN):
         var inv = self._invocation
         comptime Out = WsSessionHandle[WS_OPEN]
-        return Effect[Out, E, R].pending_reason_with_storage[
+        return Effect[Out, E, R].pending_once_reason_with_storage[
             _HandleOpCapture[_WsFrameCapture[E]],
             _HandlePendingOp[
                 _SendWsFrameOp[E],
                 Out,
                 _mint_ws_handle[WS_OPEN],
             ],
-            _make_handle_op[
+            _make_handle_op_once[
                 _WsFrameCapture[E],
                 _SendWsFrameOp[E],
                 R,

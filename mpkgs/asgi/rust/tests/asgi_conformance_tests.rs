@@ -162,6 +162,10 @@ const fn conformance_tokio_cfg() -> AsgiTokioConfig {
         prepared_timers: 16,
         install_os_signal_cancel: 0,
         pad: [0; 3],
+        diag_entries: 64,
+        diag_messages: 64,
+        diag_bytes_per_message: 256,
+        diag_snapshots: 2,
     }
 }
 
@@ -208,7 +212,7 @@ fn create_test_runtime(
     let sum = host_meta + tokio + requests + bodies + websocket + bridge;
     let budget = AsgiRustSegmentBudget {
         total_segment_bytes: sum + 1024 * 1024,
-        alignment: floor.required_alignment.max(64),
+        alignment: floor.required_alignment,
         host_meta_bytes: host_meta,
         tokio_bytes: tokio,
         requests_bytes: requests,

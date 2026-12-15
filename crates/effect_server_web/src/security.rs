@@ -44,8 +44,10 @@ impl CorsOrigin {
         let authority = uri
             .authority()
             .ok_or_else(|| WebError::Configuration("CORS origin authority".into()))?;
-        if !matches!(uri.scheme_str(), Some("http" | "https"))
-            || authority.as_str().contains('@')
+        let Some(scheme @ ("http" | "https")) = uri.scheme_str() else {
+            return Err(WebError::Configuration("CORS origin".into()));
+        };
+        if authority.as_str().contains('@')
             || uri
                 .path_and_query()
                 .is_some_and(|path| path.as_str() != "/")
@@ -53,7 +55,7 @@ impl CorsOrigin {
         {
             return Err(WebError::Configuration("CORS origin".into()));
         }
-        let canonical = format!("{}://{}", uri.scheme_str().unwrap_or(""), authority);
+        let canonical = format!("{scheme}://{authority}");
         HeaderValue::try_from(canonical)
             .map(Self)
             .map_err(|_| WebError::Configuration("CORS origin".into()))
@@ -495,7 +497,7 @@ impl HstsPolicy {
         const MAX_HEADER_BYTES: usize =
             "max-age=18446744073709551615; includeSubDomains; preload".len();
         let mut bytes = [0; MAX_HEADER_BYTES];
-        let mut remaining = &mut bytes[..];
+        let mut remaining = bytes.as_mut_slice();
         let subdomains = if self.include_subdomains {
             "; includeSubDomains"
         } else {

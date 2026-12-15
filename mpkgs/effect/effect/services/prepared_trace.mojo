@@ -7,6 +7,7 @@ from ..encoding.bytes import (
     PreparedBytePool,
 )
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     Reservation,
     MemoryError,
@@ -22,7 +23,9 @@ struct PreparedTraceCapacity(ImplicitlyCopyable):
     var annotations: Int
     var bytes_per_snapshot: Int
 
-    def storage_bytes(self, alignment: Int = 64) raises MemoryError -> Int:
+    def storage_bytes(
+        self, alignment: Int = CACHE_LINE_ALIGNMENT
+    ) raises MemoryError -> Int:
         if (
             self.snapshots < 0
             or self.annotations < 0

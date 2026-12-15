@@ -8,6 +8,7 @@ from .bytes import PreparedHydrationBytes
 from ..registry.identity import AtomId
 from ...core.outcome import Outcome
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     MemoryError,
     PreparedMemory,
@@ -167,7 +168,7 @@ def page_storage_bytes[
         PreparedMemory.storage_bytes(
             demand.frames,
             demand.frame_layout.size(),
-            max(64, demand.frame_layout.align()),
+            max(CACHE_LINE_ALIGNMENT, demand.frame_layout.align()),
         ),
     )
 
@@ -187,7 +188,7 @@ def prepare_page_pool[
         Partition[_PageFrames[Tag]](
             demand.frames,
             demand.frame_layout.size(),
-            max(64, demand.frame_layout.align()),
+            max(CACHE_LINE_ALIGNMENT, demand.frame_layout.align()),
         )
     )
     return PreparedJsonArrayPool[T](
@@ -299,7 +300,7 @@ struct PreparedHydrationStorage[B: Movable & Deinitable](
         )
         var binding = MemoryLayout(
             max(1, _checked_mul(capacity.bindings, size_of[Self.B]())),
-            max(64, align_of[Self.B]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[Self.B]()),
         )
         var records = PreparedJsonArrayCapacity(
             capacity.pages, capacity.records_per_page

@@ -6,6 +6,7 @@ from ..core.outcome import Outcome
 from ..memory.buffer import PreparedValues
 from ..memory.layout import MemoryLayout
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     SharedSlot,
@@ -64,7 +65,9 @@ struct PreparedPartitionedSemaphore[
 
     @staticmethod
     def storage_bytes(
-        partitions: Int, waiters_per_partition: Int, alignment: Int = 64
+        partitions: Int,
+        waiters_per_partition: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Int:
         """Backing bytes for state, both index buffers and prepared semaphores.
 

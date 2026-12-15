@@ -8,6 +8,7 @@ from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from std.sys import size_of, align_of
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     PreparedMemory,
     Region,
@@ -165,7 +166,7 @@ struct PreparedOneshotPool[T: Movable & Deinitable](
 
     @staticmethod
     def storage_bytes(
-        capacity: Int, alignment: Int = 64
+        capacity: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         """Exact standalone root for equally sized state/listener fresh regions.
 
@@ -195,7 +196,9 @@ struct PreparedOneshotPool[T: Movable & Deinitable](
 
     @staticmethod
     def prepare(
-        memory: PreparedMemory, capacity: Int, alignment: Int = 64
+        memory: PreparedMemory,
+        capacity: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
         """Prepare the complete inventory inside one allocation funded by R."""
         var plan = MemoryPlan(
@@ -589,9 +592,7 @@ struct ReceiveOperation[T: Movable & Deinitable](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=2301)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
 
 struct _OneshotStates:
@@ -608,14 +609,14 @@ struct _OneshotControls:
 
 def prepared_oneshot_storage_bytes[
     T: Movable & Deinitable
-](alignment: Int = 64) raises MemoryError -> Int:
+](alignment: Int = CACHE_LINE_ALIGNMENT) raises MemoryError -> Int:
     return PreparedOneshotPool[T].storage_bytes(1, alignment)
 
 
 def prepared_oneshot[
     T: Movable & Deinitable
-](memory: PreparedMemory, alignment: Int = 64) raises MemoryError -> Tuple[
-    PreparedSender[T], PreparedReceiver[T]
-]:
+](
+    memory: PreparedMemory, alignment: Int = CACHE_LINE_ALIGNMENT
+) raises MemoryError -> Tuple[PreparedSender[T], PreparedReceiver[T]]:
     var pool = PreparedOneshotPool[T].prepare(memory, 1, alignment)
     return pool.try_channel()

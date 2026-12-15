@@ -41,6 +41,11 @@ where
     P: Future<Output = Result<T, E>> + Send + 'static,
     E: From<Defect>,
 {
+    /// Exact frame layout reserved by `PreparedTransportFuture::reserve` for `(I, F, P)`.
+    #[must_use]
+    pub const fn layout() -> std::alloc::Layout {
+        std::alloc::Layout::new::<Pending<I, F, P>>()
+    }
     /// # Errors
     /// Returns frame admission or layout refusal before invoking the provider factory.
     pub fn reserve(frames: &FramePool<'static>, factory: F) -> Result<Self, MemoryError> {
@@ -113,7 +118,69 @@ where
     // pairs it with this thunk. Unique ownership keeps the pin projection valid.
     unsafe { Pin::new_unchecked(owner.pointer().cast::<Pending<I, F, P>>().as_mut()) }.poll(context)
 }
+/// Pinned frame state for nullary `TransportFuture::prepare` without a closure wrapper.
+struct PendingNullary<F, P> {
+    /// Inert provider factory consumed on the first poll.
+    factory: Option<F>,
+    /// Provider future initialized and subsequently polled at this stable address.
+    future: Option<P>,
+}
+impl<F, P, T, E> Future for PendingNullary<F, P>
+where
+    F: FnOnce() -> P,
+    P: Future<Output = Result<T, E>>,
+    E: From<Defect>,
+{
+    type Output = Result<T, E>;
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: only future is structurally pinned. Factory is consumed before
+        // future is initialized; future is never moved and drops in place.
+        let value = unsafe { self.get_unchecked_mut() };
+        if value.future.is_none() {
+            let Some(factory) = value.factory.take() else {
+                return Poll::Ready(Err(E::from(Defect::from(
+                    crate::LibraryDefect::FutureFactoryConsumed,
+                ))));
+            };
+            value.future = Some(factory());
+        }
+        value.future.as_mut().map_or_else(
+            || {
+                Poll::Ready(Err(E::from(Defect::from(
+                    crate::LibraryDefect::FutureFactoryConsumed,
+                ))))
+            },
+            |future| {
+                // SAFETY: future has its stable frame address through every poll and drop.
+                unsafe { Pin::new_unchecked(future) }.poll(context)
+            },
+        )
+    }
+}
+/// Recover and poll the concrete nullary provider state stored in an erased frame.
+fn poll_nullary<F, P, T, E>(
+    owner: &mut ErasedFrame<'static>,
+    context: &mut Context<'_>,
+) -> Poll<Result<T, E>>
+where
+    F: FnOnce() -> P,
+    P: Future<Output = Result<T, E>>,
+    E: From<Defect>,
+{
+    // SAFETY: prepare stamps PendingNullary<F, P> into this frame paired with this thunk.
+    unsafe { Pin::new_unchecked(owner.pointer().cast::<PendingNullary<F, P>>().as_mut()) }
+        .poll(context)
+}
 impl<T, E: From<Defect>> TransportFuture<T, E> {
+    /// Exact frame layout reserved by `TransportFuture::prepare` for `(F, P)`.
+    #[must_use]
+    pub const fn layout<F, P>() -> std::alloc::Layout
+    where
+        F: FnOnce() -> P + Send + 'static,
+        P: Future<Output = Result<T, E>> + Send + 'static,
+    {
+        std::alloc::Layout::new::<PendingNullary<F, P>>()
+    }
     /// # Errors
     /// Returns frame admission or layout refusal before invoking the provider factory.
     pub fn prepare<F, P>(frames: &FramePool<'static>, factory: F) -> Result<Self, MemoryError>
@@ -122,7 +189,16 @@ impl<T, E: From<Defect>> TransportFuture<T, E> {
         P: Future<Output = Result<T, E>> + Send + 'static,
         E: From<Defect>,
     {
-        Ok(PreparedTransportFuture::reserve(frames, move |()| factory())?.bind(()))
+        let frame = frames.reserve::<PendingNullary<F, P>>()?;
+        Ok(Self {
+            owner: frame
+                .initialize(PendingNullary {
+                    factory: Some(factory),
+                    future: None,
+                })
+                .into_erased(),
+            poll: poll_nullary::<F, P, T, E>,
+        })
     }
 }
 impl<T, E> Unpin for TransportFuture<T, E> {}

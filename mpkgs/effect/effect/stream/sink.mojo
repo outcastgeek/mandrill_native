@@ -2,7 +2,7 @@
 from .sinks import Sink, fold_sink, collect_sink, for_each_sink
 from .sinks import PreparedFoldPool, PreparedFoldValue, fold_prepared_stream
 from ..memory.storage import PreparedMemory, MemoryError, Reservation, SlotLease
-from ..core.outcome import Outcome, FailureReason, Defect
+from ..core.outcome import Outcome, FailureReason, Defect, LibraryDefect
 from ..core.computation import Effect, HasMemory, Exit
 from ..runtime.poll import PendingOperation, RunContext
 from ..core.capture import require_owned_capture, UnsafeAuditedCapture
@@ -105,7 +105,7 @@ struct FoldOperation[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(7201, "fold driver lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if case .some(ref source) = self._source:

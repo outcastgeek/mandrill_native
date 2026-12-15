@@ -79,12 +79,12 @@ pub use self::filters::{
     ResourceTagChipsOptions, build_resource_tag_chips, resource_filter_toggle_url,
 };
 pub use self::list_query::{
-    CanonicalRouteParams, DEFAULT_MAX_FILTER_VALUES, FilterValueOptions, ListOptions, ListService,
-    PAGE_QUERY_PARAM, ParseNamedPageFunc, PreparedListLimits, QueryValues, RequestLanguageFunc,
+    CanonicalRouteParams, FilterValueOptions, ListOptions, ListService, PAGE_QUERY_PARAM,
+    ParseNamedPageFunc, PreparedListLimits, QueryError, QueryValues, RequestLanguageFunc,
     ResourceListQuery, SEARCH_QUERY_PARAM, SORT_QUERY_PARAM, append_encoded_query, clone_query,
     filter_query_param, first_non_blank, new_list_service, normalize_filter_values, path_value,
     request_query_map, request_query_value, request_query_values, resource_filter_mode,
-    resource_filter_url, resource_url_with_query,
+    resource_filter_url, resource_url_with_query, try_request_query_map,
 };
 pub(crate) use self::list_query::{append_url_component_into, check_request_bytes};
 pub use self::relation::{
@@ -101,18 +101,17 @@ pub use self::relation::{
     parse_relation_selection,
 };
 pub use self::search_tokens::{
-    DEFAULT_MAX_SEARCH_TOKENS, SearchTokenOptions, search_tokens, search_tokens_with_options,
+    SearchTokenLimitError, SearchTokenOptions, search_tokens, search_tokens_with_options,
 };
 pub use self::service::{Options, QueryService, new_query_service};
 
 /// Compile-time witness that the admission service keeps the owner's effect shape.
 ///
-/// The methods are usable for any caller error family and environment, and their
-/// results stay lazy [`Effect`] values.
+/// The methods are usable for any caller environment and surface explicit limit or
+/// memory refusals through [`QueryError`], while staying lazy [`Effect`] values.
 const _: fn() = || {
-    fn witness<E, R>()
+    fn witness<R>()
     where
-        E: Send + 'static,
         R: Send + Sync + 'static,
     {
         #[allow(clippy::type_complexity)]
@@ -120,27 +119,27 @@ const _: fn() = || {
             &QueryService,
             &Request,
             &ResourceKind,
-        ) -> Effect<ResourceListQuery, E, R> = QueryService::list_query::<E, R>;
+        ) -> Effect<ResourceListQuery, QueryError, R> = QueryService::list_query::<R>;
         #[allow(clippy::type_complexity)]
         let _: fn(
             &QueryService,
             &Request,
             &ResourceKind,
-        ) -> Effect<ResourceDetailQuery, E, R> = QueryService::detail_query::<E, R>;
+        ) -> Effect<ResourceDetailQuery, QueryError, R> = QueryService::detail_query::<R>;
         #[allow(clippy::type_complexity)]
         let _: fn(
             &ListService,
             &Request,
             &ResourceKind,
-        ) -> Effect<ResourceListQuery, E, R> = ListService::list_query::<E, R>;
+        ) -> Effect<ResourceListQuery, QueryError, R> = ListService::list_query::<R>;
         #[allow(clippy::type_complexity)]
         let _: fn(
             &DetailService,
             &Request,
             &ResourceKind,
-        ) -> Effect<ResourceDetailQuery, E, R> = DetailService::detail_query::<E, R>;
+        ) -> Effect<ResourceDetailQuery, QueryError, R> = DetailService::detail_query::<R>;
     }
-    witness::<std::fmt::Error, ()>();
+    witness::<()>();
 };
 
 /// Compile-time witness that the relation lookup keeps its consumer capability

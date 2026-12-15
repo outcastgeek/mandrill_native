@@ -19,17 +19,21 @@ fn unicode_unit(raw: &[u8], start: usize) -> Option<u16> {
 
 /// Recognize a standalone `-0` token using JSON value boundaries on both sides.
 fn integer_zero_at(raw: &[u8], index: usize) -> bool {
-    let boundary_before = index == 0
-        || raw.get(index - 1).is_some_and(|byte| {
+    let Some(end) = index.checked_add(2) else {
+        return false;
+    };
+    let boundary_before = index.checked_sub(1).is_none_or(|previous| {
+        raw.get(previous).is_some_and(|byte| {
             matches!(
                 byte,
                 b' ' | b'\t' | b'\r' | b'\n' | b'[' | b'{' | b',' | b':'
             )
-        });
+        })
+    });
     let boundary_after = raw
-        .get(index + 2)
+        .get(end)
         .is_none_or(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b']' | b'}' | b','));
-    boundary_before && boundary_after && raw.get(index..index + 2) == Some(b"-0")
+    boundary_before && boundary_after && raw.get(index..end) == Some(b"-0")
 }
 
 /// Visit repaired JSON bytes without materializing a separate text or document.
@@ -60,20 +64,27 @@ pub fn write_normalized_json<E>(
                 in_string = false;
             }
             b'\\' => {
-                let Some(escaped) = raw.get(index + 1) else {
+                let Some(escaped) = index.checked_add(1).and_then(|offset| raw.get(offset)) else {
                     return Ok(false);
                 };
                 let width = match escaped {
                     b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => 2,
                     b'u' => {
-                        let Some(unit) = unicode_unit(raw, index + 2) else {
+                        let Some(unit) = index
+                            .checked_add(2)
+                            .and_then(|offset| unicode_unit(raw, offset))
+                        else {
                             return Ok(false);
                         };
-                        if (0xd800..=0xdbff).contains(&unit)
-                            && raw.get(index + 6..index + 8) == Some(b"\\u")
-                            && unicode_unit(raw, index + 8)
-                                .is_some_and(|next| (0xdc00..=0xdfff).contains(&next))
-                        {
+                        let surrogate_pair = (0xd800..=0xdbff).contains(&unit)
+                            && index.checked_add(6).zip(index.checked_add(8)).is_some_and(
+                                |(start, end)| {
+                                    raw.get(start..end) == Some(b"\\u")
+                                        && unicode_unit(raw, end)
+                                            .is_some_and(|next| (0xdc00..=0xdfff).contains(&next))
+                                },
+                            );
+                        if surrogate_pair {
                             12
                         } else if (0xd800..=0xdfff).contains(&unit) {
                             emit(b"\\ufffd")?;
@@ -85,7 +96,8 @@ pub fn write_normalized_json<E>(
                     }
                     _ => return Ok(false),
                 };
-                let Some(escape) = raw.get(index..index + width) else {
+                let Some(escape) = index.checked_add(width).and_then(|end| raw.get(index..end))
+                else {
                     return Ok(false);
                 };
                 emit(escape)?;

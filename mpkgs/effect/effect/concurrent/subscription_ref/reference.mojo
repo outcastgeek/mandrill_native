@@ -1,13 +1,17 @@
 """Shared current values, atomic snapshots and admitted guarded publication."""
 from std.builtin.rebind import rebind
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
+from ...memory.layout import MemoryLayout
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
     MemoryError,
     SharedSlot,
     HasMemory,
+    _checked_add,
+    _validate_alignment,
 )
 from ...memory.cleanup import PreparedCleanupPool, PreparedCleanupConfig
 from ...core.capture import UnsafeAuditedCapture, require_owned_capture
@@ -107,22 +111,22 @@ struct SubscriptionRefMemoryCapacity(Copyable, Movable):
     var recipes: Int
     var cleanup_slots: Int
     var cleanup_failures: Int
-    var slot_bytes: Int
+    var recipe_layout: MemoryLayout
 
     def __init__(
         out self,
         capacity: BoundedQueueCapacity,
         overflow: PubSubOverflow,
-        hubs: Int = 1,
-        payloads: Int = 8,
-        subscribers: Int = 8,
-        links: Int = 16,
-        operations: Int = 8,
-        listeners: Int = 8,
-        recipes: Int = 32,
-        cleanup_slots: Int = 8,
-        cleanup_failures: Int = 4,
-        slot_bytes: Int = 4096,
+        hubs: Int,
+        payloads: Int,
+        subscribers: Int,
+        links: Int,
+        operations: Int,
+        listeners: Int,
+        recipes: Int,
+        cleanup_slots: Int,
+        cleanup_failures: Int,
+        recipe_layout: MemoryLayout,
     ):
         self.capacity = capacity
         self.overflow = overflow
@@ -135,7 +139,7 @@ struct SubscriptionRefMemoryCapacity(Copyable, Movable):
         self.recipes = recipes
         self.cleanup_slots = cleanup_slots
         self.cleanup_failures = cleanup_failures
-        self.slot_bytes = slot_bytes
+        self.recipe_layout = recipe_layout
 
 
 struct _SubRefHubsRegion:
@@ -193,33 +197,97 @@ struct SubscriptionRefMemory[T: Movable & Deinitable](
         require_owned_capture[PreparedMemory]()
 
     @staticmethod
+    def _validate_config(
+        config: SubscriptionRefMemoryCapacity,
+    ) raises MemoryError:
+        if (
+            config.hubs <= 0
+            or config.payloads <= 0
+            or config.subscribers < 0
+            or config.links < 0
+            or config.operations < 0
+            or config.listeners < 0
+            or config.recipes < 0
+            or config.cleanup_slots <= 0
+            or config.cleanup_failures < 0
+        ):
+            raise MemoryError(MemoryError.InvalidRange)
+        if config.recipe_layout.size() < 0:
+            raise MemoryError(MemoryError.InvalidLayout)
+        _validate_alignment(config.recipe_layout.alignment(), 1)
+
+    @staticmethod
     def prepare(
         plan: MemoryPlan, config: SubscriptionRefMemoryCapacity
     ) raises MemoryError -> Self:
-        var b = config.slot_bytes
+        Self._validate_config(config)
+        var hub_layout = PreparedPubSub[Self.T]._hub_layout()
+        var payload_layout = PreparedPubSub[Self.T]._payload_layout()
+        var subscriber_layout = PreparedPubSub[Self.T]._subscriber_layout()
+        var link_layout = PreparedPubSub[Self.T]._link_layout(config.capacity)
+        var recipients = _checked_add(config.subscribers, 1)
+        var operation_layout = PreparedPubSub[Self.T]._operation_layout(
+            config.subscribers, recipients
+        )
+        var listener_layout = PreparedPubSub[Self.T]._listener_layout()
+        var cleanup_frame_layout = PreparedCleanupPool[
+            PubSubError
+        ].frame_layout()
         var hubs = plan.partition(
-            Partition[_SubRefHubsRegion](config.hubs, b)
+            Partition[_SubRefHubsRegion](
+                config.hubs,
+                hub_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, hub_layout.alignment()),
+            )
         )._memory.try_clone()
         var payloads = plan.partition(
-            Partition[_SubRefPayloadsRegion](config.payloads, b)
+            Partition[_SubRefPayloadsRegion](
+                config.payloads,
+                payload_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, payload_layout.alignment()),
+            )
         )._memory.try_clone()
         var subscribers = plan.partition(
-            Partition[_SubRefSubscribersRegion](config.subscribers, b)
+            Partition[_SubRefSubscribersRegion](
+                config.subscribers,
+                subscriber_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, subscriber_layout.alignment()),
+            )
         )._memory.try_clone()
         var links = plan.partition(
-            Partition[_SubRefLinksRegion](config.links, b)
+            Partition[_SubRefLinksRegion](
+                config.links,
+                link_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, link_layout.alignment()),
+            )
         )._memory.try_clone()
         var operations = plan.partition(
-            Partition[_SubRefOpsRegion](config.operations, b)
+            Partition[_SubRefOpsRegion](
+                config.operations,
+                operation_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, operation_layout.alignment()),
+            )
         )._memory.try_clone()
         var listeners = plan.partition(
-            Partition[_SubRefListenersRegion](config.listeners, b)
+            Partition[_SubRefListenersRegion](
+                config.listeners,
+                listener_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, listener_layout.alignment()),
+            )
         )._memory.try_clone()
         var recipes = plan.partition(
-            Partition[_SubRefRecipesRegion](config.recipes, b)
+            Partition[_SubRefRecipesRegion](
+                config.recipes,
+                config.recipe_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, config.recipe_layout.alignment()),
+            )
         )._memory.try_clone()
         var cleanup_mem = plan.partition(
-            Partition[_SubRefCleanupRegion](max(config.cleanup_slots, 1), b)
+            Partition[_SubRefCleanupRegion](
+                config.cleanup_slots,
+                cleanup_frame_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, cleanup_frame_layout.alignment()),
+            )
         )._memory.try_clone()
         var cleanup_pool = PreparedCleanupPool[PubSubError].prepare(
             plan, config.cleanup_slots, config.cleanup_failures

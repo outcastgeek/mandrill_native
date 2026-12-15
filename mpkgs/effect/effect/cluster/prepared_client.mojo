@@ -257,9 +257,9 @@ __extension PreparedClusterClient:
         )
         var accepted = PreparedAcceptedRequest[_ErasedIdentity](
             address^._erase(),
-            _ErasedIdentity.from_stable[ClusterRequestId.RoleType, 24](
-                request^
-            ),
+            _ErasedIdentity.from_stable[
+                ClusterRequestId.RoleType, ClusterRequestId.RoleType.ROLE_TAG
+            ](request^),
             key^,
             Int(accepted_at.value()),
             policy,
@@ -294,12 +294,14 @@ __extension PreparedClusterClient:
         try:
             observed = store.observe_prepared_now(
                 address^._erase(),
-                _ErasedIdentity.from_stable[ClusterRequestId.RoleType, 24](
-                    request^
-                ),
-                _ErasedIdentity.from_stable[ClusterObserverId.RoleType, 25](
-                    observer^
-                ),
+                _ErasedIdentity.from_stable[
+                    ClusterRequestId.RoleType,
+                    ClusterRequestId.RoleType.ROLE_TAG,
+                ](request^),
+                _ErasedIdentity.from_stable[
+                    ClusterObserverId.RoleType,
+                    ClusterObserverId.RoleType.ROLE_TAG,
+                ](observer^),
                 None,
             )
         except error:

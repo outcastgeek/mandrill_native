@@ -9,11 +9,11 @@
 //! - The lookup path is the issue path, falling back to the issue field.
 //! - A binding whose resource or action is blank matches every resource or action;
 //!   a non-blank one matches only its own.
-//! - A binding path that equals the issue path scores `500 + length`; a binding path
-//!   that prefixes the issue path as a dotted or underscored segment scores its
-//!   length. An exact resource match adds `10000` and an exact action match adds
-//!   `1000`, and the highest score wins; the first winner wins ties under a strict
-//!   `score > best` comparison.
+//! - Matching bindings are ordered lexicographically by specificity: exact
+//!   resource match before wildcard resource, exact action match before wildcard
+//!   action, exact path equality before dotted/underscored segment prefix, and
+//!   longer matching binding path before shorter. The first winner wins ties under
+//!   a strict `specificity > best` comparison.
 //! - Applying a binding replaces only non-blank members, and the message key is
 //!   taken only when the issue has none.
 
@@ -58,6 +58,19 @@ pub struct LookupOptions {
     pub action: ResourceAction,
 }
 
+/// Lexicographic specificity ranking for a matching path binding.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct MatchSpecificity {
+    /// Whether the binding names the lookup resource explicitly rather than wildcard.
+    exact_resource: bool,
+    /// Whether the binding names the lookup action explicitly rather than wildcard.
+    exact_action: bool,
+    /// Whether the binding path equals the issue path rather than prefixing a segment.
+    exact_path: bool,
+    /// Byte length of the matched binding path.
+    path_len: usize,
+}
+
 impl Catalog {
     /// The best binding for one issue, if the catalog supplies one.
     #[must_use]
@@ -71,7 +84,7 @@ impl Catalog {
         if path.is_empty() {
             return None;
         }
-        let mut best: Option<(Binding, i64)> = None;
+        let mut best: Option<(Binding, MatchSpecificity)> = None;
         for candidate in &self.bindings {
             let candidate = normalize_binding(candidate);
             if candidate.path.is_empty()
@@ -80,27 +93,23 @@ impl Catalog {
             {
                 continue;
             }
-            let Some(path_score) = path_score(&candidate.path, &path) else {
+            let Some((exact_path, path_len)) = path_match(&candidate.path, &path) else {
                 continue;
             };
-            let Ok(mut score) = i64::try_from(path_score) else {
-                continue;
+            let specificity = MatchSpecificity {
+                exact_resource: candidate.resource == options.resource,
+                exact_action: candidate.action == options.action,
+                exact_path,
+                path_len,
             };
-            if candidate.resource == options.resource {
-                score += 10_000;
-            }
-            if candidate.action == options.action {
-                score += 1_000;
-            }
-            let better = match &best {
-                Some((_binding, best_score)) => score > *best_score,
-                None => true,
-            };
+            let better = best
+                .as_ref()
+                .is_none_or(|(_binding, best_specificity)| specificity > *best_specificity);
             if better {
-                best = Some((candidate, score));
+                best = Some((candidate, specificity));
             }
         }
-        best.map(|(binding, _score)| binding)
+        best.map(|(binding, _specificity)| binding)
     }
 
     /// Apply the best binding to one issue.
@@ -172,21 +181,21 @@ fn action_matches(binding: &ResourceAction, target: &ResourceAction) -> bool {
     binding.as_str().is_empty() || binding == target
 }
 
-/// The binding-path score, absent when the binding does not cover the
-/// issue path.
-fn path_score(binding_path: &str, issue_path: &str) -> Option<usize> {
+/// Match a binding path against an issue path, returning `(exact_path, path_len)`.
+fn path_match(binding_path: &str, issue_path: &str) -> Option<(bool, usize)> {
     let binding_path = binding_path.trim().trim_matches('.');
     let issue_path = issue_path.trim().trim_matches('.');
     if binding_path.is_empty() || issue_path.is_empty() {
         return None;
     }
     if binding_path == issue_path {
-        return Some(500 + binding_path.len());
+        return Some((true, binding_path.len()));
     }
-    if issue_path.starts_with(&format!("{binding_path}."))
-        || issue_path.starts_with(&format!("{binding_path}_"))
+    if issue_path
+        .strip_prefix(binding_path)
+        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('_'))
     {
-        return Some(binding_path.len());
+        return Some((false, binding_path.len()));
     }
     None
 }

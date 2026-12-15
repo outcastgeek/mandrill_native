@@ -1,4 +1,8 @@
 //! Concrete row-read callbacks stay lazy and retain their native execution context.
+#![expect(
+    clippy::result_large_err,
+    reason = "row carrier tests retain unboxed native RowError"
+)]
 use super::*;
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,7 +54,7 @@ unsafe impl GlobalAlloc for Counter {
 /// Install the counting wrapper as this test binary's global allocator.
 static ALLOCATOR: Counter = Counter;
 /// Run a synchronous measured region and return its value plus observed global allocations.
-pub(crate) fn counted<T>(run: impl FnOnce() -> T) -> (T, usize) {
+pub fn counted<T>(run: impl FnOnce() -> T) -> (T, usize) {
     ALLOCATIONS.with(|count| count.set(Some(0)));
     let result = run();
     let count = ALLOCATIONS.with(|count| count.replace(None));
@@ -59,17 +63,17 @@ pub(crate) fn counted<T>(run: impl FnOnce() -> T) -> (T, usize) {
 
 #[test]
 /// Check that the test allocator detects global traffic before using it to assert allocation freedom.
-fn allocation_counter_observes_global_traffic() {
-    let (mut bytes, allocations) = counted(|| {
+fn allocation_counter_observes_global_traffic() -> Result<(), std::collections::TryReserveError> {
+    let (bytes, allocations) = counted(|| {
         let mut bytes = Vec::<u8>::new();
-        bytes
-            .try_reserve_exact(32)
-            .expect("positive-control capacity");
-        std::hint::black_box(bytes)
+        bytes.try_reserve_exact(32)?;
+        Ok::<_, std::collections::TryReserveError>(std::hint::black_box(bytes))
     });
+    let mut bytes = bytes?;
     assert!(allocations > 0, "global allocator counting is inactive");
     bytes.push(7);
-    assert_eq!(std::hint::black_box(&bytes)[0], 7);
+    assert_eq!(std::hint::black_box(&bytes).first().copied(), Some(7));
+    Ok(())
 }
 
 async fn fixture(
@@ -128,7 +132,7 @@ async fn fixture_instrumented(
     };
     let operation = match instrumentation {
         Some(instrumentation) => {
-            operation.with_poll_instrumentation(move |_| instrumentation.clone())
+            operation.with_poll_instrumentation(move |()| instrumentation.clone())
         }
         None => operation,
     };
@@ -145,6 +149,7 @@ async fn fixture_instrumented(
         );
     }
     pool.close().await;
+    drop(pool);
     Ok(())
 }
 async fn fixture_async<F, P>(case: F) -> Result<(), Box<dyn std::error::Error>>
@@ -195,17 +200,18 @@ where
         Exit::Success(())
     ));
     pool.close().await;
+    drop(pool);
     Ok(())
 }
 
-fn finish<S: RowStep<()>>(step: S, context: &RowContext<()>) -> Exit<S::Output, RowError> {
+fn finish<S: RowStep<()>>(step: S, context: &RowContext<()>) -> Option<Exit<S::Output, RowError>> {
     let mut future = std::pin::pin!(step.evaluate(context));
     match future
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
     {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("synchronous row read unexpectedly suspended"),
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
     }
 }
 
@@ -216,7 +222,7 @@ async fn cold_native_read_and_inline_validation_allocate_no_carriers()
     fixture(|context| {
         let (native, native_allocations) =
             counted(|| finish(crate::row! { step; native_column::<i64, ()>(0) }, context));
-        assert!(matches!(native, Exit::Success(7)));
+        assert!(matches!(native, Some(Exit::Success(7))));
         assert_eq!(native_allocations, 0);
         let (validated, validation_allocations) = counted(|| {
             finish(
@@ -224,7 +230,7 @@ async fn cold_native_read_and_inline_validation_allocate_no_carriers()
                 context,
             )
         });
-        assert!(matches!(validated, Exit::Success(8)));
+        assert!(matches!(validated, Some(Exit::Success(8))));
         assert_eq!(validation_allocations, 0);
     })
     .await
@@ -266,7 +272,7 @@ async fn inline_read_preserves_typed_real_storage_refusal_without_allocating()
             });
             assert!(matches!(
                 result,
-                Exit::Fail(RowError::Memory(MemoryError::NoSlot))
+                Some(Exit::Fail(RowError::Memory(MemoryError::NoSlot)))
             ));
             assert_eq!(allocations, 0);
         }
@@ -283,7 +289,7 @@ async fn unpolled_refinement_and_validation_never_invoke_user_callbacks()
     fixture(move |context| {
         let checked = calls.clone();
         let validated = calls.clone();
-        let (_, allocations) = counted(|| {
+        let ((), allocations) = counted(|| {
             let read = crate::row! { step; refine::<_, ()>(7_u8, move |_| { checked.fetch_add(1, Ordering::Relaxed); Ok(()) }, "") };
             drop(read.evaluate(context));
             let read = crate::row! { step; validate::<_, _, ()>(7_u8, move |value| { validated.fetch_add(1, Ordering::Relaxed); Ok(value) }) };
@@ -315,7 +321,7 @@ async fn optional_null_does_not_enter_the_codec_or_allocate_a_future()
                 context,
             )
         });
-        assert!(matches!(result, Exit::Success(None)));
+        assert!(matches!(result, Some(Exit::Success(None))));
         assert_eq!(allocations, 0);
     })
     .await?;
@@ -337,12 +343,12 @@ impl Future for SuspendOnce {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<i64> {
         let this = self.get_mut();
         this.polls.fetch_add(1, Ordering::Relaxed);
-        if !this.pending {
+        if this.pending {
+            Poll::Ready(this.value)
+        } else {
             this.pending = true;
             cx.waker().wake_by_ref();
             Poll::Pending
-        } else {
-            Poll::Ready(this.value)
         }
     }
 }
@@ -427,16 +433,13 @@ fn decoder_execution(
 ) -> Result<effect::PreparedScopedExecution<RowError>, MemoryError> {
     decoder_execution_parts(memory).map(|(execution, _, _)| execution)
 }
-fn duplicate(context: &RowContext<()>) -> RowContext<()> {
-    RowContext {
-        row: context.row.try_clone().expect("caller row alias admitted"),
+fn duplicate(context: &RowContext<()>) -> Result<RowContext<()>, MemoryError> {
+    Ok(RowContext {
+        row: context.row.try_clone()?,
         env: context.env.clone(),
         context: context.context.clone(),
-        scope: context
-            .scope
-            .try_clone()
-            .expect("caller scope alias admitted"),
-    }
+        scope: context.scope.try_clone()?,
+    })
 }
 /// Future fixture observing cancellation only after its prepared invocation was admitted.
 struct AdmittedRead {
@@ -483,14 +486,12 @@ async fn regional_program_admits_before_factory_and_reuses_pending_slot()
     let _sealed = memory.seal();
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     fixture(move |context| {
-        let (_, allocations) = counted(|| {
-            let mut first = decoder
-                .start(duplicate(context))
-                .expect("first run admitted");
+        let (result, allocations) = counted(|| -> Result<(), RowError> {
+            let mut first = decoder.start(duplicate(context).map_err(RowError::Memory)?)?;
             assert_eq!(calls.load(Ordering::Relaxed), 1);
             assert_eq!(polls.load(Ordering::Relaxed), 0);
             assert!(matches!(
-                decoder.start(duplicate(context)),
+                decoder.start(duplicate(context).map_err(RowError::Memory)?),
                 Err(RowError::Memory(MemoryError::NoSlot))
             ));
             assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -505,9 +506,7 @@ async fn regional_program_admits_before_factory_and_reuses_pending_slot()
                 Poll::Ready(Exit::Interrupted)
             ));
             drop(first);
-            let mut reused = decoder
-                .start(duplicate(context))
-                .expect("completed run released slot");
+            let mut reused = decoder.start(duplicate(context).map_err(RowError::Memory)?)?;
             assert_eq!(calls.load(Ordering::Relaxed), 2);
             assert!(matches!(
                 Pin::new(&mut reused).poll(&mut Context::from_waker(Waker::noop())),
@@ -515,22 +514,18 @@ async fn regional_program_admits_before_factory_and_reuses_pending_slot()
             ));
             drop(reused);
             let previous_polls = polls.load(Ordering::Relaxed);
-            drop(
-                decoder
-                    .start(duplicate(context))
-                    .expect("unpolled run admitted"),
-            );
+            drop(decoder.start(duplicate(context).map_err(RowError::Memory)?)?);
             assert_eq!(polls.load(Ordering::Relaxed), previous_polls);
             interrupted.store(2, Ordering::Release);
-            let mut success = decoder
-                .start(duplicate(context))
-                .expect("abandoned slot reused");
+            let mut success = decoder.start(duplicate(context).map_err(RowError::Memory)?)?;
             assert!(matches!(
                 Pin::new(&mut success).poll(&mut Context::from_waker(Waker::noop())),
                 Poll::Ready(Exit::Success(7))
             ));
             drop(success);
+            Ok(())
         });
+        assert!(result.is_ok(), "regional program slot reuse: {result:?}");
         assert_eq!(allocations, 0);
     })
     .await
@@ -567,11 +562,11 @@ async fn owned_choice_validation_does_not_build_a_native_set()
         let column = String::from("drink");
         let value = String::from("tea");
         let (result, allocations) = counted(|| finish(crate::row! { step; choice_text::<u8, ()>(column, choices, value) }, context));
-        assert!(matches!(result, Exit::Success(7)));
+        assert!(matches!(result, Some(Exit::Success(7))));
         assert_eq!(allocations, 0);
         let duplicate = vec![(String::from("tea"), 7_u8), (String::from("tea"), 8)];
         let (result, allocations) = counted(|| finish(crate::row! { step; choice_text::<u8, ()>(String::new(), duplicate, String::new()) }, context));
-        assert!(matches!(result, Exit::Fail(RowError::InvalidDecoder)));
+        assert!(matches!(result, Some(Exit::Fail(RowError::InvalidDecoder))));
         assert_eq!(allocations, 0);
     }).await
 }
@@ -598,6 +593,7 @@ async fn native_rows<const N: usize>() -> Result<[TursoRow; N], Box<dyn std::err
         "SQLx/Turso execution bypassed the process allocator"
     );
     pool.close().await;
+    drop(pool);
     rows.try_into()
         .map_err(|_| "native row fixture length mismatch".into())
 }
@@ -605,15 +601,15 @@ fn poll_decode<A: Send + 'static>(
     decoder: &RowDecoder<A, ()>,
     row: TursoRow,
     context: &RowContext<()>,
-) -> Exit<A, RowError> {
+) -> Option<Exit<A, RowError>> {
     let mut future =
         std::pin::pin!(decoder.decode(row, context.env.clone(), context.context.clone()));
     match future
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
     {
-        Poll::Ready(exit) => exit,
-        Poll::Pending => panic!("borrowed projection unexpectedly suspended"),
+        Poll::Ready(exit) => Some(exit),
+        Poll::Pending => None,
     }
 }
 
@@ -621,27 +617,27 @@ fn poll_decode<A: Send + 'static>(
 /// Verify that both static and captured public projection paths decode without allocating.
 async fn public_projection_decode_keeps_static_and_captured_paths_allocation_free()
 -> Result<(), Box<dyn std::error::Error>> {
-    let [static_row, captured_row] = native_rows().await?;
-    let rows = futures_util::lock::Mutex::new(Some((static_row, captured_row)));
+    let fetched: [TursoRow; 2] = native_rows().await?;
+    let rows = futures_util::lock::Mutex::new(Some(fetched));
     let memory = decoder_memory()?;
     let offset = 2_i64;
     let captured: RowDecoder<i64, ()> = crate::row! { project: move |row| native_column_ref::<i64>(row, "number").map(|value| value + offset), memory: memory, region: RegionId(0), }?;
     fixture(move |context| {
-        let (static_row, captured_row) = rows
-            .try_lock()
-            .and_then(|mut rows| rows.take())
-            .expect("preconstructed rows");
-        let plain: RowDecoder<i64, ()> =
-            crate::row! { project: |row| native_column_ref::<i64>(row, "number"), };
-        let ((plain, captured), allocations) = counted(|| {
-            (
-                poll_decode(&plain, static_row, context),
-                poll_decode(&captured, captured_row, context),
-            )
-        });
-        assert!(matches!(plain, Exit::Success(7)));
-        assert!(matches!(captured, Exit::Success(9)));
-        assert_eq!(allocations, 0);
+        let taken = rows.try_lock().and_then(|mut rows| rows.take());
+        assert!(taken.is_some());
+        if let Some([static_row, captured_row]) = taken {
+            let plain: RowDecoder<i64, ()> =
+                crate::row! { project: |row| native_column_ref::<i64>(row, "number"), };
+            let ((plain, captured), allocations) = counted(|| {
+                (
+                    poll_decode(&plain, static_row, context),
+                    poll_decode(&captured, captured_row, context),
+                )
+            });
+            assert!(matches!(plain, Some(Exit::Success(7))));
+            assert!(matches!(captured, Some(Exit::Success(9))));
+            assert_eq!(allocations, 0);
+        }
     })
     .await
 }
@@ -658,19 +654,19 @@ async fn public_projection_decode_checks_cancellation_before_callback()
     let decoder: RowDecoder<i64, ()> = crate::row! { project: move |row| { calls.fetch_add(1, Ordering::Relaxed); native_column_ref::<i64>(row, "number") }, memory: memory, region: RegionId(0), }?;
     fixture_outcome(
         move |context| {
-            let row = row
-                .try_lock()
-                .and_then(|mut row| row.take())
-                .expect("preconstructed row");
-            let requested = context
-                .context
-                .cancellation()
-                .map(|cancellation| cancellation.request());
-            assert!(requested.is_ok(), "row cancellation capture: {requested:?}");
-            let (exit, allocations) = counted(|| poll_decode(&decoder, row, context));
-            assert!(matches!(exit, Exit::Interrupted));
-            assert_eq!(observed.load(Ordering::Relaxed), 0);
-            assert_eq!(allocations, 0);
+            let taken = row.try_lock().and_then(|mut row| row.take());
+            assert!(taken.is_some());
+            if let Some(row) = taken {
+                let requested = context
+                    .context
+                    .cancellation()
+                    .map(effect::Cancellation::request);
+                assert!(requested.is_ok(), "row cancellation capture: {requested:?}");
+                let (exit, allocations) = counted(|| poll_decode(&decoder, row, context));
+                assert!(matches!(exit, Some(Exit::Interrupted)));
+                assert_eq!(observed.load(Ordering::Relaxed), 0);
+                assert_eq!(allocations, 0);
+            }
         },
         true,
     )
@@ -681,19 +677,24 @@ async fn public_projection_decode_checks_cancellation_before_callback()
 /// Verify that a retained row owner prevents reuse of the final slot until its alias retires.
 async fn regional_row_owner_refuses_while_an_alias_holds_the_last_slot()
 -> Result<(), Box<dyn std::error::Error>> {
-    let [first, refused, reused] = native_rows().await?;
+    let [first, blocked, replacement] = native_rows().await?;
     let memory = decoder_memory()?;
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let execution = decoder_execution(&memory)?;
     let decoder: RowDecoder<u8, ()> = crate::row! { capacity(memory, RegionId(0), 1, execution); factory: move |_context| { calls.fetch_add(1, Ordering::Relaxed); async { Ok(7) } }, }?;
-    let program = decoder.program.as_ref().expect("regional program");
-    let (_, allocations) = counted(|| {
-        let first = program.own_row(first).expect("first row admitted");
-        let alias = first.try_clone().expect("row alias admitted");
+    let program = decoder
+        .program
+        .as_ref()
+        .ok_or("expected regional program")?;
+    let (result, allocations) = counted(|| -> Result<(), RowError> {
+        let first = program
+            .own_row(first)
+            .map_err(super::prepared::RowAdmissionError::into_row_error)?;
+        let alias = first.try_clone().map_err(RowError::Memory)?;
         drop(first);
         assert!(matches!(
-            program.own_row(refused),
+            program.own_row(blocked),
             Err(super::prepared::RowAdmissionError::Memory(
                 MemoryError::NoSlot
             ))
@@ -705,10 +706,12 @@ async fn regional_row_owner_refuses_while_an_alias_holds_the_last_slot()
         drop(alias);
         drop(
             program
-                .own_row(reused)
-                .expect("last alias returned row slot"),
+                .own_row(replacement)
+                .map_err(super::prepared::RowAdmissionError::into_row_error)?,
         );
+        Ok(())
     });
+    result?;
     assert_eq!(allocations, 0);
     assert_eq!(observed.load(Ordering::Relaxed), 0);
     Ok(())
@@ -748,18 +751,18 @@ async fn public_projection_decode_enters_and_restores_selected_poll_instrumentat
     let row = futures_util::lock::Mutex::new(Some(row));
     fixture_instrumented(
         move |context| {
-            let row = row
-                .try_lock()
-                .and_then(|mut row| row.take())
-                .expect("preconstructed row");
-            let decoder: RowDecoder<usize, ()> =
-                crate::row! { project: |_| Ok(POLL_DEPTH.with(std::cell::Cell::get)), };
-            let before = POLL_DEPTH.with(std::cell::Cell::get);
-            assert!(before > 0);
-            let (result, allocations) = counted(|| poll_decode(&decoder, row, context));
-            assert!(matches!(result, Exit::Success(depth) if depth == before + 1));
-            assert_eq!(POLL_DEPTH.with(std::cell::Cell::get), before);
-            assert_eq!(allocations, 0);
+            let taken = row.try_lock().and_then(|mut row| row.take());
+            assert!(taken.is_some());
+            if let Some(row) = taken {
+                let decoder: RowDecoder<usize, ()> =
+                    crate::row! { project: |_| Ok(POLL_DEPTH.with(std::cell::Cell::get)), };
+                let before = POLL_DEPTH.with(std::cell::Cell::get);
+                assert!(before > 0);
+                let (result, allocations) = counted(|| poll_decode(&decoder, row, context));
+                assert!(matches!(result, Some(Exit::Success(depth)) if depth == before + 1));
+                assert_eq!(POLL_DEPTH.with(std::cell::Cell::get), before);
+                assert_eq!(allocations, 0);
+            }
         },
         false,
         Some(Arc::new(RowPollHook)),
@@ -775,15 +778,19 @@ async fn public_projection_panic_is_a_defect_and_restores_poll_instrumentation()
     let row = futures_util::lock::Mutex::new(Some(row));
     fixture_instrumented(
         move |context| {
-            let row = row
-                .try_lock()
-                .and_then(|mut row| row.take())
-                .expect("preconstructed row");
-            let decoder: RowDecoder<u8, ()> =
-                crate::row! { project: |_| panic!("projection defect fixture"), };
-            let before = POLL_DEPTH.with(std::cell::Cell::get);
-            assert!(matches!(poll_decode(&decoder, row, context), Exit::Die(_)));
-            assert_eq!(POLL_DEPTH.with(std::cell::Cell::get), before);
+            let taken = row.try_lock().and_then(|mut row| row.take());
+            assert!(taken.is_some());
+            if let Some(row) = taken {
+                let decoder: RowDecoder<u8, ()> = crate::row! {
+                    project: |_| std::panic::resume_unwind(Box::new("projection defect fixture")),
+                };
+                let before = POLL_DEPTH.with(std::cell::Cell::get);
+                assert!(matches!(
+                    poll_decode(&decoder, row, context),
+                    Some(Exit::Die(_))
+                ));
+                assert_eq!(POLL_DEPTH.with(std::cell::Cell::get), before);
+            }
         },
         false,
         Some(Arc::new(RowPollHook)),
@@ -797,7 +804,9 @@ async fn selected_context() -> Result<NativeContext, Box<dyn std::error::Error>>
     };
     match operation.run(Arc::new(())).await {
         Exit::Success(context) => Ok(context),
-        _ => Err("native context fixture did not succeed".into()),
+        Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => {
+            Err("native context fixture did not succeed".into())
+        }
     }
 }
 fn drive_decode<A: Send + 'static, R: Send + Sync + 'static>(
@@ -805,7 +814,7 @@ fn drive_decode<A: Send + 'static, R: Send + Sync + 'static>(
     row: TursoRow,
     env: Arc<R>,
     context: NativeContext,
-) -> Exit<A, RowError> {
+) -> Option<Exit<A, RowError>> {
     let mut future = std::pin::pin!(decoder.decode(row, env, context));
     // These fixtures contain no external wait. Bound cooperative interpreter
     // resumption so a regression cannot hang the test process.
@@ -814,10 +823,10 @@ fn drive_decode<A: Send + 'static, R: Send + Sync + 'static>(
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
         {
-            return exit;
+            return Some(exit);
         }
     }
-    panic!("immediate regional row did not settle within its fixture poll budget")
+    None
 }
 
 #[tokio::test]
@@ -832,7 +841,7 @@ async fn public_program_decode_is_cold_allocation_free() -> Result<(), Box<dyn s
         crate::row! { capacity(memory, RegionId(0), 1, execution); 7_u8 }?;
     let _sealed = memory.seal();
     let (result, allocations) = counted(|| drive_decode(&decoder, row, env, context));
-    assert!(matches!(result, Exit::Success(7)));
+    assert!(matches!(result, Some(Exit::Success(7))));
     assert_eq!(allocations, 0);
     Ok(())
 }
@@ -857,23 +866,21 @@ async fn public_program_scope_refusal_releases_row_before_factory_and_then_reuse
         counted(|| drive_decode(&decoder, refused_row, env, context));
     assert!(matches!(
         refused,
-        Exit::Fail(RowError::Memory(MemoryError::NoSlot))
+        Some(Exit::Fail(RowError::Memory(MemoryError::NoSlot)))
     ));
     assert_eq!(observed.load(Ordering::Relaxed), 0);
     assert_eq!(refusal_allocations, 0);
-    let (probe, owner_allocations) = counted(|| {
-        decoder
-            .program
-            .as_ref()
-            .expect("regional program")
-            .own_row(probe_row)
-    });
+    let program = decoder
+        .program
+        .as_ref()
+        .ok_or("expected regional program")?;
+    let (probe, owner_allocations) = counted(|| program.own_row(probe_row));
     drop(probe.map_err(super::prepared::RowAdmissionError::into_row_error)?);
     assert_eq!(owner_allocations, 0);
     drop(held);
     let (success, success_allocations) =
         counted(|| drive_decode(&decoder, success_row, next_env, next_context));
-    assert!(matches!(success, Exit::Success(7)));
+    assert!(matches!(success, Some(Exit::Success(7))));
     assert_eq!(observed.load(Ordering::Relaxed), 1);
     assert_eq!(success_allocations, 0);
     assert_eq!(scopes.active(), 0);
@@ -894,8 +901,8 @@ struct ResourceRowEnvironment {
     /// Allocation-free handoff retaining resources that escape the row scope.
     escaped: futures_util::lock::Mutex<Option<effect::ResourceValue<u8>>>,
 }
-/// Exercise the ordinary ResourceBinding RowStep and public decode boundary;
-/// cleanup futures and retained ResourceValue aliases use the caller's regions.
+/// Exercise the ordinary `ResourceBinding` `RowStep` and public decode boundary;
+/// cleanup futures and retained `ResourceValue` aliases use the caller's regions.
 #[tokio::test]
 async fn ordinary_resource_public_decode_refuses_before_acquire_retries_and_finalizes_once()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -909,9 +916,15 @@ async fn inherited_ordinary_cancellation_resource_public_decode_preserves_cleanu
     let _ordinary_source_allocations = resource_public_decode_fixture(false).await?;
     Ok(())
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential resource row decode proof verifies refusal, success, failure, cancellation, and abandonment"
+)]
 async fn resource_public_decode_fixture(
     prepared_cancellation: bool,
 ) -> Result<usize, Box<dyn std::error::Error>> {
+    /// Fixture retaining externally observable prepared execution handles across row invocation.
+    type Handles = (effect::ResourceValue<u8>, effect::ResourceValue<u8>);
     use effect::{PreparedCleanupConfig, PreparedCleanupPool, PreparedScopeLimits};
     let [
         refused_row,
@@ -982,7 +995,9 @@ async fn resource_public_decode_fixture(
             .await
         {
             Exit::Success(native) => native,
-            _ => return Err("regional native context did not start".into()),
+            Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => {
+                return Err("regional native context did not start".into());
+            }
         }
     } else {
         selected_context().await?
@@ -999,8 +1014,6 @@ async fn resource_public_decode_fixture(
         ));
     }
 
-    /// Fixture retaining externally observable prepared execution handles across row invocation.
-    type Handles = (effect::ResourceValue<u8>, effect::ResourceValue<u8>);
     let decoder: RowDecoder<Handles, ResourceRowEnvironment> = crate::row! {capacity(memory,region,1,execution);factory:move |context:RowContext<ResourceRowEnvironment>| {
         let binding=binding.clone();
         async move {
@@ -1012,22 +1025,26 @@ async fn resource_public_decode_fixture(
             match context.env.mode.load(Ordering::Relaxed) {
                 1=>Err(Exit::Fail(RowError::InvalidDecoder)),
                 2=> {
-                    let before=ALLOCATIONS.with(|counter|counter.get()).unwrap_or(0);
+                    let before=ALLOCATIONS.with(std::cell::Cell::get).unwrap_or(0);
                     let cancellation=context.context.cancellation().map_err(|error|Exit::Fail(RowError::Memory(error)))?;
                     let _requested=cancellation.request();
-                    let after=ALLOCATIONS.with(|counter|counter.get()).unwrap_or(0);
+                    let after=ALLOCATIONS.with(std::cell::Cell::get).unwrap_or(0);
                     context.env.request_allocations.store(after.saturating_sub(before),Ordering::Relaxed);
                     Err(Exit::Interrupted)
                 },
                 3=> {
-                    *context.env.escaped.try_lock().expect("exclusive abandonment handoff")=Some(alias);
+                    let Some(mut guard) = context.env.escaped.try_lock() else {
+                        return Err(Exit::Fail(RowError::Memory(MemoryError::Busy)));
+                    };
+                    *guard=Some(alias);
+                    drop(guard);
                     std::future::pending::<Result<Handles,Exit<Handles,RowError>>>().await
                 },
                 _=>Ok((value,alias)),
             }
         }
     },}?;
-    let _sealed = memory.seal();
+    let sealed = memory.seal();
     // One occupied release-control frame leaves room for operation but no
     // abandonment settlement; raw acquisition must never begin.
     let held = callbacks.reserve::<usize>()?;
@@ -1035,7 +1052,7 @@ async fn resource_public_decode_fixture(
         counted(|| drive_decode(&decoder, refused_row, env.clone(), native.clone()));
     assert!(matches!(
         refused,
-        Exit::Fail(RowError::Memory(MemoryError::NoSlot))
+        Some(Exit::Fail(RowError::Memory(MemoryError::NoSlot)))
     ));
     assert_eq!(allocations, 0);
     assert_eq!(acquired.load(Ordering::Relaxed), 0);
@@ -1044,7 +1061,7 @@ async fn resource_public_decode_fixture(
     let (success, allocations) =
         counted(|| drive_decode(&decoder, success_row, env.clone(), native.clone()));
     assert_eq!(allocations, 0);
-    let Exit::Success((value, alias)) = success else {
+    let Some(Exit::Success((value, alias))) = success else {
         return Err("ordinary resource row did not succeed".into());
     };
     let ((first, second), alias_allocations) = counted(|| {
@@ -1064,13 +1081,16 @@ async fn resource_public_decode_fixture(
     env.mode.store(1, Ordering::Relaxed);
     let (failure, allocations) =
         counted(|| drive_decode(&decoder, failure_row, env.clone(), native.clone()));
-    assert!(matches!(failure, Exit::Fail(RowError::InvalidDecoder)));
+    assert!(matches!(
+        failure,
+        Some(Exit::Fail(RowError::InvalidDecoder))
+    ));
     assert_eq!(allocations, 0);
     assert_eq!(released.load(Ordering::Relaxed), 2);
     env.mode.store(2, Ordering::Relaxed);
     let (cancelled, allocations) =
         counted(|| drive_decode(&decoder, cancelled_row, env.clone(), native));
-    assert!(matches!(cancelled, Exit::Interrupted));
+    assert!(matches!(cancelled, Some(Exit::Interrupted)));
     let cancellation_allocations = allocations;
     let request_allocations = env.request_allocations.load(Ordering::Relaxed);
     if prepared_cancellation {
@@ -1090,7 +1110,9 @@ async fn resource_public_decode_fixture(
             .await
         {
             Exit::Success(native) => native,
-            _ => return Err("regional abandonment context did not start".into()),
+            Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => {
+                return Err("regional abandonment context did not start".into());
+            }
         }
     } else {
         selected_context().await?
@@ -1106,12 +1128,7 @@ async fn resource_public_decode_fixture(
                     .poll(&mut Context::from_waker(Waker::noop()))
                     .is_pending()
             );
-            if env
-                .escaped
-                .try_lock()
-                .expect("exclusive abandonment observation")
-                .is_some()
-            {
+            if env.escaped.try_lock().is_some_and(|guard| guard.is_some()) {
                 observed = true;
                 break;
             }
@@ -1123,7 +1140,7 @@ async fn resource_public_decode_fixture(
     let escaped = env
         .escaped
         .try_lock()
-        .expect("exclusive abandonment transfer")
+        .ok_or("exclusive abandonment transfer")?
         .take()
         .ok_or("abandonment observer not published")?;
     assert_eq!(
@@ -1144,8 +1161,8 @@ async fn resource_public_decode_fixture(
             callbacks,
             env,
             escaped,
-            _sealed,
-        ))
+            sealed,
+        ));
     });
     assert_eq!(final_drop_allocations, 0);
     Ok(cancellation_allocations)

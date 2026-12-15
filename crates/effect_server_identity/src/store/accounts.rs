@@ -9,11 +9,23 @@ use super::schema::{collection_lookahead_sql, recovery_lookahead_sql};
 use super::{
     SqlxIdentityStore,
     error::{command_error, provider_category},
-    executor::{StoreConnection, UuidText},
-    native::*,
+    executor::{ProtectedUserName, StoreConnection, UuidText},
+    native::{
+        ensure_role_exists, ensure_rows_changed, insert_protected_indexes, read_claims,
+        read_logins, read_protected_user_with_metadata, read_user_passkeys, row_integer_at,
+        row_str_at, row_text_at, serialize_refreshed_user, validate_email_claim,
+        validate_protected_claims,
+    },
 };
 use effect_sql::{NativeOperation, SqlError, sql};
-use identity_rs::identity::{StoreError, models::*};
+use identity_rs::identity::{
+    StoreError,
+    models::{
+        AuthTokenName, AuthTokenValue, ConcurrencyStamp, IdentityClaim, IdentityUser,
+        LoginProvider, NormalizedEmailAddress, RecoveryCodeHash, RoleId, UserId, UserLoginInfo,
+        UserPasskeyInfo,
+    },
+};
 
 /// Exact provider revision for whole-security-snapshot CAS. It is not an
 /// authentication grant or the native manager's public concurrency stamp.
@@ -22,7 +34,7 @@ pub struct AccountRevision(#[doc = "Acknowledged provider aggregate revision seq
 impl AccountRevision {
     /// Inspect the acknowledged nonnegative logical sequence for reconciliation.
     #[must_use]
-    pub fn value(self) -> i64 {
+    pub const fn value(self) -> i64 {
         self.0
     }
 }
@@ -119,7 +131,7 @@ pub struct AtomicAccounts {
 impl AtomicAccounts {
     /// Select the same native backend and finite complete-snapshot token bound.
     #[must_use]
-    pub fn new(backend: SqlxIdentityStore, token_capacity: std::num::NonZeroUsize) -> Self {
+    pub const fn new(backend: SqlxIdentityStore, token_capacity: std::num::NonZeroUsize) -> Self {
         Self {
             backend,
             token_capacity,
@@ -132,6 +144,9 @@ impl AtomicAccounts {
     }
     /// Load one internally consistent complete security snapshot under native write
     /// authority, releasing the transaction before application/HTTP consumption.
+    ///
+    /// # Errors
+    /// Returns a store error if security-lane admission, SQL execution, or decoding fails.
     pub async fn find(&self, id: &UserId) -> Result<Option<VersionedAccount>, StoreError> {
         /// Borrow the caller identity until one complete read settles.
         struct Read<'a> {
@@ -152,8 +167,11 @@ impl AtomicAccounts {
                 Self: 'a,
             {
                 let connection = StoreConnection::new(c, self.security);
-                let result = load(&connection, self.id, self.capacity).await;
-                result.map_err(|error| connection.command_error(error))
+                let result = load(&connection, self.id, self.capacity)
+                    .await
+                    .map_err(|error| connection.command_error(error));
+                drop(connection);
+                result
             }
         }
         sql! {
@@ -168,12 +186,14 @@ impl AtomicAccounts {
     }
     /// Create metadata/aliases/all bounded security children atomically and return
     /// the actual committed aggregate revision. Duplicate/uncertain outcomes propagate.
+    ///
+    /// # Errors
+    /// Returns a store error if validation, uniqueness constraints, or SQL persistence fails.
     pub async fn create(
         &self,
         snapshot: AccountSnapshot,
         require_unique_email: bool,
     ) -> Result<AccountRevision, StoreError> {
-        snapshot.validate(self.token_capacity.get())?;
         /// Move a complete aggregate into one native acknowledged create operation.
         struct Create {
             /// Invocation security-record lane retained through aggregate account persistence.
@@ -193,10 +213,14 @@ impl AtomicAccounts {
                 Self: 'a,
             {
                 let connection = StoreConnection::new(c, self.security);
-                let result = insert_account(&connection, &self.snapshot, self.unique).await;
-                result.map_err(|error| connection.command_error(error))
+                let result = insert_account(&connection, &self.snapshot, self.unique)
+                    .await
+                    .map_err(|error| connection.command_error(error));
+                drop(connection);
+                result
             }
         }
+        snapshot.validate(self.token_capacity.get())?;
         let outcome = sql! {
             transaction_operation; kernel: self.backend.kernel, operation: Create {
                 security: self.backend.security_scope()?,
@@ -210,12 +234,14 @@ impl AtomicAccounts {
     }
     /// Replace metadata/aliases/security children only at the exact full aggregate
     /// revision, then return its acknowledged new revision. No blind retry is performed.
+    ///
+    /// # Errors
+    /// Returns a store error if validation, revision matching, constraints, or SQL persistence fails.
     pub async fn replace(
         &self,
         expected: AccountRevision,
         snapshot: AccountSnapshot,
     ) -> Result<AccountRevision, StoreError> {
-        snapshot.validate(self.token_capacity.get())?;
         /// One moved replacement and its immutable expected aggregate fence.
         struct Replace {
             /// Invocation security-record lane retained through aggregate account persistence.
@@ -235,10 +261,14 @@ impl AtomicAccounts {
                 Self: 'a,
             {
                 let connection = StoreConnection::new(c, self.security);
-                let result = replace_account(&connection, self.expected, &self.snapshot).await;
-                result.map_err(|error| connection.command_error(error))
+                let result = replace_account(&connection, self.expected, &self.snapshot)
+                    .await
+                    .map_err(|error| connection.command_error(error));
+                drop(connection);
+                result
             }
         }
+        snapshot.validate(self.token_capacity.get())?;
         let outcome = sql! { transaction_operation; kernel: self.backend.kernel, operation: Replace { security: self.backend.security_scope()?, expected, snapshot }, }
         .await;
         self.backend.identity.bump_user_epoch();
@@ -246,6 +276,9 @@ impl AtomicAccounts {
     }
     /// Delete only at the expected aggregate revision; foreign-key cascades remove
     /// related security state. Failed acknowledgment is not successful invalidation.
+    ///
+    /// # Errors
+    /// Returns a store error if the expected revision mismatches or SQL deletion fails.
     pub async fn delete(&self, id: &UserId, expected: AccountRevision) -> Result<(), StoreError> {
         /// Borrow identity while conditionally deleting one full aggregate.
         struct Delete<'a> {
@@ -270,6 +303,7 @@ impl AtomicAccounts {
                     )
                     .await
                     .map_err(SqlError::from)?;
+                drop(connection);
                 ensure_rows_changed(changed, StoreError::TransactionConflict).map_err(command_error)
             }
         }
@@ -290,7 +324,7 @@ impl crate::services::AccountSnapshots for AtomicAccounts {
     type Snapshot = AccountSnapshot;
     /// Provider-maintained aggregate revision used for conditional snapshot mutation.
     type Revision = AccountRevision;
-    /// Scope the selected native snapshot interface so narrowed StoreError retains
+    /// Scope the selected native snapshot interface so narrowed `StoreError` retains
     /// the original SQL failure/defect/interruption/cleanup at its Effect boundary.
     async fn load(
         &self,
@@ -301,20 +335,19 @@ impl crate::services::AccountSnapshots for AtomicAccounts {
     > {
         use crate::capabilities::NativeBackend;
         let backend = self.backend.scoped();
-        let adapter = Self {
+        let result = Self {
             backend: backend.clone(),
             token_capacity: self.token_capacity,
-        };
-        let result = adapter
-            .find(&id)
-            .await
-            .map(|value| {
-                value.map(|value| crate::services::VersionedSnapshot {
-                    snapshot: value.snapshot,
-                    revision: value.revision,
-                })
+        }
+        .find(&id)
+        .await
+        .map(|value| {
+            value.map(|value| crate::services::VersionedSnapshot {
+                snapshot: value.snapshot,
+                revision: value.revision,
             })
-            .map_err(crate::IdentityError::Store);
+        })
+        .map_err(crate::IdentityError::Store);
         backend.capture_outcome(result)
     }
     /// Atomically acknowledge the expected aggregate revision and restore full scoped diagnostics.
@@ -325,13 +358,16 @@ impl crate::services::AccountSnapshots for AtomicAccounts {
     ) -> Result<AccountRevision, crate::IdentityError> {
         use crate::capabilities::NativeBackend;
         let backend = self.backend.scoped();
-        let adapter = Self {
-            backend: backend.clone(),
-            token_capacity: self.token_capacity,
-        };
-        let result = AtomicAccounts::replace(&adapter, expected, snapshot)
-            .await
-            .map_err(crate::IdentityError::Store);
+        let result = Self::replace(
+            &Self {
+                backend: backend.clone(),
+                token_capacity: self.token_capacity,
+            },
+            expected,
+            snapshot,
+        )
+        .await
+        .map_err(crate::IdentityError::Store);
         backend.capture_outcome(result)
     }
     /// Acknowledge deletion of the exact expected aggregate revision and restore scoped diagnostics.
@@ -342,13 +378,16 @@ impl crate::services::AccountSnapshots for AtomicAccounts {
     ) -> Result<(), crate::IdentityError> {
         use crate::capabilities::NativeBackend;
         let backend = self.backend.scoped();
-        let adapter = Self {
-            backend: backend.clone(),
-            token_capacity: self.token_capacity,
-        };
-        let result = AtomicAccounts::delete(&adapter, &id, expected)
-            .await
-            .map_err(crate::IdentityError::Store);
+        let result = Self::delete(
+            &Self {
+                backend: backend.clone(),
+                token_capacity: self.token_capacity,
+            },
+            &id,
+            expected,
+        )
+        .await
+        .map_err(crate::IdentityError::Store);
         backend.capture_outcome(result)
     }
 }
@@ -415,7 +454,7 @@ async fn insert_account(
                     "INSERT INTO effect_identity_users(id,normalized_user_name,normalized_email,concurrency_stamp,payload) VALUES(?1,?2,NULL,?3,?4)",
                     (
                         id_text,
-                        format!("protected:{id}"),
+                        ProtectedUserName::from_uuid(id.as_uuid()),
                         user.concurrency_stamp().as_str(),
                         connection.encode_security(user)?,
                     ),

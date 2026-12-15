@@ -184,7 +184,7 @@ def _loss[
             request,
             Exit[A, E].failure(
                 FailureReason[E].defected(
-                    Defect.library(LibraryDefect.RunDriverDropped, code=4201)
+                    Defect.library(LibraryDefect.RunDriverDropped)
                 )
             ),
         )
@@ -288,7 +288,7 @@ struct Binding[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         if lane_submission and error.code == MemoryError.Closed:
             return .failure(
                 FailureReason[Self.E].defected(
-                    Defect.library(LibraryDefect.RunDriverDropped, code=4201)
+                    Defect.library(LibraryDefect.RunDriverDropped)
                 )
             )
         return .failure(FailureReason[Self.E].expected(self._on_memory(error)))

@@ -1,6 +1,7 @@
 """Startup-backed encoding byte cells; escaped outputs occupy actual storage."""
 from ..core.capture import require_owned_capture, UnsafeAuditedCapture
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     BufferLease,
     PreparedMemory,
     Region,
@@ -192,7 +193,7 @@ struct PreparedBytePool(Movable):
 
     @staticmethod
     def storage_bytes(
-        count: Int, bytes_per_buffer: Int, alignment: Int = 64
+        count: Int, bytes_per_buffer: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         """Demand for matching standalone cell, backing and control regions.
 

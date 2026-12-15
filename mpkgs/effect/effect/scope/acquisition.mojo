@@ -117,7 +117,7 @@ def _lose_captured[
             pointer[].release.operation.value().settle_driver_loss()
         )
     return FailureReason[E].defected(
-        Defect.library(LibraryDefect.ScopeCloseDriverDropped, code=4106)
+        Defect.library(LibraryDefect.ScopeCloseDriverDropped)
     )
 
 
@@ -228,9 +228,7 @@ struct ResourceAcquisition[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4111)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if not self._report and self._acquire:
@@ -260,7 +258,7 @@ struct ResourceAcquisition[
         self._rejected._unsafe_head = rejected^
         self._report = ScopeFinalization[Self.EType](
             PrimaryOutcome[Self.EType].defected(
-                Defect.library(LibraryDefect.ScopeRegistrationClosed, code=4108)
+                Defect.library(LibraryDefect.ScopeRegistrationClosed)
             )
         )
         return None
@@ -459,9 +457,7 @@ struct _EffectAcquire[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4111)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         self._state._request_interrupt()

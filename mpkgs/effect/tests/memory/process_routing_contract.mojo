@@ -83,7 +83,7 @@ struct Policy(FailurePolicy):
 
 def routed_effect() raises -> Tuple[SlotLease[Int], PreparedMemory]:
     var allocator = ProgramAllocator.with_process_root(
-        128 * 1024, slot_bytes=4096
+        128 * 1024, slot_bytes=4096, alignment=4096
     )
     var active = allocator.active_region()
     guard case .some(var process) = active^ else:

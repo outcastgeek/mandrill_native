@@ -85,7 +85,7 @@ async fn exercise(memory: ScopeMemory<Payload>) -> Result<(), fx::memory::Memory
     storage: &storage, execution: &memory.execution,
     body: |scope| {
             effect! {
-                let scope = scope.clone(); // Per-run ownership handle for the continuation.
+                let scope = scope.try_clone().expect("test clone"); // Per-run ownership handle for the continuation.
                 let latch = Latch::make()?;
                 let waiter = scope.fork(latch.await_open())?;
                 let first = latch.open()?;

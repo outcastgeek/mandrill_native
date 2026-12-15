@@ -3,6 +3,7 @@ from std.sys import size_of, align_of
 from ...core.capture import UnsafeAuditedCapture, require_owned_capture
 from ...memory.buffer import PreparedValues
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     MemoryPlan,
     MemoryUsage,
@@ -13,6 +14,7 @@ from ...memory.storage import (
     SlotPool,
     PoolLease,
     _checked_add,
+    _validate_alignment,
 )
 
 
@@ -58,38 +60,43 @@ struct PreparedChunkPool[A: Movable & Deinitable](
 
     @staticmethod
     def storage_bytes(
-        batches: Int, items: Int, alignment: Int = 64
+        batches: Int, items: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         if batches <= 0:
             raise MemoryError(MemoryError.InvalidLayout)
+        _validate_alignment(
+            alignment,
+            max(align_of[PreparedValues[Self.A]](), align_of[Self.A]()),
+        )
         var bytes = Self._item_bytes(items)
         var cells = PreparedMemory.storage_bytes(
             batches,
             size_of[PreparedValues[Self.A]](),
-            max(alignment, align_of[PreparedValues[Self.A]]()),
+            alignment,
         )
-        var payloads = PreparedMemory.storage_bytes(
-            batches, bytes, max(alignment, align_of[Self.A]())
-        )
+        var payloads = PreparedMemory.storage_bytes(batches, bytes, alignment)
         return _checked_add(cells, payloads)
 
     @staticmethod
     def prepare(
-        plan: MemoryPlan, batches: Int, items: Int
+        plan: MemoryPlan,
+        batches: Int,
+        items: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
-        _ = Self.storage_bytes(batches, items)
+        _ = Self.storage_bytes(batches, items, alignment)
         var cells = plan.partition(
             Partition[_ChunkCells[Self.A]](
                 batches,
                 size_of[PreparedValues[Self.A]](),
-                alignment=max(64, align_of[PreparedValues[Self.A]]()),
+                alignment=alignment,
             )
         )
         var payloads = plan.partition(
             Partition[_ChunkItems[Self.A]](
                 batches,
                 Self._item_bytes(items),
-                alignment=max(64, align_of[Self.A]()),
+                alignment=alignment,
             )
         )
         return Self.prepare(

@@ -86,7 +86,6 @@ use effect::{
     effect_permit, effect_recover, effect_retry, effect_scope, effect_sync, effect_try_sync,
 };
 use effect_server::{Reply, Request, Router, ServerError};
-use http::Method;
 
 /// Bounded storage and indexing for the prepared route table.
 ///
@@ -181,14 +180,17 @@ pub type ManagedRouteMounter<E, R> = Arc<
         + 'static,
 >;
 
-/// The default number of metadata-synchronization attempts.
-pub const DEFAULT_ASYNC_SYNC_ATTEMPTS: usize = 30;
-/// The default delay between metadata-synchronization attempts.
-pub const DEFAULT_ASYNC_SYNC_RETRY_DELAY: Duration = Duration::from_secs(2);
-/// The default number of metadata synchronizations that run at the same time.
-pub const DEFAULT_ASYNC_SYNC_SLOTS: usize = 2;
-/// The default route category.
-pub const DEFAULT_ROUTE_CATEGORY: &str = "content_management";
+/// Explicit consumer policy governing permission-metadata synchronization retries and concurrency.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MetadataSyncPolicy {
+    /// Total number of synchronization attempts (initial attempt plus retries).
+    pub attempts: NonZeroUsize,
+    /// Delay between unsuccessful synchronization attempts (must be positive when `attempts > 1`).
+    pub retry_delay: Duration,
+    /// Maximum number of concurrent metadata synchronizations allowed for one [`Service`].
+    pub concurrency_slots: NonZeroUsize,
+}
+
 /// The any-permission mode spelling.
 pub const PERMISSION_MODE_ANY: &str = "any";
 /// The all-permission mode spelling.
@@ -268,7 +270,7 @@ pub struct ManagedRoute<E: Send + 'static, R: Send + Sync + 'static> {
     pub display_name: String,
     /// The route description.
     pub description: String,
-    /// The category, or empty for the default category.
+    /// The category, or empty when no category is declared.
     pub category: String,
 }
 
@@ -465,12 +467,8 @@ pub struct AccessControl<E: Send + 'static, R: Send + Sync + 'static> {
     pub catalogue: Option<RouteCatalogue<E, R>>,
     /// Whether metadata synchronization is disabled.
     pub disable_metadata_sync: bool,
-    /// The metadata-synchronization attempt count; a non-positive value selects the
-    /// default.
-    pub async_sync_attempts: i64,
-    /// The delay between metadata-synchronization attempts; a zero value selects the
-    /// default.
-    pub async_sync_retry_delay: Duration,
+    /// Explicit retry and concurrency policy required whenever metadata synchronization is active.
+    pub metadata_sync_policy: Option<MetadataSyncPolicy>,
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for AccessControl<E, R> {
@@ -480,21 +478,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for AccessControl<E, R> 
             middleware: self.middleware.clone(),
             catalogue: self.catalogue.clone(),
             disable_metadata_sync: self.disable_metadata_sync,
-            async_sync_attempts: self.async_sync_attempts,
-            async_sync_retry_delay: self.async_sync_retry_delay,
+            metadata_sync_policy: self.metadata_sync_policy,
         }
     }
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Default for AccessControl<E, R> {
-    /// Start with no capabilities and use configured defaults for zero retry settings.
+    /// Start with no capabilities and no metadata synchronization policy.
     fn default() -> Self {
         Self {
             middleware: None,
             catalogue: None,
             disable_metadata_sync: false,
-            async_sync_attempts: 0,
-            async_sync_retry_delay: Duration::ZERO,
+            metadata_sync_policy: None,
         }
     }
 }
@@ -656,8 +652,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Options<E, R> {
 pub struct Service<E: Send + 'static, R: Send + Sync + 'static> {
     /// Shared configuration for access control and declared routes.
     options: Arc<Options<E, R>>,
-    /// Semaphore shared by all metadata synchronizations for the service.
-    slots: Arc<Semaphore>,
+    /// Semaphore shared by all metadata synchronizations for the service when a sync policy is configured.
+    slots: Option<Arc<Semaphore>>,
     /// Prepared storage and indexed route table when bounded registration is configured.
     prepared: Option<PreparedRoutes<E, R>>,
 }
@@ -679,7 +675,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Service<E, R> {
     fn clone(&self) -> Self {
         Self {
             options: self.options.clone(),
-            slots: Arc::clone(&self.slots),
+            slots: self.slots.clone(),
             prepared: self.prepared.clone(),
         }
     }
@@ -689,10 +685,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
     /// Construct the service from its complete configuration.
     #[must_use]
     pub fn new(options: Options<E, R>) -> Self {
-        let capacity = NonZeroUsize::new(DEFAULT_ASYNC_SYNC_SLOTS).unwrap_or(NonZeroUsize::MIN);
+        let slots = options
+            .access
+            .metadata_sync_policy
+            .map(|policy| Arc::new(Semaphore::full(policy.concurrency_slots)));
         Self {
             options: Arc::new(options),
-            slots: Arc::new(Semaphore::full(capacity)),
+            slots,
             prepared: None,
         }
     }
@@ -739,7 +738,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
                 access: self.options.access.clone(),
                 routes,
             }),
-            slots: Arc::clone(&self.slots),
+            slots: self.slots.clone(),
             prepared,
         })
     }
@@ -840,7 +839,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
                 result: authority.try_clone().map_err(|error| authority.storage.capacity_error(error)),
             };
             let service = service.clone();
-            let slots = Arc::clone(&service.slots);
+            let slots = service.slots.clone();
             let owner = owner.try_clone();
             let router = router.clone();
             let mounter = mounter.clone();
@@ -857,35 +856,30 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
                     .map_err(|_| registration_memory(MemoryError::CollectionReservationFailed));
                 effect_from_result! {
                     once;
+                    storage: &authority.storage,
                     result: reserved,
                     on_error: registration_error,
                 }?;
             }
             for route in service.routes() {
                 let route = route.clone();
-                let access = service.options.access.clone();
-                let preflight_route = route.clone();
-                let has_router = current.is_some();
-                let sync = effect_try_sync! {
-                    once;
-                    body: move || {
-                        access.preflight_metadata_sync(has_router, &preflight_route)
-                    },
-                    on_error: registration_error,
-                }?;
-                if let Some(sync) = sync {
-                    let child = effect_scope! {
-                        fork;
-                        scope: owner,
-                        program: sync_child::<E, X, R>(Arc::clone(&slots), sync),
-                    }?;
-                    children.push(effect_scope! { join; fiber: child, });
+                let child = start_route_sync::<E, X, R>(
+                    &authority,
+                    &owner,
+                    slots.clone(),
+                    service.options.access.clone(),
+                    current.is_some(),
+                    route.clone(),
+                )?;
+                if let Some(child) = child {
+                    children.push(child);
                 }
                 let access = service.options.access.clone();
                 let mounter = mounter.clone();
                 let mount_router = current.take();
                 let (next, registration) = effect_try_sync! {
                     once;
+                    storage: &authority.storage,
                     body: move || register(mount_router, &access, mounter.as_ref(), &route),
                     on_error: registration_error,
                 }?;
@@ -893,24 +887,160 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Service<E, R> {
                 if let Some(registration) = registration { registrations.push(registration); }
             }
             let prepared = RegisteredRoutes { router: current, routes: registrations };
-            let started = if children.is_empty() {
-                None
-            } else {
-                let workers = NonZeroUsize::new(children.len()).unwrap_or(NonZeroUsize::MIN);
-                let batch = effect::effect_map! {
-                    program: effect_all_concurrent! {
-                        storage: &authority.storage,
-                        execution: &authority.execution,
-                        items: children,
-                        concurrency: workers,
-                    },
-                    map: drop,
-                };
-                let fiber = effect_scope! { fork; scope: owner, program: batch, }?;
-                Some(fiber)
-            };
+            let started = fork_sync_batch(&authority, &owner, children)?;
             (prepared, started)
         }
+    }
+}
+
+/// Preflight and optionally fork one route's metadata synchronization under `owner`.
+fn start_route_sync<E, X, R>(
+    execution: &RouteExecution<R, X>,
+    owner: &Scope<X>,
+    slots: Option<Arc<Semaphore>>,
+    access: AccessControl<E, R>,
+    has_router: bool,
+    route: ManagedRoute<E, R>,
+) -> Effect<Option<Effect<(), X, R>>, X, R>
+where
+    E: fmt::Display + Send + 'static,
+    X: From<ManagedStartError<E>> + Send + Sync + 'static,
+    R: HasClock + HasConsole + HasTaskSpawner + Send + Sync + 'static,
+{
+    let authority = match execution.try_clone() {
+        Ok(authority) => authority,
+        Err(error) => {
+            return effect_from_result! {
+                once;
+                storage: &execution.storage,
+                result: Err(execution.storage.capacity_error(error)),
+            };
+        }
+    };
+    let owner = match owner.try_clone() {
+        Ok(owner) => owner,
+        Err(error) => {
+            return effect_from_result! {
+                once;
+                storage: &execution.storage,
+                result: Err(execution.storage.capacity_error(error)),
+            };
+        }
+    };
+    effect! {
+        storage: &execution.storage; scopes: &execution.scopes;
+        let access = access.clone();
+        let route = route.clone();
+        let slots = slots.clone();
+        let authority_eff = match authority.try_clone() {
+            Ok(cloned) => effect_sync! {
+                once;
+                storage: &authority.storage,
+                body: move || cloned,
+            },
+            Err(error) => effect_from_result! {
+                once;
+                storage: &authority.storage,
+                result: Err(authority.storage.capacity_error(error)),
+            },
+        };
+        let owner_eff = effect::effect_from_result! {
+            once;
+            storage: &authority.storage,
+            result: owner.try_clone().map_err(|error| authority.storage.capacity_error(error)),
+        };
+        let authority = authority_eff?;
+        let owner = owner_eff?;
+        let registration_error = |error| X::from(ManagedStartError::Registration(error));
+        let sync = effect_try_sync! {
+            once;
+            storage: &authority.storage,
+            body: move || access.preflight_metadata_sync(has_router, &route),
+            on_error: registration_error,
+        }?;
+        match sync {
+            None => None,
+            Some(sync) => {
+                let slot_name = sync.route_name().to_owned();
+                let sync_slots = effect_try_sync! {
+                    once;
+                    storage: &authority.storage,
+                    body: move || {
+                        slots.ok_or_else(|| {
+                            ManagedRouteError::Access(
+                                AccessControlError::MissingMetadataSyncPolicy {
+                                    name: slot_name,
+                                },
+                            )
+                        })
+                    },
+                    on_error: registration_error,
+                }?;
+                let child = effect_scope! {
+                    fork;
+                    scope: owner,
+                    program: sync_child::<E, X, R>(sync_slots, sync),
+                }?;
+                Some(effect_scope! { join; fiber: child, })
+            }
+        }
+    }
+}
+
+/// Fork one concurrent join batch observing all started metadata synchronization fibers.
+fn fork_sync_batch<X, R>(
+    execution: &RouteExecution<R, X>,
+    owner: &Scope<X>,
+    children: Vec<Effect<(), X, R>>,
+) -> Effect<Option<Fiber<(), X>>, X, R>
+where
+    X: Send + Sync + 'static,
+    R: HasTaskSpawner + Send + Sync + 'static,
+{
+    let Some(workers) = NonZeroUsize::new(children.len()) else {
+        return effect_sync! { once; storage: &execution.storage, body: move || None, };
+    };
+    let authority = match execution.try_clone() {
+        Ok(authority) => authority,
+        Err(error) => {
+            return effect_from_result! {
+                once;
+                storage: &execution.storage,
+                result: Err(execution.storage.capacity_error(error)),
+            };
+        }
+    };
+    let owner = match owner.try_clone() {
+        Ok(owner) => owner,
+        Err(error) => {
+            return effect_from_result! {
+                once;
+                storage: &execution.storage,
+                result: Err(execution.storage.capacity_error(error)),
+            };
+        }
+    };
+    let batch = effect::effect_map! {
+        storage: &execution.storage,
+        program: effect_all_concurrent! {
+            storage: &execution.storage,
+            execution: &execution.execution,
+            items: children,
+            concurrency: workers,
+        },
+        map: drop,
+    };
+    effect! {
+        storage: &execution.storage; scopes: &execution.scopes;
+        let owner_eff = effect::effect_from_result! {
+            once;
+            storage: &authority.storage,
+            result: owner.try_clone().map_err(|error| authority.storage.capacity_error(error)),
+        };
+        let batch = batch.clone();
+        let owner = owner_eff?;
+        let fiber = effect_scope! { fork; scope: owner, program: batch, }?;
+        Some(fiber)
     }
 }
 
@@ -952,23 +1082,29 @@ where
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
-    /// The configured metadata-synchronization attempt count.
+    /// The configured metadata-synchronization policy, when supplied.
     #[must_use]
-    pub fn sync_attempts(&self) -> usize {
-        if self.async_sync_attempts <= 0 {
-            return DEFAULT_ASYNC_SYNC_ATTEMPTS;
-        }
-        usize::try_from(self.async_sync_attempts).unwrap_or(DEFAULT_ASYNC_SYNC_ATTEMPTS)
+    pub const fn sync_policy(&self) -> Option<MetadataSyncPolicy> {
+        self.metadata_sync_policy
     }
 
-    /// The configured delay between metadata-synchronization attempts.
+    /// The configured metadata-synchronization attempt count, when supplied.
     #[must_use]
-    pub const fn sync_retry_delay(&self) -> Duration {
-        if self.async_sync_retry_delay.is_zero() {
-            DEFAULT_ASYNC_SYNC_RETRY_DELAY
-        } else {
-            self.async_sync_retry_delay
-        }
+    pub fn sync_attempts(&self) -> Option<NonZeroUsize> {
+        self.metadata_sync_policy.map(|policy| policy.attempts)
+    }
+
+    /// The configured delay between metadata-synchronization attempts, when supplied.
+    #[must_use]
+    pub fn sync_retry_delay(&self) -> Option<Duration> {
+        self.metadata_sync_policy.map(|policy| policy.retry_delay)
+    }
+
+    /// The configured concurrent synchronization slot count, when supplied.
+    #[must_use]
+    pub fn sync_slots(&self) -> Option<NonZeroUsize> {
+        self.metadata_sync_policy
+            .map(|policy| policy.concurrency_slots)
     }
 
     /// Protect one route and prepare its metadata synchronization.
@@ -978,8 +1114,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
     /// # Errors
     ///
     /// Returns [`AccessControlError::MissingPermissions`] when the normalized permission
-    /// list is empty, and [`AccessControlError::MissingMiddleware`] when no permission
-    /// middleware is configured.
+    /// list is empty, [`AccessControlError::MissingMiddleware`] when no permission
+    /// middleware is configured, [`AccessControlError::MissingMethod`] when the route method
+    /// is blank, or metadata-synchronization policy errors when synchronization is active.
     pub fn protect(
         &self,
         route: &ManagedRoute<E, R>,
@@ -996,7 +1133,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
                 .ok_or_else(|| AccessControlError::MissingMiddleware {
                     name: route.name.clone(),
                 })?;
-        let metadata_sync = self.metadata_sync(route, permissions.as_slice());
+        let method = route_method(route.method.as_str()).ok_or_else(|| {
+            AccessControlError::MissingMethod {
+                name: route.name.clone(),
+            }
+        })?;
+        let metadata_sync = self.metadata_sync(route, permissions.as_slice())?;
         let guard = if route.permission_mode.as_str() == PERMISSION_MODE_ALL {
             middleware.require_all(permissions.as_slice())
         } else {
@@ -1005,7 +1147,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
         let protected = guard(Arc::clone(handler));
         Ok(Some(ManagedRouteRegistration {
             name: route.name.clone(),
-            method: route_method(route.method.as_str()),
+            method,
             pattern: route.pattern.clone(),
             permissions: route.permissions.clone(),
             permission_mode: route.permission_mode.clone(),
@@ -1051,30 +1193,51 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
         let Some(permissions) = self.checked_permissions(route)? else {
             return Ok(None);
         };
-        Ok(self.metadata_sync(route, &permissions))
+        Ok(self.metadata_sync(route, &permissions)?)
     }
 
     /// Prepare the metadata synchronization for one route.
     ///
     /// An absent catalogue or disabled synchronization prepares nothing.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessControlError::MissingMetadataSyncPolicy`] when synchronization is active
+    /// without an explicit [`MetadataSyncPolicy`], [`AccessControlError::InvalidSyncRetryDelay`]
+    /// when multiple attempts are configured with a zero retry delay, or
+    /// [`AccessControlError::MissingMethod`] when the route method is blank.
     pub fn metadata_sync(
         &self,
         route: &ManagedRoute<E, R>,
         permissions: &[String],
-    ) -> Option<MetadataSync<E, R>> {
+    ) -> Result<Option<MetadataSync<E, R>>, AccessControlError> {
         if self.catalogue.is_none() || self.disable_metadata_sync {
-            return None;
+            return Ok(None);
         }
+        let policy = self.metadata_sync_policy.ok_or_else(|| {
+            AccessControlError::MissingMetadataSyncPolicy {
+                name: route.name.clone(),
+            }
+        })?;
+        if policy.attempts.get() > 1 && policy.retry_delay.is_zero() {
+            return Err(AccessControlError::InvalidSyncRetryDelay {
+                name: route.name.clone(),
+            });
+        }
+        let method = route_method(route.method.as_str()).ok_or_else(|| {
+            AccessControlError::MissingMethod {
+                name: route.name.clone(),
+            }
+        })?;
         let program = self.sync_metadata(route, permissions);
-        Some(MetadataSync::new(
+        Ok(Some(MetadataSync::new(
             route.name.clone(),
-            route_method(route.method.as_str()),
+            method,
             route.pattern.trim().to_owned(),
             Arc::new(move || program.clone()),
-            self.sync_attempts().saturating_sub(1),
-            self.sync_retry_delay(),
-        ))
+            policy.attempts.get().saturating_sub(1),
+            policy.retry_delay,
+        )))
     }
 
     /// Synchronize one route's permission metadata once.
@@ -1109,68 +1272,23 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
             let check_name = name.clone();
             let check_pattern = pattern.clone();
             let check_names = names.clone();
-            effect_try_sync! {
+            let method = effect_try_sync! {
                 once;
-                body: move || validate_metadata_sync(check_name, &check_pattern, &check_names),
+                body: move || validate_metadata_sync(check_name, method, &check_pattern, &check_names),
             }?;
             let lookup = catalogue.clone();
             let resolved = effect::effect_for_each! {
                 values: names,
                 body: move |requested: String| resolve_metadata_permission(&lookup, requested),
             }?;
-            let lookup_method = method.clone();
-            let lookup_pattern = pattern.clone();
-            let existing = effect_map_error! {
-                program: (catalogue.route_by_path_and_method)(pattern.as_str(), method.as_str()),
-                map move |source| {
-                    MetadataSyncError::ResolveRoute {
-                        method: lookup_method.clone(),
-                        pattern: lookup_pattern.clone(),
-                        source,
-                    }
-                },
-            }?;
-            let create_catalogue = catalogue.clone();
-            let create_method_name = method.clone();
-            let create_pattern_name = pattern.clone();
-            let record = match existing {
-                Some(record) => record,
-                None => {
-                    let draft = metadata_route_draft(
-                        &create_pattern_name, &create_method_name, &display_name, &description, &category,
-                    );
-                    let create_method = create_method_name.clone();
-                    let create_pattern = create_pattern_name.clone();
-                    let create_route = create_catalogue.clone();
-                    let create_program = effect_map_error! {
-                        program: (create_route.create_route)(&draft),
-                        map move |source| {
-                            MetadataSyncError::CreateRoute {
-                                method: create_method.clone(),
-                                pattern: create_pattern.clone(),
-                                source,
-                            }
-                        },
-                    };
-                    let create_outcome = effect! { either; program: create_program, }?;
-                    match create_outcome {
-                        Ok(record) => record,
-                        Err(failure) => {
-                            let rechecked = lenient_route_lookup::<E, R>(
-                                &create_catalogue,
-                                &create_method_name,
-                                &create_pattern_name,
-                                create_method_name.clone(),
-                                create_pattern_name.clone(),
-                            )?;
-                            effect_try_sync! {
-                                once;
-                                body: move || rechecked.ok_or(failure),
-                            }?
-                        }
-                    }
-                }
-            };
+            let record = ensure_metadata_route(
+                &catalogue,
+                &method,
+                &pattern,
+                &display_name,
+                &description,
+                &category,
+            )?;
             let requirement = lookup_metadata_requirement(&catalogue, &record.id, &method, &pattern)?;
             let route_id = record.id;
             let additions = effect::effect_for_each! {
@@ -1181,6 +1299,78 @@ impl<E: Send + 'static, R: Send + Sync + 'static> AccessControl<E, R> {
             };
             additions?;
             ()
+        }
+    }
+}
+
+/// Resolve an existing catalogue route or create and reconcile it when missing.
+fn ensure_metadata_route<E: Send + 'static, R: Send + Sync + 'static>(
+    catalogue: &RouteCatalogue<E, R>,
+    method: &str,
+    pattern: &str,
+    display_name: &str,
+    description: &str,
+    category: &str,
+) -> Effect<RouteRecord, MetadataSyncError<E>, R> {
+    let catalogue = catalogue.clone();
+    let method = method.to_owned();
+    let pattern = pattern.to_owned();
+    let display_name = display_name.to_owned();
+    let description = description.to_owned();
+    let category = category.to_owned();
+    effect! {
+        let catalogue = catalogue.clone();
+        let method = method.clone();
+        let pattern = pattern.clone();
+        let display_name = display_name.clone();
+        let description = description.clone();
+        let category = category.clone();
+        let lookup_method = method.clone();
+        let lookup_pattern = pattern.clone();
+        let existing = effect_map_error! {
+            program: (catalogue.route_by_path_and_method)(pattern.as_str(), method.as_str()),
+            map move |source| {
+                MetadataSyncError::ResolveRoute {
+                    method: lookup_method.clone(),
+                    pattern: lookup_pattern.clone(),
+                    source,
+                }
+            },
+        }?;
+        match existing {
+            Some(record) => record,
+            None => {
+                let draft = metadata_route_draft(&pattern, &method, &display_name, &description, &category);
+                let create_method = method.clone();
+                let create_pattern = pattern.clone();
+                let create_program = effect_map_error! {
+                    program: (catalogue.create_route)(&draft),
+                    map move |source| {
+                        MetadataSyncError::CreateRoute {
+                            method: create_method.clone(),
+                            pattern: create_pattern.clone(),
+                            source,
+                        }
+                    },
+                };
+                let create_outcome = effect! { either; program: create_program, }?;
+                match create_outcome {
+                    Ok(record) => record,
+                    Err(failure) => {
+                        let rechecked = lenient_route_lookup::<E, R>(
+                            &catalogue,
+                            &method,
+                            &pattern,
+                            method.clone(),
+                            pattern.clone(),
+                        )?;
+                        effect_try_sync! {
+                            once;
+                            body: move || rechecked.ok_or(failure),
+                        }?
+                    }
+                }
+            }
         }
     }
 }
@@ -1224,19 +1414,23 @@ fn lookup_metadata_requirement<E: Send + 'static, R: Send + Sync + 'static>(
     }
 }
 
-/// Reject an empty pattern or permission list before invoking catalogue capabilities.
+/// Reject an empty pattern, blank method, or empty permission list before invoking catalogue capabilities.
 fn validate_metadata_sync<E>(
     name: String,
+    method: Option<String>,
     pattern: &str,
     names: &[String],
-) -> Result<(), MetadataSyncError<E>> {
+) -> Result<String, MetadataSyncError<E>> {
     if pattern.is_empty() {
         return Err(MetadataSyncError::EmptyPattern { name });
     }
+    let Some(method) = method else {
+        return Err(MetadataSyncError::EmptyMethod { name });
+    };
     if names.is_empty() {
         return Err(MetadataSyncError::NoPermissions { name });
     }
-    Ok(())
+    Ok(method)
 }
 
 /// Resolve a named permission, preserving the distinction between a lookup error and a missing record.
@@ -1342,6 +1536,21 @@ pub enum AccessControlError {
         /// The route name.
         name: String,
     },
+    /// The route declares no HTTP method.
+    MissingMethod {
+        /// The route name.
+        name: String,
+    },
+    /// Metadata synchronization is active without an explicit consumer [`MetadataSyncPolicy`].
+    MissingMetadataSyncPolicy {
+        /// The route name.
+        name: String,
+    },
+    /// Multiple synchronization attempts were configured with a zero retry delay.
+    InvalidSyncRetryDelay {
+        /// The route name.
+        name: String,
+    },
 }
 
 impl fmt::Display for AccessControlError {
@@ -1358,6 +1567,24 @@ impl fmt::Display for AccessControlError {
                 write!(
                     formatter,
                     "contentmgmt managed route \"{name}\" has no permission middleware"
+                )
+            }
+            Self::MissingMethod { name } => {
+                write!(
+                    formatter,
+                    "contentmgmt managed route \"{name}\" has no configured HTTP method"
+                )
+            }
+            Self::MissingMetadataSyncPolicy { name } => {
+                write!(
+                    formatter,
+                    "contentmgmt managed route \"{name}\" enables metadata sync without a configured MetadataSyncPolicy"
+                )
+            }
+            Self::InvalidSyncRetryDelay { name } => {
+                write!(
+                    formatter,
+                    "contentmgmt managed route \"{name}\" configures multiple metadata sync attempts with a zero retry delay"
                 )
             }
         }
@@ -1484,6 +1711,11 @@ pub enum MetadataSyncError<E> {
         /// The route name.
         name: String,
     },
+    /// The route declares no HTTP method to synchronize.
+    EmptyMethod {
+        /// The route name.
+        name: String,
+    },
     /// The route declares no permission names to synchronize.
     NoPermissions {
         /// The route name.
@@ -1552,6 +1784,7 @@ impl<E> MetadataSyncError<E> {
             | Self::ResolveRoutePermissions { source, .. }
             | Self::AddPermission { source, .. } => Some(source),
             Self::EmptyPattern { .. }
+            | Self::EmptyMethod { .. }
             | Self::NoPermissions { .. }
             | Self::PermissionNotFound { .. } => None,
         }
@@ -1564,6 +1797,12 @@ impl<E: fmt::Display> fmt::Display for MetadataSyncError<E> {
         match self {
             Self::EmptyPattern { name } => {
                 write!(formatter, "managed route \"{name}\" has an empty pattern")
+            }
+            Self::EmptyMethod { name } => {
+                write!(
+                    formatter,
+                    "managed route \"{name}\" has an empty HTTP method"
+                )
             }
             Self::NoPermissions { name } => {
                 write!(
@@ -1780,9 +2019,9 @@ pub fn normalize_permissions(permissions: &[String]) -> Vec<String> {
 
 /// Normalize a route method.
 ///
-/// The value is trimmed and upper-cased; an empty value becomes the read method.
+/// The value is trimmed and upper-cased; an empty value returns `None`.
 #[must_use]
-pub fn route_method(method: &str) -> String {
+pub fn route_method(method: &str) -> Option<String> {
     let method: String = method
         .trim()
         .chars()
@@ -1805,9 +2044,9 @@ pub fn route_method(method: &str) -> String {
         })
         .collect();
     if method.is_empty() {
-        return Method::GET.as_str().to_owned();
+        return None;
     }
-    method
+    Some(method)
 }
 
 /// Resolve a route's display name.
@@ -1826,21 +2065,17 @@ pub fn route_display_name<E: Send + 'static, R: Send + Sync + 'static>(
     if !name.is_empty() {
         return name.to_owned();
     }
-    format!(
-        "{} {}",
-        route_method(route.method.as_str()),
-        route.pattern.trim()
+    let pattern = route.pattern.trim();
+    route_method(route.method.as_str()).map_or_else(
+        || pattern.to_owned(),
+        |method| format!("{method} {pattern}"),
     )
 }
 
-/// Resolve a route's category.
+/// Resolve a route's category without substituting a hidden default.
 #[must_use]
 pub fn route_category<E: Send + 'static, R: Send + Sync + 'static>(
     route: &ManagedRoute<E, R>,
 ) -> String {
-    let category = route.category.trim();
-    if !category.is_empty() {
-        return category.to_owned();
-    }
-    DEFAULT_ROUTE_CATEGORY.to_owned()
+    route.category.trim().to_owned()
 }

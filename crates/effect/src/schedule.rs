@@ -328,9 +328,8 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
     {
         let Some(frames) = frames else {
             return Ok(Self::new(move |input, elapsed, sample| {
-                policy(None, input, elapsed, sample).unwrap_or_else(|_| {
-                    ScheduleDecision::Invalid(LibraryDefect::ProviderCapacityFull.into())
-                })
+                policy(None, input, elapsed, sample)
+                    .unwrap_or_else(|error| ScheduleDecision::Invalid(Defect::from(error)))
             }));
         };
         let owner = frames.reserve()?.initialize_shared(policy).into_erased();
@@ -376,9 +375,7 @@ impl<I: 'static, O: 'static, S: Send + Sync + 'static> Schedule<I, O, S> {
         sample: Option<UnitInterval>,
     ) -> ScheduleDecision<I, O, S> {
         self.step_checked(input, elapsed, sample)
-            .unwrap_or_else(|_| {
-                ScheduleDecision::Invalid(LibraryDefect::ProviderCapacityFull.into())
-            })
+            .unwrap_or_else(|error| ScheduleDecision::Invalid(Defect::from(error)))
     }
 
     fn step_checked(
@@ -1142,7 +1139,7 @@ fn schedule_capacity_failure<A, R, E>(
     error: MemoryError,
 ) -> Exit<A, E> {
     storage.map_or_else(
-        || Exit::Die(LibraryDefect::ProviderCapacityFull.into()),
+        || Exit::Die(Defect::from(error)),
         |storage| runtime::capacity_failure(storage.on_capacity, error),
     )
 }

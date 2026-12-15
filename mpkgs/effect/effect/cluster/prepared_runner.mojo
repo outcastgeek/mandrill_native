@@ -2,6 +2,7 @@
 from std.sys import size_of, align_of
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     Partition,
     PreparedMemory,
@@ -96,7 +97,9 @@ struct PreparedClusterRunnerMemory(Movable, UnsafeAuditedCapture):
         total = _checked_add(
             total,
             PreparedMemory.storage_bytes(
-                1, size_of[_ActiveRuns](), max(64, align_of[_ActiveRuns]())
+                1,
+                size_of[_ActiveRuns](),
+                max(CACHE_LINE_ALIGNMENT, align_of[_ActiveRuns]()),
             ),
         )
         return _checked_add(
@@ -104,7 +107,7 @@ struct PreparedClusterRunnerMemory(Movable, UnsafeAuditedCapture):
             PreparedMemory.storage_bytes(
                 maximum_pending,
                 size_of[ClaimToken](),
-                max(64, align_of[ClaimToken]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[ClaimToken]()),
             ),
         )
 
@@ -123,14 +126,16 @@ struct PreparedClusterRunnerMemory(Movable, UnsafeAuditedCapture):
             entries.value().append(Optional[ClusterAddress]())
         var active = plan.partition(
             Partition[_Active](
-                1, size_of[_ActiveRuns](), max(64, align_of[_ActiveRuns]())
+                1,
+                size_of[_ActiveRuns](),
+                max(CACHE_LINE_ALIGNMENT, align_of[_ActiveRuns]()),
             )
         )
         var diagnostics = plan.partition(
             Partition[_Diagnostics](
                 maximum_pending,
                 size_of[ClaimToken](),
-                max(64, align_of[ClaimToken]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[ClaimToken]()),
             )
         )
         var pool = diagnostics._memory.try_clone()

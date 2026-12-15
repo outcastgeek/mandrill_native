@@ -44,9 +44,14 @@ pub type MediaAttachmentAssetLoader<Asset, E, R> = Arc<
 /// Builds one presented item from an asset and an attachment row.
 ///
 /// The boolean result of the corresponding source contract is represented by
-/// `Option`: [`None`] omits the row, and [`Some`] keeps it.
+/// `Option`: `Ok(None)` omits the row, `Ok(Some(_))` keeps it, and `Err(_)`
+/// reports a typed media conversion failure (such as position overflow).
 pub type MediaAttachmentItemBuilder<Asset> = Arc<
-    dyn Fn(usize, Asset, MediaAttachmentStoreRecord) -> Option<MediaAttachmentFormItem>
+    dyn Fn(
+            usize,
+            Asset,
+            MediaAttachmentStoreRecord,
+        ) -> Result<Option<MediaAttachmentFormItem>, crate::media::MediaError>
         + Send
         + Sync
         + 'static,
@@ -414,7 +419,10 @@ where
             Vec::new()
         } else {
             let assets = load_assets_by_id(asset_ids)?;
-            items_from_attachment_records(&records, &assets, &build_item)
+            match items_from_attachment_records(&records, &assets, &build_item) {
+                Ok(items) => items,
+                Err(error) => effect::effect_die! { defect: effect::Defect::new(error.to_string()), }?,
+            }
         }
     }
 }
@@ -593,7 +601,10 @@ where
             Vec::new()
         } else {
             let assets = load_assets_by_id(asset_ids)?;
-            items_from_preview_inputs(&inputs, normalize_role.as_ref(), &assets, &build_item)
+            match items_from_preview_inputs(&inputs, normalize_role.as_ref(), &assets, &build_item) {
+                Ok(items) => items,
+                Err(error) => effect::effect_die! { defect: effect::Defect::new(error.to_string()), }?,
+            }
         }
     }
 }
@@ -647,17 +658,17 @@ fn items_from_attachment_records<Asset: Clone>(
     records: &[MediaAttachmentStoreRecord],
     assets: &BTreeMap<InputBytes, Asset>,
     build_item: &MediaAttachmentItemBuilder<Asset>,
-) -> Vec<MediaAttachmentFormItem> {
+) -> Result<Vec<MediaAttachmentFormItem>, crate::media::MediaError> {
     let mut items = Vec::with_capacity(records.len());
     for (index, record) in records.iter().enumerate() {
         let Some(asset) = assets.get(&record.media_asset_id) else {
             continue;
         };
-        if let Some(item) = build_item(index, asset.clone(), record.clone()) {
+        if let Some(item) = build_item(index, asset.clone(), record.clone())? {
             items.push(item);
         }
     }
-    items
+    Ok(items)
 }
 
 fn items_from_preview_inputs<Asset: Clone>(
@@ -665,7 +676,7 @@ fn items_from_preview_inputs<Asset: Clone>(
     normalize_role: Option<&RoleNormalizer>,
     assets: &BTreeMap<InputBytes, Asset>,
     build_item: &MediaAttachmentItemBuilder<Asset>,
-) -> Vec<MediaAttachmentFormItem> {
+) -> Result<Vec<MediaAttachmentFormItem>, crate::media::MediaError> {
     let mut items = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
         let asset_id = input.asset_id.trim();
@@ -688,9 +699,9 @@ fn items_from_preview_inputs<Asset: Clone>(
             caption: input.caption.trim(),
             alt_override: input.alt_override.trim(),
         };
-        if let Some(item) = build_item(index, asset.clone(), record) {
+        if let Some(item) = build_item(index, asset.clone(), record)? {
             items.push(item);
         }
     }
-    items
+    Ok(items)
 }

@@ -9,7 +9,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -23,21 +23,30 @@ use url::Url;
 
 use crate::{connection::TursoConnection, driver::TursoDriver};
 
-/// Default maximum retained native statements per connection.
+/// Upstream `sqlx-sqlite` (`sqlx_core::connection::ConnectOptions` / `Default`) statement-cache default.
 const DEFAULT_STATEMENT_CACHE_CAPACITY: usize = 100;
-/// Default native busy-wait timeout applied before configured PRAGMAs.
+/// Upstream `sqlx-sqlite` (`sqlx_core::connection::ConnectOptions` / `Default`) busy-timeout default.
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Process-local sequence distinguishing independently created logical memory targets.
-static IN_MEMORY_DB_SEQ: AtomicUsize = AtomicUsize::new(0);
+static IN_MEMORY_DB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Typed logical identity for an in-memory Turso database target without synthetic string allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum TursoMemoryId {
+    /// Process-local sequence assigned to an independently created in-memory option set.
+    Sequence(u64),
+    /// Adopted native connection or transaction handle without a managed file path.
+    NativeHandle,
+}
 
 /// Target database location for Turso connections
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TursoDatabaseTarget {
-    /// Named logical in-memory target; shared options retain its lazy native database state.
+    /// Logical in-memory target; shared options retain its lazy native database state.
     Memory {
-        /// Logical identity shared by cloned options for this in-memory target.
-        name: Arc<str>,
+        /// Typed logical identity shared by cloned options for this in-memory target.
+        id: TursoMemoryId,
     },
     /// Local file target whose creation behavior is controlled by connection options.
     File(
@@ -301,6 +310,9 @@ pub struct TursoConnectOptions(
     Arc<TursoConnectOptionsInner>,
 );
 
+/// Ordered PRAGMA name and optional value pair supporting zero-heap static defaults.
+type PragmaEntry = (Cow<'static, str>, Option<Cow<'static, str>>);
+
 #[derive(Clone, Debug)]
 /// Copy-on-write connection configuration, including retained native and shared-memory database owners.
 struct TursoConnectOptionsInner {
@@ -327,7 +339,7 @@ struct TursoConnectOptionsInner {
     /// Explicit native builder feature flags.
     experimental_features: TursoExperimentalFeatures,
     /// Ordered connection-local PRAGMA overrides, with absent values skipped.
-    pragmas: Cow<'static, [(String, Option<String>)]>,
+    pragmas: Cow<'static, [PragmaEntry]>,
     /// `SQLx` query logging and slow-statement thresholds.
     log_settings: LogSettings,
     /// Shared lazy native database state for this logical in-memory target.
@@ -469,7 +481,7 @@ impl TursoConnectOptionsInner {
             encryption: None,
             sync: None,
             experimental_features: TursoExperimentalFeatures::default(),
-            pragmas: Cow::Borrowed(DEFAULT_PRAGMAS.as_slice()),
+            pragmas: Cow::Borrowed(DEFAULT_PRAGMAS),
             log_settings: LogSettings::default(),
             memory_state,
             native_database: None,
@@ -479,36 +491,32 @@ impl TursoConnectOptionsInner {
     }
 }
 
-/// Shared default `SQLite`-compatible connection PRAGMAs allocated once per process.
-static DEFAULT_PRAGMAS: LazyLock<Vec<(String, Option<String>)>> = LazyLock::new(|| {
-    [
-        ("key", None),
-        ("cipher_plaintext_header_size", None),
-        ("cipher_salt", None),
-        ("kdf_iter", None),
-        ("cipher_kdf_algorithm", None),
-        ("cipher_use_hmac", None),
-        ("cipher_compatibility", None),
-        ("cipher_page_size", None),
-        ("cipher_hmac_algorithm", None),
-        ("page_size", None),
-        ("locking_mode", None),
-        ("auto_vacuum", None),
-        ("journal_mode", None),
-        ("foreign_keys", Some("ON")),
-        ("synchronous", None),
-        ("analysis_limit", None),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_owned(), value.map(str::to_owned)))
-    .collect()
-});
+/// Zero-heap static `SQLite`-compatible default connection PRAGMAs matching upstream `sqlx-sqlite`
+/// (`ConnectOptions` / `Default` contract).
+const DEFAULT_PRAGMAS: &[PragmaEntry] = &[
+    (Cow::Borrowed("key"), None),
+    (Cow::Borrowed("cipher_plaintext_header_size"), None),
+    (Cow::Borrowed("cipher_salt"), None),
+    (Cow::Borrowed("kdf_iter"), None),
+    (Cow::Borrowed("cipher_kdf_algorithm"), None),
+    (Cow::Borrowed("cipher_use_hmac"), None),
+    (Cow::Borrowed("cipher_compatibility"), None),
+    (Cow::Borrowed("cipher_page_size"), None),
+    (Cow::Borrowed("cipher_hmac_algorithm"), None),
+    (Cow::Borrowed("page_size"), None),
+    (Cow::Borrowed("locking_mode"), None),
+    (Cow::Borrowed("auto_vacuum"), None),
+    (Cow::Borrowed("journal_mode"), None),
+    (Cow::Borrowed("foreign_keys"), Some(Cow::Borrowed("ON"))),
+    (Cow::Borrowed("synchronous"), None),
+    (Cow::Borrowed("analysis_limit"), None),
+];
 
 /// Shared lightweight options reused by adopted native handles without per-wrapper allocations.
 static NATIVE_HANDLE_OPTIONS: LazyLock<TursoConnectOptions> = LazyLock::new(|| {
     TursoConnectOptions(Arc::new(TursoConnectOptionsInner::new(
         TursoDatabaseTarget::Memory {
-            name: Arc::from("sqlx-turso-native"),
+            id: TursoMemoryId::NativeHandle,
         },
         TursoCacheMode::Private,
         None,
@@ -648,7 +656,7 @@ impl TursoConnectOptions {
 
     /// Returns configured PRAGMAs in execution order
     #[must_use]
-    pub fn pragmas(&self) -> &[(String, Option<String>)] {
+    pub fn pragmas(&self) -> &[(Cow<'static, str>, Option<Cow<'static, str>>)] {
         &self.0.pragmas
     }
 
@@ -853,8 +861,8 @@ impl TursoConnectOptions {
     /// Adds or replaces a PRAGMA value while preserving default ordering
     #[must_use]
     pub fn pragma(mut self, key: impl Into<String>, value: impl Into<Option<String>>) -> Self {
-        let key = key.into();
-        let value = value.into();
+        let key: Cow<'static, str> = Cow::Owned(key.into());
+        let value: Option<Cow<'static, str>> = value.into().map(Cow::Owned);
         let inner = Arc::make_mut(&mut self.0);
         let pragmas = inner.pragmas.to_mut();
 
@@ -1474,7 +1482,7 @@ impl TursoExperimentalFeatures {
 fn new_memory_target() -> TursoDatabaseTarget {
     let seqno = IN_MEMORY_DB_SEQ.fetch_add(1, Ordering::Relaxed);
     TursoDatabaseTarget::Memory {
-        name: Arc::from(format!("sqlx-turso-in-memory-{seqno}")),
+        id: TursoMemoryId::Sequence(seqno),
     }
 }
 
@@ -1526,6 +1534,10 @@ fn parse_experimental_feature(feature: &str) -> Result<TursoExperimentalFeature,
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "test fixtures retain connect options and handles until assertions finish"
+)]
 /// URL parsing, builder option validation, shared targets, and secret-redacted diagnostics.
 mod tests {
     use super::{
@@ -1536,7 +1548,7 @@ mod tests {
         error::Error,
         executor::Executor,
     };
-    use std::{path::Path, str::FromStr, sync::Arc, time::Duration};
+    use std::{path::Path, str::FromStr, time::Duration};
     use url::Url;
 
     #[test]
@@ -1585,10 +1597,9 @@ mod tests {
         let clone = options.clone().statement_cache_capacity(4);
 
         match (options.target(), clone.target()) {
-            (
-                TursoDatabaseTarget::Memory { name },
-                TursoDatabaseTarget::Memory { name: clone_name },
-            ) => assert!(Arc::ptr_eq(name, clone_name)),
+            (TursoDatabaseTarget::Memory { id }, TursoDatabaseTarget::Memory { id: clone_id }) => {
+                assert_eq!(id, clone_id);
+            }
             _ => return Err(Error::Protocol("expected in-memory targets".to_owned())),
         }
         Ok(())
@@ -1601,10 +1612,9 @@ mod tests {
         let reset = options.clone().in_memory(true);
 
         match (options.target(), reset.target()) {
-            (
-                TursoDatabaseTarget::Memory { name },
-                TursoDatabaseTarget::Memory { name: reset_name },
-            ) => assert!(!Arc::ptr_eq(name, reset_name)),
+            (TursoDatabaseTarget::Memory { id }, TursoDatabaseTarget::Memory { id: reset_id }) => {
+                assert_ne!(id, reset_id);
+            }
             _ => return Err(Error::Protocol("expected in-memory targets".to_owned())),
         }
         Ok(())
@@ -1756,9 +1766,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let options = TursoConnectOptions::new().filename(&path);
-        let error = match options.connect().await {
-            Err(error) => error,
-            Ok(_) => return Err(Error::Protocol("missing database was opened".to_owned())),
+        let Err(error) = options.connect().await else {
+            return Err(Error::Protocol("missing database was opened".to_owned()));
         };
 
         assert!(matches!(
@@ -1782,13 +1791,10 @@ mod tests {
             .with_sync_options(
                 super::TursoSyncOptions::new("http://127.0.0.1:9").with_bootstrap_if_empty(false),
             );
-        let error = match options.connect().await {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(Error::Protocol(
-                    "missing sync database was opened".to_owned(),
-                ));
-            }
+        let Err(error) = options.connect().await else {
+            return Err(Error::Protocol(
+                "missing sync database was opened".to_owned(),
+            ));
         };
 
         assert!(matches!(
@@ -1812,16 +1818,13 @@ mod tests {
             .execute("CREATE TABLE private_cache_test (id INTEGER PRIMARY KEY)")
             .await?;
 
-        let error = match second
+        let Err(error) = second
             .execute("INSERT INTO private_cache_test (id) VALUES (1)")
             .await
-        {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(Error::Protocol(
-                    "private in-memory databases shared state".to_owned(),
-                ));
-            }
+        else {
+            return Err(Error::Protocol(
+                "private in-memory databases shared state".to_owned(),
+            ));
         };
         assert!(error.to_string().contains("private_cache_test"));
 
@@ -1854,12 +1857,11 @@ mod tests {
             .fetch_one(&mut read_only)
             .await?;
         assert_eq!(value.0, "visible");
-        let write_error = match read_only
+        let Err(write_error) = read_only
             .execute("INSERT INTO test VALUES ('forbidden')")
             .await
-        {
-            Err(error) => error,
-            Ok(_) => return Err(Error::Protocol("read-only write succeeded".to_owned())),
+        else {
+            return Err(Error::Protocol("read-only write succeeded".to_owned()));
         };
         assert!(write_error.as_database_error().is_some());
 

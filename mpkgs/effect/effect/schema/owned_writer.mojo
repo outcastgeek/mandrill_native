@@ -39,12 +39,11 @@ def _reserve_geometric[
     mut values: PreparedValues[T],
     memory: PreparedMemory,
     required: Int,
-    minimum: Int = 4,
 ) raises MemoryError:
     var cap = values.capacity()
     if required <= cap:
         return
-    var grown = max(required, minimum)
+    var grown = required
     if cap <= Int.max // 2:
         grown = max(grown, cap * 2)
     try:

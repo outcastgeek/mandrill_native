@@ -9,6 +9,7 @@ from .types import (
 )
 from ...encoding.bytes import ByteBuffer
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     PreparedMemory,
     MemoryError,
@@ -71,36 +72,37 @@ def storage_bytes(capacity: PreparedStoreCapacity) raises MemoryError -> Int:
     capacity.validate()
     var total = PreparedMemory.storage_bytes(0, 0)
     total = _checked_add(
-        _aligned(total, 64), _row_bytes[_Record](1, capacity.entries)
+        _aligned(total, CACHE_LINE_ALIGNMENT),
+        _row_bytes[_Record](1, capacity.entries),
     )
     total = _checked_add(
-        _aligned(total, 64),
+        _aligned(total, CACHE_LINE_ALIGNMENT),
         PreparedMemory.storage_bytes(
-            1, size_of[_State](), max(64, align_of[_State]())
+            1, size_of[_State](), max(CACHE_LINE_ALIGNMENT, align_of[_State]())
         ),
     )
     total = _checked_add(
-        _aligned(total, 64),
+        _aligned(total, CACHE_LINE_ALIGNMENT),
         PreparedMemory.storage_bytes(capacity.key_slots, capacity.key_bytes),
     )
     total = _checked_add(
-        _aligned(total, 64),
+        _aligned(total, CACHE_LINE_ALIGNMENT),
         PreparedMemory.storage_bytes(capacity.key_slots, size_of[ByteBuffer]()),
     )
     total = _checked_add(
-        _aligned(total, 64),
+        _aligned(total, CACHE_LINE_ALIGNMENT),
         PreparedMemory.storage_bytes(
             capacity.value_slots, capacity.value_bytes
         ),
     )
     total = _checked_add(
-        _aligned(total, 64),
+        _aligned(total, CACHE_LINE_ALIGNMENT),
         PreparedMemory.storage_bytes(
             capacity.value_slots, size_of[ByteBuffer]()
         ),
     )
     return _checked_add(
-        _aligned(total, 64),
+        _aligned(total, CACHE_LINE_ALIGNMENT),
         _row_bytes[PreparedBatchReadItem](
             capacity.batches, capacity.keys_per_batch
         ),

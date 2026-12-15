@@ -25,7 +25,7 @@ def main() raises:
     comptime origin = type_of(pointer).origin
     comptime Capture = List[Pointer[Int, origin]]
     var pointers: Capture = [pointer]
-    var storage = PreparedMemory(2)
+    var storage = PreparedMemory(2, 512)
     # expected-error: stored capture contains a borrowed reference
     _ = Effect[Int, Int, Env].leaf[Capture, count[origin], refusal](
         pointers^, storage

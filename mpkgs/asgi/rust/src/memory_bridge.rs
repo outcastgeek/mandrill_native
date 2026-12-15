@@ -1,18 +1,17 @@
-//! Consumer-owned dedicated segment bridge (`MojoRegionAllocator` -> `MemoryPlan::prepare_in`).
+//! Consumer-owned dedicated segment bridge delegating to `mojo_effect_bridge::allocator`.
 //!
 //! Zero `#[global_allocator]` and zero hardcoded default capacities live here. Every partition
 //! inside the consumer's dedicated Rust segment (e.g., 128 MB carved from a 512 MB root) is
 //! physically disjoint and strictly validated against `AsgiRustDemand`.
 
 use crate::abi::{
-    AsgiAllocatorVTable, AsgiRegionUsage, AsgiRustDemand, AsgiRustMemoryReport,
-    AsgiRustSegmentBudget,
+    AsgiAllocatorVTable, AsgiRustDemand, AsgiRustMemoryReport, AsgiRustSegmentBudget,
 };
-use effect::memory::{
-    Bytes, MemoryError, MemoryPlan, MemoryPolicy, MemoryUsage, Partition, PreparedMemory, RegionId,
+use effect::memory::{Bytes, MemoryError, MemoryPolicy, Partition, PreparedMemory, RegionId};
+
+pub use mojo_effect_bridge::allocator::{
+    MojoRegionAllocator, plan_layout_in_mojo, prepare_partitioned_segment, to_abi_usage,
 };
-use std::alloc::{AllocError, Allocator, Layout};
-use std::ptr::NonNull;
 
 pub const REGION_HOST_META: RegionId = RegionId::named("asgi.host.meta");
 pub const REGION_TOKIO: RegionId = RegionId::named("asgi.host.tokio");
@@ -21,62 +20,6 @@ pub const REGION_BODIES: RegionId = RegionId::named("asgi.host.bodies");
 pub const REGION_WEBSOCKET: RegionId = RegionId::named("asgi.host.websocket");
 pub const REGION_BRIDGE: RegionId = RegionId::named("asgi.bridge");
 pub const REGION_PROCESS: RegionId = RegionId::named("asgi.host.process");
-
-/// Rust `Allocator` backed by the consumer's dedicated Mojo `Region[RustServerSegment]`.
-pub struct MojoRegionAllocator {
-    vtable: AsgiAllocatorVTable,
-}
-
-impl MojoRegionAllocator {
-    #[must_use]
-    pub const fn new(vtable: AsgiAllocatorVTable) -> Self {
-        Self { vtable }
-    }
-}
-
-// SAFETY: Mojo's `RegionAllocator` / `PreparedMemory` synchronizes metadata under
-// `BlockingSpinLock` and yields disjoint aligned byte spans across threads.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl Send for MojoRegionAllocator {}
-unsafe impl Sync for MojoRegionAllocator {}
-
-unsafe impl Allocator for MojoRegionAllocator {
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        if layout.size() == 0 {
-            let align = core::num::NonZeroUsize::new(layout.align()).ok_or(AllocError)?;
-            return Ok(NonNull::slice_from_raw_parts(
-                NonNull::without_provenance(align),
-                0,
-            ));
-        }
-        let mut err_code: i32 = 0;
-        let raw = unsafe {
-            (self.vtable.allocate)(
-                self.vtable.ctx,
-                layout.size(),
-                layout.align(),
-                &raw mut err_code,
-            )
-        };
-        let ptr = NonNull::new(raw).ok_or(AllocError)?;
-        Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
-    }
-
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        if layout.size() == 0 {
-            return;
-        }
-        unsafe {
-            (self.vtable.deallocate)(self.vtable.ctx, ptr.as_ptr(), layout.size(), layout.align());
-        }
-    }
-}
-
-impl Drop for MojoRegionAllocator {
-    fn drop(&mut self) {
-        unsafe { (self.vtable.drop_ctx)(self.vtable.ctx) };
-    }
-}
 
 /// Validate that the consumer's dedicated Rust segment and every disjoint sub-partition
 /// meet or exceed the checked demand floor.
@@ -166,28 +109,17 @@ pub fn prepare_rust_segment(
     vtable: AsgiAllocatorVTable,
     budget: &AsgiRustSegmentBudget,
 ) -> Result<PreparedMemory<'static>, MemoryError> {
-    if !budget.alignment.is_power_of_two() || budget.total_segment_bytes == 0 {
-        return Err(MemoryError::InvalidLayout);
-    }
     let partitions = segment_partitions(budget);
     // BoundedAllocation permits dynamic frame/slot recycling strictly within each disjoint
     // partition's hard cap — never across partitions and never falling back to global heap.
-    let policy = MemoryPolicy::BoundedAllocation;
-    MemoryPlan::new(Bytes::new(budget.total_segment_bytes), &partitions)?
-        .policy(policy)
-        .alignment(budget.alignment)?
-        .metadata(REGION_HOST_META)?
-        .prepare_in(MojoRegionAllocator::new(vtable))
-}
-
-#[must_use]
-const fn to_abi_usage(usage: MemoryUsage) -> AsgiRegionUsage {
-    AsgiRegionUsage {
-        capacity_bytes: usage.reserved.get(),
-        active_bytes: usage.active_backing.get(),
-        peak_bytes: usage.high_water_backing.get(),
-        refusals: usage.rejected_allocations,
-    }
+    prepare_partitioned_segment(
+        vtable,
+        budget.total_segment_bytes,
+        budget.alignment,
+        &partitions,
+        REGION_HOST_META,
+        MemoryPolicy::BoundedAllocation,
+    )
 }
 
 /// Snapshot unified per-partition memory usage without double-counting the parent Mojo slab.

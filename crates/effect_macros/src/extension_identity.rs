@@ -346,6 +346,10 @@ fn definition(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Toke
         "clock",
         "grant_policy",
         "admission",
+        "memory",
+        "region",
+        "prepared_admission",
+        "recipes",
     ]);
     let order = entries
         .iter()
@@ -363,7 +367,15 @@ fn definition(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Toke
     let errors = required(&selected, "errors")?;
     let clock = required(&selected, "clock")?;
     let grants = required(&selected, "grant_policy")?;
-    let admission = required(&selected, "admission")?;
+    let has_prepared = ["memory", "region", "prepared_admission", "recipes"]
+        .iter()
+        .any(|field| selected.contains_key(*field));
+    if has_prepared && selected.contains_key("admission") {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "select either admission or prepared backing (memory, region, prepared_admission, recipes)",
+        ));
+    }
     let mut select = Vec::new();
     for name in order {
         if policies.contains(&name.as_str()) {
@@ -375,19 +387,66 @@ fn definition(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Toke
     let factory_binding = selected
         .get("native_factory")
         .map(|local| quote!(let __identity_native_factory = #local;));
-    let construct = if let Some(factory) = factory {
-        quote!(#path::__private::definition_with_factory(#storage, #factory, __identity_policies, #errors, #clock, #grants, #admission))
-    } else if let Some(components) = components {
-        quote!(#path::IdentityDefinition::new(#storage, #components, __identity_policies, #errors, #clock, #grants, #admission))
-    } else {
-        return Err(syn::Error::new(
-            Span::call_site(),
-            "missing Identity native configuration",
-        ));
-    };
+    let construct = build_definition_constructor(
+        has_prepared,
+        &selected,
+        factory,
+        components,
+        (storage, errors, clock, grants),
+        path,
+    )?;
     Ok(
         quote!((|| { #(#evaluate)* #factory_binding let __identity_policies = #path::policies::IdentityPolicies::new(); #(#select)* #construct })()),
     )
+}
+
+/// Emit either the ordinary or prepared `IdentityDefinition` constructor expression.
+fn build_definition_constructor(
+    has_prepared: bool,
+    selected: &std::collections::BTreeMap<String, Ident>,
+    factory: Option<TokenStream>,
+    components: Option<&Ident>,
+    (storage, errors, clock, grants): (&Ident, &Ident, &Ident, &Ident),
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
+    if has_prepared {
+        let memory = required(selected, "memory")?;
+        let region = required(selected, "region")?;
+        let prepared_admission = required(selected, "prepared_admission")?;
+        let recipes = required(selected, "recipes")?;
+        let backing = quote!(#path::PreparedIdentityBacking {
+            memory: #memory,
+            region: #region,
+            admission: #prepared_admission,
+            recipes: #recipes,
+        });
+        match (factory, components) {
+            (Some(factory), _) => Ok(
+                quote!(#path::__private::definition_prepared_with_factory(#storage, #factory, __identity_policies, #errors, #clock, #grants, #backing)),
+            ),
+            (None, Some(components)) => Ok(
+                quote!(#path::IdentityDefinition::new_prepared(#storage, #components, __identity_policies, #errors, #clock, #grants, #backing)),
+            ),
+            (None, None) => Err(syn::Error::new(
+                Span::call_site(),
+                "missing Identity native configuration",
+            )),
+        }
+    } else {
+        let admission = required(selected, "admission")?;
+        match (factory, components) {
+            (Some(factory), _) => Ok(
+                quote!(#path::__private::definition_with_factory(#storage, #factory, __identity_policies, #errors, #clock, #grants, #admission)),
+            ),
+            (None, Some(components)) => Ok(
+                quote!(#path::IdentityDefinition::new(#storage, #components, __identity_policies, #errors, #clock, #grants, #admission)),
+            ),
+            (None, None) => Err(syn::Error::new(
+                Span::call_site(),
+                "missing Identity native configuration",
+            )),
+        }
+    }
 }
 /// Lower a native Result role through the shared grammar, or retain its typed helper.
 fn future_role(entry: &Entry, arity: usize) -> syn::Result<TokenStream> {
@@ -499,12 +558,22 @@ const ACTION_OPERATIONS: &[CallbackOperation] = &[
 fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStream> {
     if let [definition, call] = entries.as_slice()
         && definition.name == "identity"
-        && let Some((name, count)) = ACTION_WORKFLOWS.iter().find(|(name, _)| call.name == *name)
+        && call.name == "reserve_prepared_invocation"
     {
         let definition = definition.value()?;
-        let arguments = call.arguments(*count)?;
-        let method = Ident::new(name, Span::mixed_site());
-        return Ok(quote!((#definition).#method(#(#arguments),*)));
+        let _ = call.arguments(0)?;
+        return Ok(quote!((#definition).reserve_prepared_invocation()));
+    }
+    let workflow_match = entries
+        .iter()
+        .filter_map(|entry| {
+            ACTION_WORKFLOWS
+                .iter()
+                .find(|(name, _)| entry.name == *name)
+        })
+        .collect::<Vec<_>>();
+    if let [(name, count)] = workflow_match.as_slice() {
+        return action_workflow(entries, name, *count);
     }
     let selected = entries
         .iter()
@@ -527,8 +596,20 @@ fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
     ) {
         return invoke_action(entries, path, name);
     }
+    action_callback_operation(entries, path, name, count, roles)
+}
+
+/// Lower a callback-bearing Identity action operation preserving written evaluation order.
+fn action_callback_operation(
+    entries: Vec<Entry>,
+    path: &TokenStream,
+    name: &str,
+    count: usize,
+    roles: CallbackRoles,
+) -> syn::Result<TokenStream> {
     let mut evaluate = Vec::new();
     let mut identity = None;
+    let mut storage = None;
     let mut arguments = Vec::new();
     let mut callbacks = std::collections::BTreeMap::new();
     for (index, entry) in entries.into_iter().enumerate() {
@@ -543,6 +624,16 @@ fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
             let value = entry.value()?;
             evaluate.push(quote!(let #local = &(#value);));
             identity = Some(local);
+        } else if entry.name == "storage" {
+            if storage.is_some() {
+                return Err(syn::Error::new(
+                    entry.name.span(),
+                    "duplicate Identity action storage",
+                ));
+            }
+            let value = entry.value()?;
+            evaluate.push(quote!(let #local = #value;));
+            storage = Some(local);
         } else if entry.name == name {
             for (position, value) in entry.arguments(count)?.iter().enumerate() {
                 let argument = Ident::new(
@@ -576,6 +667,8 @@ fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
     }
     let identity = identity
         .ok_or_else(|| syn::Error::new(Span::call_site(), "missing Identity action definition"))?;
+    let storage = storage
+        .ok_or_else(|| syn::Error::new(Span::call_site(), "missing Identity action storage"))?;
     let callbacks = roles
         .iter()
         .map(|(role, _)| {
@@ -590,10 +683,68 @@ fn action(Entries(entries): Entries, path: &TokenStream) -> syn::Result<TokenStr
     let method = Ident::new(name, Span::mixed_site());
     if name == "authorization_guard" {
         return Ok(
-            quote!({#(#evaluate)* #path::endpoints::authorized_guard(#identity.authorization_stage(#(#arguments),*), #(#callbacks),*)}),
+            quote!({#(#evaluate)* #path::endpoints::authorized_guard(#storage, #identity.authorization_stage(#storage, #(#arguments),*), #(#callbacks),*)}),
         );
     }
-    Ok(quote!({ #(#evaluate)* #identity.#method(#(#arguments,)* #(#callbacks),*) }))
+    Ok(quote!({ #(#evaluate)* #identity.#method(#storage, #(#arguments,)* #(#callbacks),*) }))
+}
+
+/// Lower a non-callback Identity workflow method call preserving evaluation order.
+fn action_workflow(entries: Vec<Entry>, name: &str, count: usize) -> syn::Result<TokenStream> {
+    let mut evaluate = Vec::new();
+    let mut identity = None;
+    let mut storage = None;
+    let mut arguments = Vec::new();
+    for (index, entry) in entries.into_iter().enumerate() {
+        let local = Ident::new(&format!("__identity_workflow_{index}"), Span::mixed_site());
+        if entry.name == "identity" {
+            if identity.is_some() {
+                return Err(syn::Error::new(
+                    entry.name.span(),
+                    "duplicate Identity action definition",
+                ));
+            }
+            let value = entry.value()?;
+            evaluate.push(quote!(let #local = &(#value);));
+            identity = Some(local);
+        } else if entry.name == "storage" {
+            if storage.is_some() {
+                return Err(syn::Error::new(
+                    entry.name.span(),
+                    "duplicate Identity action storage",
+                ));
+            }
+            let value = entry.value()?;
+            evaluate.push(quote!(let #local = #value;));
+            storage = Some(local);
+        } else if entry.name == name {
+            for (position, value) in entry.arguments(count)?.iter().enumerate() {
+                let argument = Ident::new(
+                    &format!("__identity_argument_{position}"),
+                    Span::mixed_site(),
+                );
+                evaluate.push(quote!(let #argument = #value;));
+                arguments.push(argument);
+            }
+        } else {
+            return Err(unknown(&entry));
+        }
+    }
+    let identity = identity
+        .ok_or_else(|| syn::Error::new(Span::call_site(), "missing Identity action definition"))?;
+    let method = Ident::new(name, Span::mixed_site());
+    if name == "reserve_prepared_invocation" {
+        if storage.is_some() {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "reserve_prepared_invocation does not accept storage",
+            ));
+        }
+        return Ok(quote!({ #(#evaluate)* #identity.#method() }));
+    }
+    let storage = storage
+        .ok_or_else(|| syn::Error::new(Span::call_site(), "missing Identity action storage"))?;
+    Ok(quote!({ #(#evaluate)* #identity.#method(#storage, #(#arguments),*) }))
 }
 
 /// Lower the explicit authorization guard while retaining its borrowed callback inputs.
@@ -624,6 +775,41 @@ fn authorization_guard_callback(
     })
 }
 
+/// Fast-path lowering when `invoke_*` entries already appear in canonical field order.
+fn invoke_action_canonical(
+    entries: &[Entry],
+    method: &str,
+    count: usize,
+) -> syn::Result<Option<TokenStream>> {
+    let [definition, storage_entry, input, callback] = entries else {
+        return Ok(None);
+    };
+    if definition.name != "identity"
+        || storage_entry.name != "storage"
+        || input.name != method
+        || callback.name != "native"
+    {
+        return Ok(None);
+    }
+    let definition_value = definition.value()?;
+    let storage_value = storage_entry.value()?;
+    let input_values = input.arguments(count)?;
+    let arity = if method == "invoke_capability_once" {
+        5
+    } else {
+        4
+    };
+    let callback = future_role(callback, arity)?;
+    let definition = Ident::new("__identity_definition", Span::mixed_site());
+    let storage = Ident::new("__identity_storage", Span::mixed_site());
+    let method = Ident::new(method, Span::mixed_site());
+    Ok(Some(quote!({
+        let #definition = &(#definition_value);
+        let #storage = #storage_value;
+        #definition.#method(#storage, #(#input_values,)* #callback)
+    })))
+}
+
 /// Type native invocation callbacks against the selected definition before
 /// evaluating their bodies, retaining every expression's written argument order.
 fn invoke_action(
@@ -635,31 +821,13 @@ fn invoke_action(
     let count = usize::from(prepared) + 1;
     // Canonical field order already reaches the native typed callback argument.
     // Keep the ordered helper below for callbacks written before their definition.
-    if let [definition, input, callback] = entries.as_slice()
-        && definition.name == "identity"
-        && input.name == method
-        && callback.name == "native"
-    {
-        let definition_value = definition.value()?;
-        let input_values = input.arguments(count)?;
-        let callback = future_role(
-            callback,
-            if method == "invoke_capability_once" {
-                5
-            } else {
-                4
-            },
-        )?;
-        let definition = Ident::new("__identity_definition", Span::mixed_site());
-        let method = Ident::new(method, Span::mixed_site());
-        return Ok(quote!({
-            let #definition = &(#definition_value);
-            #definition.#method(#(#input_values,)* #callback)
-        }));
+    if let Some(tokens) = invoke_action_canonical(&entries, method, count)? {
+        return Ok(tokens);
     }
     let mut parameters = Vec::new();
     let mut values = Vec::new();
     let mut identity = None;
+    let mut construction = None;
     let mut input = None;
     let mut native = None;
     let capability = method == "invoke_capability_once";
@@ -671,6 +839,13 @@ fn invoke_action(
                 &mut identity,
                 quote!(&#path::IdentityDefinition<S, C, P, M>),
                 quote!(&(#value)),
+            )
+        } else if entry.name == "storage" {
+            let value = entry.value()?;
+            (
+                &mut construction,
+                quote!(&#path::__private::effect::EffectConstruction<R, E>),
+                quote!(#value),
             )
         } else if entry.name == method {
             if input.is_some() {
@@ -712,11 +887,13 @@ fn invoke_action(
     }
     let identity = identity
         .ok_or_else(|| syn::Error::new(Span::call_site(), "missing Identity action definition"))?;
+    let construction = construction
+        .ok_or_else(|| syn::Error::new(Span::call_site(), "missing Identity action storage"))?;
     let input = input
         .ok_or_else(|| syn::Error::new(Span::call_site(), "missing Identity invocation input"))?;
     let native = native
         .ok_or_else(|| syn::Error::new(Span::call_site(), "missing Identity callback: native"))?;
-    let storage = if capability {
+    let bundle = if capability {
         quote!(::std::sync::Arc<S>,)
     } else {
         quote!()
@@ -727,9 +904,9 @@ fn invoke_action(
         where S: #path::capabilities::StoreSelection, C: #path::IdentityComponents<S::Backend, P>,
             P: Send + Sync + 'static, M: Fn(#path::IdentityError) -> E + Send + Sync + 'static,
             I: Send + 'static, A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static,
-            F: Fn(#storage C::Native, I, #path::authority::IdentityAuthority<S::Backend>, ::std::sync::Arc<P>) -> Pending + Send + Sync + 'static,
+            F: Fn(#bundle C::Native, I, #path::authority::IdentityAuthority<S::Backend>, ::std::sync::Arc<P>) -> Pending + Send + Sync + 'static,
             Pending: ::core::future::Future<Output = ::core::result::Result<A, #path::IdentityError>> + Send + 'static {
-            #identity.#method(#(#input,)* #native)
+            #identity.#method(#construction, #(#input,)* #native)
         }
         __identity_invoke(#(#values),*)
     }))
@@ -805,13 +982,22 @@ fn route_entries(
     let render = fields
         .remove("render")
         .ok_or_else(|| syn::Error::new(Span::call_site(), "missing Identity route render"))?;
-    let guard = fields
-        .remove("guard")
-        .unwrap_or_else(|| quote!(|_, _| #path::__private::effect::Effect::sync(|| ())));
+    let guard = fields.remove("guard").unwrap_or_else(|| {
+        quote!({
+            let __identity_guard_storage = __identity_storage.try_clone()?;
+            move |_, _| {
+                #path::__private::effect::Effect::sync_with_storage(
+                    &__identity_guard_storage,
+                    || (),
+                )
+            }
+        })
+    });
     let guard = if let Some(policy) = fields.remove("policy") {
         quote!({
-            let __identity_authorize = __identity_definition.authorization_stage(#policy);
-            #path::endpoints::authorized_guard(__identity_authorize, #guard)
+            let __identity_authorize =
+                __identity_definition.authorization_stage(&__identity_storage, #policy);
+            #path::endpoints::authorized_guard(&__identity_storage, __identity_authorize, #guard)
         })
     } else {
         guard
@@ -826,27 +1012,20 @@ fn endpoints(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Token
     let mut evaluate = Vec::new();
     let mut operations = Vec::new();
     let mut identity = None;
+    let mut storage = None;
     let mut prefix = None;
     let mut groups = std::collections::BTreeSet::new();
     for (index, entry) in entries.into_iter().enumerate() {
         let name = entry.name.to_string();
         let local = Ident::new(&format!("__identity_endpoint_{index}"), Span::mixed_site());
         match name.as_str() {
-            "identity" | "prefix" => {
-                let selected = if name == "identity" {
-                    &mut identity
-                } else {
-                    &mut prefix
+            "identity" | "storage" | "prefix" => {
+                let selected = match name.as_str() {
+                    "identity" => &mut identity,
+                    "storage" => &mut storage,
+                    _ => &mut prefix,
                 };
-                if selected.is_some() {
-                    return Err(syn::Error::new(
-                        entry.name.span(),
-                        "duplicate Identity endpoint field",
-                    ));
-                }
-                let value = entry.value()?;
-                evaluate.push(quote!(let #local=#value;));
-                *selected = Some(local);
+                bind_endpoint_field(&entry, selected, &local, &mut evaluate)?;
             }
             "registration" | "login" | "recovery" | "authenticator" | "passkeys" | "external"
             | "management" | "logout" | "refresh" | "antiforgery" => {
@@ -871,15 +1050,7 @@ fn endpoints(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Token
                 operations.push(quote!(let __identity_endpoints = #route;));
             }
             "get" | "post" => {
-                let [route, handler] = entry.arguments(2)? else {
-                    return Err(syn::Error::new(
-                        entry.name.span(),
-                        format!("{} requires 2 arguments", entry.name),
-                    ));
-                };
-                evaluate.push(quote!(let #local=(#route,#handler);));
-                let method = Ident::new(&name.to_uppercase(), entry.name.span());
-                operations.push(quote!(let (__identity_route,__identity_handler)=#local;let __identity_custom=#path::__private::effect_server::mount_route(#path::__private::effect_server::Router::new(),#path::__private::effect_server::HttpMethodSet::new(::std::vec![#path::native::http::Method::#method])?,__identity_route,__identity_handler)?;let __identity_endpoints=__identity_endpoints.include(__identity_custom);));
+                emit_custom_method(&entry, &name, &local, path, &mut evaluate, &mut operations)?;
             }
             "protect" => {
                 emit_protected_routes(&entry, &local, path, &mut evaluate, &mut operations)?;
@@ -909,12 +1080,67 @@ fn endpoints(Entries(entries): Entries, path: &TokenStream) -> syn::Result<Token
             "missing Identity endpoint field: identity",
         )
     })?;
+    let storage = storage.ok_or_else(|| {
+        syn::Error::new(
+            Span::call_site(),
+            "missing Identity endpoint field: storage",
+        )
+    })?;
     let prefix = prefix.ok_or_else(|| {
         syn::Error::new(Span::call_site(), "missing Identity endpoint field: prefix")
     })?;
     Ok(
-        quote!((||{#(#evaluate)* let __identity_endpoints=#path::endpoints::IdentityEndpoints::new(#identity,&#prefix)?;let __identity_definition=__identity_endpoints.definition();#(#operations)* __identity_endpoints.finish()})()),
+        quote!((||{#(#evaluate)* let __identity_endpoints=#path::endpoints::IdentityEndpoints::new(#storage,#identity,&#prefix)?;let __identity_definition=__identity_endpoints.definition();let __identity_storage=__identity_endpoints.storage().try_clone()?;#(#operations)* __identity_endpoints.finish()})()),
     )
+}
+
+/// Record a required `identity`, `storage`, or `prefix` field for `identity_endpoints!`.
+fn bind_endpoint_field(
+    entry: &Entry,
+    selected: &mut Option<Ident>,
+    local: &Ident,
+    evaluate: &mut Vec<TokenStream>,
+) -> syn::Result<()> {
+    if selected.is_some() {
+        return Err(syn::Error::new(
+            entry.name.span(),
+            "duplicate Identity endpoint field",
+        ));
+    }
+    let value = entry.value()?;
+    evaluate.push(quote!(let #local = #value;));
+    *selected = Some(local.clone());
+    Ok(())
+}
+
+/// Emit a custom `get(route, handler)` or `post(route, handler)` endpoint mount.
+fn emit_custom_method(
+    entry: &Entry,
+    name: &str,
+    local: &Ident,
+    path: &TokenStream,
+    evaluate: &mut Vec<TokenStream>,
+    operations: &mut Vec<TokenStream>,
+) -> syn::Result<()> {
+    let [route, handler] = entry.arguments(2)? else {
+        return Err(syn::Error::new(
+            entry.name.span(),
+            format!("{} requires 2 arguments", entry.name),
+        ));
+    };
+    evaluate.push(quote!(let #local = (#route, #handler);));
+    let method = Ident::new(&name.to_uppercase(), entry.name.span());
+    operations.push(quote!(
+        let (__identity_route, __identity_handler) = #local;
+        let __identity_custom = #path::__private::effect_server::mount_route(
+            #path::__private::effect_server::Router::new(),
+            #path::__private::effect_server::HttpMethodSet::new(::std::vec![#path::native::http::Method::#method])?,
+            __identity_route,
+            __identity_handler,
+        )?;
+        let __identity_endpoints = __identity_endpoints.include(__identity_custom);
+    ));
+    Ok(())
 }
 
 /// Emit protected route registrations using the selected authorization and endpoint fields.
@@ -936,7 +1162,7 @@ fn emit_protected_routes(
         let (__identity_policy, __identity_routes) = #local;
         let __identity_protected = #path::__private::effect_server::Router::new().pipe_through(
             #path::__private::effect_server::Pipeline::new().before(
-                __identity_definition.authorization_stage(__identity_policy)
+                __identity_definition.authorization_stage(&__identity_storage, __identity_policy)
             )
         ).include(__identity_routes);
         let __identity_endpoints = __identity_endpoints.include(__identity_protected);
@@ -958,7 +1184,7 @@ fn emit_endpoint_group(
     let value = if entry.route.is_some() {
         TokenStream::new()
     } else {
-        entry.role(1)?
+        entry.role(2)?
     };
     if !inline && entry.route.is_none() {
         evaluate.push(quote!(let #local=#value;));
@@ -1026,31 +1252,83 @@ fn endpoint_error_callback(entry: &Entry, path: &TokenStream) -> syn::Result<Tok
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Ambiguous operations and malformed callback roles must fail before Rust execution.
+    /// Ambiguous operations, missing storage, and malformed callback roles must fail before Rust execution.
     #[test]
     fn callback_operation_diagnostics() -> syn::Result<()> {
         let path = quote!(::identity);
         for source in [
-            quote!(identity: selected, invoke(), invoke_once(value), native |a,b,c,d| { Ok(()) }),
-            quote!(identity: selected, accounts_page(scope, None, limit), decide |a,b| { Ok(()) }, allow |a,b| { Ok(true) }),
-            quote!(identity: selected, deliver(actor, id, None, request), transport |a| { Ok(()) }, transport: helper),
+            quote!(identity: selected, storage: &storage, invoke(), invoke_once(value), native |a,b,c,d| { Ok(()) }),
+            quote!(identity: selected, storage: &storage, accounts_page(scope, None, limit), decide |a,b| { Ok(()) }, allow |a,b| { Ok(true) }),
+            quote!(identity: selected, storage: &storage, deliver(actor, id, None, request), transport |a| { Ok(()) }, transport: helper),
+            quote!(identity: selected, login(input)),
+            quote!(identity: selected, invoke_once(value), native |a,b,c,d| { Ok(()) }),
         ] {
             assert!(action(syn::parse2(source)?, &path).is_err());
         }
+        assert!(
+            action(
+                syn::parse2(quote!(identity: selected, reserve_prepared_invocation()))?,
+                &path
+            )
+            .is_ok()
+        );
+        assert!(
+            action(
+                syn::parse2(quote!(identity: selected, storage: &storage, login(input)))?,
+                &path
+            )
+            .is_ok()
+        );
+        Ok(())
+    }
+    /// Prepared definitions accept regional backing and reject conflicting ordinary admission.
+    #[test]
+    fn prepared_definition_diagnostics() -> syn::Result<()> {
+        let path = quote!(::identity);
+        let ok_prepared = syn::parse2(quote!(
+            storage: stores,
+            configure_native: components,
+            errors: mapper,
+            clock: clock,
+            grant_policy: grants,
+            memory: &memory,
+            region: region,
+            prepared_admission: admission,
+            recipes: recipes,
+        ))?;
+        assert!(definition(ok_prepared, &path).is_ok());
+        let conflict = syn::parse2(quote!(
+            storage: stores,
+            configure_native: components,
+            errors: mapper,
+            clock: clock,
+            grant_policy: grants,
+            admission: NonZeroUsize::MIN,
+            memory: &memory,
+            region: region,
+            prepared_admission: admission,
+            recipes: recipes,
+        ))?;
+        assert!(definition(conflict, &path).is_err());
         Ok(())
     }
     /// Missing guards stay explicit no-op callbacks; malformed route roles never silently default.
     #[test]
     fn endpoint_role_diagnostics() -> syn::Result<()> {
         let path = quote!(::identity);
-        let entries = syn::parse2(quote!(identity: selected, prefix: "/", route {
-            method: Method::POST, path: "/collect", input |request| { request },
-            guard |identity| { () }, workflow |identity,input| { input }, render |output| { output },
-        }))?;
+        let entries = syn::parse2(
+            quote!(identity: selected, storage: construction, prefix: "/", route {
+                method: Method::POST, path: "/collect", input |request| { request },
+                guard |identity| { () }, workflow |identity,input| { input }, render |output| { output },
+            }),
+        )?;
         assert!(endpoints(entries, &path).is_err());
-        let entries =
-            syn::parse2(quote!(identity: selected, prefix: "/", login: helper, login: other))?;
+        let entries = syn::parse2(
+            quote!(identity: selected, storage: construction, prefix: "/", login: helper, login: other),
+        )?;
         assert!(endpoints(entries, &path).is_err());
+        let missing_storage = syn::parse2(quote!(identity: selected, prefix: "/"))?;
+        assert!(endpoints(missing_storage, &path).is_err());
         Ok(())
     }
 }

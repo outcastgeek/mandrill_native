@@ -129,7 +129,13 @@ pub async fn linked<A, E>(
     effect: Cancellation,
     work: impl Future<Output = Exit<A, E>>,
 ) -> Exit<A, E> {
-    linked_wait(&native, &effect, work, effect.cancelled()).await
+    if forward_requests(&native, &effect) {
+        return work.await;
+    }
+    match effect.try_cancelled() {
+        Ok(cancelled) => linked_wait(&native, &effect, work, cancelled).await,
+        Err(error) => Exit::Die(Defect::from(error)),
+    }
 }
 
 /// Forward already visible cancellation requests in both directions; report whether Effect cancellation is requested.
@@ -275,14 +281,15 @@ where
                         Err(error) => Exit::Fail(on_capacity(error)),
                     }
                 }
+            } else if forward_requests(&native, cancellation) {
+                run(Arc::clone(&env)).await
             } else {
-                linked_wait(
-                    &native,
-                    cancellation,
-                    run(Arc::clone(&env)),
-                    cancellation.cancelled(),
-                )
-                .await
+                match cancellation.try_cancelled() {
+                    Ok(cancelled) => {
+                        linked_wait(&native, cancellation, run(Arc::clone(&env)), cancelled).await
+                    }
+                    Err(error) => Exit::Die(Defect::from(error)),
+                }
             };
             Ok::<_, Infallible>(outcome)
         },

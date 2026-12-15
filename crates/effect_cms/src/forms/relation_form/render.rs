@@ -133,8 +133,9 @@ fn relation_search_input(state: &RelationFormState) -> Markup {
         "data-on:keydown".to_owned(),
         format!(
             "if (evt.key === 'Enter' && !evt.isComposing) {{ evt.preventDefault(); document.getElementById({})?.click(); }}",
-            serde_json::to_string(format!("{}-search-action", value.id).as_str())
-                .unwrap_or_else(|_| "\"\"".to_owned())
+            crate::forms::localized_tabs::quoted_js_bytes(
+                format!("{}-search-action", value.id).as_bytes()
+            )
         ),
     );
     let props = InputProps {

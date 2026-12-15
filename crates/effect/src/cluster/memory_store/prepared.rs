@@ -11,8 +11,8 @@ use crate::cluster::{
     ReplyKind, SavedChunk, SavedReply, StoreCompletion, StoreMutation,
 };
 use crate::memory::{
-    Buffer, BufferView, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SlotLease,
-    SlotPool,
+    Buffer, BufferView, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot,
+    SlotLease, SlotPool,
 };
 use crate::stream::{PreparedChunkPool, PreparedChunkValues};
 use crate::{Effect, UtcMillis};
@@ -73,7 +73,7 @@ type PreparedPayload = SlotLease<'static, Buffer<'static>>;
 /// returns it to its original store.
 pub struct PreparedClusterPayloadReservation {
     /// Store identity checked before the reservation is accepted back.
-    store: Arc<Mutex<MemoryState>>,
+    store: SharedSlot<'static, Mutex<MemoryState>>,
     /// Checked-out buffer kept exclusive until publication.
     buffer: PreparedPayload,
 }
@@ -470,6 +470,7 @@ impl PreparedClusterStoreCapacity {
             .map_err(|_| MemoryError::InvalidLayout)?;
         self.activation
             .storage_bytes()?
+            .checked_add(SlotPool::<Mutex<MemoryState>>::storage_bytes(1)?)?
             .checked_add(Bytes::new(records.size()))?
             .checked_add(SlotPool::<Buffer<'static>>::storage_bytes(
                 self.payloads.get(),
@@ -1152,17 +1153,19 @@ impl MemoryClusterMessageStore {
         capacity: PreparedClusterStoreCapacity,
     ) -> Result<Self, MemoryError> {
         capacity.storage_bytes()?;
+        let mut state = Some(Mutex::new(MemoryState {
+            records: RecordIndex::Prepared(FixedVector::prepare(
+                memory.allocator(region)?,
+                capacity.records.get(),
+            )?),
+            current_owner: ActivationTable::prepare(memory, region, capacity.activation)?,
+            prepared: Some(PreparedStorage::prepare(memory, region, capacity)?),
+            next_order: Some(NonZeroU64::MIN),
+            next_claim_generation: Some(NonZeroU64::MIN),
+        }));
+        let pool = memory.slots(region, 1, |_| state.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
-            state: Arc::new(Mutex::new(MemoryState {
-                records: RecordIndex::Prepared(FixedVector::prepare(
-                    memory.allocator(region)?,
-                    capacity.records.get(),
-                )?),
-                current_owner: ActivationTable::prepare(memory, region, capacity.activation)?,
-                prepared: Some(PreparedStorage::prepare(memory, region, capacity)?),
-                next_order: Some(NonZeroU64::MIN),
-                next_claim_generation: Some(NonZeroU64::MIN),
-            })),
+            state: super::StoreState::Live(pool.checkout()?.share()),
             capacity: MessageStoreCapacity::Bounded(capacity.records),
         })
     }
@@ -1174,20 +1177,19 @@ impl MemoryClusterMessageStore {
     pub fn reserve_prepared_payload(
         &self,
     ) -> Result<PreparedClusterPayloadReservation, MemoryError> {
+        let store = self.state.try_clone()?;
         let state = self
             .state
+            .live()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let storage = state
             .prepared
             .as_ref()
             .ok_or(MemoryError::UnsupportedRunContract)?;
-        let reservation = PreparedClusterPayloadReservation {
-            store: Arc::clone(&self.state),
-            buffer: checkout_payload(&storage.payloads)?,
-        };
+        let buffer = checkout_payload(&storage.payloads)?;
         drop(state);
-        Ok(reservation)
+        Ok(PreparedClusterPayloadReservation { store, buffer })
     }
 
     /// Verifies the reservation came from this store before publishing its shared bytes.
@@ -1195,7 +1197,11 @@ impl MemoryClusterMessageStore {
         &self,
         payload: PreparedClusterPayloadReservation,
     ) -> Result<RetainedBytes, PreparedClusterStoreError> {
-        if !Arc::ptr_eq(&self.state, &payload.store) {
+        let state = self
+            .state
+            .live()
+            .map_err(PreparedClusterStoreError::Memory)?;
+        if !state.same_slot(&payload.store) {
             return Err(PreparedClusterStoreError::Memory(
                 MemoryError::UnsupportedRunContract,
             ));
@@ -1217,6 +1223,8 @@ impl MemoryClusterMessageStore {
         let payload = self.take_payload(payload)?;
         let mut state = self
             .state
+            .live()
+            .map_err(PreparedClusterStoreError::Memory)?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         accept_bytes(&mut state, self.capacity, request, payload)
@@ -1236,6 +1244,8 @@ impl MemoryClusterMessageStore {
         let payload = self.take_payload(payload)?;
         let mut state = self
             .state
+            .live()
+            .map_err(PreparedClusterStoreError::Memory)?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         save_chunk_bytes(&mut state, token, sequence, payload, now)
@@ -1255,6 +1265,8 @@ impl MemoryClusterMessageStore {
         let payload = self.take_payload(payload)?;
         let mut state = self
             .state
+            .live()
+            .map_err(PreparedClusterStoreError::Memory)?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         complete_bytes(&mut state, token, kind, payload, completed_at)
@@ -1267,6 +1279,8 @@ impl MemoryClusterMessageStore {
     ) -> Result<(), PreparedClusterStoreError> {
         let state = self
             .state
+            .live()
+            .map_err(PreparedClusterStoreError::Memory)?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.prepared.is_none() {
@@ -1287,6 +1301,8 @@ impl MemoryClusterMessageStore {
     ) -> Result<PreparedClusterClaims, PreparedClusterStoreError> {
         let mut state = self
             .state
+            .live()
+            .map_err(PreparedClusterStoreError::Memory)?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         claim(&mut state, options)
@@ -1313,6 +1329,8 @@ impl MemoryClusterMessageStore {
     ) -> Result<PreparedClusterObservation, PreparedClusterStoreError> {
         let mut state = self
             .state
+            .live()
+            .map_err(PreparedClusterStoreError::Memory)?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         observe(&mut state, (address, request), observer, after)

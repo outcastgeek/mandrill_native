@@ -7,12 +7,16 @@ use std::{fmt::Debug, num::NonZeroUsize, sync::Arc};
 ///
 /// # Errors
 /// Describes any non-successful exit.
+#[allow(clippy::needless_pass_by_value)]
 pub fn run<A: Send + 'static, E: Debug + Send + 'static>(
     program: Effect<A, E>,
 ) -> Result<A, String> {
     match futures_executor::block_on(program.run(Arc::new(()))) {
         Exit::Success(value) => Ok(value),
-        other => Err(format!("unexpected exit: {}", exit_name(other))),
+        other
+        @ (Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => {
+            Err(format!("unexpected exit: {}", exit_name(other)))
+        }
     }
 }
 fn exit_name<A, E: Debug>(exit: Exit<A, E>) -> String {
@@ -29,16 +33,23 @@ fn exit_name<A, E: Debug>(exit: Exit<A, E>) -> String {
 /// # Errors
 /// Returns request construction or cancellation admission failures.
 pub fn request(uri: &str) -> Result<Request, String> {
-    Ok(Request::from_native(
+    Request::from_native(
         http::Request::builder()
             .uri(uri)
             .body(Body::empty())
             .map_err(|e| e.to_string())?,
         Cancellation::try_new().map_err(|error| error.to_string())?,
-    ))
+    )
+    .map_err(|error| error.to_string())
+}
+/// Constructs a positive `NonZeroUsize` from a compile-time positive constant.
+#[must_use]
+pub const fn nz(value: usize) -> NonZeroUsize {
+    NonZeroUsize::MIN.saturating_add(value.saturating_sub(1))
 }
 /// Defines the request and field limits used by composition fixtures.
-pub fn policy() -> ByteFormPolicy {
+#[must_use]
+pub const fn policy() -> ByteFormPolicy {
     ByteFormPolicy {
         body: BodyLimit::new(NonZeroUsize::MIN.saturating_add(4095)),
         fields: NonZeroUsize::MIN.saturating_add(31),
@@ -48,7 +59,17 @@ pub fn policy() -> ByteFormPolicy {
         },
     }
 }
+/// Defines the action form policy used by composition fixtures.
+#[must_use]
+pub const fn action_policy() -> effect_cms::validation::ActionFormPolicy {
+    effect_cms::validation::ActionFormPolicy {
+        urlencoded: policy(),
+        query_segments: nz(16),
+        body_segments: nz(32),
+    }
+}
 /// Constructs the article resource and its routes for composition tests.
+#[must_use]
 pub fn definition() -> effect_cms::definitions::ResourceDefinition {
     use effect_cms::definitions::*;
     ResourceDefinition {

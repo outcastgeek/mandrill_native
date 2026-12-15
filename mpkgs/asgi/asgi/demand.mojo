@@ -1,17 +1,22 @@
 """Pure checked demand calculators for Rust and Mojo ASGI memory segments."""
 
-from std.sys import align_of, size_of
 from effect import (
-    Effect,
     FailureReason,
-    HasMemory,
     MemoryLayout,
     RawEffectOperation,
     RunDriver,
     RunObserver,
 )
 from effect.core.capture import UnsafeAuditedCapture
+from effect.memory.ffi_bridge import (
+    MojoWakeBox,
+    RustWakeSlot,
+    _FfiSegmentBridgeCtx,
+    _PinnedBox,
+)
+from .capabilities import HasAsgiRequestBinding
 from .config import AsgiHostCapacities, AsgiRustSegmentBudget, AsgiTokioConfig
+from .driver import _MojoAppContext, _MojoInvocationDriver
 from .errors import AsgiError
 from .ffi import (
     ASGI_OK,
@@ -20,6 +25,21 @@ from .ffi import (
     CAsgiTokioConfig,
     ffi_rust_demand,
 )
+from .host_ops import _LiveHostState
+from .memory import _RUST_SEGMENT_SLABS
+
+# Exact structural per-invocation driver slots reserved by `asgi/driver.mojo`:
+# 1 `RunCancellation` + 1 `RustWakeSlot` + 1 `_PinnedBox[_MojoInvocationDriver]`
+# + 1 `RunDriver` + 1 `RunObserver`.
+comptime _ASGI_BRIDGE_DRIVER_SLOTS_PER_INVOCATION = 5
+# Exact structural host-level slots reserved in `driver_memory`:
+# `_FfiSegmentBridgeCtx` + `_TokioRuntimeOwner` + `R.SharedServices`
+# + `_MojoAppContext` + `_LiveHostState` + `MojoWakeBox` + root `RunCancellation`
+# + optional `_ExtensionListOwner`.
+comptime _ASGI_HOST_FIXED_DRIVER_SLOTS = 8
+# Exact structural host-level drain wake slot reserved in `cleanup_memory`:
+# 1 `_PinnedBox[MojoWakeBox]` for `_HostDrainOp`.
+comptime _ASGI_HOST_FIXED_CLEANUP_SLOTS = 1
 
 
 @fieldwise_init
@@ -45,8 +65,11 @@ struct AsgiRustDemand(
     def validate_budget(
         self, budget: AsgiRustSegmentBudget
     ) -> Optional[AsgiError]:
-        if budget.alignment < self.required_alignment or (
-            budget.alignment & (budget.alignment - 1) != 0
+        if (
+            budget.alignment <= 0
+            or budget.alignment < self.required_alignment
+            or (budget.alignment & (budget.alignment - 1) != 0)
+            or budget.optional_process_bytes < 0
         ):
             return AsgiError.config()
         if (
@@ -68,6 +91,8 @@ def query_rust_demand(
     tokio_cfg: AsgiTokioConfig, capacities: AsgiHostCapacities
 ) raises AsgiError -> AsgiRustDemand:
     """Query exact lower-bound Rust partition floors with zero allocations."""
+    if not tokio_cfg.is_valid():
+        raise AsgiError.config()
     var raw = CAsgiRustDemand.zeroed()
     var status = ffi_rust_demand(
         CAsgiTokioConfig.from_config(tokio_cfg),
@@ -106,22 +131,55 @@ struct AsgiMojoDemand(
     @staticmethod
     def for_app[
         E: Movable & Deinitable,
-        R: HasMemory & Deinitable,
-    ](max_concurrent_requests: Int, max_ws_connections: Int) -> Self:
+        R: HasAsgiRequestBinding & Deinitable,
+    ](
+        max_concurrent_requests: Int,
+        max_ws_connections: Int,
+        app_driver_slots_per_invocation: Int,
+        app_cleanup_slots_per_invocation: Int,
+        enable_lifespan: Bool,
+    ) raises AsgiError -> Self:
+        if (
+            max_concurrent_requests <= 0
+            or max_ws_connections < 0
+            or app_driver_slots_per_invocation < 0
+            or app_cleanup_slots_per_invocation < 0
+        ):
+            raise AsgiError.config()
         comptime Op = RawEffectOperation[NoneType, E, R]
         comptime Drv = RunDriver[Op]
         comptime Obs = RunObserver[NoneType, FailureReason[E]]
+        comptime InvDrv = _PinnedBox[_MojoInvocationDriver[E, R]]
+        comptime AppCtx = _PinnedBox[_MojoAppContext[E, R]]
+        comptime HostState = _LiveHostState[E, R]
+        comptime WakeBox = _PinnedBox[MojoWakeBox]
+        comptime SegBridge = _PinnedBox[
+            _FfiSegmentBridgeCtx[_RUST_SEGMENT_SLABS]
+        ]
         var layout = (
             MemoryLayout.of[Op]()
             .maximum(MemoryLayout.of[Drv]())
             .maximum(MemoryLayout.of[Obs]())
-            .maximum(MemoryLayout(256, 64))
+            .maximum(MemoryLayout.of[InvDrv]())
+            .maximum(MemoryLayout.of[AppCtx]())
+            .maximum(MemoryLayout.of[HostState]())
+            .maximum(MemoryLayout.of[R.SharedServices]())
+            .maximum(MemoryLayout.of[WakeBox]())
+            .maximum(MemoryLayout.of[RustWakeSlot]())
+            .maximum(MemoryLayout.of[SegBridge]())
         )
-        var total_active = max(
-            1, max_concurrent_requests + max_ws_connections + 2
+        var active_invocations = (
+            max_concurrent_requests + max_ws_connections + Int(enable_lifespan)
         )
-        return Self(
-            layout,
-            total_active * 32,
-            total_active * 16,
+        var driver_per_inv = (
+            _ASGI_BRIDGE_DRIVER_SLOTS_PER_INVOCATION
+            + app_driver_slots_per_invocation
         )
+        var min_driver = (
+            _ASGI_HOST_FIXED_DRIVER_SLOTS + active_invocations * driver_per_inv
+        )
+        var min_cleanup = (
+            _ASGI_HOST_FIXED_CLEANUP_SLOTS
+            + active_invocations * app_cleanup_slots_per_invocation
+        )
+        return Self(layout, min_driver, min_cleanup)

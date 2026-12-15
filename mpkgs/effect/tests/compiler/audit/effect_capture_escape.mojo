@@ -33,6 +33,6 @@ def make(mut storage: PreparedMemory) -> Effect[Int, Int, Env]:
 
 
 def main() raises:
-    var storage = PreparedMemory(2)
+    var storage = PreparedMemory(2, 512)
     var recipe = make(storage)
     _ = recipe^

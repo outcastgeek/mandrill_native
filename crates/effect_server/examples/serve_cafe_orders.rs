@@ -1,4 +1,5 @@
 //! Retrieve customer 7's saved order 42 as HTML and JSON over a finite HTTP/1 host.
+//!
 //! Run with
 //! `CAFE_CHUNK_BYTES=4096 CAFE_JSON_BYTES=1024 CAFE_TELEMETRY_CAPACITY=8 CAFE_DRAIN_MS=3000 cargo +1.100.0 run -p effect-server --example serve_cafe_orders`.
 //! The caller chooses the bounded frame size and graceful-drain deadline. The finite run
@@ -11,6 +12,7 @@
 //! The supplied record catalog projects `R = ()` and `Infallible` explicitly into the café's
 //! request environment/error channel; absence and authorization remain separate domain failures.
 
+#[allow(clippy::redundant_pub_crate)]
 #[path = "../../effect/examples/support/program_memory.rs"]
 mod program_memory;
 
@@ -34,6 +36,7 @@ use effect_server::{
     Reply, Request, ResourceValidators, Route, Scalar, Server, ServerError, endpoint, pipeline,
     registered, reply, representations, route, router, routes, server,
 };
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,7 +81,7 @@ struct CoffeeOrder {
 }
 /// Native input/transport failures and domain rejection remain distinct.
 #[derive(Debug)]
-pub(crate) enum CafeError {
+pub enum CafeError {
     /// Structured HTTP/native failure.
     Http(ServerError),
     /// A checked native telemetry operation failed.
@@ -191,6 +194,7 @@ fn health_endpoint() -> Endpoint<CafeError, Cafe> {
     endpoint! {effect(health_reply())}
 }
 /// Record safe method metadata in the selected request span before endpoint work.
+#[allow(clippy::needless_pass_by_value)]
 fn begin_request(request: Request) -> Effect<(), CafeError, Cafe> {
     otel! {
         event; name: "cafe.request.started",
@@ -201,6 +205,7 @@ fn begin_request(request: Request) -> Effect<(), CafeError, Cafe> {
     }
 }
 /// Borrow the original outcome only while selecting owned telemetry; release remains awaited.
+#[allow(clippy::needless_pass_by_value)]
 fn record_request_outcome(
     _request: Request,
     outcome: effect::PrimaryOutcomeRef<'_, CafeError>,
@@ -231,24 +236,38 @@ pub(crate) fn describe(
     let cafe_routes = routes! {include(orders);};
     let binding = server! {
         request_binding; body: |request: Request| {
-        service! {
-            env: move |root: &Cafe| {
-            Arc::new(Cafe {
-                recipes: Arc::clone(&root.recipes),
-                host_execution: Arc::clone(&root.host_execution),
-                host_frames: Arc::clone(&root.host_frames),
-                telemetry: root.telemetry.clone(),
-                json: root.json,
-                cancellation: request.cancellation().clone(),
-                customer: request
-                    .headers()
-                    .get(http::header::AUTHORIZATION)
-                    .filter(|value| value.as_bytes() == b"Bearer cafe-demo-customer-7")
-                    .map(|_| CustomerId(7)),
-                request: request.clone(),
-            })
-        }, }
-    }, };
+            effect::effect! {
+                bind;
+                program: service! {
+                    env: move |root: &Cafe| -> Result<Arc<Cafe>, CafeError> {
+                        Ok(Arc::new(Cafe {
+                            recipes: Arc::clone(&root.recipes),
+                            host_execution: Arc::clone(&root.host_execution),
+                            host_frames: Arc::clone(&root.host_frames),
+                            telemetry: root
+                                .telemetry
+                                .try_clone()
+                                .map_err(|error| CafeError::Http(ServerError::Memory(error)))?,
+                            json: root.json,
+                            cancellation: request
+                                .cancellation()
+                                .try_clone()
+                                .map_err(|error| CafeError::Http(ServerError::Memory(error)))?,
+                            customer: request
+                                .headers()
+                                .get(http::header::AUTHORIZATION)
+                                .filter(|value| value.as_bytes() == b"Bearer cafe-demo-customer-7")
+                                .map(|_| CustomerId(7)),
+                            request: request
+                                .try_clone()
+                                .map_err(|error| CafeError::Http(ServerError::Memory(error)))?,
+                        }))
+                    },
+                },
+                body: |resolved| effect::effect_from_result! { once; result: resolved, },
+            }
+        },
+    };
     let policy = server! { policy; body_policy: body, host_policy: host, native_error: CafeError::Http, on_error: error_reply, };
     let server = server! { policy: policy, environment: binding, listen: std::net::SocketAddr::from(([127,0,0,1],0)), protocols: protocols, routes: cafe_routes, }?;
     let propagation = effect_otel::Propagation::new(
@@ -317,7 +336,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let logs = opentelemetry_sdk::logs::SdkLoggerProvider::builder().build();
     let root = cafe_runtime::environment_with(
         runtime.clone(),
-        BorrowedProviders::new(&traces, &metrics, &logs),
+        BorrowedProviders::new(&traces, &metrics, &logs)?,
         order_policy(json_bytes),
         TelemetryCapacity {
             active_spans: telemetry,
@@ -345,7 +364,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for media in ["text/html", "application/json"] {
                         let request = format!("GET {link} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer cafe-demo-customer-7\r\nAccept: {media}\r\nConnection: close\r\n\r\n");
                         let response = exchange(host.address, &request).await?;
-                        use std::io::Write;
                         writeln!(std::io::stdout().lock(), "{response}").map_err(ServerError::Io)?;
                     }
                     Ok::<_, ServerError>(())
@@ -356,7 +374,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exit = runtime.block_on(effect! { run; program: &execution, environment: root.clone(), });
     runtime.block_on(drain_providers(&root))?;
     traces.force_flush()?;
-    use std::io::Write;
     writeln!(
         std::io::stdout().lock(),
         "completed café spans: {}",

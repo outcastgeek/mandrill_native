@@ -2,8 +2,8 @@
 
 use super::internal::journal::JournalError;
 use super::{Transaction, TransactionDomain, TransactionDomainError, TxRef, TxValue};
-use crate::{Chunk, Effect, Exit, Stream};
-use crate::{effect, effect_map, effect_sync, effect_try_future, effect_try_sync};
+use crate::{Chunk, Defect, Effect, Exit, Stream};
+use crate::{effect, effect_future, effect_map, effect_sync, effect_try_sync};
 use event_listener::Event;
 use futures_util::future::select;
 use std::sync::{
@@ -264,20 +264,28 @@ impl<T: TxValue> TxSubscription<T> {
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn next<R: Send + Sync + 'static>(&self) -> Effect<Arc<T>, TxSubscriptionError, R> {
         let subscription = self.clone();
-        effect_try_future! { body: move |cancellation| {
+        effect_future! { exit_with_context; body: move |_: Arc<R>, native| {
             let subscription = subscription.clone();
             async move {
+                let context = match native.into_admitted() {
+                    Ok(context) => context,
+                    Err(error) => return Exit::Die(Defect::from(error)),
+                };
+                let cancellation = &context.cancellation;
                 loop {
                     if subscription.inner.disposed.load(Ordering::Acquire) {
-                        return Err(TxSubscriptionError::Disposed);
+                        return Exit::Fail(TxSubscriptionError::Disposed);
                     }
                     let listener = subscription.inner.cell.changed().listen();
                     let closed = subscription.inner.closed.listen();
-                    let (version, value) = subscription
+                    let (version, value) = match subscription
                         .inner
                         .cell
                         .inspect_committed()
-                        .map_err(map_error)?;
+                    {
+                        Ok(value) => value,
+                        Err(error) => return Exit::Fail(map_error(error)),
+                    };
                     {
                         let mut cursor = subscription
                             .inner
@@ -287,23 +295,27 @@ impl<T: TxValue> TxSubscription<T> {
                         if version > *cursor {
                             *cursor = version;
                             drop(cursor);
-                            return Ok(value);
+                            return Exit::Success(value);
                         }
                         drop(cursor);
                     }
                     if subscription.inner.disposed.load(Ordering::Acquire) {
-                        return Err(TxSubscriptionError::Disposed);
+                        return Exit::Fail(TxSubscriptionError::Disposed);
                     }
+                    let cancelled = match cancellation.try_cancelled() {
+                        Ok(cancelled) => cancelled,
+                        Err(error) => return Exit::Die(Defect::from(error)),
+                    };
                     let _ = select(
                         std::pin::pin!(listener),
-                        std::pin::pin!(select(std::pin::pin!(closed), std::pin::pin!(cancellation.cancelled()))),
+                        std::pin::pin!(select(std::pin::pin!(closed), std::pin::pin!(cancelled))),
                     )
                     .await;
                     if cancellation.is_requested() {
-                        return Err(TxSubscriptionError::Cancelled);
+                        return Exit::Fail(TxSubscriptionError::Cancelled);
                     }
                 }
             }
-        }, on_error: std::convert::identity, }
+        }, }
     }
 }

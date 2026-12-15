@@ -9,34 +9,44 @@ publish = false
 name = "asgi_server"
 crate-type = ["rlib", "staticlib"]
 
+[features]
+default = []
+otel = ["dep:effect-otel", "dep:effect-tracing", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing", "effect-otel/server"]
+
 [dependencies]
+mojo-effect-bridge = { path = "../../../native_build/mojo_effect_bridge" }
 effect = { path = "../../../crates/effect" }
 effect-macros = { path = "../../../crates/effect_macros" }
 effect-tokio = { path = "../../../crates/effect_tokio" }
 effect-server = { path = "../../../crates/effect_server", features = ["http1", "http2", "websocket"] }
+effect-otel = { path = "../../../crates/effect_otel", optional = true }
+effect-tracing = { path = "../../../crates/effect_tracing", optional = true }
 native-interop = { path = "../../../crates/native_interop" }
-axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "http2", "ws"] }
-bytes = "1.12.1"
+opentelemetry = { version = "0.32.0", default-features = false, optional = true }
+opentelemetry_sdk = { version = "0.32.1", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
+tracing = { version = "0.1.44", optional = true }
 futures-core = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await", "sink"] }
-http = "1.5.0"
 http-body = "1.1.0"
-http-body-util = "0.1.5"
 percent-encoding = "2.3.2"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "signal"] }
-tower = { version = "0.5.3", default-features = false, features = ["util"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
 
 [dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "http2", "ws"] }
+bytes = "1.12.1"
 h2 = "0.4.20"
+http = "1.5.0"
+http-body-util = "0.1.5"
 hyper = { version = "1.12.0", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 tokio-tungstenite = "0.29.0"
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tungstenite = "0.29.0"
 
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 debug = false
 
 [lints.rust]

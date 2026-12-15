@@ -55,7 +55,7 @@ def run_case(context: DeviceContext[], cancel: Bool) raises:
     ](Capture(host.try_clone()), 0, construction)
     assert_equal(host.usage().active, 0)
     var env = Environment(
-        PreparedMemory(64, 16384), PreparedMemory(0), provider.try_clone()
+        PreparedMemory(64, 16384), PreparedMemory(0, 512), provider.try_clone()
     )
     var driver, observer = start_effect(Errors(), program^, env^).take()
     assert_false(driver.poll())
@@ -92,7 +92,7 @@ def successful(context: DeviceContext[]) raises:
         Capture, Work, Environment, make, gpu_error, memory_error
     ](Capture(host.try_clone()), 0, construction)
     var env = Environment(
-        PreparedMemory(64, 16384), PreparedMemory(0), provider.try_clone()
+        PreparedMemory(64, 16384), PreparedMemory(0, 512), provider.try_clone()
     )
     var driver, observer = start_effect(Errors(), program^, env^).take()
     assert_false(driver.poll())

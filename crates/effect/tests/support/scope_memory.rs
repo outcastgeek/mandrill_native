@@ -24,6 +24,7 @@ pub struct ScopeMemory<E: Send + 'static> {
 impl<E: Send + 'static> ScopeMemory<E> {
     #[allow(
         dead_code,
+        clippy::missing_errors_doc,
         reason = "standalone consumers can select their existing process backing"
     )]
     /// Provision sequential scope fixtures with explicit finalizer and scope counts.
@@ -40,6 +41,7 @@ impl<E: Send + 'static> ScopeMemory<E> {
     }
     #[allow(
         dead_code,
+        clippy::missing_errors_doc,
         reason = "scoped control-flow fixtures explicitly fund checkpoint suffixes"
     )]
     /// Provision sequential scope fixtures with explicit finalizer and checkpoint limits.
@@ -49,7 +51,7 @@ impl<E: Send + 'static> ScopeMemory<E> {
     ) -> Result<Self, MemoryError> {
         Self::prepare_inner(limits, scopes, false, None)
     }
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::missing_errors_doc)]
     /// Provision scope fixtures with child cancellation groups for parallel execution.
     pub fn prepare_parallel(finalizers: usize, scopes: usize) -> Result<Self, MemoryError> {
         Self::prepare_inner(
@@ -64,6 +66,7 @@ impl<E: Send + 'static> ScopeMemory<E> {
     }
     #[allow(
         dead_code,
+        clippy::missing_errors_doc,
         reason = "only the named standalone consumer fixtures supply process backing"
     )]
     /// Provision scope fixtures in the supplied process region with selected parallel support.
@@ -86,6 +89,7 @@ impl<E: Send + 'static> ScopeMemory<E> {
 
     #[allow(
         dead_code,
+        clippy::missing_errors_doc,
         reason = "the mixed fixture funds a loop checkpoint and a separate scope per fork"
     )]
     /// Provision parallel scope fixtures with explicit limits in the supplied process region.
@@ -129,8 +133,8 @@ impl<E: Send + 'static> ScopeMemory<E> {
                 region,
                 64,
                 64,
-                std::num::NonZeroUsize::new(16).unwrap(),
-                std::num::NonZeroUsize::new(32).unwrap(),
+                std::num::NonZeroUsize::new(16).ok_or(MemoryError::InvalidLayout)?,
+                std::num::NonZeroUsize::new(32).ok_or(MemoryError::InvalidLayout)?,
             )?
         } else {
             frames
@@ -161,6 +165,7 @@ impl<E: Send + 'static> ScopeMemory<E> {
         })
     }
     /// Admit recipe construction against this fixture pool with the selected capacity mapping.
+    #[allow(clippy::missing_errors_doc)]
     pub fn construction<R: Send + Sync + 'static>(
         &self,
         on_capacity: fn(MemoryError) -> E,
@@ -170,6 +175,10 @@ impl<E: Send + 'static> ScopeMemory<E> {
     }
     #[allow(
         dead_code,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::missing_panics_doc,
         reason = "shared by fixtures that exercise different run entry points"
     )]
     /// Create owned run handles using the fixture execution frames.
@@ -186,6 +195,10 @@ impl<E: Send + 'static> ScopeMemory<E> {
     }
     #[allow(
         dead_code,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::missing_panics_doc,
         reason = "shared by fixtures that exercise different run entry points"
     )]
     /// Create cancellable owned run handles using the fixture execution frames.

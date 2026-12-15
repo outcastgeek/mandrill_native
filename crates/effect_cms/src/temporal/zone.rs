@@ -105,8 +105,7 @@ impl TemporalZone {
             Self::Iana(tz) => tz
                 .offset_from_utc_datetime(&utc)
                 .abbreviation()
-                .unwrap_or_default()
-                .to_owned(),
+                .map_or_else(String::new, str::to_owned),
             Self::Fixed { name, offset } => {
                 let label = name.trim();
                 if label.is_empty() {
@@ -355,7 +354,7 @@ impl ZonedDateTime {
     /// wall-clock normalization applies.
     #[must_use]
     pub(crate) fn start_of_day(&self) -> DateTime<Utc> {
-        let midnight = self.local.date().and_hms_opt(0, 0, 0).unwrap_or(self.local);
+        let midnight = self.local.date().and_time(chrono::NaiveTime::MIN);
         self.zone.wall_clock_instant(midnight)
     }
 }

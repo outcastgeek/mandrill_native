@@ -23,6 +23,7 @@ from effect.memory.storage import (
     Reservation,
     MemoryError,
     ErasedLease,
+    _checked_add,
 )
 from effect.memory.buffer import PreparedValues
 from effect.memory._step_frames import _PreparedStepFrames
@@ -81,13 +82,11 @@ def _observation_failure[
     if error.code == DeferredError.Memory:
         return _physical_failure[E](MemoryError(error.memory_code), mapper)
     elif error.code == DeferredError.Consumed:
-        defect = Defect.library(LibraryDefect.FiberOutcomeConsumed, code=2211)
+        defect = Defect.library(LibraryDefect.FiberOutcomeConsumed)
     elif error.code == DeferredError.Shared:
-        defect = Defect.library(LibraryDefect.FiberOutcomeShared, code=2211)
+        defect = Defect.library(LibraryDefect.FiberOutcomeShared)
     else:
-        defect = Defect.library(
-            LibraryDefect.FiberObservationOwnership, code=2211
-        )
+        defect = Defect.library(LibraryDefect.FiberObservationOwnership)
     return FailureReason[E].defected(defect^)
 
 
@@ -548,9 +547,7 @@ struct _RunCommand[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=2210)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if self.kind == 1:
@@ -689,10 +686,11 @@ struct _RunCommand[
         self.request_interrupt()
         var context = RunContext()
         context.request_cancel()
-        # Poll transports all command failures inside Outcome. Join its
-        # nonraising cooperative drain before releasing accepted command data.
-        var task = create_task(_drain_command(self, context))
-        _ = task.wait()
+        # Try a zero-allocation synchronous poll first; only fall back to the
+        # cooperative drain when accepted command work remains pending.
+        if not _poll_operation(self, context):
+            var task = create_task(_drain_command(self, context))
+            _ = task.wait()
         return self.driver_lost()
 
 
@@ -772,12 +770,25 @@ struct _NativeBound[
         if index < capacity:
             self.records._unsafe_append_reserved(self.make_row(index))
             return index
-        if capacity > Int.max // 2:
+        if capacity == Int.max:
             raise MemoryError(MemoryError.ArithmeticOverflow)
-        capacity = max(1, capacity * 2)
-        var records = PreparedValues[SharedSlot[Self.Record]](
-            self.controls, capacity
+        var required = _checked_add(index, 1)
+        var target = (
+            max(required, capacity * 2) if capacity
+            <= Int.max // 2 else required
         )
+        var records: PreparedValues[SharedSlot[Self.Record]]
+        try:
+            records = PreparedValues[SharedSlot[Self.Record]](
+                self.controls, target
+            )
+        except error:
+            if target > required:
+                records = PreparedValues[SharedSlot[Self.Record]](
+                    self.controls, required
+                )
+            else:
+                raise error^
         var record = self.make_row(index)
         while len(self.records):
             var previous = self.records.pop_front()

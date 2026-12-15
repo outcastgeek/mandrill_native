@@ -5,6 +5,7 @@ from std.utils.lock import BlockingScopedLock
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.outcome import Outcome
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     PreparedMemory,
     Partition,
@@ -400,7 +401,7 @@ struct WebSocketMemory[S: WebSocket](Movable, UnsafeAuditedCapture):
             PreparedMemory.storage_bytes(
                 capacity.connections,
                 size_of[_Inner[Self.S]](),
-                max(64, align_of[_Inner[Self.S]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_Inner[Self.S]]()),
             ),
         )
         return _checked_add(
@@ -442,7 +443,7 @@ struct WebSocketMemory[S: WebSocket](Movable, UnsafeAuditedCapture):
             Partition[_OwnersRegion](
                 capacity.connections,
                 size_of[_Inner[Self.S]](),
-                max(64, align_of[_Inner[Self.S]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_Inner[Self.S]]()),
             )
         )
         var messages = _prepare_rows[UInt8, _MessagesRegion](

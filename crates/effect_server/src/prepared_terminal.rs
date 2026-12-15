@@ -259,6 +259,19 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TerminalPool<E, R> {
         SlotPool::<State<E, R>>::storage_bytes(hosts)?.checked_add(per_host.checked_mul(hosts)?)
     }
 
+    /// Exact fresh-partition demand (including allocator headers & alignment) for preparing
+    /// `TerminalPool`.
+    fn partition_demand(
+        hosts: usize,
+        records: usize,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        use crate::partition_demand::{fixed_vector_demand, slot_pool_demand};
+        let _ = Self::storage_bytes(hosts, records)?;
+        let per_host = slot_pool_demand::<EntryPayload<E, R>>(records)?
+            .checked_add(fixed_vector_demand::<Entry<E, R>>(records)?)?;
+        slot_pool_demand::<State<E, R>>(hosts)?.checked_add(per_host.checked_mul(hosts)?)
+    }
+
     /// Prepare independent terminal states and their empty entry registries in the selected region.
     pub(crate) fn prepare(
         memory: &PreparedMemory<'static>,
@@ -672,12 +685,139 @@ pub struct PreparedRequestControlCapacity {
 pub struct PreparedConnectionTaskDemand {
     /// Graph frame, root, provider and operation demand; provider backing is selected by R.
     pub graph: effect::__private::prepared_graph::Demand,
-    /// Selected-region fixed driver vector payload, excluding allocator overhead.
+    /// Selected-region fixed driver vector, plan frame, and selection-owner payload, excluding allocator overhead.
     pub driver_bytes: effect::memory::Bytes,
-    /// Startup System Arc controls for the selected plan and selection owner.
+    /// Legacy startup System Arc controls; regional ownership reports zero here.
     pub startup_arc_controls: usize,
-    /// Arc payload sizes only; standard-library headers and allocator overhead are additional.
+    /// Legacy startup Arc payload bytes; regional ownership reports zero bytes here.
     pub startup_arc_payload_bytes: effect::memory::Bytes,
+}
+impl PreparedConnectionTaskDemand {
+    /// Minimum generated-graph context count required for each prepared connection task.
+    pub const MIN_CONTEXTS: usize = 2;
+    /// Minimum generated-graph cancellation-listener count required for each prepared connection task.
+    pub const MIN_LISTENERS: usize = 2;
+}
+/// Exact execution-runtime capacities and compiler-derived frame layouts required by
+/// [`PreparedServer::with_host`] and its internal host/request lifecycle machinery.
+///
+/// Caller-provided endpoint bodies, middleware closures, response hooks, and application
+/// scopes add to these host baselines via `Layout` envelopes and checked sums.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedHostExecutionDemand {
+    /// Exact `EffectConstruction` recipe frame layout covering internal host/request recipes and `HostScopes`.
+    pub recipe_frame_layout: std::alloc::Layout,
+    /// Minimum simultaneous `EffectConstruction` recipe frames required by host + concurrent requests.
+    pub recipe_frames: usize,
+    /// Exact `RunFrames` work-frame layout covering internal host/request futures and continuations.
+    pub work_frame_layout: std::alloc::Layout,
+    /// Minimum simultaneous `RunFrames` work frames required by host + concurrent requests.
+    pub work_frames: usize,
+    /// Exact `RunFrames` cleanup-frame layout covering internal host/request cleanup futures & scope close.
+    pub cleanup_run_frame_layout: std::alloc::Layout,
+    /// Minimum simultaneous `RunFrames` cleanup frames required by host + concurrent requests.
+    pub cleanup_run_frames: usize,
+    /// Exact `PreparedScopePool` callback frame layout for internal host/request scope dispatch.
+    pub scope_callback_frame_layout: std::alloc::Layout,
+    /// Minimum simultaneous `PreparedScopePool` callback frames.
+    pub scope_callback_frames: usize,
+    /// Minimum simultaneous `PreparedScopePool` scopes (`HOST_SCOPES + SCOPES_PER_REQUEST * request_slots`).
+    pub scopes: usize,
+    /// Exact baseline `PreparedScopeLimits` (root finalizers and detached suffix segments per scope).
+    pub scope_limits: effect::PreparedScopeLimits,
+    /// Exact `PreparedCleanupPool` buffer count (`HOST_CLEANUP_BUFFERS + 2 * connections + 2 * request_slots`).
+    pub cleanup_buffers: usize,
+    /// Exact retained failure entries per `PreparedCleanupPool` buffer.
+    pub cleanup_entries_per_buffer: usize,
+    /// Exact `PreparedCleanupConfig` frame layout (`PreparedCleanupPool::<E>::frame_layout()`).
+    pub cleanup_frame_layout: std::alloc::Layout,
+    /// Exact return-listener count required on `PreparedCleanupConfig` (`CLEANUP_RETURN_LISTENERS_PER_HOST`).
+    pub cleanup_return_listeners: usize,
+    /// Minimum detached cancellation slots required in `RunFrames`.
+    pub detached_cancellation_slots: usize,
+    /// Minimum child cancellation nodes required in `RunFrames`.
+    pub child_cancellation_nodes: usize,
+    /// Minimum child cancellation parent groups required in `RunFrames`.
+    pub child_cancellation_groups: usize,
+    /// Minimum child cancellation links per parent group required in `RunFrames`.
+    pub child_cancellation_links_per_group: usize,
+    /// Minimum cancellation listeners per cancellation slot required in `RunFrames`.
+    pub cancellation_listeners_per_slot: usize,
+    /// Minimum `PreparedPanicPool` slots required by host + scope checkout/body catch sites.
+    pub panic_slots: usize,
+    /// Exact result-frame layout for [`PreparedServer::result_frame_layout`].
+    pub result_frame_layout: std::alloc::Layout,
+    /// Exact result frames required per `PreparedServer::with_host` invocation.
+    pub result_frames: usize,
+    /// Exact body completion records reserved per concurrent request slot (`BODY_RECORDS_PER_REQUEST`).
+    pub body_records_per_request: usize,
+    /// Exact builtin request metadata snapshots required per concurrent request slot (`REQUEST_SNAPSHOTS_PER_REQUEST`).
+    pub request_snapshots_per_request: usize,
+}
+impl PreparedHostExecutionDemand {
+    /// Body completion records reserved per concurrent request slot (1 outer + 2 error + 2 first-inner).
+    pub const BODY_RECORDS_PER_REQUEST: usize = 5;
+    /// Builtin request metadata snapshots required per concurrent request slot.
+    pub const REQUEST_SNAPSHOTS_PER_REQUEST: usize = 4;
+    /// Result frames reserved per `PreparedServer::with_host` invocation.
+    pub const RESULT_FRAMES_PER_HOST: usize = 1;
+    /// Return listeners subscribed on `PreparedCleanupConfig` per `PreparedServer::with_host` invocation.
+    pub const CLEANUP_RETURN_LISTENERS_PER_HOST: usize = 1;
+    /// Root host scope count per `PreparedServer::with_host` invocation.
+    pub const HOST_SCOPES: usize = 1;
+    /// Maximum simultaneous nested scopes owned per concurrent request (outer + middleware + endpoint).
+    pub const SCOPES_PER_REQUEST: usize = 3;
+    /// Host startup cleanup buffers (`2` serving + `1` host).
+    pub const HOST_CLEANUP_BUFFERS: usize = 3;
+    /// Cleanup buffers reserved per active connection (`try_reserve_pair`).
+    pub const CLEANUP_BUFFERS_PER_CONNECTION: usize = 2;
+    /// Cleanup buffers reserved per active request.
+    pub const CLEANUP_BUFFERS_PER_REQUEST: usize = 2;
+    /// `evaluate_frames` root work frames: `1` `ParallelContextReservation` + `2` `PreparedNestedReservation`.
+    const WORK_FRAMES_EVALUATE_ROOT: usize = 3;
+    /// `Effect::prepare_native` + `FutureReservation` peak work frames per active `native_once_in`
+    /// (`1` `RegionNativeStart` + `4` `InstrumentationReservation` + `2` `FutureReservation`).
+    const WORK_FRAMES_PER_NATIVE_FUTURE: usize = 7;
+    /// `Effect::uninterruptible_with_storage` peak work frames
+    /// (`1` `RegionNativeStart` + `4` `InstrumentationReservation` + `1` `ProtectedFinish`).
+    const WORK_FRAMES_PER_UNINTERRUPTIBLE: usize = 6;
+    /// `Scope::fork` work frames per forked task (`1` `ParallelContextReservation` + `2` `PreparedNestedReservation`).
+    const WORK_FRAMES_PER_FORK: usize = 3;
+    /// `NativeContext::run_effect_in_context` work frames (`2` `PreparedNestedReservation` + `4` `InstrumentationReservation`).
+    const WORK_FRAMES_PER_RUN_IN_CONTEXT: usize = 6;
+    /// Simultaneous unprotected host-root work frames (`cleanup: false`) across `evaluate_frames` (`3`),
+    /// `Scope::scoped` (`7`), `run_host_invocation` (`7` + `6`), `serving` fork/outer uninterruptible
+    /// (`3` + `6` + `6` `run_in_context` + `1` `try_protected`), and `use_host` (`3` + `7` + `6`),
+    /// plus `2` `try_protected` slots for host teardown `join`/`interrupt`.
+    const HOST_WORK_FRAMES: usize = Self::WORK_FRAMES_EVALUATE_ROOT
+        + Self::WORK_FRAMES_PER_NATIVE_FUTURE
+        + (Self::WORK_FRAMES_PER_NATIVE_FUTURE + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT)
+        + (Self::WORK_FRAMES_PER_FORK
+            + Self::WORK_FRAMES_PER_UNINTERRUPTIBLE
+            + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT
+            + 1)
+        + (Self::WORK_FRAMES_PER_FORK
+            + Self::WORK_FRAMES_PER_NATIVE_FUTURE
+            + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT)
+        + 2;
+    /// Simultaneous unprotected work frames per active connection (`fork` + outer `uninterruptible` + `try_protected`).
+    const WORK_FRAMES_PER_CONNECTION: usize =
+        Self::WORK_FRAMES_PER_FORK + Self::WORK_FRAMES_PER_UNINTERRUPTIBLE + 1;
+    /// Simultaneous unprotected work frames per active request: `2` unprotected stages (`selection`/`endpoint`),
+    /// `2` forked fibers, and `2` nested `run_in_context` awaits.
+    const WORK_FRAMES_PER_REQUEST: usize = (2 * Self::WORK_FRAMES_PER_NATIVE_FUTURE)
+        + (2 * Self::WORK_FRAMES_PER_FORK)
+        + (2 * Self::WORK_FRAMES_PER_RUN_IN_CONTEXT);
+    /// Protected (`cleanup: true`) host-root work frames inside `effect_uninterruptible!`:
+    /// `serving` (`7` future + `6` `run_in_context`) + teardown `join` (`7` + `6`) + `interrupt` (`7` + `6`).
+    const HOST_CLEANUP_RUN_FRAMES: usize =
+        3 * (Self::WORK_FRAMES_PER_NATIVE_FUTURE + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT);
+    /// Protected (`cleanup: true`) work frames per active connection (`native_once_in` + `run_in_context` join/dispatch).
+    const CLEANUP_RUN_FRAMES_PER_CONNECTION: usize =
+        Self::WORK_FRAMES_PER_NATIVE_FUTURE + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT;
+    /// Protected (`cleanup: true`) work frames per active request (`execute_native` + `on_error`/`observation` + `run_in_context`).
+    const CLEANUP_RUN_FRAMES_PER_REQUEST: usize =
+        (2 * Self::WORK_FRAMES_PER_NATIVE_FUTURE) + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT;
 }
 /// One-shot companion for prepared endpoints and finite lifecycle records.
 ///
@@ -691,11 +831,11 @@ pub struct PreparedServer<E: Send + 'static, R: Send + Sync + 'static> {
     /// Caller-selected frame pool for retaining published host results.
     result_frames: FramePool<'static>,
     /// Shared prepared configuration for request cleanup.
-    cleanup: Arc<effect::PreparedCleanupConfig<E>>,
+    cleanup: effect::PreparedCleanupConfig<E>,
     /// Selected dispatch for prepared native request tasks, when provisioned.
     native_tasks: Option<Arc<dyn crate::prepared_native_task::NativeTaskDispatch<E, R>>>,
     /// Selected prepared connection-task configuration, when provisioned.
-    connection_tasks: Option<Arc<crate::host::PreparedConnectionSelection<E, R>>>,
+    connection_tasks: Option<crate::host::PreparedConnectionSelectionOwner<E, R>>,
     /// Terminal origin count selected when the server was prepared.
     terminal_capacity: usize,
     /// Whether a nonzero connection count requires prepared connection resources.
@@ -795,29 +935,17 @@ where
             Some(controls),
         )
     }
-    /// Startup System Arc controls including inner responses and two controls
-    /// per prepared middleware run cell.
+    /// Legacy startup System Arc controls for request controls (now zero; all regional).
     ///
     /// # Errors
     ///
-    /// Returns arithmetic overflow if the selected request and middleware
-    /// System Arc control count cannot be represented.
+    /// Returns arithmetic overflow or invalid layout if request-control demand cannot be represented.
     pub fn request_control_startup_arc_controls_with(
         capacity: PreparedHostCapacity,
         controls: PreparedRequestControlCapacity,
     ) -> Result<usize, MemoryError> {
-        capacity
-            .connections
-            .checked_mul(capacity.requests_per_connection)
-            .and_then(|count| {
-                controls
-                    .inner_responses
-                    .checked_mul(3)
-                    .and_then(|inner| inner.checked_add(2))
-                    .and_then(|per_request| count.checked_mul(per_request))
-            })
-            .and_then(|count| count.checked_add(1))
-            .ok_or(MemoryError::ArithmeticOverflow)
+        let _ = Self::request_control_region_bytes_with(capacity, controls)?;
+        Ok(0)
     }
     /// Region payload for the host's independently owned body controls.
     ///
@@ -885,31 +1013,26 @@ where
             server.observer_count(),
         )
     }
-    /// One startup System Arc is used for the host observer-batch pool.
+    /// Legacy startup System Arc controls for the observer-batch pool (now zero; regional).
     #[must_use]
     pub const fn observer_batch_startup_arc_controls() -> usize {
-        1
+        0
     }
     /// Pool Arc payload layout, excluding its Arc header and allocator rounding.
     #[must_use]
     pub const fn observer_batch_arc_payload_layout() -> std::alloc::Layout {
         crate::prepared_observers::ObserverBatchPool::<E, R>::arc_payload_layout()
     }
-    /// Startup System Arc controls for the request-control registry and records.
+    /// Legacy startup System Arc controls for the request-control registry and records (now zero; regional).
     ///
     /// # Errors
     ///
-    /// Returns arithmetic overflow if the selected request-control System Arc
-    /// count cannot be represented.
+    /// Returns arithmetic overflow or invalid layout if request-control demand cannot be represented.
     pub fn request_control_startup_arc_controls(
         capacity: PreparedHostCapacity,
     ) -> Result<usize, MemoryError> {
-        capacity
-            .connections
-            .checked_mul(capacity.requests_per_connection)
-            .and_then(|count| count.checked_mul(2))
-            .and_then(|count| count.checked_add(1))
-            .ok_or(MemoryError::ArithmeticOverflow)
+        let _ = Self::request_control_region_bytes(capacity)?;
+        Ok(0)
     }
     /// Exact result-frame layout for this host's chosen successful value.
     #[must_use]
@@ -941,6 +1064,255 @@ where
                 capacity.connections, capacity.requests_per_connection, capacity.children_per_connection,
             )?)?
             .checked_add(TerminalPool::<E, R>::storage_bytes(1, capacity.terminal_origins)?)
+    }
+    /// Exact fresh-partition demand (bytes, alignment, and allocation count, including every
+    /// internal `RegionAllocator` header and alignment charge) for the host tables prepared by
+    /// `prepare_with_request_controls`.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout if any host table demand cannot be represented.
+    pub fn host_partition_demand_with_request_controls(
+        capacity: PreparedHostCapacity,
+        controls: PreparedRequestControlCapacity,
+        observers: usize,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        let requests = capacity
+            .connections
+            .checked_mul(capacity.requests_per_connection)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        crate::prepared_native_slot::NativeSlotRegistry::<E, R>::partition_demand(requests)?
+            .checked_add(
+                crate::prepared_request_control::RequestControlPool::<E, R>::partition_demand_with(
+                    requests,
+                    Some(controls),
+                )?,
+            )?
+            .checked_add(
+                crate::prepared_body_completion::BodyPool::partition_demand(
+                    controls.body_records,
+                    controls.body_listeners,
+                )?,
+            )?
+            .checked_add(
+                crate::prepared_observers::ObserverBatchPool::<E, R>::partition_demand(
+                    requests, observers,
+                )?,
+            )?
+            .checked_add(
+                crate::prepared_connection_retention::ConnectionRetentionPool::<E, R>::partition_demand(
+                    capacity.connections,
+                    capacity.requests_per_connection,
+                    capacity.children_per_connection,
+                )?,
+            )?
+            .checked_add(TerminalPool::<E, R>::partition_demand(
+                1,
+                capacity.terminal_origins,
+            )?)
+    }
+    /// Exact fresh-partition bytes required inside a `RegionAllocator` partition for the host
+    /// tables prepared by `prepare_with_request_controls`.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout if any host table demand cannot be represented.
+    pub fn host_partition_bytes_with_request_controls(
+        capacity: PreparedHostCapacity,
+        controls: PreparedRequestControlCapacity,
+        observers: usize,
+    ) -> Result<effect::memory::Bytes, MemoryError> {
+        Ok(Self::host_partition_demand_with_request_controls(capacity, controls, observers)?.bytes)
+    }
+    /// Exact compiler-derived execution-runtime capacities and frame layouts required by
+    /// [`Self::with_host`] and its internal host, connection, dispatch, and reply machinery.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout if any execution demand cannot be represented.
+    #[allow(clippy::too_many_lines)]
+    pub fn host_execution_demand<A: Send + 'static>(
+        capacity: PreparedHostCapacity,
+        controls: PreparedRequestControlCapacity,
+        observers: usize,
+    ) -> Result<PreparedHostExecutionDemand, MemoryError> {
+        let requests = capacity
+            .connections
+            .checked_mul(capacity.requests_per_connection)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let scopes = requests
+            .checked_mul(PreparedHostExecutionDemand::SCOPES_PER_REQUEST)
+            .and_then(|n| n.checked_add(PreparedHostExecutionDemand::HOST_SCOPES))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        // Host scope retains up to: 1 serving + 1 use_host + connections + 2 * requests forked tasks.
+        let host_children = capacity
+            .connections
+            .checked_add(2)
+            .and_then(|n| n.checked_add(requests.checked_mul(2)?))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        // Per-scope baseline finalizers: at least 1 per scope (request/endpoint cleanup or upgrade release),
+        // and enough root capacity on the host scope for child finalizers.
+        let finalizers_per_scope = host_children.max(1);
+        let scope_limits = effect::PreparedScopeLimits {
+            finalizers: finalizers_per_scope,
+            segments: 1,
+        };
+        let layouts = crate::host::host_execution_layouts::<A, E, R>(finalizers_per_scope)?;
+        let close_demand = effect::PreparedScopeClose::<(), E, ()>::demand(finalizers_per_scope)?;
+        let scope_demand = scope_limits.pool_demand::<E>(scopes)?;
+
+        // Host startup: 1 HostScopes capture + 1 with_host_terminal scope + 1 invocation future +
+        // 1 serving uninterruptible + 1 serving future + 1 use_host wait.
+        // Per connection: 1 uninterruptible + 1 connection future = 2.
+        // Per request: outer scope + dispatch_native + uninterruptible + route + selection +
+        // completion + dispatch + ordinary work + endpoint reply + reply prepare + finish + bind = 12.
+        let recipe_frames = 6usize
+            .checked_add(
+                capacity
+                    .connections
+                    .checked_mul(2)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )
+            .and_then(|n| n.checked_add(requests.checked_mul(12)?))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+
+        // Simultaneous work frames across host startup (`HOST_WORK_FRAMES`), active connections
+        // (`WORK_FRAMES_PER_CONNECTION`), active requests (`WORK_FRAMES_PER_REQUEST`), and
+        // scope-close frames (`close_demand.frames`) per active scope.
+        let work_frames = PreparedHostExecutionDemand::HOST_WORK_FRAMES
+            .checked_add(
+                capacity
+                    .connections
+                    .checked_mul(PreparedHostExecutionDemand::WORK_FRAMES_PER_CONNECTION)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )
+            .and_then(|n| {
+                n.checked_add(
+                    requests.checked_mul(PreparedHostExecutionDemand::WORK_FRAMES_PER_REQUEST)?,
+                )
+            })
+            .and_then(|n| n.checked_add(scopes.checked_mul(close_demand.frames)?))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+
+        // Cleanup frames (`RunFrames::cleanup`): `effect_uninterruptible!` sets `cleanup: true`,
+        // routing protected `serving`, `connection`, `execute_native`, `on_error`, `observation`,
+        // `join`, `interrupt`, and scope-close frames (`close_demand.frames`) here.
+        let cleanup_run_frames = PreparedHostExecutionDemand::HOST_CLEANUP_RUN_FRAMES
+            .checked_add(
+                scopes
+                    .checked_mul(close_demand.frames)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )
+            .and_then(|n| {
+                n.checked_add(
+                    capacity.connections.checked_mul(
+                        PreparedHostExecutionDemand::CLEANUP_RUN_FRAMES_PER_CONNECTION,
+                    )?,
+                )
+            })
+            .and_then(|n| {
+                n.checked_add(
+                    requests
+                        .checked_mul(PreparedHostExecutionDemand::CLEANUP_RUN_FRAMES_PER_REQUEST)?,
+                )
+            })
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+
+        // Scope callback frames: 2 per scope (dispatch + resume/release).
+        let scope_callback_frames = scopes
+            .checked_mul(2)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+
+        // Cleanup buffers: host (3) + connections (2 * connections) + requests (2 * requests) + scope accumulators.
+        let cleanup_buffers = PreparedHostExecutionDemand::HOST_CLEANUP_BUFFERS
+            .checked_add(
+                capacity
+                    .connections
+                    .checked_mul(PreparedHostExecutionDemand::CLEANUP_BUFFERS_PER_CONNECTION)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )
+            .and_then(|n| {
+                n.checked_add(
+                    requests
+                        .checked_mul(PreparedHostExecutionDemand::CLEANUP_BUFFERS_PER_REQUEST)?,
+                )
+            })
+            .and_then(|n| n.checked_add(scope_demand.cleanup_accumulators))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+
+        // Maximum simultaneous cleanup failures in one buffer:
+        // - serving buffer: up to `connections` connection exits + 1 stop/accept failure + orphan body channels
+        // - request buffer: 1 primary/body + `observers` + 1 scope close + 1 inner driver
+        let serving_entries = capacity
+            .connections
+            .checked_add(1)
+            .and_then(|n| n.checked_add(controls.body_records))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let request_entries = observers
+            .checked_add(3)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let cleanup_entries_per_buffer = serving_entries.max(request_entries);
+
+        // Cancellation capacities:
+        // - detached: host (`serving` + teardown `join` + `interrupt` = 3) + 2 per connection
+        //   (`connection` uninterruptible + join) + 4 per request (`execute_native` + `on_error`/`observation` + request + selected env)
+        // - child nodes: host_children (serving + use_host + connections + 2 * requests)
+        // - parent groups: 1 per scope
+        // - listeners per slot: 1 (stop/request cancel) + 1 (child propagation) + 1 (body/inner) = 3 minimum
+        let detached_cancellation_slots = 3usize
+            .checked_add(
+                capacity
+                    .connections
+                    .checked_mul(2)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )
+            .and_then(|n| n.checked_add(requests.checked_mul(4)?))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let child_cancellation_nodes = host_children;
+        let child_cancellation_groups = scopes;
+        let child_cancellation_links_per_group = host_children.max(1);
+        let cancellation_listeners_per_slot = 3usize
+            .checked_add(controls.body_listeners)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+
+        // Panic slots: scope checkout/body catch sites + close panic sites per scope.
+        let panic_slots = scope_demand
+            .panic_sites
+            .checked_add(
+                scopes
+                    .checked_mul(close_demand.panic_sites)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+
+        Ok(PreparedHostExecutionDemand {
+            recipe_frame_layout: layouts.recipe,
+            recipe_frames,
+            work_frame_layout: layouts.work,
+            work_frames,
+            cleanup_run_frame_layout: layouts.cleanup_run,
+            cleanup_run_frames,
+            scope_callback_frame_layout: layouts.scope_callback,
+            scope_callback_frames,
+            scopes,
+            scope_limits,
+            cleanup_buffers,
+            cleanup_entries_per_buffer,
+            cleanup_frame_layout: effect::PreparedCleanupPool::<E>::frame_layout(),
+            cleanup_return_listeners:
+                PreparedHostExecutionDemand::CLEANUP_RETURN_LISTENERS_PER_HOST,
+            detached_cancellation_slots,
+            child_cancellation_nodes,
+            child_cancellation_groups,
+            child_cancellation_links_per_group,
+            cancellation_listeners_per_slot,
+            panic_slots,
+            result_frame_layout: Self::result_frame_layout::<A>(),
+            result_frames: PreparedHostExecutionDemand::RESULT_FRAMES_PER_HOST,
+            body_records_per_request: PreparedHostExecutionDemand::BODY_RECORDS_PER_REQUEST,
+            request_snapshots_per_request:
+                PreparedHostExecutionDemand::REQUEST_SNAPSHOTS_PER_REQUEST,
+        })
     }
     /// Prepare finite lifecycle and terminal storage before running the host.
     /// `cleanup` supplies physical buffers with caller-selected capacity; request,
@@ -1018,7 +1390,7 @@ where
             server,
             terminal,
             result_frames,
-            cleanup: Arc::new(cleanup),
+            cleanup,
             native_tasks: None,
             connection_tasks: None,
             terminal_capacity: capacity.terminal_origins,
@@ -1178,6 +1550,26 @@ where
     {
         crate::host::connection_task_demand::<E, R>(capacity, contract)
     }
+    /// Exact fresh-partition demand (bytes, alignment, allocation count) for the driver vector,
+    /// connection-plan frame pool, and selection owner prepared by [`Self::with_connection_tasks`]
+    /// (separate from the generated graph's own `Demand` backing).
+    ///
+    /// # Errors
+    ///
+    /// Returns layout or arithmetic failure if the selected connection task demand cannot be represented.
+    pub fn connection_task_driver_partition_demand(
+        capacity: usize,
+        contract: effect::DynamicRunContract,
+    ) -> Result<crate::PartitionDemand, MemoryError>
+    where
+        R: effect::prepared_provider::HasPreparedProvider<
+                (),
+                E,
+                effect::prepared_provider::TaskProvider,
+            >,
+    {
+        crate::host::connection_task_driver_partition_demand::<E, R>(capacity, contract)
+    }
     /// Select independently prepared request-base and metadata snapshot backing.
     ///
     /// # Errors
@@ -1321,9 +1713,9 @@ where
         if self.needs_connection_capacity && (capacity == 0 || self.terminal_capacity == 0) {
             return Err(MemoryError::NoSlot);
         }
-        self.connection_tasks = Some(Arc::new(crate::host::PreparedConnectionSelection::prepare(
+        self.connection_tasks = Some(crate::host::PreparedConnectionSelection::prepare_owner(
             memory, region, capacity, frames, contract, cleanup, panics,
-        )?));
+        )?);
         Ok(self)
     }
     /// The outer Effect succeeds with the complete guarded Exit, including E.
@@ -1340,6 +1732,12 @@ where
         use_host: impl Fn(crate::ServerHost) -> effect::Effect<A, E, R> + Send + Sync + 'static,
     ) -> Result<effect::Effect<PreparedHostResult<A, E, R>, std::convert::Infallible, R>, MemoryError>
     {
+        if self.needs_request_capacity
+            && (!self.server.has_prepared_request_storage()
+                || !self.server.has_prepared_response_headers())
+        {
+            return Err(MemoryError::MissingRuntimeStorage);
+        }
         let result = TerminalResultReservation::reserve(&self.result_frames)?;
         let (owner, handle) = self.terminal.reserve()?;
         let serving_cleanup = [

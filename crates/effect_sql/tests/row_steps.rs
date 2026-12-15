@@ -1,5 +1,13 @@
 //! Owned row failure transfer and generic validation-step execution contracts.
 #![cfg(feature = "turso")]
+#![expect(
+    clippy::result_large_err,
+    reason = "integration tests retain unboxed native SqlError and RowError"
+)]
+#![expect(
+    clippy::significant_drop_tightening,
+    reason = "integration tests retain prepared memory and database handles until close"
+)]
 #[path = "support/database.rs"]
 mod database;
 #[path = "support/row_execution.rs"]
@@ -32,7 +40,7 @@ fn decoder_memory() -> Result<effect::memory::PreparedMemory<'static>, SqlError>
     )
     .and_then(|plan| plan.metadata(region))
     .and_then(|plan| plan.alignment(std::mem::align_of::<u128>()))
-    .and_then(|plan| plan.prepare())
+    .and_then(MemoryPlan::prepare)
     .map_err(SqlError::Memory)
 }
 
@@ -122,14 +130,17 @@ async fn row_loop_observes_cancellation_before_the_next_iteration() -> Result<()
     )
     .await?;
     let cancellation = effect::Cancellation::try_new().map_err(SqlError::Memory)?;
-    let env = Arc::new(RowCancellation(cancellation.clone()));
+    let env = Arc::new(RowCancellation(
+        cancellation.try_clone().map_err(SqlError::Memory)?,
+    ));
     let visits = Arc::new(AtomicUsize::new(0));
     let observed = visits.clone();
     let execution = row_execution::empty(&memory).map_err(SqlError::Memory)?;
     let decoder: RowDecoder<(), RowCancellation> = row! {
         capacity(memory, effect::memory::RegionId(0), 1, execution);
-        let cancellation = cancellation.clone();
+        let cancellation = cancellation.try_clone();
         let visits = visits.clone();
+        let cancellation = effect::effect_from_result! { once; result: cancellation.map_err(RowError::Memory), }?;
         for _ in 0..2 {
             visits.fetch_add(1, Ordering::SeqCst);
             let _requested = cancellation.request();
@@ -211,12 +222,12 @@ async fn prepared_resource_value_refusal_skips_acquire_and_release_then_reuses()
     let acquired = Arc::new(AtomicUsize::new(0));
     let released = Arc::new(AtomicUsize::new(0));
     let acquisitions = acquired.clone();
-    let releases = released.clone();
+    let release_counter = released.clone();
     let acquire: effect::Effect<u8, RowError, SqlClient> =
         effect_sync! { body: move || { acquisitions.fetch_add(1, Ordering::Relaxed); 7_u8 }, };
     let plan = effect::effect_resource! {
         plan; acquire: acquire,
-        release: move |_, _| { let releases = releases.clone(); effect::effect_resource! { release_sync; body: move || { releases.fetch_add(1, Ordering::Relaxed); }, } },
+        release: move |_, _| { let release_counter = release_counter.clone(); effect::effect_resource! { release_sync; body: move || { release_counter.fetch_add(1, Ordering::Relaxed); }, } },
         on_capacity: RowError::Memory,
     };
     let demand = plan.demand(1).map_err(SqlError::Memory)?;
@@ -240,7 +251,11 @@ async fn prepared_resource_value_refusal_skips_acquire_and_release_then_reuses()
     let first = sql! { first; client: database.client, statement: || sql! { text: "SELECT 1", }, decoder: decoder.try_clone().map_err(SqlError::Memory)?, }.run_with_frames(env.clone(),frames.try_clone().map_err(SqlError::Memory)?).await;
     let first = match first {
         Exit::Success(Some(value)) => value,
-        other => {
+        other @ (Exit::Success(None)
+        | Exit::Fail(_)
+        | Exit::Die(_)
+        | Exit::Interrupted
+        | Exit::FinalizationFailed(_)) => {
             return Err(SqlError::Configuration(format!(
                 "first resource row must succeed: {}",
                 failure(&other)
@@ -259,8 +274,8 @@ async fn prepared_resource_value_refusal_skips_acquire_and_release_then_reuses()
     assert_eq!(acquired.load(Ordering::Relaxed), 1);
     assert_eq!(released.load(Ordering::Relaxed), 1);
     drop(first);
-    let reused = sql! { first; client: database.client, statement: || sql! { text: "SELECT 1", }, decoder: decoder, }.run_with_frames(env,frames.try_clone().map_err(SqlError::Memory)?).await;
-    assert!(matches!(reused, Exit::Success(Some(_))));
+    let second = sql! { first; client: database.client, statement: || sql! { text: "SELECT 1", }, decoder: decoder, }.run_with_frames(env,frames.try_clone().map_err(SqlError::Memory)?).await;
+    assert!(matches!(second, Exit::Success(Some(_))));
     assert_eq!(acquired.load(Ordering::Relaxed), 2);
     assert_eq!(released.load(Ordering::Relaxed), 2);
     database.close().await
@@ -284,7 +299,9 @@ async fn prepared_resource_is_released_once_after_row_interruption() -> Result<(
     )
     .await?;
     let cancellation = effect::Cancellation::try_new().map_err(SqlError::Memory)?;
-    let env = Arc::new(RowCancellation(cancellation.clone()));
+    let env = Arc::new(RowCancellation(
+        cancellation.try_clone().map_err(SqlError::Memory)?,
+    ));
     let released = Arc::new(AtomicUsize::new(0));
     let witness = released.clone();
     let acquire: effect::Effect<u8, RowError, RowCancellation> = effect_sync! { body: || 7_u8, };
@@ -306,8 +323,9 @@ async fn prepared_resource_is_released_once_after_row_interruption() -> Result<(
     let decoder: RowDecoder<(), RowCancellation> = row! {
         capacity(memory, effect::memory::RegionId(0), 1, execution);
         let binding = binding.try_clone();
-        let cancellation = cancellation.clone();
+        let cancellation = cancellation.try_clone();
         let binding = effect::effect_from_result! { once; result: binding.map_err(RowError::Memory), }?;
+        let cancellation = effect::effect_from_result! { once; result: cancellation.map_err(RowError::Memory), }?;
         let _held = binding?;
         let _requested = cancellation.request();
         for _ in 0..1 { }

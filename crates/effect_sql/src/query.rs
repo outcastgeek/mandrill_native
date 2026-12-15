@@ -5,7 +5,7 @@ use crate::{
     NativeSession, PreparedSqlRows, PreparedSqlRowsBuilder, PreparedSqlRowsCapacity,
     PreparedSqlRowsPool, RowDecoder, SqlError, SqlStatement,
 };
-use effect::memory::{MemoryError, PreparedMemory, RegionId};
+use effect::memory::{Bytes, MemoryError, PreparedMemory, RegionId};
 use effect::{
     CleanupFailure, CleanupFailures, Exit, PreparedCleanupConfig, PreparedExitMapper,
     PreparedPanicPool, PreparedPanicReservation,
@@ -17,6 +17,33 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
+/// Exact panic diagnostic slots reserved per admitted query run
+/// (`factory_panic`, `work_panic`, `retirement_panic`, `close_panic`,
+/// `close_rollback`, `close_settle`, `close_dispose`).
+pub const QUERY_PANIC_SLOTS_PER_RUN: usize = 7;
+
+/// Exact cleanup failure buffers reserved per admitted query run
+/// (`PreparedExitMapper::cleanup_buffers_per_mapping()` plus one `CleanupFailures` buffer).
+pub const QUERY_CLEANUP_BUFFERS_PER_RUN: usize =
+    PreparedExitMapper::<SqlError>::cleanup_buffers_per_mapping() + 1;
+
+/// Exact upfront region, partition, panic-slot, and cleanup-buffer demand for [`PreparedSqlQueryMemory`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreparedSqlQueryDemand {
+    /// Requested native staging and decoded output region bytes (excluding allocator overhead).
+    pub region_bytes: Bytes,
+    /// Worst-case partition bytes (including allocator headers and alignment slack) for both pools in one region.
+    pub partition_bytes: Bytes,
+    /// Panic diagnostic slots reserved per simultaneous query run.
+    pub panic_slots_per_run: usize,
+    /// Total panic diagnostic slots required for `runs` simultaneous query runs.
+    pub total_panic_slots: usize,
+    /// Cleanup failure buffers reserved per simultaneous query run.
+    pub cleanup_buffers_per_run: usize,
+    /// Total cleanup failure buffers required for `runs` simultaneous query runs.
+    pub total_cleanup_buffers: usize,
+}
+
 /// Independent caller limits; staging completes before the first row decoder.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedSqlQueryCapacity {
@@ -26,6 +53,53 @@ pub struct PreparedSqlQueryCapacity {
     pub native_rows: usize,
     /// Maximum decoded values retained by one query output.
     pub decoded_rows: usize,
+}
+impl PreparedSqlQueryCapacity {
+    /// Exact upfront region, partition, panic-slot, and cleanup-buffer demand for this query capacity.
+    ///
+    /// # Errors
+    /// Returns a memory error if any layout, byte count, or slot multiplication overflows.
+    pub fn demand<A: Send + 'static>(self) -> Result<PreparedSqlQueryDemand, MemoryError> {
+        let native_cap = PreparedSqlRowsCapacity {
+            outputs: self.runs,
+            rows_per_output: self.native_rows,
+        };
+        let output_cap = PreparedSqlRowsCapacity {
+            outputs: self.runs,
+            rows_per_output: self.decoded_rows,
+        };
+        let region_bytes = native_cap
+            .demand::<TursoRow>()?
+            .checked_add(output_cap.demand::<A>()?)?;
+        let partition_bytes = native_cap
+            .partition_demand::<TursoRow>()?
+            .checked_add(output_cap.partition_demand::<A>()?)?;
+        let total_panic_slots = self
+            .runs
+            .checked_mul(QUERY_PANIC_SLOTS_PER_RUN)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let total_cleanup_buffers = self
+            .runs
+            .checked_mul(QUERY_CLEANUP_BUFFERS_PER_RUN)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        Ok(PreparedSqlQueryDemand {
+            region_bytes,
+            partition_bytes,
+            panic_slots_per_run: QUERY_PANIC_SLOTS_PER_RUN,
+            total_panic_slots,
+            cleanup_buffers_per_run: QUERY_CLEANUP_BUFFERS_PER_RUN,
+            total_cleanup_buffers,
+        })
+    }
+
+    /// Exact worst-case partition bytes (including allocator headers and alignment slack)
+    /// for preparing both staging and decoded output pools in one shared region.
+    ///
+    /// # Errors
+    /// Returns a memory error if any layout or summed partition byte count overflows.
+    pub fn partition_demand<A: Send + 'static>(self) -> Result<Bytes, MemoryError> {
+        self.demand::<A>().map(|demand| demand.partition_bytes)
+    }
 }
 /// One already prepared group. No query builds a caller `Arc` or grows a vector.
 pub struct PreparedSqlQueryMemory<A: Send + 'static> {
@@ -39,6 +113,25 @@ pub struct PreparedSqlQueryMemory<A: Send + 'static> {
     cleanup: PreparedCleanupConfig<SqlError>,
 }
 impl<A: Send + 'static> PreparedSqlQueryMemory<A> {
+    /// Exact upfront region, partition, panic-slot, and cleanup-buffer demand for `capacity`.
+    ///
+    /// # Errors
+    /// Returns a memory error if any layout, byte count, or slot multiplication overflows.
+    pub fn demand(
+        capacity: PreparedSqlQueryCapacity,
+    ) -> Result<PreparedSqlQueryDemand, MemoryError> {
+        capacity.demand::<A>()
+    }
+
+    /// Exact worst-case partition bytes (including allocator headers and alignment slack)
+    /// for preparing `capacity` in one shared region.
+    ///
+    /// # Errors
+    /// Returns a memory error if any layout or summed partition byte count overflows.
+    pub fn partition_demand(capacity: PreparedSqlQueryCapacity) -> Result<Bytes, MemoryError> {
+        capacity.partition_demand::<A>()
+    }
+
     ///
     /// # Errors
     /// Returns a memory error if staging/output storage cannot be prepared or the panic and cleanup owners cannot be retained.
@@ -88,7 +181,9 @@ impl<A: Send + 'static> PreparedSqlQueryMemory<A> {
             Some(close_rollback),
             Some(close_settle),
             Some(close_dispose),
-        ] = self.panics.try_reserve_group::<7>()?
+        ] = self
+            .panics
+            .try_reserve_group::<QUERY_PANIC_SLOTS_PER_RUN>()?
         else {
             return Err(MemoryError::NoSlot);
         };

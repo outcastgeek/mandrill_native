@@ -95,14 +95,18 @@ const _: fn() = || {
             bool,
             PrincipalAccessOptions<E, R>,
             &PrincipalResolver<E, R>,
-        ) -> Effect<AccessOutcome<E, R>, E, R> = require_principal_access::<E, R>;
+        )
+            -> Result<Effect<AccessOutcome<E, R>, E, R>, effect_server::ServerError> =
+            require_principal_access::<E, R>;
         #[allow(clippy::type_complexity)]
         let _: fn(
             &Request,
             bool,
             PrincipalAccessOptions<E, R>,
             &PrincipalResolver<E, R>,
-        ) -> Effect<AccessOutcome<E, R>, E, R> = require_managed_principal_access::<E, R>;
+        )
+            -> Result<Effect<AccessOutcome<E, R>, E, R>, effect_server::ServerError> =
+            require_managed_principal_access::<E, R>;
         #[allow(clippy::type_complexity)]
         let _: fn(AccessOutcome<E, R>) -> Option<effect_server::Reply<E, R>> =
             AccessOutcome::into_response;

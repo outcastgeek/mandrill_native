@@ -20,12 +20,15 @@ pub fn media_library_card(c: MediaRenderContext<'_>, p: &MediaLibraryCardProps) 
         div class="media-ui-picker-selected absolute left-2 top-2 flex h-[1.15rem] w-[1.15rem] items-center justify-center rounded-full border-2 border-card bg-primary text-primary-foreground shadow-sm" {(icons::Check(&icons::IconProps {class:"w-2 h-2".into(),..Default::default()}))}
     } div class="min-w-0 flex-1 space-y-1 px-2.5 py-2 pointer-events-none" {p class="truncate text-[0.72rem] font-medium leading-[1.05rem] text-foreground" {(p.title.trim())} p class="truncate text-[0.64rem] text-muted-foreground" {(p.meta.trim())}}}
 }
-#[must_use]
 /// Renders page controls and result counts for a media library form.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError`] if pagination bounds (`page`, `pages`, `page_size`, `total`,
+/// or `item_count`) violate positivity/non-negativity invariants.
 pub fn media_library_pagination(
     c: MediaRenderContext<'_>,
     p: &MediaLibraryPaginationProps,
-) -> Markup {
+) -> Result<Markup, crate::media::MediaError> {
     media_library_pagination_with_form(c, p, &p.form_id.trim(), p.form_id.trim().is_empty())
 }
 pub(super) fn media_library_pagination_with_form(
@@ -33,37 +36,79 @@ pub(super) fn media_library_pagination_with_form(
     p: &MediaLibraryPaginationProps,
     form_id: &dyn std::fmt::Display,
     empty: bool,
-) -> Markup {
-    if p.total <= 0 {
-        return Markup::default();
+) -> Result<Markup, crate::media::MediaError> {
+    if p.total < 0 {
+        return Err(crate::media::MediaError::InvalidPagination(
+            "total count cannot be negative",
+        ));
     }
-    let size = if p.page_size > 0 {
+    if p.total == 0 {
+        return Ok(Markup::default());
+    }
+    if p.page < 1 {
+        return Err(crate::media::MediaError::InvalidPagination(
+            "page must be positive",
+        ));
+    }
+    if p.pages < 1 {
+        return Err(crate::media::MediaError::InvalidPagination(
+            "total pages must be positive",
+        ));
+    }
+    if p.item_count < 0 {
+        return Err(crate::media::MediaError::InvalidPagination(
+            "item count cannot be negative",
+        ));
+    }
+    let size = if p.page_size != 0 {
         p.page_size
     } else {
         p.item_count
     };
-    let start = if size <= 0 {
-        1
+    if size <= 0 {
+        return Err(crate::media::MediaError::InvalidPageSize(size));
+    }
+    let start = (i128::from(p.page) - 1) * i128::from(size) + 1;
+    let raw_end = start + i128::from(p.item_count) - 1;
+    let total_i128 = i128::from(p.total);
+    let end = if raw_end > total_i128 {
+        total_i128
     } else {
-        (i128::from(p.page.max(1)) - 1) * i128::from(size) + 1
+        raw_end
     };
-    let end = (start + i128::from(p.item_count) - 1)
-        .max(0)
-        .min(i128::from(p.total));
-    let mut low = p.page.saturating_sub(1).max(1);
-    let high = low.saturating_add(2).min(p.pages);
-    low = low.min(high.saturating_sub(2).max(1));
-    html! {div class=(first(&[&p.class,"flex flex-wrap items-center justify-between gap-4"])) {
-        div class="space-y-0.5" {
-            p class="text-sm text-muted-foreground" {(c.t_args("common.pagination.showing_range",&[start.to_string(),end.to_string(),p.total.to_string()]))}
-            p class="text-xs text-muted-foreground" {(c.t_args("common.pagination.page_label",&[p.page.to_string(),p.pages.to_string()]))}
-        }
-        div class="flex flex-wrap items-center gap-2" {
-            (nav(p,form_id,empty,p.page.saturating_sub(1),true,p.previous_label.trim(),p.page<=1))
-            @for page in low..=high {(page_button(p,form_id,empty,page,&page,false,page==p.page))}
-            (nav(p,form_id,empty,p.page.saturating_add(1),false,p.next_label.trim(),p.page>=p.pages))
-        }
-    }}
+    let mut low = if p.page > 1 { p.page - 1 } else { 1 };
+    let high = if let Some(candidate) = low.checked_add(2)
+        && candidate <= p.pages
+    {
+        candidate
+    } else {
+        p.pages
+    };
+    let shifted_low = if high > 2 { high - 2 } else { 1 };
+    if shifted_low < low {
+        low = shifted_low;
+    }
+    let prev_page = if p.page > 1 { p.page - 1 } else { 1 };
+    let next_page = if let Some(next) = p.page.checked_add(1)
+        && next <= p.pages
+    {
+        next
+    } else {
+        p.pages
+    };
+    Ok(
+        html! {div class=(first(&[&p.class,"flex flex-wrap items-center justify-between gap-4"])) {
+            div class="space-y-0.5" {
+                p class="text-sm text-muted-foreground" {(c.t_args("common.pagination.showing_range",&[start.to_string(),end.to_string(),p.total.to_string()]))}
+                p class="text-xs text-muted-foreground" {(c.t_args("common.pagination.page_label",&[p.page.to_string(),p.pages.to_string()]))}
+            }
+            div class="flex flex-wrap items-center gap-2" {
+                (nav(p,form_id,empty,prev_page,true,p.previous_label.trim(),p.page<=1))
+                @for page in low..=high {(page_button(p,form_id,empty,page,&page,false,page==p.page))}
+                (nav(p,form_id,empty,next_page,false,p.next_label.trim(),p.page>=p.pages))
+            }
+        }},
+    )
 }
 struct PaginationAction<'a> {
     form_id: &'a dyn std::fmt::Display,
@@ -130,10 +175,9 @@ fn pagination_button(
         ("value", &page_value),
         ("data-on:click", &action),
     ];
-    let aria = aria_label.unwrap_or("");
-    let label_values: [(&str, &dyn maud::Render); 1] = [("aria-label", &aria)];
     // One borrowed iterator cannot outlive this render; no form/action value is copied.
     if let Some(aria) = aria_label {
+        let label_values: [(&str, &dyn maud::Render); 1] = [("aria-label", &aria)];
         let all: [(&str, &dyn maud::Render); 5] = [
             ("form", &form),
             ("name", &name),

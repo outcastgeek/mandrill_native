@@ -1,6 +1,7 @@
 //! Wait for ticket 104 to become ready at either of two real outlet status files.
 //!
 //! Run: `cargo +1.100.0 run -p effect-otel --features server --example await_pickup -- NORTH.status SOUTH.status 2000 20`.
+//!
 //! Each caller-owned UTF-8 file contains exactly `104,pending` or `104,ready`.
 //! The last arguments are positive wait-window and polling milliseconds.
 //! Output first shows both outlet snapshots, then names the first ready outlet.
@@ -9,6 +10,10 @@
 //! malformed/missing files fail immediately. No failure or readiness is invented.
 //! The existing native environment supplies Tokio's clock, tasks and blocking I/O.
 #[path = "../../effect/examples/support/program_memory.rs"]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Shared example helper module included across workspace crates"
+)]
 /// Shared example program-memory setup and bootstrap allocation accounting.
 mod program_memory;
 
@@ -26,7 +31,7 @@ mod pickup {
         effect_repeat, effect_retry, effect_timeout, effect_try_blocking, schedule,
     };
     use effect_otel::BorrowedProviders;
-    use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
+    use std::{io::Write, num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
 
     /// Show both current snapshots, then await the first genuinely ready outlet.
     fn find_pickup(
@@ -34,23 +39,25 @@ mod pickup {
         south: Arc<PathBuf>,
         window: Duration,
         poll: Duration,
-        control: Arc<ScopedExecution<Environment, PickupError>>,
+        control: &Arc<ScopedExecution<Environment, PickupError>>,
     ) -> Effect<StatusRow, PickupError, Environment> {
         let snapshots = effect_all_concurrent! {
             storage: &control.storage, execution: &control.execution,
             concurrency: NonZeroUsize::MIN.saturating_add(1),
             items: vec![
-                read_status(&control, north.clone(), "north"),
-                read_status(&control, south.clone(), "south"),
+                read_status(control, north.clone(), "north"),
+                read_status(control, south.clone(), "south"),
             ],
         };
-        let continuation = Arc::clone(&control);
+        let continuation = Arc::clone(control);
         effect! {
             bind; storage: &control.storage, program: snapshots,
             body: move |rows: Vec<StatusRow>| {
+                let mut stdout = std::io::stdout().lock();
                 for row in rows {
-                    println!("{}: ticket {}, ready={}", row.outlet, row.ticket, row.ready);
+                    let _ = writeln!(stdout, "{}: ticket {}, ready={}", row.outlet, row.ticket, row.ready);
                 }
+                drop(stdout);
                 let control = &continuation;
                 effect_timeout! {
                     storage: &control.storage, execution: &control.execution,
@@ -177,7 +184,7 @@ mod pickup {
         )?);
         let env = Arc::new(Environment::new(
             runtime.clone(),
-            BorrowedProviders::new(&traces, &metrics, &logs),
+            BorrowedProviders::new(&traces, &metrics, &logs)?,
             TelemetryCapacity {
                 active_spans: maximum,
                 metric_descriptors: maximum,
@@ -188,17 +195,16 @@ mod pickup {
             &controls,
         )?);
         let _memory = memory.seal();
-        let pickup = find_pickup(north, south, window, poll, Arc::clone(&control));
+        let pickup = find_pickup(north, south, window, poll, &control);
         let result =
             runtime.block_on(pickup.run_with_frames(env.clone(), control.frames.try_clone()?));
-        runtime.block_on(env.tasks.stop().wait())?;
-        runtime.block_on(env.blocking.stop().wait())?;
+        runtime.block_on(env.tasks.stop()?.wait())?;
+        runtime.block_on(env.blocking.stop()?.wait())?;
         logs.shutdown()?;
         metrics.shutdown()?;
         traces.shutdown()?;
         match result {
             Exit::Success(row) => {
-                use std::io::Write;
                 writeln!(
                     std::io::stdout().lock(),
                     "Ticket {} is ready at {}.",

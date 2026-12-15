@@ -1,4 +1,5 @@
 """Post-acquisition metadata refusal retains the completed body retirement."""
+from ..core.defect import LibraryDefect
 from effect.core.outcome import Outcome, FailureReason, Defect
 from effect.memory.storage import PreparedMemory, Reservation, MemoryError
 from effect.runtime.poll import PendingOperation, RunContext
@@ -165,10 +166,14 @@ struct HttpResponseConstruction[B: HttpBody, ErrorType: Movable & Deinitable](
         return None
 
     def cancelled(self) -> Self.E:
-        return Self.E.from_defect(Defect(5106, "HTTP construction cancelled"))
+        return Self.E.from_defect(
+            Defect.library(LibraryDefect.HttpConstructionCancelled)
+        )
 
     def driver_lost(self) -> Self.E:
-        return Self.E.from_defect(Defect(5107, "HTTP construction driver lost"))
+        return Self.E.from_defect(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
     def request_interrupt(mut self):
         # A rejected acquired body must finish masked retirement even when
@@ -179,7 +184,7 @@ struct HttpResponseConstruction[B: HttpBody, ErrorType: Movable & Deinitable](
         if self._response:
             self._close = self._response.take().close()
             self._cause = HttpResponseRejectionCause.from_defect(
-                Defect(5107, "HTTP construction driver lost")
+                Defect.library(LibraryDefect.RunDriverDropped)
             )
         var context = RunContext()
         context.mask_depth = 1

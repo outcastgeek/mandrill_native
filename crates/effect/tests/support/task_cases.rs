@@ -188,7 +188,7 @@ async fn exercise(
                     Payload(Cell::new(Marker::Error))
                 }; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }; __dsl_program }),
      body: |fiber| {
-                    let repeated = fiber.clone();
+                    let repeated = fiber.try_clone().expect("test clone");
                     effect! {
      bind;
      program: fiber.await_exit_shared(),

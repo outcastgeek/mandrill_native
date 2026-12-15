@@ -5,19 +5,76 @@
 //! Effect outcomes. Completed observations survive an overall collection timeout.
 
 use crate::WebError;
-use crate::{effect_die, effect_future, effect_map, effect_map_error, effect_sync};
+use crate::{effect_die, effect_future, effect_map};
 use effect::memory::{
-    Buffer, BufferLease, BufferView, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId,
-    SharedSlot, SlotPool,
+    Buffer, BufferLease, BufferView, Bytes, FixedVector, MemoryError, PreparedMemory,
+    RegionAllocator, RegionId, SharedSlot, SlotPool,
 };
-use effect::{Defect, Effect, Exit, HasClock, HasTaskSpawner, LibraryDefect, PreparedUnitCohorts};
-use effect::{effect, effect_for_each_concurrent, effect_timeout};
+use effect::{
+    Defect, Effect, EffectConstruction, Exit, HasClock, HasTaskSpawner, LibraryDefect,
+    PreparedUnitCohorts,
+};
+use effect::{effect_for_each_concurrent, effect_timeout};
 use effect_server::{endpoint, registered, reply, router};
+use std::alloc::Layout;
 use std::io::{self, Write};
 use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Standardized probe identity used by [`Availability::new`] when a traffic-readiness
+/// gate is supplied. Callers may override this name via
+/// [`Availability::new_with_traffic_readiness_name`].
+pub const TRAFFIC_READINESS_PROBE_NAME: &str = "traffic readiness";
+
+/// Standard HTTP operational probe path aliases mounted by [`Availability::routes`].
+///
+/// These follow the Kubernetes / cloud-native HTTP probe convention (`/health`, `/healthz`,
+/// `/ready`, `/readyz`, `/live`, `/livez`). Callers needing custom paths can construct an
+/// explicit [`AvailabilityPaths`] and pass it to [`Availability::routes_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct AvailabilityPaths {
+    /// Primary operational health path.
+    pub health: &'static str,
+    /// Secondary operational health alias.
+    pub health_alias: &'static str,
+    /// Primary traffic-readiness path.
+    pub readiness: &'static str,
+    /// Secondary traffic-readiness alias.
+    pub readiness_alias: &'static str,
+    /// Primary process-liveness path.
+    pub liveness: &'static str,
+    /// Secondary process-liveness alias.
+    pub liveness_alias: &'static str,
+}
+
+impl AvailabilityPaths {
+    /// Standard operational probe paths (`/health`, `/healthz`, `/ready`, `/readyz`, `/live`, `/livez`).
+    pub const fn standard() -> Self {
+        Self {
+            health: "/health",
+            health_alias: "/healthz",
+            readiness: "/ready",
+            readiness_alias: "/readyz",
+            liveness: "/live",
+            liveness_alias: "/livez",
+        }
+    }
+
+    /// Ordered `(path, role)` pairs mounted for this operational probe surface.
+    pub const fn entries(self) -> [(&'static str, ProbeRole); 6] {
+        [
+            (self.health, ProbeRole::Health),
+            (self.health_alias, ProbeRole::Health),
+            (self.readiness, ProbeRole::Readiness),
+            (self.readiness_alias, ProbeRole::Readiness),
+            (self.liveness, ProbeRole::Liveness),
+            (self.liveness_alias, ProbeRole::Liveness),
+        ]
+    }
+}
 
 /// Typed availability configuration/collection failures mapped into application E.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,18 +232,42 @@ type ReportSlot = Mutex<FixedVector<'static, SignalReport>>;
 /// Prepared finite byte destinations for operational response encoding.
 type OutputSlots = SlotPool<'static, Buffer<'static>>;
 
+/// Fixed top-level pools allocated inside [`PreparedUnitCohorts::prepare`]:
+/// `states`, `launches`, `frames` cells, `cancellation` bank, `cleanup` pool, `cleanup` frames.
+const COHORT_FIXED_POOL_ALLOCS: usize = 6;
+/// Per-call allocations inside [`PreparedUnitCohorts::prepare`]:
+/// 3 state vectors (`workers`, `jobs`, `failures`) + 2 `Event` allocs + 1 launch vector
+/// + 3 coordinator/build frames (`BUILD_INPUT_FRAMES_PER_CALL + COORDINATOR_WAIT_FRAMES_PER_CALL`)
+/// + 1 cleanup buffer vector + 1 cleanup frame = 11.
+const COHORT_PER_CALL_ALLOCS: usize = 11;
+/// Per-(call, probe) allocations inside [`PreparedUnitCohorts::prepare`]:
+/// 3 worker frames + 2 nested evaluation frames + 2 detached cancellation allocations = 7.
+const COHORT_PER_CALL_PROBE_ALLOCS: usize = 7;
+
 /// Independent operational headroom for report assembly and encoded replies.
 pub struct PreparedAvailability<E: Send + 'static> {
     /// Prepared finite signal lists retained during probe collection.
     reports: SlotPool<'static, ReportSlot>,
     /// Prepared finite report response destinations.
-    output: Arc<OutputSlots>,
+    output: OutputSlots,
     /// Prepared parallel collection capacity retaining full collection outcomes.
-    cohorts: Arc<PreparedUnitCohorts<CollectionFailure<E>>>,
+    cohorts: PreparedUnitCohorts<CollectionFailure<E>>,
 }
 
 impl<E: Send + 'static> PreparedAvailability<E> {
-    /// Layout bytes for the two physical pools, excluding allocator overhead.
+    /// Retain another handle to this prepared operational workspace without allocating.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if any underlying regional pool cannot retain another handle.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            reports: self.reports.try_clone()?,
+            output: self.output.try_clone()?,
+            cohorts: self.cohorts.try_clone()?,
+        })
+    }
+
+    /// Layout bytes for the physical pools, excluding allocator overhead.
     ///
     /// # Errors
     /// Returns a layout or arithmetic error if report, output, or cohort backing cannot be represented.
@@ -195,8 +276,8 @@ impl<E: Send + 'static> PreparedAvailability<E> {
         probes: NonZeroUsize,
         output_bytes: Bytes,
     ) -> Result<Bytes, MemoryError> {
-        let reports = std::alloc::Layout::array::<SignalReport>(probes.get())
-            .map_err(|_| MemoryError::InvalidLayout)?;
+        let reports =
+            Layout::array::<SignalReport>(probes.get()).map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<ReportSlot>::storage_bytes(calls.get())?
             .checked_add(Bytes::new(reports.size()).checked_mul(calls.get())?)?
             .checked_add(OutputSlots::storage_bytes(calls.get())?)?
@@ -206,7 +287,56 @@ impl<E: Send + 'static> PreparedAvailability<E> {
             )?)
     }
 
-    /// Provision independent report and output slots before accepting traffic.
+    /// Exact fresh-partition demand (including allocator headers and alignment) for [`Self::prepare`].
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the combined workspace demand cannot be represented.
+    pub fn partition_demand(
+        calls: NonZeroUsize,
+        probes: NonZeroUsize,
+        output_bytes: Bytes,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        let reports = crate::slot_pool_partition_demand::<ReportSlot>(calls.get())?.checked_add(
+            crate::fixed_vector_partition_demand::<SignalReport>(probes.get())?
+                .checked_mul(calls.get())?,
+        )?;
+        let output = crate::buffer_pool_partition_demand(calls.get(), output_bytes)?;
+        let call_probes = calls
+            .get()
+            .checked_mul(probes.get())
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let cohort_allocs = COHORT_FIXED_POOL_ALLOCS
+            .checked_add(
+                calls
+                    .get()
+                    .checked_mul(COHORT_PER_CALL_ALLOCS)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )
+            .and_then(|count| {
+                count.checked_add(call_probes.checked_mul(COHORT_PER_CALL_PROBE_ALLOCS)?)
+            })
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let cohort_align =
+            std::mem::align_of::<CollectionFailure<E>>().max(std::mem::align_of::<usize>());
+        let align_layout = Layout::from_size_align(cohort_align, cohort_align)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let per_alloc_overhead = RegionAllocator::fresh_partition_capacity(align_layout)?
+            .get()
+            .checked_sub(cohort_align)
+            .ok_or(MemoryError::InvalidLayout)?;
+        let cohort_payload =
+            PreparedUnitCohorts::<CollectionFailure<E>>::storage_bytes(calls, probes, probes)?;
+        let cohort_bytes = cohort_payload
+            .checked_add(Bytes::new(per_alloc_overhead).checked_mul(cohort_allocs)?)?;
+        let cohorts = crate::PartitionDemand {
+            bytes: cohort_bytes,
+            alignment: cohort_align,
+            allocations: cohort_allocs,
+        };
+        reports.checked_add(output)?.checked_add(cohorts)
+    }
+
+    /// Provision independent report, output, and cohort slots before accepting traffic.
     ///
     /// # Errors
     /// Returns the actual layout, arithmetic, or regional allocation refusal while provisioning the workspace.
@@ -222,10 +352,8 @@ impl<E: Send + 'static> PreparedAvailability<E> {
             reports: memory.slots(region, calls.get(), |_| {
                 FixedVector::prepare(memory.allocator(region)?, probes.get()).map(Mutex::new)
             })?,
-            output: Arc::new(memory.buffers(region, calls.get(), output_bytes)?),
-            cohorts: Arc::new(PreparedUnitCohorts::prepare(
-                memory, region, calls, probes, probes,
-            )?),
+            output: memory.buffers(region, calls.get(), output_bytes)?,
+            cohorts: PreparedUnitCohorts::prepare(memory, region, calls, probes, probes)?,
         })
     }
 }
@@ -384,16 +512,104 @@ impl<E> CollectionFailure<E> {
     }
 }
 
-/// Caller-selected storage and execution for the two existing scope boundaries.
+/// Caller-selected storage and execution for availability collection and probe boundaries.
 pub struct AvailabilityScopes<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Effect construction backing for top-level `collect`, `collect_report`, and `reply` Effects.
+    pub storage: EffectConstruction<R, E>,
     /// Effect construction backing for the whole probe collection boundary.
-    pub collection_storage: effect::EffectConstruction<R, CollectionFailure<E>>,
+    pub collection_storage: EffectConstruction<R, CollectionFailure<E>>,
     /// Scope execution authority restoring collection outcomes and cleanup.
     pub collection_execution: effect::PreparedScopedExecution<CollectionFailure<E>>,
     /// Effect construction backing for each admitted individual probe.
-    pub probe_storage: effect::EffectConstruction<R, ProbeFailure<E>>,
+    pub probe_storage: EffectConstruction<R, ProbeFailure<E>>,
     /// Scope execution authority preserving each probe's typed outcome and cleanup.
     pub probe_execution: effect::PreparedScopedExecution<ProbeFailure<E>>,
+}
+
+impl<E: Send + 'static, R: Send + Sync + 'static> AvailabilityScopes<E, R> {
+    /// Number of operational route aliases mounted by [`Availability::routes`].
+    const ROUTE_ALIASES: usize = 6;
+    /// Persistent startup recipes per mounted alias (`collect_report` + `reply`).
+    const RECIPES_PER_ALIAS: usize = 2;
+    /// Per-call collection recipes (`PreparedUnitCohorts::run` + collection timeout).
+    const RECIPES_PER_CALL: usize = 2;
+    /// Per-probe recipes (`observe_probe` inner + per-probe timeout + `observe_probe` outer).
+    const RECIPES_PER_PROBE: usize = 3;
+
+    /// Retain another handle to all scope construction and execution authorities without allocating.
+    ///
+    /// # Errors
+    /// Returns a regional ownership refusal if any underlying pool or execution handle cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            storage: self.storage.try_clone()?,
+            collection_storage: self.collection_storage.try_clone()?,
+            collection_execution: self.collection_execution.try_clone()?,
+            probe_storage: self.probe_storage.try_clone()?,
+            probe_execution: self.probe_execution.try_clone()?,
+        })
+    }
+
+    /// Exact recipe-frame count required across `storage`, `collection_storage`, and `probe_storage`
+    /// for 1 captured [`AvailabilityScopes`], 6 mounted aliases, and `calls` concurrent collections
+    /// of up to `probes` probes each.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::ArithmeticOverflow` if the combined count overflows `usize`.
+    pub fn recipe_frame_count(
+        calls: NonZeroUsize,
+        probes: NonZeroUsize,
+    ) -> Result<usize, MemoryError> {
+        let startup = 1_usize
+            .checked_add(Self::ROUTE_ALIASES * Self::RECIPES_PER_ALIAS)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let per_call = Self::RECIPES_PER_CALL
+            .checked_add(
+                probes
+                    .get()
+                    .checked_mul(Self::RECIPES_PER_PROBE)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        startup
+            .checked_add(
+                calls
+                    .get()
+                    .checked_mul(per_call)
+                    .ok_or(MemoryError::ArithmeticOverflow)?,
+            )
+            .ok_or(MemoryError::ArithmeticOverflow)
+    }
+
+    /// Minimum recipe-frame payload bytes for a shared `FramePool` backing [`AvailabilityScopes`]
+    /// capture and framed availability Effects (excluding allocator header overhead).
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the frame pool backing cannot be sized.
+    pub fn storage_bytes(
+        calls: NonZeroUsize,
+        probes: NonZeroUsize,
+        frame_layout: Layout,
+    ) -> Result<Bytes, MemoryError> {
+        let frames = Self::recipe_frame_count(calls, probes)?;
+        let layout = crate::layout_envelope(&[Layout::new::<Self>(), frame_layout])?;
+        effect::memory::FramePool::storage_bytes(frames, layout)
+    }
+
+    /// Exact fresh-partition demand (including allocator headers and alignment) for a shared
+    /// `FramePool` backing [`AvailabilityScopes`] capture and framed availability Effects.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the partition demand cannot be represented.
+    pub fn partition_demand(
+        calls: NonZeroUsize,
+        probes: NonZeroUsize,
+        frame_layout: Layout,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        let frames = Self::recipe_frame_count(calls, probes)?;
+        let layout = crate::layout_envelope(&[Layout::new::<Self>(), frame_layout])?;
+        crate::frame_pool_partition_demand(frames, layout)
+    }
 }
 
 /// Ordered probes for one operational responsibility paired with their report slot indices.
@@ -417,9 +633,9 @@ pub struct Availability<E: Send + 'static, R: Send + Sync + 'static> {
     /// Explicitly authorized operator registrations, absent unless selected.
     dashboard: Option<crate::dashboard::ProtectedDashboard<E, R>>,
     /// Optional independently prepared finite operational response buffers.
-    prepared_output: Option<Arc<SlotPool<'static, Buffer<'static>>>>,
+    prepared_output: Option<Result<OutputSlots, MemoryError>>,
     /// Optional shared prepared collection and report backing.
-    workspace: Option<Arc<PreparedAvailability<E>>>,
+    workspace: Option<Result<PreparedAvailability<E>, MemoryError>>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Availability<E, R> {
     /// Share immutable definitions/callbacks without copying errors or spawning work.
@@ -436,13 +652,69 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for Availability<E, R> {
             parallelism: self.parallelism,
             errors: self.errors.clone(),
             dashboard: self.dashboard.clone(),
-            prepared_output: self.prepared_output.clone(),
-            workspace: self.workspace.clone(),
+            prepared_output: self.prepared_output.as_ref().map(|output| {
+                output
+                    .as_ref()
+                    .map_err(|error| *error)
+                    .and_then(SlotPool::try_clone)
+            }),
+            workspace: self.workspace.as_ref().map(|workspace| {
+                workspace
+                    .as_ref()
+                    .map_err(|error| *error)
+                    .and_then(PreparedAvailability::try_clone)
+            }),
         }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
-    /// Validate service/probe identities and nonempty readiness before startup.
+    /// Retain this availability policy fallibly without propagating deferred clone refusals.
+    ///
+    /// # Errors
+    /// Returns a regional ownership refusal if scopes, output, or workspace handles cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        let scopes = self
+            .scopes
+            .as_ref()
+            .map_err(|error| *error)
+            .and_then(effect::memory::SharedFrameValue::try_clone)?;
+        let prepared_output = self
+            .prepared_output
+            .as_ref()
+            .map(|output| {
+                output
+                    .as_ref()
+                    .map_err(|error| *error)
+                    .and_then(SlotPool::try_clone)
+            })
+            .transpose()?
+            .map(Ok);
+        let workspace = self
+            .workspace
+            .as_ref()
+            .map(|workspace| {
+                workspace
+                    .as_ref()
+                    .map_err(|error| *error)
+                    .and_then(PreparedAvailability::try_clone)
+            })
+            .transpose()?
+            .map(Ok);
+        Ok(Self {
+            scopes: Ok(scopes),
+            service: self.service.clone(),
+            probes: self.probes.clone(),
+            deadlines: self.deadlines,
+            parallelism: self.parallelism,
+            errors: self.errors.clone(),
+            dashboard: self.dashboard.clone(),
+            prepared_output,
+            workspace,
+        })
+    }
+
+    /// Validate service/probe identities and nonempty readiness before startup, using
+    /// [`TRAFFIC_READINESS_PROBE_NAME`] when `traffic_ready` is supplied.
     ///
     /// # Errors
     /// Returns a definition error for invalid or duplicate identities, missing readiness probes, or invalid deadlines.
@@ -455,42 +727,63 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
         parallelism: NonZeroUsize,
         traffic_ready: Option<Effect<bool, E, R>>,
     ) -> Result<Self, AvailabilityError> {
+        Self::new_with_traffic_readiness_name(
+            scopes,
+            service,
+            errors,
+            probes,
+            deadlines,
+            parallelism,
+            traffic_ready.map(|sample| (Arc::from(TRAFFIC_READINESS_PROBE_NAME), sample)),
+        )
+    }
+
+    /// Validate service/probe identities and nonempty readiness with an explicit caller-selected
+    /// identity for the optional traffic-readiness gate.
+    ///
+    /// # Errors
+    /// Returns a definition error for invalid or duplicate identities, missing readiness probes, or invalid deadlines.
+    pub fn new_with_traffic_readiness_name(
+        scopes: AvailabilityScopes<E, R>,
+        service: impl Into<Arc<str>>,
+        errors: impl Fn(AvailabilityError) -> E + Send + Sync + 'static,
+        probes: Vec<Probe<E, R>>,
+        deadlines: ProbeDeadlines,
+        parallelism: NonZeroUsize,
+        traffic_ready: Option<(Arc<str>, Effect<bool, E, R>)>,
+    ) -> Result<Self, AvailabilityError> {
         let service = service.into();
         if service.is_empty() || service.chars().any(char::is_control) {
             return Err(AvailabilityError::Definition(
                 "service/nonempty readiness".into(),
             ));
         }
+        if let Some((name, _)) = &traffic_ready
+            && (name.is_empty() || name.chars().any(char::is_control))
+        {
+            return Err(AvailabilityError::Definition("probe identity".into()));
+        }
         let mut names = std::collections::BTreeSet::new();
         let (mut health, mut readiness, mut liveness) = (Vec::new(), Vec::new(), Vec::new());
         let mut first_probe_error: Option<&'static str> = None;
         let mut reserved_traffic = false;
+        let traffic_name = traffic_ready.as_ref().map(|(name, _)| name.as_ref());
         for probe in probes {
             if probe.name.is_empty() || probe.name.chars().any(char::is_control) {
                 first_probe_error.get_or_insert("probe identity");
             } else if !names.insert((probe.role as u8, probe.name.clone())) {
                 first_probe_error.get_or_insert("duplicate probe identity");
             }
-            if traffic_ready.is_some()
-                && probe.role == ProbeRole::Readiness
-                && probe.name.as_ref() == "traffic readiness"
-            {
+            if traffic_name == Some(probe.name.as_ref()) && probe.role == ProbeRole::Readiness {
                 reserved_traffic = true;
             }
-            match probe.role {
-                ProbeRole::Health => {
-                    let index = health.len();
-                    health.push((index, probe));
-                }
-                ProbeRole::Readiness => {
-                    let index = readiness.len();
-                    readiness.push((index, probe));
-                }
-                ProbeRole::Liveness => {
-                    let index = liveness.len();
-                    liveness.push((index, probe));
-                }
-            }
+            let target = match probe.role {
+                ProbeRole::Health => &mut health,
+                ProbeRole::Readiness => &mut readiness,
+                ProbeRole::Liveness => &mut liveness,
+            };
+            let index = target.len();
+            target.push((index, probe));
         }
         if readiness.is_empty() {
             return Err(AvailabilityError::Definition(
@@ -506,12 +799,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
             ));
         }
         let deadlines = deadlines.validate()?;
-        if let Some(sample) = traffic_ready {
+        if let Some((name, sample)) = traffic_ready {
             let index = readiness.len();
             readiness.push((
                 index,
                 Probe {
-                    name: Arc::from("traffic readiness"),
+                    name,
                     role: ProbeRole::Readiness,
                     required: true,
                     sample,
@@ -543,18 +836,17 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
     }
     /// Select independent finite response storage for all availability aliases.
     /// The actual buffer is admitted before any probe executes.
-    pub fn with_prepared_output(mut self, output: Arc<SlotPool<'static, Buffer<'static>>>) -> Self {
-        self.prepared_output = Some(output);
+    pub fn with_prepared_output(mut self, output: OutputSlots) -> Self {
+        self.prepared_output = Some(Ok(output));
         self
     }
     /// Select independent operational report and output ownership for the mounted aliases.
-    pub fn with_prepared_workspace(mut self, workspace: Arc<PreparedAvailability<E>>) -> Self {
-        self.prepared_output = Some(workspace.output.clone());
-        self.workspace = Some(workspace);
+    pub fn with_prepared_workspace(mut self, workspace: PreparedAvailability<E>) -> Self {
+        self.prepared_output = Some(workspace.output.try_clone());
+        self.workspace = Some(Ok(workspace));
         self
     }
-    /// Mount the six reference aliases using existing Server registration. These
-    /// paths are protocol identities from `effect.server_web`, not operational quotas.
+    /// Mount the six reference operational aliases using existing Server registration.
     ///
     /// # Errors
     /// Returns native Server route, method, registration, or memory failure while constructing the aliases.
@@ -562,19 +854,24 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
     where
         R: HasClock + HasTaskSpawner + effect_server::HasRequest,
     {
-        let methods = effect_server::HttpMethodSet::new(vec![http::Method::GET])?;
+        self.routes_at(AvailabilityPaths::standard())
+    }
+    /// Mount operational routes at explicit caller-selected paths using existing Server registration.
+    ///
+    /// # Errors
+    /// Returns native Server route, method, registration, or memory failure while constructing the aliases.
+    pub fn routes_at(
+        &self,
+        paths: AvailabilityPaths,
+    ) -> Result<effect_server::Router<E, R>, effect_server::ServerError>
+    where
+        R: HasClock + HasTaskSpawner + effect_server::HasRequest,
+    {
         let mut router = router! {}?;
-        for (path, role) in [
-            ("/health", ProbeRole::Health),
-            ("/healthz", ProbeRole::Health),
-            ("/ready", ProbeRole::Readiness),
-            ("/readyz", ProbeRole::Readiness),
-            ("/live", ProbeRole::Liveness),
-            ("/livez", ProbeRole::Liveness),
-        ] {
+        for (path, role) in paths.entries() {
             router = router! {
                 source: router,
-                methods(methods.clone(), path, registered! {
+                get(path, registered! {
                     endpoint(endpoint! { effect(self.reply(role)) }),
                 }),
             }?;
@@ -595,7 +892,17 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
     where
         R: HasClock + HasTaskSpawner,
     {
+        let scopes = match &self.scopes {
+            Ok(scopes) => scopes.value(),
+            Err(error) => {
+                return effect::effect_from_result! {
+                    once;
+                    result: Err((self.errors)(AvailabilityError::Memory(*error))),
+                };
+            }
+        };
         effect_map! {
+            storage: &scopes.storage,
             program: self.collect_report(role),
             map: |report: CollectedReport| ProbeReport {
                 service: report.service,
@@ -607,19 +914,89 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
         }
     }
 
+    /// Build the concurrent probe execution Effect using prepared cohorts or shared concurrency.
+    fn build_collection_program(
+        &self,
+        scopes: &AvailabilityScopes<E, R>,
+        probes: IndexedProbeList<E, R>,
+        shared_reports: ReportSignals,
+    ) -> Result<Effect<(), CollectionFailure<E>, R>, MemoryError>
+    where
+        R: HasClock + HasTaskSpawner,
+    {
+        let collection_storage = scopes.collection_storage.try_clone()?;
+        let observer = self.try_clone()?;
+        if let Some(workspace) = &self.workspace {
+            let workspace = workspace.as_ref().map_err(|error| *error)?;
+            return Ok(workspace.cohorts.run(
+                &scopes.collection_storage,
+                probes.len(),
+                self.parallelism,
+                move |index| {
+                    let Some((slot_index, probe)) = probes.get(index) else {
+                        return effect_die! {
+                            storage: &collection_storage,
+                            defect: Defect::from(LibraryDefect::ParallelResultMissing),
+                        };
+                    };
+                    let reports = match shared_reports.try_clone() {
+                        Ok(reports) => reports,
+                        Err(error) => {
+                            return Effect::construction_refused(&collection_storage, error);
+                        }
+                    };
+                    observer.observe_probe(*slot_index, probe, reports)
+                },
+            ));
+        }
+        Ok(effect_map! {
+            storage: &scopes.collection_storage,
+            program: effect_for_each_concurrent! {
+                shared;
+                storage: &scopes.collection_storage,
+                execution: &scopes.collection_execution,
+                concurrency: self.parallelism,
+                values: probes,
+                body: move |entry| {
+                    let reports = match shared_reports.try_clone() {
+                        Ok(reports) => reports,
+                        Err(error) => {
+                            return Effect::construction_refused(&collection_storage, error);
+                        }
+                    };
+                    observer.observe_probe(entry.0, &entry.1, reports)
+                },
+            },
+            map: |_| (),
+        })
+    }
+
     /// Run the selected probe cohort under the shared collection deadline and aggregate finite status.
     fn collect_report(&self, role: ProbeRole) -> Effect<CollectedReport, E, R>
     where
         R: HasClock + HasTaskSpawner,
     {
+        let scopes = match &self.scopes {
+            Ok(scopes) => scopes.value(),
+            Err(error) => {
+                return effect::effect_from_result! {
+                    once;
+                    result: Err((self.errors)(AvailabilityError::Memory(*error))),
+                };
+            }
+        };
         let definition = self.clone();
         effect_future! {
-            exit_with_context; body: move |env: Arc<R>, context| {
+            exit_with_context;
+            storage: &scopes.storage,
+            body: move |env: Arc<R>, context| {
                 let definition = definition.clone();
                 async move {
                     let scopes = match &definition.scopes {
                         Ok(scopes) => scopes.value(),
-                        Err(error) => return Exit::Fail((definition.errors)(AvailabilityError::Memory(*error))),
+                        Err(error) => {
+                            return Exit::Fail((definition.errors)(AvailabilityError::Memory(*error)));
+                        }
                     };
                     let [health, readiness, liveness] = &definition.probes;
                     let selected = match role {
@@ -629,70 +1006,48 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                     };
                     let reports = match definition.reserve_reports(selected) {
                         Ok(reports) => reports,
-                        Err(error) => return Exit::Fail((definition.errors)(AvailabilityError::Memory(error))),
+                        Err(error) => {
+                            return Exit::Fail((definition.errors)(AvailabilityError::Memory(error)));
+                        }
                     };
                     let shared_reports = match reports.try_clone() {
                         Ok(reports) => reports,
-                        Err(error) => return Exit::Fail((definition.errors)(AvailabilityError::Memory(error))),
-                    };
-                    let collection_storage = match scopes.collection_storage.try_clone() {
-                        Ok(storage) => storage,
-                        Err(error) => return Exit::Fail((definition.errors)(AvailabilityError::Memory(error))),
-                    };
-                    let observer = definition.clone();
-                    let probes = selected.clone();
-                    let errors = definition.errors.clone();
-                    let program = if let Some(workspace) = &definition.workspace {
-                        workspace.cohorts.run(
-                            probes.len(),
-                            definition.parallelism,
-                            CollectionFailure::Memory,
-                            move |index| {
-                                let Some((slot_index, probe)) = probes.get(index) else {
-                                    return effect_die! { defect: Defect::from(LibraryDefect::ParallelResultMissing), };
-                                };
-                                let reports = match shared_reports.try_clone() {
-                                    Ok(reports) => reports,
-                                    Err(error) => return Effect::construction_refused(&collection_storage, error),
-                                };
-                                effect_map_error! {
-                                    program: observer.observe_probe(*slot_index, probe, reports),
-                                    map: CollectionFailure::Domain,
-                                }
-                            },
-                        )
-                    } else {
-                        effect_map! {
-                            program: effect_for_each_concurrent! {
-                                shared;
-                                storage: &scopes.collection_storage,
-                                execution: &scopes.collection_execution,
-                                concurrency: definition.parallelism,
-                                values: probes,
-                                body: move |entry| {
-                                    let reports = match shared_reports.try_clone() {
-                                        Ok(reports) => reports,
-                                        Err(error) => return Effect::construction_refused(&collection_storage, error),
-                                    };
-                                    effect_map_error! {
-                                        program: observer.observe_probe(entry.0, &entry.1, reports),
-                                        map: CollectionFailure::Domain,
-                                    }
-                                },
-                            },
-                            map: |_| (),
+                        Err(error) => {
+                            return Exit::Fail((definition.errors)(AvailabilityError::Memory(error)));
                         }
                     };
+                    let program = match definition.build_collection_program(
+                        scopes,
+                        selected.clone(),
+                        shared_reports,
+                    ) {
+                        Ok(program) => program,
+                        Err(error) => {
+                            return Exit::Fail((definition.errors)(AvailabilityError::Memory(error)));
+                        }
+                    };
+                    let errors = definition.errors.clone();
                     let collection = effect_timeout! {
                         storage: &scopes.collection_storage,
                         execution: &scopes.collection_execution,
                         program: program,
                         duration: definition.deadlines.overall,
-                        on_timeout: move || CollectionFailure::Deadline(errors(AvailabilityError::CollectionDeadline)),
+                        on_timeout: move || {
+                            CollectionFailure::Deadline(errors(AvailabilityError::CollectionDeadline))
+                        },
                     };
-                    match effect::effect! { run_in_context; context: context, program: collection, environment: env, }.await {
+                    match effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: collection,
+                        environment: env,
+                    }
+                    .await
+                    {
                         Exit::Success(()) | Exit::Fail(CollectionFailure::Deadline(_)) => {}
-                        Exit::Fail(error) => return Exit::Fail(error.into_error(&*definition.errors)),
+                        Exit::Fail(error) => {
+                            return Exit::Fail(error.into_error(&*definition.errors));
+                        }
                         Exit::Die(defect) => return Exit::Die(defect),
                         Exit::Interrupted => return Exit::Interrupted,
                         Exit::FinalizationFailed(failure) => {
@@ -702,7 +1057,11 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                     }
                     let (accepting_traffic, degraded) = reports.with(summarize_signals);
                     Exit::Success(CollectedReport {
-                        service: definition.service.clone(), role, accepting_traffic, degraded, signals: reports,
+                        service: definition.service.clone(),
+                        role,
+                        accepting_traffic,
+                        degraded,
+                        signals: reports,
                     })
                 }
             },
@@ -724,6 +1083,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
                 reports.collect(),
             ))));
         };
+        let workspace = workspace.as_ref().map_err(|error| *error)?;
         let mut slot = workspace.reports.checkout()?;
         let table = slot
             .get_mut()
@@ -742,55 +1102,116 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
         ))))
     }
 
-    /// Execute one probe and record its indexed health state in the already reserved report set.
+    /// Classify one settled probe exit, recording its finite state or propagating terminal outcomes.
+    fn record_probe_exit(
+        exit: Exit<bool, ProbeFailure<E>>,
+        index: usize,
+        reports: &ReportSignals,
+        errors: &Arc<dyn Fn(AvailabilityError) -> E + Send + Sync>,
+    ) -> Exit<(), CollectionFailure<E>> {
+        let state = match exit {
+            Exit::Success(true) => SignalState::Available,
+            Exit::Success(false) | Exit::Fail(ProbeFailure::Expected(_)) => {
+                SignalState::Unavailable
+            }
+            Exit::Fail(ProbeFailure::Deadline(_)) => SignalState::TimedOut,
+            Exit::Fail(ProbeFailure::Memory(error)) => {
+                return Exit::Fail(CollectionFailure::Memory(error));
+            }
+            Exit::Die(defect) => return Exit::Die(defect),
+            Exit::Interrupted => return Exit::Interrupted,
+            Exit::FinalizationFailed(failure) => {
+                let errors = errors.clone();
+                return Exit::<(), _>::FinalizationFailed(failure).map_error(
+                    move |error| match error {
+                        ProbeFailure::Expected(error) => CollectionFailure::Domain(error),
+                        ProbeFailure::Memory(error) => CollectionFailure::Memory(error),
+                        ProbeFailure::Deadline(name) => CollectionFailure::Domain(errors(
+                            AvailabilityError::ProbeDeadline(name.to_string()),
+                        )),
+                    },
+                );
+            }
+        };
+        reports.record(index, state);
+        Exit::Success(())
+    }
+
+    /// Execute one probe under its per-probe deadline and record its indexed health state.
     fn observe_probe(
         &self,
         index: usize,
         probe: &Probe<E, R>,
         reports: ReportSignals,
-    ) -> Effect<(), E, R>
+    ) -> Effect<(), CollectionFailure<E>, R>
     where
         R: HasClock + HasTaskSpawner,
     {
         let scopes = match &self.scopes {
             Ok(scopes) => scopes.value(),
             Err(error) => {
-                return effect::effect_from_result! { once; result: Err((self.errors)(AvailabilityError::Memory(*error))), };
+                return effect::effect_from_result! {
+                    once;
+                    result: Err(CollectionFailure::Memory(*error)),
+                };
             }
         };
+        let sample = probe.sample.clone();
         let deadline_name = probe.name.clone();
         let errors = self.errors.clone();
-        let program = effect_timeout! {
+        let inner = effect_future! {
+            exit_with_context;
+            storage: &scopes.probe_storage,
+            body: move |env: Arc<R>, context| {
+                let sample = sample.try_clone_recipe();
+                async move {
+                    let sample = match sample {
+                        Ok(sample) => sample,
+                        Err(error) => return Exit::Fail(ProbeFailure::Memory(error)),
+                    };
+                    effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: sample,
+                        environment: env,
+                    }
+                    .await
+                    .map_error(ProbeFailure::Expected)
+                }
+            },
+        };
+        let timed = effect_timeout! {
             storage: &scopes.probe_storage,
             execution: &scopes.probe_execution,
-            program: effect_map_error! { program: probe.sample.clone(), map: ProbeFailure::Expected, },
+            program: inner,
             duration: self.deadlines.per_probe,
             on_timeout: move || ProbeFailure::Deadline(deadline_name.clone()),
         };
-        effect! {
-            bind;
-            program: effect_map_error! { program: program.materialize_exit(), map: |never| match never {}, },
-            body: move |exit| {
-                let state = match exit {
-                    Exit::Success(true) => SignalState::Available,
-                    Exit::Success(false) | Exit::Fail(ProbeFailure::Expected(_)) => SignalState::Unavailable,
-                    Exit::Fail(ProbeFailure::Deadline(_)) => SignalState::TimedOut,
-                    Exit::Fail(ProbeFailure::Memory(error)) => return effect::effect_from_result! { once; result: Err(errors(AvailabilityError::Memory(error))), },
-                    Exit::Die(defect) => return effect_die! { defect: defect, },
-                    Exit::Interrupted => return crate::restore_exit(Exit::Interrupted),
-                    Exit::FinalizationFailed(failure) => {
-                        let errors = errors.clone();
-                        return crate::restore_exit(
-                            Exit::<(), _>::FinalizationFailed(failure).map_error(move |error| match error {
-                                ProbeFailure::Expected(error) => error,
-                                ProbeFailure::Memory(error) => errors(AvailabilityError::Memory(error)),
-                                ProbeFailure::Deadline(name) => errors(AvailabilityError::ProbeDeadline(name.to_string())),
-                            }),
-                        );
+        effect_future! {
+            exit_with_context;
+            storage: &scopes.collection_storage,
+            body: move |env: Arc<R>, context| {
+                let timed = timed.try_clone_recipe();
+                let reports = reports.try_clone();
+                let errors = errors.clone();
+                async move {
+                    let timed = match timed {
+                        Ok(timed) => timed,
+                        Err(error) => return Exit::Fail(CollectionFailure::Memory(error)),
+                    };
+                    let reports = match reports {
+                        Ok(reports) => reports,
+                        Err(error) => return Exit::Fail(CollectionFailure::Memory(error)),
+                    };
+                    let exit = effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: timed,
+                        environment: env,
                     }
-                };
-                reports.record(index, state);
-                effect_sync! { body { () }, }
+                    .await;
+                    Self::record_probe_exit(exit, index, &reports, &errors)
+                }
             },
         }
     }
@@ -801,26 +1222,62 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Availability<E, R> {
     where
         R: HasClock + HasTaskSpawner,
     {
+        let scopes = match &self.scopes {
+            Ok(scopes) => scopes.value(),
+            Err(error) => {
+                return effect::effect_from_result! {
+                    once;
+                    result: Err((self.errors)(AvailabilityError::Memory(*error))),
+                };
+            }
+        };
         let errors = self.errors.clone();
-        let output = self.prepared_output.clone();
+        let output = self.prepared_output.as_ref().map(|output| {
+            output
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(SlotPool::try_clone)
+        });
         let collection = self.collect_report(role);
         effect_future! {
-            exit_with_context; body: move |env, context| {
+            exit_with_context;
+            storage: &scopes.storage,
+            body: move |env, context| {
                 let errors = errors.clone();
-                let output = output.clone();
-                let collection = collection.clone();
+                let output = output.as_ref().map(|pool| {
+                    pool.as_ref()
+                        .map_err(|error| *error)
+                        .and_then(SlotPool::try_clone)
+                });
+                let collection = collection.try_clone_recipe();
                 async move {
+                    let collection = match collection {
+                        Ok(collection) => collection,
+                        Err(error) => return Exit::Fail(errors(AvailabilityError::Memory(error))),
+                    };
                     let output = match output {
-                        Some(pool) => match pool.checkout() {
+                        Some(Ok(pool)) => match pool.checkout() {
                             Ok(mut buffer) => {
                                 buffer.clear();
                                 ProbeOutput::Prepared { buffer, failure: None }
                             }
-                            Err(error) => return Exit::Fail(errors(AvailabilityError::Memory(error))),
+                            Err(error) => {
+                                return Exit::Fail(errors(AvailabilityError::Memory(error)));
+                            }
                         },
+                        Some(Err(error)) => {
+                            return Exit::Fail(errors(AvailabilityError::Memory(error)));
+                        }
                         None => ProbeOutput::Ordinary(Vec::new()),
                     };
-                    match effect::effect! { run_in_context; context: context, program: collection, environment: env, }.await {
+                    match effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: collection,
+                        environment: env,
+                    }
+                    .await
+                    {
                         Exit::Success(report) => match format_report(&report, output) {
                             Ok(reply) => Exit::Success(reply),
                             Err(error) => Exit::Fail(errors(error)),

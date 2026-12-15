@@ -25,6 +25,7 @@
 
 use crate::temporal::zone::ZonedDateTime;
 
+/// Full English month names indexed `0..12`.
 const MONTHS_LONG: [&str; 12] = [
     "January",
     "February",
@@ -40,10 +41,12 @@ const MONTHS_LONG: [&str; 12] = [
     "December",
 ];
 
+/// Abbreviated English month names indexed `0..12`.
 const MONTHS_SHORT: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// Full English weekday names starting on Sunday.
 const WEEKDAYS_LONG: [&str; 7] = [
     "Sunday",
     "Monday",
@@ -54,6 +57,7 @@ const WEEKDAYS_LONG: [&str; 7] = [
     "Saturday",
 ];
 
+/// Abbreviated English weekday names starting on Sunday.
 const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 /// One recognized layout chunk.
@@ -259,6 +263,7 @@ fn next_std_chunk(layout: &str) -> (usize, Option<Std>, usize) {
     (layout.len(), None, layout.len())
 }
 
+/// Match a numeric or ISO-8601 time-zone offset layout token at `index`.
 fn numeric_zone_chunk(layout: &str, index: usize, iso: bool) -> Option<(Std, usize)> {
     let chunks = if iso {
         [
@@ -285,6 +290,7 @@ fn numeric_zone_chunk(layout: &str, index: usize, iso: bool) -> Option<(Std, usi
     None
 }
 
+/// Match a fractional-second layout token (`.000`, `.999`, `,000`, `,999`) at `index`.
 fn fractional_chunk(layout: &str, index: usize, byte: u8) -> Option<(Std, usize)> {
     if let Some(digit) = byte_at(layout, index + 1)
         && (digit == b'0' || digit == b'9')
@@ -319,7 +325,9 @@ fn append_int(out: &mut String, value: i64, width: usize) {
 /// Append the fractional second.
 fn append_nano(out: &mut String, nanosecond: u32, digits: usize, comma: bool, trim: bool) {
     let fraction = format!("{nanosecond:09}");
-    let requested = fraction.get(..digits).unwrap_or(fraction.as_str());
+    let requested = fraction
+        .get(..digits)
+        .map_or(fraction.as_str(), |slice| slice);
     if trim {
         let trimmed = requested.trim_end_matches('0');
         if !trimmed.is_empty() {
@@ -371,6 +379,7 @@ fn append_zone(out: &mut String, offset_seconds: i32, chunk: Std) {
     }
 }
 
+/// Append a space-padded 1-based day-of-year (`__2`).
 fn append_padded_year_day(out: &mut String, year_day: u32) {
     if year_day < 100 {
         out.push(' ');
@@ -381,6 +390,7 @@ fn append_padded_year_day(out: &mut String, year_day: u32) {
     append_int(out, i64::from(year_day), 0);
 }
 
+/// Append a 12-hour clock hour (`1..=12`) with the requested zero-padding width.
 fn append_twelve_hour(out: &mut String, hour: u32, width: usize) {
     let mut hour = hour % 12;
     if hour == 0 {
@@ -389,9 +399,18 @@ fn append_twelve_hour(out: &mut String, hour: u32, width: usize) {
     append_int(out, i64::from(hour), width);
 }
 
+/// Look up a static name table entry by optional `u32` index without falling back to index 0.
+fn lookup_name(table: &[&'static str], index: Option<u32>) -> &'static str {
+    index
+        .and_then(|value| usize::try_from(value).ok())
+        .and_then(|value| table.get(value))
+        .copied()
+        .map_or("", |name| name)
+}
+
 /// Format an instant with a layout string.
 pub fn format_layout(value: &ZonedDateTime, layout: &str) -> String {
-    let mut out = String::with_capacity(layout.len() + layout.len() / 2);
+    let mut out = String::with_capacity(layout.len());
     let mut remaining = layout;
     loop {
         let (prefix_len, chunk, consumed) = next_std_chunk(remaining);
@@ -411,32 +430,16 @@ pub fn format_layout(value: &ZonedDateTime, layout: &str) -> String {
                 append_int(&mut out, year.abs() % 100, 2);
             }
             Std::LongYear => append_int(&mut out, i64::from(value.year()), 4),
-            Std::Month => out.push_str(
-                MONTHS_SHORT
-                    .get(usize::try_from(value.month().saturating_sub(1)).unwrap_or_default())
-                    .copied()
-                    .unwrap_or_default(),
-            ),
-            Std::LongMonth => out.push_str(
-                MONTHS_LONG
-                    .get(usize::try_from(value.month().saturating_sub(1)).unwrap_or_default())
-                    .copied()
-                    .unwrap_or_default(),
-            ),
+            Std::Month => out.push_str(lookup_name(&MONTHS_SHORT, value.month().checked_sub(1))),
+            Std::LongMonth => out.push_str(lookup_name(&MONTHS_LONG, value.month().checked_sub(1))),
             Std::NumMonth => append_int(&mut out, i64::from(value.month()), 0),
             Std::ZeroMonth => append_int(&mut out, i64::from(value.month()), 2),
-            Std::Weekday => out.push_str(
-                WEEKDAYS_SHORT
-                    .get(usize::try_from(value.weekday_number()).unwrap_or_default())
-                    .copied()
-                    .unwrap_or_default(),
-            ),
-            Std::LongWeekday => out.push_str(
-                WEEKDAYS_LONG
-                    .get(usize::try_from(value.weekday_number()).unwrap_or_default())
-                    .copied()
-                    .unwrap_or_default(),
-            ),
+            Std::Weekday => {
+                out.push_str(lookup_name(&WEEKDAYS_SHORT, Some(value.weekday_number())));
+            }
+            Std::LongWeekday => {
+                out.push_str(lookup_name(&WEEKDAYS_LONG, Some(value.weekday_number())));
+            }
             Std::Day => append_int(&mut out, i64::from(value.day()), 0),
             Std::UnderDay => {
                 if value.day() < 10 {
@@ -526,8 +529,8 @@ pub fn parse_layout(layout: &str, value: &str) -> Option<LayoutParse> {
         hour = 0;
     }
 
-    let month = month.unwrap_or(1);
-    let day = day.unwrap_or(1);
+    let month = month?;
+    let day = day?;
     if day == 0 || day > days_in_month(month, year) {
         return None;
     }
@@ -544,21 +547,33 @@ pub fn parse_layout(layout: &str, value: &str) -> Option<LayoutParse> {
     })
 }
 
+/// Mutable accumulator collecting parsed civil and offset fields across layout tokens.
 #[derive(Default)]
 struct LayoutFields {
+    /// Parsed civil year.
     year: i32,
+    /// Parsed 1-based month, when encountered.
     month: Option<u32>,
+    /// Parsed 1-based day of month, when encountered.
     day: Option<u32>,
+    /// Parsed clock hour before AM/PM adjustment.
     hour: u32,
+    /// Parsed minute within the hour.
     minute: u32,
+    /// Parsed second within the minute.
     second: u32,
+    /// Parsed nanosecond within the second.
     nanosecond: u32,
+    /// Parsed numeric/ISO UTC offset in seconds, when encountered.
     offset_seconds: Option<i32>,
+    /// Whether an explicit PM marker was parsed.
     post_meridiem: bool,
+    /// Whether an explicit AM marker was parsed.
     ante_meridiem: bool,
 }
 
 impl LayoutFields {
+    /// Dispatch one recognized layout token to its calendar, clock, fractional, or zone parser.
     fn parse_chunk<'a>(
         &mut self,
         chunk: Std,
@@ -605,6 +620,7 @@ impl LayoutFields {
         }
     }
 
+    /// Parse a calendar date token (year, month, weekday, or day).
     fn parse_calendar<'a>(&mut self, chunk: Std, mut remaining_value: &'a str) -> Option<&'a str> {
         match chunk {
             Std::Month => {
@@ -678,6 +694,7 @@ impl LayoutFields {
         Some(remaining_value)
     }
 
+    /// Parse a clock time token (hour, minute, second, optional fraction, or AM/PM).
     fn parse_clock<'a>(
         &mut self,
         chunk: Std,
@@ -778,6 +795,7 @@ impl LayoutFields {
         Some(remaining_value)
     }
 
+    /// Parse an explicit fractional-second token from the remaining value.
     fn parse_fraction<'a>(&mut self, chunk: Std, mut remaining_value: &'a str) -> Option<&'a str> {
         let Std::Frac {
             digits,
@@ -907,15 +925,18 @@ fn month_number(index: usize) -> Option<u32> {
     u32::try_from(index.checked_add(1)?).ok()
 }
 
-/// Parse fractional seconds; `nbytes` counts the separator plus digits.
+/// Parse fractional seconds; `nbytes` counts the separator plus digits (1 separator + up to 9 nanosecond digits).
 fn parse_nanoseconds(value: &str, nbytes: usize) -> Option<(u32, usize)> {
-    if !(value.starts_with('.') || value.starts_with(',')) {
+    /// Maximum fractional-second byte width: one separator plus nine nanosecond digits.
+    const MAX_FRACTIONAL_BYTES: usize = 1 + 9;
+    if !(value.starts_with('.') || value.starts_with(','))
+        || !(2..=MAX_FRACTIONAL_BYTES).contains(&nbytes)
+    {
         return None;
     }
-    let nbytes = nbytes.min(10);
     let digits = value.get(1..nbytes)?;
     let mut nanosecond: u32 = digits.parse().ok()?;
-    for _ in 0..(10_usize.saturating_sub(nbytes)) {
+    for _ in 0..(MAX_FRACTIONAL_BYTES.saturating_sub(nbytes)) {
         nanosecond = nanosecond.checked_mul(10)?;
     }
     Some((nanosecond, nbytes))

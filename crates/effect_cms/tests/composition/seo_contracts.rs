@@ -1,6 +1,10 @@
 use super::support::*;
 use effect::{Exit, effect_future, effect_sync, effect_try_sync};
-use effect_cms::{definitions::*, queries::ResourceListQuery, seo::*};
+use effect_cms::{
+    definitions::*,
+    queries::{QueryError, ResourceListQuery},
+    seo::*,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -20,8 +24,8 @@ fn structured_documents_preserve_schema_positions_video_and_script_escaping() ->
         11,
     ))
     .map_err(|e| e.to_string())?;
-    assert_eq!(collection["@type"], "CollectionPage");
-    assert_eq!(collection["numberOfItems"], 11);
+    assert_eq!(collection.get("@type"), Some(&json!("CollectionPage")));
+    assert_eq!(collection.get("numberOfItems"), Some(&json!(11)));
     let entries = build_item_list_entries(
         &["one", "skip", "three"],
         Some(&|index, row| {
@@ -54,9 +58,12 @@ fn structured_documents_preserve_schema_positions_video_and_script_escaping() ->
         trim_string: true,
     });
     let parsed: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    assert_eq!(parsed["@type"], "CreativeWork");
-    assert_eq!(parsed["video"]["duration"], "PT42S");
-    assert_eq!(parsed["count"], 0);
+    assert_eq!(parsed.get("@type"), Some(&json!("CreativeWork")));
+    assert_eq!(
+        parsed.get("video").and_then(|video| video.get("duration")),
+        Some(&json!("PT42S"))
+    );
+    assert_eq!(parsed.get("count"), Some(&json!(0)));
     assert!(parsed.get("description").is_none() && parsed.get("absent").is_none());
     assert!(!raw.contains("<script>"));
     assert!(raw.contains("\\u003c"));
@@ -77,7 +84,7 @@ fn structured_documents_preserve_schema_positions_video_and_script_escaping() ->
         site_name: "Kept".into(),
         ..Default::default()
     };
-    let address = &props as *const SEOProps;
+    let address = &raw const props;
     let returned = structured_seo_props_in_place(
         &mut props,
         StructuredSEOPropsInput {
@@ -87,7 +94,7 @@ fn structured_documents_preserve_schema_positions_video_and_script_escaping() ->
             ..Default::default()
         },
     );
-    assert_eq!(returned as *const SEOProps, address);
+    assert_eq!(std::ptr::from_ref::<SEOProps>(returned), address);
     assert_eq!(returned.robots, "noindex");
     assert_eq!(returned.twitter_card, "player");
     assert!(!returned.open_graph_meta.is_empty() && !returned.twitter_meta.is_empty());
@@ -130,13 +137,16 @@ fn sitemap_dates_and_definition_order_match_public_contract() -> Result<(), Stri
             .collect::<Vec<_>>(),
         vec!["article", "last"]
     );
-    assert!(definition_sitemap_document(&disabled).entries.is_empty());
+    assert_eq!(
+        definition_sitemap_document(&disabled).entries,
+        [] as [SitemapEntryVM; 0]
+    );
     assert_eq!(definition_sitemap_document(&first).entries.len(), 1);
     Ok(())
 }
 
 #[test]
-fn head_renders_canonical_alternates_and_safe_metadata() -> Result<(), String> {
+fn head_renders_canonical_alternates_and_safe_metadata() {
     let props = SEOProps {
         title: "Title".into(),
         description: "<unsafe>&\"".into(),
@@ -156,7 +166,7 @@ fn head_renders_canonical_alternates_and_safe_metadata() -> Result<(), String> {
     assert!(html.contains("application/ld+json"));
     assert!(!html.contains("<script>"));
     assert!(html.contains("\\u003cscript\\u003e"));
-    Ok(())
+    assert!(!html.contains("twitter:card"));
 }
 
 #[test]
@@ -177,19 +187,38 @@ fn filtered_canonical_hreflangs_keep_repeated_values_and_drop_paging() -> Result
         )]),
         ..Default::default()
     };
-    let canonical =
-        resource_filtered_canonical_url(&request, "/articles", &query, &[filter.clone()]);
+    let canonical = resource_filtered_canonical_url(
+        &request,
+        "/articles",
+        &query,
+        std::slice::from_ref(&filter),
+        None,
+    )
+    .map_err(|error| error.to_string())?;
     assert_eq!(
         canonical,
         "/articles?search=alpha&sort=newest&tag=rust&tag=systems"
     );
+    assert!(matches!(
+        resource_filtered_canonical_url(
+            &request,
+            "/articles",
+            &query,
+            std::slice::from_ref(&filter),
+            Some(nz(1)),
+        ),
+        Err(QueryError::FilterValueLimitExceeded { .. })
+    ));
     let links = resource_filtered_hreflangs(
         Some(&request),
         "articles",
         &query,
         &[filter],
-        &["fr".into(), "".into(), "x-default".into()],
-    );
+        &["fr".into(), String::new(), "x-default".into()],
+        "en",
+        None,
+    )
+    .map_err(|error| error.to_string())?;
     assert_eq!(links.len(), 2);
     assert!(
         links
@@ -214,14 +243,14 @@ fn projection_runs_query_before_render_recovers_only_expected_failures() -> Resu
         effect_sync! {body:move||{seen.fetch_add(1,Ordering::SeqCst);}}
     });
     let seen = calls.clone();
-    let render: SEOPageSource<(), SEOVM, String, ()> = Arc::new(move |_, _, _| {
+    let render: SEOPageSource<(), SEOVM, String, ()> = Arc::new(move |_, _, ()| {
         let seen = seen.clone();
         effect_sync! {body:move||{assert_eq!(seen.fetch_add(1,Ordering::SeqCst),1);Some(SEOVM{title:"projected".into(),canonical_route:"/canonical".into(),indexable:true,..Default::default()})}}
     });
     let program = resource_seo_props_effect(
         &request,
         &kind,
-        Default::default(),
+        SEOPropsOptions::default(),
         Some(query.clone()),
         Some(render),
         Arc::new(|p| Some(p.clone())),
@@ -229,24 +258,24 @@ fn projection_runs_query_before_render_recovers_only_expected_failures() -> Resu
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(run(program)?.title, "projected");
     let failed: SEOPageSource<(), SEOVM, String, ()> = Arc::new(
-        |_, _, _| effect_try_sync! {body:||Err::<Option<SEOVM>,_>("render failed".to_owned())},
+        |_, _, ()| effect_try_sync! {body:||Err::<Option<SEOVM>,_>("render failed".to_owned())},
     );
     let props = run(resource_seo_props_effect(
         &request,
         &kind,
-        Default::default(),
+        SEOPropsOptions::default(),
         Some(query.clone()),
         Some(failed),
         Arc::new(|p| Some(p.clone())),
     ))?;
     assert_eq!(props, SEOProps::default());
     let interrupted: SEOPageSource<(), SEOVM, String, ()> =
-        Arc::new(|_, _, _| effect_future! {exit_with_context;body:|_,_|async{Exit::Interrupted}});
+        Arc::new(|_, _, ()| effect_future! {exit_with_context;body:|_,_|async{Exit::Interrupted}});
     let exit = futures_executor::block_on(
         resource_seo_props_effect(
             &request,
             &kind,
-            Default::default(),
+            SEOPropsOptions::default(),
             Some(query),
             Some(interrupted),
             Arc::new(|p| Some(p.clone())),

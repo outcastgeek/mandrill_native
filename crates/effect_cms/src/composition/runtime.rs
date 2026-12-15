@@ -3,13 +3,13 @@ use super::{DefinitionServiceSet, ResourceRegistry};
 use crate::{definitions, rendering, routing, seo};
 use effect::Effect;
 use effect_server::Request;
-use std::{error::Error, sync::Arc};
+use std::{error::Error, num::NonZeroUsize, sync::Arc};
 /// Rendering failure family retained by composed resource page and SEO adapters.
 type PageError<E> = rendering::RenderingError<E>;
 /// Page size, routing, alternate-language, and SEO overrides for definition-backed pages.
 pub struct DefinitionResourcePageOptions<E: Send + 'static, R: Send + Sync + 'static> {
-    /// Default item count used when assembling page frames.
-    pub default_page_size: i64,
+    /// Optional default item count override used when assembling page frames.
+    pub default_page_size: Option<NonZeroUsize>,
     /// Optional route-path resolver used by frame and resource-page assembly.
     pub route_path: Option<routing::RoutePathBuilder>,
     /// Optional override of list SEO property resolution.
@@ -38,10 +38,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for DefinitionResourcePa
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Default for DefinitionResourcePageOptions<E, R> {
-    /// Leave optional page resolvers absent and the default page size zero.
+    /// Leave optional page resolvers and the default page-size override absent.
     fn default() -> Self {
         Self {
-            default_page_size: 0,
+            default_page_size: None,
             route_path: None,
             list_seo: None,
             detail_seo: None,
@@ -56,7 +56,7 @@ impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionServiceSet<E
     /// Bind the service set's query and complete rendering callbacks into frame options.
     pub fn frame_builder_options(
         &self,
-        default_page_size: i64,
+        default_page_size: Option<NonZeroUsize>,
         route_path: Option<routing::RoutePathBuilder>,
     ) -> rendering::FullFrameBuilderOptions<PageError<E>, R> {
         rendering::FullFrameBuilderOptions {
@@ -70,7 +70,7 @@ impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionServiceSet<E
     /// Bind frame construction and dashboard callbacks into full page options.
     pub fn page_builder_options(
         &self,
-        default_page_size: i64,
+        default_page_size: Option<NonZeroUsize>,
         route_path: Option<routing::RoutePathBuilder>,
     ) -> rendering::FullPageBuilderOptions<PageError<E>, R> {
         rendering::FullPageBuilderOptions {
@@ -133,8 +133,8 @@ impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionServiceSet<E
 pub struct DefinitionServiceRuntimeOptions<E: Send + 'static, R: Send + Sync + 'static> {
     /// Constructed definition service graph retained by the runtime.
     pub services: DefinitionServiceSet<E, R>,
-    /// Default item count used when assembling page frames.
-    pub default_page_size: i64,
+    /// Strictly positive default item count used when assembling page frames.
+    pub default_page_size: NonZeroUsize,
     /// Optional route-path resolver used by frame and resource-page assembly.
     pub route_path: Option<routing::RoutePathBuilder>,
     /// Resource-page-specific overrides supplemented by runtime defaults.
@@ -168,13 +168,13 @@ impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionServiceRunti
     /// Bind the service set's query and complete rendering callbacks into frame options.
     pub fn frame_builder_options(&self) -> rendering::FullFrameBuilderOptions<PageError<E>, R> {
         self.services
-            .frame_builder_options(self.default_page_size, self.route_path.clone())
+            .frame_builder_options(Some(self.default_page_size), self.route_path.clone())
     }
     #[must_use]
     /// Bind frame construction and dashboard callbacks into full page options.
     pub fn page_builder_options(&self) -> rendering::FullPageBuilderOptions<PageError<E>, R> {
         self.services
-            .page_builder_options(self.default_page_size, self.route_path.clone())
+            .page_builder_options(Some(self.default_page_size), self.route_path.clone())
     }
     #[must_use]
     /// Assemble definition page builders with supplied overrides and composed route/SEO defaults.
@@ -182,8 +182,8 @@ impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionServiceRunti
         &self,
     ) -> rendering::FullDefinitionResourcePageBuilderOptions<PageError<E>, R> {
         let mut options = self.resource_page.clone();
-        if options.default_page_size == 0 {
-            options.default_page_size = self.default_page_size;
+        if options.default_page_size.is_none() {
+            options.default_page_size = Some(self.default_page_size);
         }
         if options.route_path.is_none() {
             options.route_path.clone_from(&self.route_path);

@@ -104,7 +104,7 @@ def main() raises:
     except error:
         code = error.code
     assert_equal(code, PubSubError.value_consumed)
-    var counters = PreparedMemory(1)
+    var counters = PreparedMemory(1, 512)
     var calls = counters.reserve[Int]().initialize(0).share()
     var fresh = hub.publish_with[Environment, Produce](
         construction, Produce(calls.try_clone())

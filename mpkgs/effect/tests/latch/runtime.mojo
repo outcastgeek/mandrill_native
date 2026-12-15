@@ -18,8 +18,8 @@ def main() raises:
     prepared_inventory()
     reset_requires_retirement()
     native_waits()
-    var flags = PreparedMemory(1)
-    var listeners = PreparedMemory(2)
+    var flags = PreparedMemory(1, 512)
+    var listeners = PreparedMemory(2, 512)
     var latch = PreparedLatch(flags)
     var first = latch.wait[Int, cancelled, lost](listeners)
     var second = latch.wait[Int, cancelled, lost](listeners)
@@ -115,8 +115,8 @@ def take_task(var task: RaisingTask[Int, ...]) -> Int:
 
 
 def native_waits() raises:
-    var flags = PreparedMemory(1)
-    var listeners = PreparedMemory(3)
+    var flags = PreparedMemory(1, 512)
+    var listeners = PreparedMemory(3, 512)
     var latch = PreparedLatch(flags)
     var first = latch.wait[Int, cancelled, lost](listeners)
     var second = latch.wait[Int, cancelled, lost](listeners)
@@ -146,8 +146,8 @@ def native_waits() raises:
 
 
 def reset_requires_retirement() raises:
-    var flags = PreparedMemory(1)
-    var listeners = PreparedMemory(1)
+    var flags = PreparedMemory(1, 512)
+    var listeners = PreparedMemory(1, 512)
     var latch = PreparedLatch(flags)
     var alias = latch.try_clone()
     assert_equal(alias.open(), True)

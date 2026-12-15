@@ -1,46 +1,78 @@
 //! Search token normalization.
 //!
-//! Unicode Letter and `Decimal_Number` characters are kept, every other character becomes a separating space, the
-//! kept characters are lowercased, duplicate tokens are dropped in first-seen order
-//! and the result is capped at [`DEFAULT_MAX_SEARCH_TOKENS`] unless the caller
-//! supplies a positive cap.
+//! Unicode alphabetic and numeric characters are kept, every other character becomes
+//! a separating space, the kept characters are lowercased, and duplicate tokens are
+//! dropped in first-seen order. When a caller configures [`SearchTokenOptions::max_tokens`],
+//! exceeding that limit returns [`SearchTokenLimitError`] instead of truncating silently.
 //!
 //! One rune is lowercased with a simple single-character mapping (the first character
-//! of Rust's full
-//! lowercasing) so a token never becomes a different number of characters here.
+//! of Rust's full lowercasing) so a token never becomes a different number of characters here.
 
-/// The default token cap.
-pub const DEFAULT_MAX_SEARCH_TOKENS: i64 = 12;
+use std::fmt;
+use std::num::NonZeroUsize;
+
+/// Typed error returned when normalized unique search tokens exceed a caller-configured cap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SearchTokenLimitError {
+    /// Observed unique token count that exceeded the limit.
+    pub observed: usize,
+    /// Caller-configured maximum unique token count.
+    pub limit: NonZeroUsize,
+}
+
+impl fmt::Display for SearchTokenLimitError {
+    /// Render a concise diagnostic describing the violated token limit.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "search token count {} exceeds configured limit {}",
+            self.observed, self.limit
+        )
+    }
+}
+
+impl std::error::Error for SearchTokenLimitError {}
 
 /// Configures token normalization.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SearchTokenOptions {
-    /// Token cap; a non-positive value uses [`DEFAULT_MAX_SEARCH_TOKENS`].
-    pub max_tokens: i64,
+    /// Optional caller-configured token limit; `None` imposes no token cap.
+    pub max_tokens: Option<NonZeroUsize>,
 }
 
-/// Normalize a search query into unique tokens.
+/// Normalize a search query into unique tokens with no hidden token cap.
 #[must_use]
 pub fn search_tokens(query: impl AsRef<[u8]>) -> Vec<String> {
-    search_tokens_with_options(query, &SearchTokenOptions::default())
+    normalize_search_tokens(query.as_ref())
 }
 
-/// Normalize a search query into unique tokens under the supplied options.
-#[must_use]
+/// Normalize a search query into unique tokens under the supplied caller options.
+///
+/// # Errors
+/// Returns [`SearchTokenLimitError`] when `options.max_tokens` is set and the query
+/// yields more unique tokens than allowed.
 pub fn search_tokens_with_options(
     query: impl AsRef<[u8]>,
     options: &SearchTokenOptions,
-) -> Vec<String> {
-    let trimmed = crate::validation::trim_unicode_whitespace(query.as_ref());
+) -> Result<Vec<String>, SearchTokenLimitError> {
+    let tokens = normalize_search_tokens(query.as_ref());
+    if let Some(limit) = options.max_tokens
+        && tokens.len() > limit.get()
+    {
+        return Err(SearchTokenLimitError {
+            observed: tokens.len(),
+            limit,
+        });
+    }
+    Ok(tokens)
+}
+
+/// Normalize raw query bytes into unique lowercased search tokens in first-seen order.
+fn normalize_search_tokens(raw: &[u8]) -> Vec<String> {
+    let trimmed = crate::validation::trim_unicode_whitespace(raw);
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let max_tokens = if options.max_tokens <= 0 {
-        DEFAULT_MAX_SEARCH_TOKENS
-    } else {
-        options.max_tokens
-    };
-    let cap = usize::try_from(max_tokens).unwrap_or(usize::MAX);
     let mut normalized = String::with_capacity(trimmed.len());
     if trimmed.is_ascii() {
         for &byte in trimmed {
@@ -56,8 +88,8 @@ pub fn search_tokens_with_options(
             std::borrow::Cow::Borrowed,
         );
         for character in query.chars() {
-            if is_search_character(character) {
-                normalized.push(simple_lowercase(character));
+            if character.is_alphanumeric() {
+                push_simple_lowercase(&mut normalized, character);
             } else {
                 normalized.push(' ');
             }
@@ -70,30 +102,17 @@ pub fn search_tokens_with_options(
             continue;
         }
         tokens.push(token.to_owned());
-        if tokens.len() >= cap {
-            break;
-        }
     }
     tokens
 }
 
-/// The single-character lowercase form of one character.
-fn simple_lowercase(character: char) -> char {
+/// Append the single-character lowercase form of one character.
+fn push_simple_lowercase(output: &mut String, character: char) {
     if character.is_ascii() {
-        character.to_ascii_lowercase()
+        output.push(character.to_ascii_lowercase());
     } else {
-        character.to_lowercase().next().unwrap_or(character)
+        for lower in character.to_lowercase().take(1) {
+            output.push(lower);
+        }
     }
-}
-
-/// Test one Unicode scalar against the caller's letter-or-decimal-digit expression.
-fn is_search_character(character: char) -> bool {
-    static LETTER_OR_DIGIT: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"^[\p{L}\p{Nd}]$"));
-    if character.is_ascii() {
-        return character.is_ascii_alphanumeric();
-    }
-    LETTER_OR_DIGIT
-        .as_ref()
-        .is_ok_and(|pattern| pattern.is_match(character.encode_utf8(&mut [0; 4])))
 }

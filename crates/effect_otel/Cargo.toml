@@ -15,7 +15,13 @@ effect-tracing = { path = "../effect_tracing" }
 effect-server = { path = "../effect_server", optional = true }
 http = { workspace = true, optional = true }
 opentelemetry = { workspace = true, features = ["trace", "metrics", "logs"] }
-opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "logs"] }
+opentelemetry_sdk = { workspace = true, features = [
+    "trace",
+    "metrics",
+    "logs",
+    "experimental_trace_batch_span_processor_with_async_runtime",
+    "experimental_logs_batch_log_processor_with_async_runtime",
+] }
 tracing-opentelemetry = { workspace = true, features = ["tracing-log", "metrics"] }
 opentelemetry-appender-tracing = { workspace = true }
 tracing = { workspace = true }

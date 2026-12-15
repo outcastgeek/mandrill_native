@@ -22,6 +22,7 @@ from .prepared_outcome import (
 )
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     PreparedMemory,
     Partition,
@@ -315,7 +316,7 @@ struct PreparedCacheStorage[
             PreparedMemory.storage_bytes(
                 capacity.loader_frames(loader_demand),
                 loader_demand.layout.size(),
-                max(64, loader_demand.layout.alignment()),
+                max(CACHE_LINE_ALIGNMENT, loader_demand.layout.alignment()),
             ),
         )
         total = _checked_add(
@@ -351,21 +352,27 @@ struct PreparedCacheStorage[
             Partition[_CacheKeys](
                 capacity.keys,
                 size_of[Self.K](),
-                max(64, CellPool[Self.K].layout().alignment()),
+                max(
+                    CACHE_LINE_ALIGNMENT, CellPool[Self.K].layout().alignment()
+                ),
             )
         )
         var maintenance = plan.partition(
             Partition[_CacheMaintenanceKeys](
                 capacity.maintenance_outcomes,
                 size_of[Self.K](),
-                max(64, CellPool[Self.K].layout().alignment()),
+                max(
+                    CACHE_LINE_ALIGNMENT, CellPool[Self.K].layout().alignment()
+                ),
             )
         )
         var entries = plan.partition(
             Partition[_CacheEntries](
                 capacity.entries,
                 size_of[Self.T](),
-                max(64, CellPool[Self.T].layout().alignment()),
+                max(
+                    CACHE_LINE_ALIGNMENT, CellPool[Self.T].layout().alignment()
+                ),
             )
         )
         var origin_region = plan.partition(
@@ -377,7 +384,7 @@ struct PreparedCacheStorage[
             Partition[_CacheLoaderFrames](
                 capacity.loader_frames(loader_demand),
                 loader_demand.layout.size(),
-                max(64, loader_demand.layout.alignment()),
+                max(CACHE_LINE_ALIGNMENT, loader_demand.layout.alignment()),
             )
         )
         var cancellation = PreparedCancellationBank.prepare(

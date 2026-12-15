@@ -6,27 +6,43 @@ use http::{HeaderName, HeaderValue, header};
 use maud::Markup;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+/// Stream one Datastar SSE `data: <name> <line>\n` field line by line into `append`.
 fn visit_field<E>(
     name: &str,
     mut remaining: &str,
     mut append: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
     loop {
-        let end = remaining.find(['\r', '\n']).unwrap_or(remaining.len());
-        let (line, separator) = remaining.split_at(end);
+        let (line, separator) = remaining
+            .find(['\r', '\n'])
+            .map_or((remaining, ""), |end| remaining.split_at(end));
         for part in ["data: ", name, " ", line, "\n"] {
             append(part)?;
         }
         if separator.is_empty() {
             return Ok(());
         }
-        remaining = separator
+        let Some(rest) = separator
             .strip_prefix("\r\n")
             .or_else(|| separator.strip_prefix(['\r', '\n']))
-            .unwrap_or_default();
+        else {
+            return Ok(());
+        };
+        remaining = rest;
     }
 }
 
+/// Compute the exact encoded byte length of one Datastar SSE field.
+fn field_len(name: &str, value: &str) -> usize {
+    let mut len = 0_usize;
+    let Ok(()) = visit_field(name, value, |part| {
+        len = len.saturating_add(part.len());
+        Ok::<_, std::convert::Infallible>(())
+    });
+    len
+}
+
+/// Append one Datastar SSE field directly into an event string.
 fn field(event: &mut String, name: &str, value: &str) {
     let Ok(()) = visit_field(name, value, |part| {
         event.push_str(part);
@@ -82,17 +98,25 @@ pub fn signal_patch_lease(
     Ok(BufferView::new(output.share()))
 }
 
+/// Retained element and signal patch payloads paired with their frame buffer pool.
 #[derive(Clone)]
 struct PreparedPatches {
+    /// CSS target selector for element patch events.
     selector: Arc<str>,
+    /// Datastar patch mode (`inner`, `append`, etc.).
     mode: Arc<str>,
+    /// Maud-rendered element payloads emitted before the final signal patch.
     components: Arc<[Markup]>,
+    /// Encoded JSON signals emitted as the final SSE event.
     signals: Arc<str>,
+    /// Pool of prepared frame buffers used to serialize each SSE event.
     frames: Arc<SlotPool<'static, Buffer<'static>>>,
 }
 
+/// Error-mapping callback converting memory refusals into the caller's error type.
 type MapCapacity<E> = dyn Fn(MemoryError) -> E + Send + Sync;
 
+/// Write and flush one prepared Datastar event frame into the HTTP response stream.
 async fn send_patch<E: Send + 'static, R: Send + Sync + 'static>(
     frame: BufferView<'static>,
     writer: &BodyWriter<E, R>,
@@ -123,6 +147,7 @@ async fn send_patch<E: Send + 'static, R: Send + Sync + 'static>(
     }
 }
 
+/// Stream all prepared component element patches followed by the signal patch.
 fn prepared_patch_body<E: Send + 'static, R: Send + Sync + 'static>(
     patches: PreparedPatches,
     first: Arc<MetadataLock<Option<BufferLease<'static>>>>,
@@ -218,9 +243,20 @@ pub fn prepared_event_stream<E: Send + 'static, R: Send + Sync + 'static>(
 }
 /// Encodes a Datastar element patch with missing-target handling set to ignore.
 pub fn component_patch_event(selector: &str, mode: &str, component: &Markup) -> String {
-    let capacity = 96 + selector.len() + mode.len() + component.0.len();
+    const HEADER: &str = "event: datastar-patch-elements\n";
+    let mut capacity = HEADER.len().saturating_add(1);
+    if !selector.is_empty() {
+        capacity = capacity.saturating_add(field_len("selector", selector));
+    }
+    if !mode.is_empty() {
+        capacity = capacity.saturating_add(field_len("mode", mode));
+    }
+    if !component.0.is_empty() {
+        capacity = capacity.saturating_add(field_len("elements", component.0.as_str()));
+    }
+    capacity = capacity.saturating_add(field_len("ifmissing", "ignore"));
     let mut event = String::with_capacity(capacity);
-    event.push_str("event: datastar-patch-elements\n");
+    event.push_str(HEADER);
     if !selector.is_empty() {
         field(&mut event, "selector", selector);
     }
@@ -236,8 +272,13 @@ pub fn component_patch_event(selector: &str, mode: &str, component: &Markup) -> 
 }
 /// Encodes a Datastar signal patch event from the supplied signal text.
 pub fn signal_patch_event(signals: &str) -> String {
-    let mut event = String::with_capacity(48 + signals.len());
-    event.push_str("event: datastar-patch-signals\n");
+    const HEADER: &str = "event: datastar-patch-signals\n";
+    let mut capacity = HEADER.len().saturating_add(1);
+    if !signals.is_empty() {
+        capacity = capacity.saturating_add(field_len("signals", signals));
+    }
+    let mut event = String::with_capacity(capacity);
+    event.push_str(HEADER);
     if !signals.is_empty() {
         field(&mut event, "signals", signals);
     }

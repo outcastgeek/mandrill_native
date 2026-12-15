@@ -46,7 +46,7 @@ async fn exercise(memory: ScopeMemory<QueueError>) -> Result<(), fx::memory::Mem
     storage: &storage, execution: &memory.execution,
     body: |scope| {
             effect! {
-                let scope = scope.clone();
+                let scope = scope.try_clone().expect("test clone");
                 let queue = AsyncQueue::make(CAPACITY)?;
                 let sender = scope.fork(queue.offer(Payload(Cell::new(Marker::First))))?;
                 let value = queue.take()?;

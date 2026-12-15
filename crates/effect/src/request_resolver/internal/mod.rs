@@ -1545,7 +1545,13 @@ impl<A: Send + 'static, E: Send + 'static> Pending<A, E> {
                         listener = Some(changed.listen());
                         continue;
                     };
-                    let cancelled = pin!(context.cancellation.cancelled());
+                    let cancelled = match context.cancellation.try_cancelled() {
+                        Ok(cancelled) => cancelled,
+                        Err(error) => {
+                            return (Exit::Fail(RequestResolverError::Memory(error)), false);
+                        }
+                    };
+                    let cancelled = pin!(cancelled);
                     if let Some(fiber) = fiber {
                         let finished = pin!(fiber.settled());
                         let wake = pin!(select(changed, finished));

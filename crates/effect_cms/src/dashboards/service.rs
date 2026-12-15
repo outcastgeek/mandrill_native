@@ -5,6 +5,7 @@ use super::{
 };
 use crate::definitions::{
     RESOURCE_VIEW_MODE_DASHBOARD, Registry, ResourceKind, ResourceViewMode, SharedList,
+    UnknownResourceKind,
 };
 use crate::localization::TranslateKeyFunc;
 use crate::queries::ResourceListQuery;
@@ -73,6 +74,7 @@ impl<E> Clone for DashboardService<E> {
 }
 impl<E: Send + 'static> DashboardService<E> {
     /// Retain the definition registry and dashboard construction hooks.
+    #[must_use]
     pub fn new(
         resources: Arc<dyn Registry + Send + Sync>,
         options: DashboardServiceOptions<E>,
@@ -100,7 +102,7 @@ impl<E: Send + 'static> DashboardService<E> {
                 .into_iter()
                 .map(str::trim)
                 .find(|value| !value.is_empty())
-                .unwrap_or_default();
+                .map_or("", |value| value);
                 if route.is_empty() {
                     return ControlFlow::Continue(());
                 }
@@ -165,6 +167,7 @@ impl<E: Send + 'static> DashboardService<E> {
         }
     }
 
+    /// Translate `primary`, falling back to `secondary` when `primary` trims to empty.
     fn first_translated(&self, request: &Request, primary: &str, secondary: &str) -> String {
         let translate = |key: &str| {
             self.options
@@ -180,6 +183,7 @@ impl<E: Send + 'static> DashboardService<E> {
         translate(secondary).trim().to_owned()
     }
 
+    /// Adapt the configured request-bound route path builder into an optional-request dashboard path builder.
     fn dashboard_route_path(&self) -> Option<DashboardRoutePath> {
         self.options.route_path.clone().map(|p| {
             Arc::new(
@@ -190,6 +194,7 @@ impl<E: Send + 'static> DashboardService<E> {
         })
     }
 
+    /// Synchronously look up the definition, assemble the dashboard page, and run the optional validator.
     fn build_page_sync(
         &self,
         request: &Request,
@@ -264,7 +269,8 @@ impl<E: Send + 'static> DashboardService<E> {
                 });
             })
             .map_err(RenderingError::Definition)?;
-        let mut page = built.unwrap_or_default();
+        let mut page = built
+            .ok_or_else(|| RenderingError::Definition(UnknownResourceKind::new(kind.clone())))?;
         if let Some(validate) = self.options.validate_page.as_ref() {
             validate(&mut page).map_err(RenderingError::Consumer)?;
         }
@@ -323,6 +329,7 @@ pub type Service<E> = DashboardService<E>;
 pub type Options<E> = DashboardServiceOptions<E>;
 
 /// Construct a registry-backed dashboard service with the supplied hooks.
+#[must_use]
 pub fn new_service<E: Send + 'static>(
     resources: Arc<dyn Registry + Send + Sync>,
     options: DashboardServiceOptions<E>,
@@ -330,6 +337,7 @@ pub fn new_service<E: Send + 'static>(
     DashboardService::new(resources, options)
 }
 /// Construct the dashboard capability consumed by complete rendering composition.
+#[must_use]
 pub fn new_rendering_dashboard<E: Send + 'static>(
     resources: Arc<dyn Registry + Send + Sync>,
     options: DashboardServiceOptions<E>,

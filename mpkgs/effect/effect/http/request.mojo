@@ -1,4 +1,5 @@
 """Caller-provisioned immutable HTTP request payloads and typed options."""
+from ..memory.storage import CACHE_LINE_ALIGNMENT
 from effect.encoding.bytes import (
     PreparedBytePool,
     PreparedBytes,
@@ -288,7 +289,8 @@ struct HttpRequestMemory(Movable):
 
     @staticmethod
     def storage_bytes(
-        capacity: HttpRequestMemoryCapacity, alignment: Int = 64
+        capacity: HttpRequestMemoryCapacity,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Int:
         """Sufficient standalone pool, byte and publication-control regions.
 

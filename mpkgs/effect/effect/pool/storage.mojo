@@ -5,6 +5,7 @@ from ..core.outcome import CleanupRecord
 from ..memory.cleanup import PreparedCleanupPool, PreparedCleanupConfig
 from ..concurrent.semaphore import SemaphoreError
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     MemoryPlan,
@@ -109,7 +110,7 @@ def prepared_storage_bytes[
     cleanup_entries: Int,
     *,
     row_slot_bytes: Int = 0,
-    alignment: Int = 64,
+    alignment: Int = CACHE_LINE_ALIGNMENT,
 ) raises MemoryError -> Int:
     """Physical role-region demand, including headers, records and padding.
 
@@ -254,7 +255,7 @@ struct PreparedPoolStorage[E: Movable & Deinitable](
     def storage_bytes[
         T: Movable & Deinitable
     ](
-        self, row_slot_bytes: Int = 0, alignment: Int = 64
+        self, row_slot_bytes: Int = 0, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         return prepared_storage_bytes[T, Self.E](
             self.capacity,

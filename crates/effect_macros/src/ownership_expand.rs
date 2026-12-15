@@ -894,21 +894,33 @@ fn permit_ownership_output(
     } else {
         quote!((#semaphore).acquire(#permits))
     };
-    let mapper = if fields.contains("on_error") {
-        fields.role("on_error", 1, BodyCategory::Native)?
+    let has_mapper = fields.contains("on_error");
+    let mapper = if has_mapper {
+        Some(fields.role("on_error", 1, BodyCategory::Native)?)
     } else {
-        quote!(::core::convert::identity)
+        None
     };
     let source = body(fields)?;
     // Admission and owned release map at the same existing semaphore boundary.
-    Ok(quote!({
-        let mapper = ::std::sync::Arc::new(#mapper);
-        let admission = ::std::sync::Arc::clone(&mapper);
-        #path::ResourceBinding::new((#acquire).map_error(move |error| admission(error)), move |mut permit, _| {
-            let mapper = ::std::sync::Arc::clone(&mapper);
-            #path::Release::try_sync(move || permit.release_now().map(|_| ()).map_err(|error| mapper(error)))
-        }).use_with(move |_| (#source).clone())
-    }))
+    Ok(mapper.map_or_else(
+        || {
+            quote!(
+                #path::ResourceBinding::new(#acquire, move |mut permit, _| {
+                    #path::Release::try_sync(move || permit.release_now().map(|_| ()))
+                }).use_with(move |_| (#source).clone())
+            )
+        },
+        |mapper| {
+            quote!({
+                let mapper = ::std::sync::Arc::new(#mapper);
+                let admission = ::std::sync::Arc::clone(&mapper);
+                #path::ResourceBinding::new((#acquire).map_error(move |error| admission(error)), move |mut permit, _| {
+                    let mapper = ::std::sync::Arc::clone(&mapper);
+                    #path::Release::try_sync(move || permit.release_now().map(|_| ()).map_err(|error| mapper(error)))
+                }).use_with(move |_| (#source).clone())
+            })
+        },
+    ))
 }
 
 /// Select the ownership operation emitted for the given macro and mode.
@@ -1878,7 +1890,7 @@ fn pull_stream_output(
                 let read = ::std::sync::Arc::clone(&read);
                 #path::Effect::defer(move || match reader.try_clone() {
                     Ok(reader) => read(reader),
-                    Err(_) => #path::Effect::die(#path::LibraryDefect::ProviderCapacityFull.into()),
+                    Err(error) => #path::Effect::die(#path::Defect::from(error)),
                 })
             }, #cleanup)
         })

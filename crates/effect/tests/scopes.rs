@@ -261,7 +261,7 @@ fn abandoned_scope_invalidates_owned_resources_before_waking_closed_observers() 
                     *witness
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some((scope.clone(), handle));
+                        Some((scope.try_clone().expect("test clone"), handle));
                     effect_future! { body: |_| std::future::pending(), }
                 },
      }
@@ -436,40 +436,40 @@ fn concurrent_closers_join_one_drain_and_owner_retains_non_clone_errors()
     let slot = Arc::new(Mutex::new(None::<Scope<Error>>));
     let slot_witness = Arc::clone(&slot);
     let released = Arc::clone(&releases);
-    let entered_witness = entered.clone();
-    let release_witness = release_gate.clone();
-    let body_witness = body_gate.clone();
+    let entered_witness = entered.try_clone().expect("test clone");
+    let release_witness = release_gate.try_clone().expect("test clone");
+    let body_witness = body_gate.try_clone().expect("test clone");
     let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             *slot_witness
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scope.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scope.try_clone().expect("test clone"));
             let released = Arc::clone(&released);
-            let entered = entered_witness.clone();
-            let release_gate = release_witness.clone();
+            let entered = entered_witness.try_clone().expect("test clone");
+            let release_gate = release_witness.try_clone().expect("test clone");
             let registration = effect_finalizer! { release; scope: scope, release: move || {
                 let released = Arc::clone(&released);
-                let entered = entered.clone();
-                let release_gate = release_gate.clone();
+                let entered = entered.try_clone().expect("test clone");
+                let release_gate = release_gate.try_clone().expect("test clone");
                 Release::try_future(move |masked| async move {
                     assert!(!masked.is_requested());
                     let _ = released.fetch_add(1, Ordering::SeqCst);
                     assert!(entered.request());
-                    release_gate.cancelled().await;
+                    let _ = release_gate.cancelled().await;
                     assert!(!masked.is_requested());
                     Err(Error::Release(std::cell::Cell::new(7)))
                 })
             }, };
-            let body_gate = body_witness.clone();
+            let body_gate = body_witness.try_clone().expect("test clone");
             effect! {
      bind;
      program: registration,
      body: move |()| {
-                let body_gate = body_gate.clone();
+                let body_gate = body_gate.try_clone().expect("test clone");
                 effect_try_future! { body: move |_| {
-                        let body_gate = body_gate.clone();
+                        let body_gate = body_gate.try_clone().expect("test clone");
                         async move {
-                            body_gate.cancelled().await;
+                            let _ = body_gate.cancelled().await;
                             Err::<(), _>(Error::Body(std::cell::Cell::new(42)))
                         }
                     }, on_error: |error| error, }
@@ -711,21 +711,21 @@ fn abandoned_close_driver_wakes_joiners_and_owner_publishes_cleanup_defect()
     let slot = Arc::new(Mutex::new(None::<Scope<Error>>));
     let witness = Arc::clone(&slot);
     let body_gate = Cancellation::try_new()?;
-    let body_witness = body_gate.clone();
+    let body_witness = body_gate.try_clone().expect("test clone");
     let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
     body: move |scope| {
             *witness
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scope.clone());
-            let body_gate = body_witness.clone();
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scope.try_clone().expect("test clone"));
+            let body_gate = body_witness.try_clone().expect("test clone");
             effect! {
      bind;
      program: effect_finalizer! { release; scope: scope, release: || { let __dsl_program: Release < Error > = effect_resource! { release_future; body: |_| std::future::pending(), }; __dsl_program }, },
      body: move |()| {
-                    let body_gate = body_gate.clone();
+                    let body_gate = body_gate.try_clone().expect("test clone");
                     effect_future! { body: move |_| {
-                        let body_gate = body_gate.clone();
-                        async move { body_gate.cancelled().await }
+                        let body_gate = body_gate.try_clone().expect("test clone");
+                        async move { let _ = body_gate.cancelled().await; }
                     }, }
                 },
      }
@@ -827,7 +827,7 @@ fn scoped_acquisition_owns_late_success_before_cancellation()
      bind;
      program: effect_scope_acquire! {
     scope: scope, acquire: effect_future! { body: |cancel| async move {
-                        cancel.cancelled().await;
+                        let _ = cancel.cancelled().await;
                         String::from("owned")
                     }, }, release: move |value| {
                         let witness = Arc::clone(&witness);
@@ -862,7 +862,7 @@ fn registration_close_races_release_each_obligation_once() -> Result<(), Box<dyn
     let scope_storage = scope_memory.construction(Error::Capacity).unwrap();
 
     let body_gate = Cancellation::try_new()?;
-    let witness = body_gate.clone();
+    let witness = body_gate.try_clone().expect("test clone");
     let slot = Arc::new(Mutex::new(None::<Scope<Error>>));
     let slot_witness = Arc::clone(&slot);
     let program: Effect<(), Error> = effect_scope! { storage:&scope_storage,execution:&scope_memory.execution,
@@ -870,10 +870,10 @@ fn registration_close_races_release_each_obligation_once() -> Result<(), Box<dyn
             *slot_witness
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scope);
-            let witness = witness.clone();
+            let witness = witness.try_clone().expect("test clone");
             effect_future! { body: move |_| {
-                let witness = witness.clone();
-                async move { witness.cancelled().await }
+                let witness = witness.try_clone().expect("test clone");
+                async move { let _ = witness.cancelled().await; }
             }, }
         },
     };
@@ -889,7 +889,7 @@ fn registration_close_races_release_each_obligation_once() -> Result<(), Box<dyn
     let (sent, received) = mpsc::channel();
     let mut workers = Vec::new();
     for _ in 0..32 {
-        let scope = scope.clone();
+        let scope = scope.try_clone().expect("test clone");
         let barrier = Arc::clone(&barrier);
         let count = Arc::clone(&count);
         let sent = sent.clone();
@@ -903,7 +903,7 @@ fn registration_close_races_release_each_obligation_once() -> Result<(), Box<dyn
             let _ = sent.send(matches!(result,Exit::Success(())|Exit::Die(_)));
         }));
     }
-    let closer = scope.clone();
+    let closer = scope.try_clone().expect("test clone");
     let sent = sent.clone();
     let worker_frames = scope_memory.frames.try_clone().unwrap();
     workers.push(std::thread::spawn(move || {

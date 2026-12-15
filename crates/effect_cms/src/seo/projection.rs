@@ -1,8 +1,9 @@
 //! Effectful query → rendering → SEO projection used by native page composition.
 use super::{ResourceSEOPropsOptions, SEOProps, SEOPropsOptions, SEOVM, seo_props_from_view_model};
 use crate::definitions::ResourceKind;
+use crate::queries::QueryError;
 use crate::rendering::{RenderingCallbacks, ResourceDetailPageVM, ResourceListPageVM};
-use effect::{Effect, effect, effect_map};
+use effect::{Effect, effect, effect_map, effect_map_error};
 use effect_server::Request;
 use std::sync::Arc;
 
@@ -56,7 +57,7 @@ where
 pub type ResourceRenderingSEOPropsOptions<E, R> =
     ResourceSEOPropsOptions<Option<RenderingCallbacks<E, R>>>;
 /// Admit the list query and project SEO from its rendered page, yielding empty props when rendering is unavailable or rejected.
-pub fn resource_list_seo_props<E: Send + 'static, R: Send + Sync + 'static>(
+pub fn resource_list_seo_props<E: From<QueryError> + Send + 'static, R: Send + Sync + 'static>(
     request: &Request,
     kind: &ResourceKind,
     options: &ResourceRenderingSEOPropsOptions<E, R>,
@@ -64,7 +65,10 @@ pub fn resource_list_seo_props<E: Send + 'static, R: Send + Sync + 'static>(
     let query: Option<SEOQuerySource<crate::queries::ResourceListQuery, E, R>> =
         options.queries.clone().map(|queries| {
             Arc::new(move |request: &Request, kind: &ResourceKind| {
-                queries.list_query(request, kind)
+                effect_map_error! {
+                    program: queries.list_query(request, kind),
+                    map: E::from,
+                }
             }) as SEOQuerySource<_, _, _>
         });
     let render: Option<SEOPageSource<crate::queries::ResourceListQuery, ResourceListPageVM, E, R>> =
@@ -87,7 +91,7 @@ pub fn resource_list_seo_props<E: Send + 'static, R: Send + Sync + 'static>(
     )
 }
 /// Admit the detail query and project SEO from its rendered page, yielding empty props when rendering is unavailable or rejected.
-pub fn resource_detail_seo_props<E: Send + 'static, R: Send + Sync + 'static>(
+pub fn resource_detail_seo_props<E: From<QueryError> + Send + 'static, R: Send + Sync + 'static>(
     request: &Request,
     kind: &ResourceKind,
     options: &ResourceRenderingSEOPropsOptions<E, R>,
@@ -95,7 +99,10 @@ pub fn resource_detail_seo_props<E: Send + 'static, R: Send + Sync + 'static>(
     let query: Option<SEOQuerySource<crate::queries::ResourceDetailQuery, E, R>> =
         options.queries.clone().map(|queries| {
             Arc::new(move |request: &Request, kind: &ResourceKind| {
-                queries.detail_query(request, kind)
+                effect_map_error! {
+                    program: queries.detail_query(request, kind),
+                    map: E::from,
+                }
             }) as SEOQuerySource<_, _, _>
         });
     let render: Option<
@@ -128,7 +135,10 @@ pub struct ResourceSEOPropsResolvers<E: Send + 'static, R: Send + Sync + 'static
 }
 #[must_use]
 /// Capture shared query/rendering supplies as list and detail SEO-view resolvers.
-pub fn new_resource_seo_props_resolvers<E: Send + 'static, R: Send + Sync + 'static>(
+pub fn new_resource_seo_props_resolvers<
+    E: From<QueryError> + Send + 'static,
+    R: Send + Sync + 'static,
+>(
     options: ResourceRenderingSEOPropsOptions<E, R>,
 ) -> ResourceSEOPropsResolvers<E, R> {
     let list = options.clone();

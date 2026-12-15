@@ -9,6 +9,10 @@
 //! The support module owns an explicit temporary database/pool policy. The host
 //! supplies Tokio once; SQL and Effect create no runtime of their own.
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared example support file uses pub(crate) across sibling crates"
+)]
 #[path = "../../effect/examples/support/program_memory.rs"]
 mod program_memory;
 
@@ -32,7 +36,7 @@ use effect_sql::{
 use std::sync::Arc;
 
 /// Application order identity, kept distinct from the library's native scalar.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OrderId(#[doc = "Persisted native order key."] i64);
 /// Application customer identity; no library defaults create customers.
 struct CustomerId(#[doc = "Persisted native customer key."] i64);
@@ -79,7 +83,7 @@ enum CafeError {
     /// Input or the demonstration's expected result was invalid.
     InvalidOrder,
     /// Complete non-success host outcome, including cleanup and interruption.
-    Execution(#[doc = "Owned terminal Effect outcome."] Box<Exit<(), CafeError>>),
+    Execution(#[doc = "Owned terminal Effect outcome."] Box<Exit<(), Self>>),
 }
 impl std::fmt::Display for CafeError {
     /// Keep provider details redacted while retaining the complete host outcome.
@@ -126,9 +130,9 @@ struct DrinkProjection {
 fn correct_price(
     tx: SqlTransaction,
     id: i64,
-    storage: effect::EffectConstruction<SqlClient, SqlError>,
+    storage: &effect::EffectConstruction<SqlClient, SqlError>,
 ) -> Effect<u64, SqlError, SqlClient> {
-    let selected = effect! { retain_construction; storage: &storage, };
+    let selected = effect! { retain_construction; storage: storage, };
     effect! {
         let tx = tx.clone();
         let selected=selected.clone();
@@ -141,6 +145,10 @@ fn correct_price(
 
 /// Move the non-Clone order once; all statement construction stays inside execution.
 fn save_order(order: NewOrder) -> Effect<OrderId, CafeError, CafeEnv> {
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the complete SQL failure without boxing"
+    )]
     let validated = effect::effect_try_sync! {
         once; body: move || {
         if order.price_cents < 0 || order.drink.is_empty() {
@@ -189,7 +197,7 @@ fn load_order_program(
     }
 }
 
-/// Project an extracted Effect into CafeEnv and map SQL failures, preserving true absence.
+/// Project an extracted Effect into `CafeEnv` and map SQL failures, preserving true absence.
 fn load_order(
     id: OrderId,
     statements: Arc<PreparedSqlStatementPool>,
@@ -206,6 +214,10 @@ fn load_order(
 #[expect(
     clippy::result_large_err,
     reason = "retains the complete SQL failure without boxing"
+)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "callback signature required by sql_with!"
 )]
 fn order_count(sql: SqlClient) -> Effect<i64, SqlError, SqlClient> {
     sql! { scalar; client: sql, statement: || sql! { text("SELECT COUNT(*) FROM coffee_orders"); }, }
@@ -292,7 +304,7 @@ fn correct_saved_price(
             let storage = storage.try_clone();
             let transaction: Effect<u64, SqlError, SqlClient> = sql! {
                 transaction_once; client: sql, body: move |tx| match storage {
-                    Ok(storage) => correct_price(tx, 1, storage),
+                    Ok(storage) => correct_price(tx, 1, &storage),
                     Err(error) => effect_fail! { error: SqlError::Memory(error), },
                 },
             };
@@ -313,6 +325,18 @@ fn verify_saved_drink(storage: Arc<DrinkProjection>) -> Effect<(), CafeError, Ca
     }
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "retains the complete application failure without boxing"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained example demonstrates startup memory preparation and workflow run"
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "example retains prepared handles across workflow execution and orderly close"
+)]
 async fn run(backing: &'static effect::memory::RegionAllocator<'static>) -> Result<(), CafeError> {
     let map_memory = |error| CafeError::Sql(SqlError::Memory(error));
     let plan = memory! {

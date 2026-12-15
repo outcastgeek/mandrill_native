@@ -112,7 +112,7 @@ def expected_error(var result: Outcome[Int, Int]) -> Int:
 
 
 def main() raises:
-    var cells = PreparedMemory(1)
+    var cells = PreparedMemory(1, 512)
     var admitted = AtomicRef[State].prepare(cells, State(17))
     var reference: AtomicRef[State]
     try:

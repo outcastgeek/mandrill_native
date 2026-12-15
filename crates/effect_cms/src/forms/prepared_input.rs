@@ -91,8 +91,8 @@ enum ReadMode {
 #[derive(Clone, Copy)]
 /// Body-reading policy recorded with a reusable request snapshot.
 enum RetainedBody {
-    /// The body was read as URL-encoded data under these bounds.
-    Urlencoded(ByteFormPolicy),
+    /// The body was read as URL-encoded data under these bounds and optional caller segment limits.
+    Urlencoded(ByteFormPolicy, Option<(NonZeroUsize, NonZeroUsize)>),
     /// The body was read as multipart data under this policy.
     Multipart(MergedFormPolicy),
     /// Native completed form fields were copied without reclaiming the body.
@@ -145,18 +145,25 @@ impl ReadMode {
         match (self, body) {
             (
                 Self::Validate(requested),
-                RetainedBody::Urlencoded(saved) | RetainedBody::Acknowledged(saved),
+                RetainedBody::Urlencoded(saved, _) | RetainedBody::Acknowledged(saved),
             ) => requested == saved,
             (Self::Validate(_), RetainedBody::Multipart(_)) => true,
-            (
-                Self::Merge(requested, _),
-                RetainedBody::Urlencoded(saved) | RetainedBody::Acknowledged(saved),
-            ) => requested.urlencoded == saved,
+            (Self::Merge(requested, _), RetainedBody::Urlencoded(saved, saved_segments)) => {
+                requested.urlencoded == saved
+                    && saved_segments.is_none_or(|(query, body)| {
+                        requested.query_segments == query && requested.body_segments == body
+                    })
+            }
+            (Self::Merge(requested, _), RetainedBody::Acknowledged(saved)) => {
+                requested.urlencoded == saved
+            }
             (Self::Merge(requested, InitializeForm::FormValue), RetainedBody::Multipart(saved)) => {
                 requested.multipart == saved.multipart
                     && requested.multipart_fields == saved.multipart_fields
                     && requested.multipart_values == saved.multipart_values
                     && requested.file_memory == saved.file_memory
+                    && requested.query_segments == saved.query_segments
+                    && requested.body_segments == saved.body_segments
             }
             (Self::Merge(_, InitializeForm::ParseForm), RetainedBody::Multipart(_)) => false,
         }
@@ -235,8 +242,9 @@ impl PreparedMergedForms {
         let mut cell = self.slots.checkout().map_err(ServerError::Memory)?;
         cell.pairs.clear();
         cell.bytes.clear();
-        let query = request.uri().query().unwrap_or_default().as_bytes();
-        let diagnostic = cell.append_pairs(query, self.capacity.query_segments, Source::Query)?;
+        let query = request.uri().query().map_or(&[][..], str::as_bytes);
+        let diagnostic =
+            cell.append_pairs(query, self.capacity.query_segments, None, Source::Query)?;
         cell.sort_pairs();
         Ok(PreparedMergedForm {
             cell,
@@ -342,20 +350,25 @@ impl PreparedMergedForms {
         request: &Request,
         mode: ReadMode,
     ) -> Result<(PreparedMergedForm, Option<RetainedBody>), ServerError> {
-        let (urlencoded, multipart, validation) = match mode {
+        let (urlencoded, multipart, policy_segments, validation) = match mode {
             ReadMode::Merge(policy, mode) => (
                 policy.urlencoded,
                 matches!(mode, InitializeForm::FormValue).then_some(policy),
+                Some((policy.query_segments, policy.body_segments)),
                 false,
             ),
-            ReadMode::Validate(policy) => (policy, None, true),
+            ReadMode::Validate(policy) => (policy, None, None, true),
         };
         let mut cell = self.slots.checkout().map_err(ServerError::Memory)?;
         cell.pairs.clear();
         cell.bytes.clear();
-        let query = request.uri().query().unwrap_or_default().as_bytes();
-        let mut diagnostic =
-            cell.append_pairs(query, self.capacity.query_segments, Source::Query)?;
+        let query = request.uri().query().map_or(&[][..], str::as_bytes);
+        let mut diagnostic = cell.append_pairs(
+            query,
+            self.capacity.query_segments,
+            policy_segments.map(|(query_limit, _)| query_limit),
+            Source::Query,
+        )?;
         let mut diagnostic_is_multipart = false;
         if validation
             && request
@@ -372,48 +385,24 @@ impl PreparedMergedForms {
             ));
         }
         let content_type = request.headers().get(http::header::CONTENT_TYPE);
-        let raw_type = content_type.map_or(&[][..], http::HeaderValue::as_bytes);
-        let (reads_body, media_error) = match request.method().as_str() {
-            "POST" | "PUT" | "PATCH" if validation => {
-                crate::form_media::prepared_form_media_type(raw_type)
-            }
-            "POST" | "PUT" | "PATCH" => (
-                crate::form_media::recognizes_prepared_urlencoded(raw_type),
-                None,
-            ),
-            _ => (false, None),
-        };
+        let (reads_body, media_error) = classify_urlencoded_body(request, content_type, validation);
         let mut body_policy = None;
         if reads_body {
-            body_policy = Some(RetainedBody::Urlencoded(urlencoded));
+            body_policy = Some(RetainedBody::Urlencoded(urlencoded, policy_segments));
             let rollback = cell.checkpoint();
             let result = self
-                .read_urlencoded(request, &mut cell, urlencoded, rollback.0)
-                .await;
-            if let Some(error) = media_error
-                && !matches!(
-                    &result,
-                    Err(ServerError::Memory(_)
-                        | ServerError::Limit(_)
-                        | ServerError::BodyClaimed
-                        | ServerError::FormPolicyConflict)
+                .read_urlencoded(
+                    request,
+                    &mut cell,
+                    urlencoded,
+                    policy_segments.map(|(_, body_limit)| body_limit),
+                    rollback.0,
                 )
+                .await;
+            if let Some(error) =
+                reconcile_urlencoded_outcome(&mut cell, rollback, result, media_error, validation)?
             {
-                return Err(ServerError::Invalid(error.into()));
-            }
-            match result {
-                Ok(Some(error)) => diagnostic = Some(error),
-                Ok(None) => {}
-                Err(
-                    error @ (ServerError::Memory(_)
-                    | ServerError::BodyClaimed
-                    | ServerError::FormPolicyConflict),
-                ) => return Err(error),
-                Err(error @ ServerError::Limit(_)) if validation => return Err(error),
-                Err(error) => {
-                    cell.restore(rollback);
-                    diagnostic = Some(error);
-                }
+                diagnostic = Some(error);
             }
         } else if let Some(error) = media_error {
             return Err(ServerError::Invalid(error.into()));
@@ -448,10 +437,16 @@ impl PreparedMergedForms {
         request: &Request,
         cell: &mut FormStorage,
         policy: ByteFormPolicy,
+        policy_limit: Option<NonZeroUsize>,
         first_body_pair: usize,
     ) -> Result<Option<ServerError>, ServerError> {
         let body = request.read_prepared_bytes_limited(policy.body).await?;
-        let issue = cell.append_pairs(body.as_ref(), self.capacity.body_segments, Source::Body)?;
+        let issue = cell.append_pairs(
+            body.as_ref(),
+            self.capacity.body_segments,
+            policy_limit,
+            Source::Body,
+        )?;
         cell.check_fields(first_body_pair, policy.fields, policy.values)?;
         Ok(issue)
     }
@@ -488,6 +483,59 @@ impl PreparedMergedForms {
             return Ok(Some(error));
         }
         Ok(None)
+    }
+}
+
+/// Classify whether this request carries a URL-encoded form body and any header media-type diagnostic.
+fn classify_urlencoded_body(
+    request: &Request,
+    content_type: Option<&http::HeaderValue>,
+    validation: bool,
+) -> (bool, Option<&'static str>) {
+    let raw_type = content_type.map_or(&[][..], http::HeaderValue::as_bytes);
+    match request.method().as_str() {
+        "POST" | "PUT" | "PATCH" if validation => {
+            crate::form_media::prepared_form_media_type(raw_type)
+        }
+        "POST" | "PUT" | "PATCH" => (
+            crate::form_media::recognizes_prepared_urlencoded(raw_type),
+            None,
+        ),
+        _ => (false, None),
+    }
+}
+
+/// Reconcile a URL-encoded body read outcome with header diagnostics and rollback rules.
+fn reconcile_urlencoded_outcome(
+    cell: &mut FormStorage,
+    rollback: (usize, usize),
+    result: Result<Option<ServerError>, ServerError>,
+    media_error: Option<&'static str>,
+    validation: bool,
+) -> Result<Option<ServerError>, ServerError> {
+    if let Some(error) = media_error
+        && !matches!(
+            &result,
+            Err(ServerError::Memory(_)
+                | ServerError::Limit(_)
+                | ServerError::BodyClaimed
+                | ServerError::FormPolicyConflict)
+        )
+    {
+        return Err(ServerError::Invalid(error.into()));
+    }
+    match result {
+        Ok(diagnostic) => Ok(diagnostic),
+        Err(
+            error @ (ServerError::Memory(_)
+            | ServerError::BodyClaimed
+            | ServerError::FormPolicyConflict),
+        ) => Err(error),
+        Err(error @ ServerError::Limit(_)) if validation => Err(error),
+        Err(error) => {
+            cell.restore(rollback);
+            Ok(Some(error))
+        }
     }
 }
 
@@ -530,11 +578,14 @@ impl FormStorage {
         &mut self,
         encoded: &[u8],
         maximum_segments: NonZeroUsize,
+        policy_limit: Option<NonZeroUsize>,
         source: Source,
     ) -> Result<Option<ServerError>, ServerError> {
         let mut diagnostic = None;
         for (index, segment) in encoded.split(|byte| *byte == b'&').enumerate() {
-            if index >= maximum_segments.get() {
+            if index >= maximum_segments.get()
+                || policy_limit.is_some_and(|limit| index >= limit.get())
+            {
                 return Err(ServerError::Limit("form segments".into()));
             }
             if segment.contains(&b';') {
@@ -548,7 +599,7 @@ impl FormStorage {
                 || (segment, &[][..]),
                 |separator| {
                     let (key, tail) = segment.split_at(separator);
-                    (key, tail.strip_prefix(b"=").unwrap_or_default())
+                    (key, tail.strip_prefix(b"=").map_or(&[][..], |value| value))
                 },
             );
             let checkpoint = self.bytes.len();

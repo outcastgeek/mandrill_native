@@ -111,14 +111,21 @@ impl<I, E: Send + 'static, R: Send + Sync + 'static> Clone for MediaManagementCo
         }
     }
 }
-#[must_use]
 /// Retain the supplied media endpoint dependencies in a shared controller.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::InvalidPageSize`] when `options.list_page_size <= 0`.
 pub fn new_media_management_controller<I, E: Send + 'static, R: Send + Sync + 'static>(
     options: MediaManagementControllerOptions<I, E, R>,
-) -> MediaManagementController<I, E, R> {
-    MediaManagementController {
-        options: Arc::new(options),
+) -> Result<MediaManagementController<I, E, R>, crate::media::MediaError> {
+    if options.list_page_size <= 0 {
+        return Err(crate::media::MediaError::InvalidPageSize(
+            options.list_page_size,
+        ));
     }
+    Ok(MediaManagementController {
+        options: Arc::new(options),
+    })
 }
 /// Resolve and trim a request-specific message, returning empty text when absent.
 fn media_management_message(
@@ -134,14 +141,25 @@ impl<
     R: Send + Sync + 'static,
 > MediaManagementController<I, E, R>
 {
+    /// Fail with a typed media error mapped through the controller's configured form-error mapper.
+    fn fail_media(&self, error: &crate::media::MediaError) -> Effect<Reply<E, R>, E, R> {
+        let error = error.clone();
+        let on_error = self.options.io.on_form_error.clone();
+        effect::effect_fail! {
+            error: on_error(error.to_server_error()),
+        }
+    }
     /// Publish the supplied status and message through the configured flow error renderer.
     fn error(&self, request: &Request, status: u16, message: &str) -> Effect<Reply<E, R>, E, R> {
-        render_media_flow_error(
+        match render_media_flow_error(
             request,
             status,
             message,
             self.options.io.write_error.as_ref(),
-        )
+        ) {
+            Ok(program) => program,
+            Err(error) => self.fail_media(&error),
+        }
     }
     /// Publish the configured internal-error message with HTTP status 500.
     fn internal(&self, request: &Request) -> Effect<Reply<E, R>, E, R> {
@@ -190,8 +208,12 @@ impl<
             let controller=controller.clone();let request = match request.try_clone() { Ok(request) => request, Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),} };
             effect!{let controller=controller.clone();let request_capture = request.try_clone();let request = crate::media::assets::checked_media_capture(request_capture)?;
                 match (controller.options.list_page.clone(),controller.options.render_html.clone()){
-                    (Some(build),Some(render))=>match effect! { either; program: build(&request,crate::media::surface::media_query_from_request(&request,None,controller.options.list_page_size)), }?{
-                        Ok(page)=>render(&request,page)?,Err(_)=>controller.internal(&request)?,
+                    (Some(build),Some(render))=>match crate::media::surface::media_query_from_request(&request,None,controller.options.list_page_size){
+                        Err(crate::media::MediaError::InvalidPage(_) | crate::media::MediaError::Overflow(_))=>controller.error(&request,400,&media_management_message(&request,controller.options.bad_request_message.as_ref()))?,
+                        Err(error)=>controller.fail_media(&error)?,
+                        Ok(query)=>match effect! { either; program: build(&request,query), }?{
+                            Ok(page)=>render(&request,page)?,Err(_)=>controller.internal(&request)?,
+                        },
                     },_=>controller.internal(&request)?,
                 }
             }

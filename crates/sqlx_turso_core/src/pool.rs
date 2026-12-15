@@ -13,6 +13,10 @@ pub trait TursoExecutor<'c>: Executor<'c, Database = crate::Turso> {}
 impl<'c, T> TursoExecutor<'c> for T where T: Executor<'c, Database = crate::Turso> {}
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "test fixtures retain pools and connections until assertions finish"
+)]
 /// Connection acquisition/release, lifecycle hooks, shutdown, and native state sharing contracts.
 mod tests {
     use std::{
@@ -288,7 +292,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify explicit detach/leak follow SQLx ownership and capacity accounting.
+    /// Verify explicit detach/leak follow `SQLx` ownership and capacity accounting.
     async fn detached_and_leaked_connections_follow_sqlx_pool_capacity_rules()
     -> sqlx_core::Result<()> {
         let pool = TursoPoolOptions::new()
@@ -360,7 +364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify competing native writes surface the database contention error through pooled SQLx execution.
+    /// Verify competing native writes surface the database contention error through pooled `SQLx` execution.
     async fn pool_surfaces_native_write_contention() -> sqlx_core::Result<()> {
         let path = temp_database_path("pool-contention");
         remove_database_sidecars(&path);
@@ -385,12 +389,11 @@ mod tests {
             .execute("INSERT INTO test (id) VALUES (1)")
             .await?;
 
-        let error = match (&mut *second)
+        let Err(error) = (&mut *second)
             .execute("INSERT INTO test (id) VALUES (2)")
             .await
-        {
-            Err(error) => error,
-            Ok(_) => return Err(Error::Protocol("contending write succeeded".to_owned())),
+        else {
+            return Err(Error::Protocol("contending write succeeded".to_owned()));
         };
         assert!(
             error.to_string().contains("database is locked")

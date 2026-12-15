@@ -5,12 +5,23 @@ from .config import (
     ASGI_PROTOCOL_HTTP1,
     ASGI_PROTOCOL_HTTP1_AND_HTTP2,
     ASGI_PROTOCOL_HTTP2,
+    ASGI_TOKIO_MIN_WORKER_THREADS,
     AsgiHostCapacities,
     AsgiRustSegmentBudget,
     AsgiTokioConfig,
     HostPolicy,
 )
 from .ffi import (
+    ASGI_AWS_LC_ERR_ALREADY_ATTEMPTED,
+    ASGI_AWS_LC_ERR_DEFECT,
+    ASGI_AWS_LC_ERR_INSUFFICIENT_ALIGNMENT,
+    ASGI_AWS_LC_ERR_INVALID,
+    ASGI_AWS_LC_ERR_MEMORY_BUDGET,
+    ASGI_AWS_LC_ERR_NATIVE_REFUSED,
+    ASGI_AWS_LC_ERR_NOT_ACTIVATED,
+    ASGI_AWS_LC_ERR_UNSUPPORTED_TARGET,
+    ASGI_AWS_LC_OK,
+    ASGI_BOUND_ADDR_IP_BYTES,
     ASGI_DONE_QUICK_REPLY,
     ASGI_EVENT_HTTP_DISCONNECT,
     ASGI_EVENT_HTTP_REQUEST,
@@ -30,12 +41,23 @@ from .ffi import (
     ASGI_SCOPE_HTTP,
     ASGI_SCOPE_LIFESPAN,
     ASGI_SCOPE_WEBSOCKET,
+    CAsgiProgramAllocatorUsage,
     CAsgiQuickReply,
     CAsgiSlice,
+    CSqlAwsLcAllocatorUsage,
     assert_c_abi_layouts,
+    ffi_activate_rust_global_allocator,
+    ffi_install_aws_lc_on_active_allocator,
+    ffi_rust_global_allocator_usage,
+    ffi_sql_aws_lc_allocator_usage,
 )
 from .demand import AsgiMojoDemand, AsgiRustDemand, query_rust_demand
-from .blueprint import MemoryBudgetBlueprint
+from .blueprint import (
+    MemoryBudgetBlueprint,
+    ProgramBudgetProof,
+    SegmentDecl,
+    SegmentSpec,
+)
 from .static_http import (
     AsgiQuickReply,
     BodyStatus,
@@ -48,9 +70,15 @@ from .static_http import (
 )
 from .memory import (
     AsgiMemorySnapshot,
+    AsgiProgramAllocatorUsage,
     AsgiRustMemorySnapshot,
     AsgiRustPartitionUsage,
+    SqlAwsLcAllocatorUsage,
+    activate_rust_global_allocator,
     export_region_allocator,
+    install_aws_lc_on_active_allocator,
+    rust_global_allocator_usage,
+    sql_aws_lc_allocator_usage,
 )
 from .bytes import (
     ASGI_BYTES_FOREIGN,
@@ -59,6 +87,11 @@ from .bytes import (
     AsgiBytes,
 )
 from .types import (
+    EXT_IDENTITY_GRANT,
+    EXT_OTEL_CONTEXT,
+    EXT_WEB_FORWARDED,
+    EXT_WEB_LOCALE,
+    EXT_WEB_NONCE,
     AsgiBoundAddress,
     AsgiConnection,
     AsgiEvent,
@@ -67,6 +100,7 @@ from .types import (
     AsgiHeaderView,
     AsgiHost,
     AsgiScope,
+    extension_id,
 )
 from .routes import RouteEntry, StaticRouteTable
 from .capabilities import (
@@ -84,6 +118,8 @@ from .runtime import (
 from .policy import AsgiPolicy
 from .operations import (
     HeaderBuf,
+    TokioClockSleep,
+    TokioSleepingClock,
     asgi_receive,
     asgi_send_http_body,
     asgi_send_http_complete,
@@ -112,5 +148,11 @@ from .typestate import (
     WsSessionHandle,
 )
 from .host_ops import asgi_wait_for_shutdown
-from .stream import asgi_deny_ws, asgi_echo_http, asgi_echo_ws
+from .stream import (
+    asgi_deny_ws,
+    asgi_echo_http,
+    asgi_echo_ws,
+    asgi_read_http_body_bounded,
+    asgi_run_lifespan,
+)
 from .server import AsgiServer

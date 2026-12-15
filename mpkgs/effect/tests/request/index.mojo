@@ -46,7 +46,7 @@ def rejected(
 def main() raises:
     var memory = PreparedMemory(32, 4096)
     var bytes = PreparedMemory(20, 512)
-    var payloads = PreparedMemory(2)
+    var payloads = PreparedMemory(2, 512)
     var scope = RequestScope(memory)
     var index = _PendingIndex[Int, Int](memory, scope, 1)
     var original = request(bytes, 1, 2, payloads.reserve[Int]().initialize(7))

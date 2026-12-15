@@ -6,6 +6,7 @@ from std.collections import Array
 from std.ffi import c_int, c_size_t, external_call
 from std.testing import assert_equal, assert_true
 from effect import (
+    CACHE_LINE_ALIGNMENT,
     Effect,
     EffectConstruction,
     HasCancellation,
@@ -638,6 +639,10 @@ def main() raises:
         blocking_admission_limit=UInt32(16),
         prepared_timers=UInt32(16),
         install_os_signal_cancel=False,
+        diag_entries=UInt32(64),
+        diag_messages=UInt32(64),
+        diag_bytes_per_message=UInt32(256),
+        diag_snapshots=UInt32(2),
     )
     var cap = AsgiHostCapacities(
         max_connections=UInt32(16),
@@ -665,7 +670,7 @@ def main() raises:
         enable_lifespan=False,
     )
     var floor = query_rust_demand(tokio_cfg, cap)
-    var align = max(64, floor.required_alignment)
+    var align = max(CACHE_LINE_ALIGNMENT, floor.required_alignment)
     var host_meta = floor.min_host_meta_bytes + 512 * 1024
     var tokio_b = floor.min_tokio_bytes + 128 * 1024
     var reqs_b = floor.min_requests_bytes + 256 * 1024
@@ -692,13 +697,13 @@ def main() raises:
         Partition[_RustSeg](1, rust_seg_cap, alignment=align)
     )
     var driver_reg = plan.partition(
-        Partition[_DriverSeg](1024, 4096, alignment=64)
+        Partition[_DriverSeg](1024, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var payload_reg = plan.partition(
-        Partition[_PayloadSeg](128, 4096, alignment=64)
+        Partition[_PayloadSeg](128, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var cleanup_reg = plan.partition(
-        Partition[_CleanupSeg](256, 4096, alignment=64)
+        Partition[_CleanupSeg](256, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var sealed = plan^.seal()
 

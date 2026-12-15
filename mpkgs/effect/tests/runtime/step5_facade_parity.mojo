@@ -24,6 +24,7 @@ from effect import (
     MacroContext,
     Workflow,
     MemoryPlan,
+    MemoryLayout,
     PreparedMemory,
     MemoryError,
     PreparedCleanupDemand,
@@ -184,9 +185,11 @@ def main() raises:
     assert_true(sadm.is_closed())
     var tm = TargetMismatch[Int](PreparedScopeTargetMismatch(1, 2), 55)
     assert_equal(tm^.into_value(), 55)
-    var rplan = PreparedResourcePlan[Int, Int].for_type()
+    var rplan = PreparedResourcePlan[Int, Int].for_type(MemoryLayout.of[Int]())
     assert_equal(rplan.demand.scope_entries, 1)
-    var frplan = PreparedFutureResourcePlan[Int, Int].for_type()
+    var frplan = PreparedFutureResourcePlan[Int, Int].for_type(
+        MemoryLayout.of[Int]()
+    )
     assert_equal(frplan.demand.scope_entries, 1)
 
     # 4. Clock & Schedule CombineSampling

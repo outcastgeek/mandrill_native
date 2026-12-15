@@ -98,7 +98,10 @@ fn native_exit_and_primary_cleanup_preserve_failure_channels() {
     let native: Effect<(), &'static str> = effect_future! {
         exit_with_context;
         body: move |_, context| {
-            assert!(!context.cancellation().is_requested());
+            assert!(matches!(
+                context.cancellation(),
+                Ok(cancel) if !cancel.is_requested()
+            ));
             observe.fetch_add(1, Ordering::SeqCst);
             async move { Exit::Fail("primary") }
         },

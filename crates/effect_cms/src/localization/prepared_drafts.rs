@@ -97,6 +97,21 @@ pub struct LocalizedDraftView<'a> {
 }
 
 impl PreparedLocalizedDrafts {
+    /// Compute exact fresh-partition byte budget, alignment, and allocation count
+    /// (including `RegionAllocator` headers and rounding).
+    ///
+    /// # Errors
+    /// Returns a memory error if draft-record layout or combined partition demand overflows.
+    pub fn partition_demand(
+        capacity: LocalizedDraftCapacity,
+    ) -> Result<effect_server::PartitionDemand, MemoryError> {
+        let pool = crate::memory::slot_pool_demand::<DraftStorage>(capacity.snapshots.get())?;
+        let per_snapshot =
+            crate::memory::fixed_vector_demand::<DraftRecord>(capacity.drafts.get())?
+                .checked_add(crate::memory::buffer_demand(capacity.bytes)?)?;
+        pool.checked_add(per_snapshot.checked_mul(capacity.snapshots.get())?)
+    }
+
     /// Calculate record, byte and slot payload demand.
     ///
     /// # Errors
@@ -191,22 +206,16 @@ fn lookup<'a>(
 ) -> &'a [u8] {
     let Some(form) = form else { return &[] };
     let normalized = normalize.map(|normalize| normalize(language));
-    let suffix = normalized
-        .as_deref()
-        .unwrap_or(language)
+    let base = normalized.as_deref().unwrap_or(language);
+    let suffix = base
         .trim()
         .bytes()
         .map(|byte| if byte == b'-' { b'_' } else { byte });
     let prefix = prefix.trim().as_bytes().iter().copied().chain(*b"_");
     let key = prefix.chain(suffix);
     form.pairs()
-        .find_map(|(name, value)| {
-            name.iter()
-                .copied()
-                .eq(key.clone())
-                .then(|| trim_unicode_whitespace(value))
-        })
-        .unwrap_or_default()
+        .find(|(name, _)| name.iter().copied().eq(key.clone()))
+        .map_or(&[][..], |(_, value)| trim_unicode_whitespace(value))
 }
 
 /// Append bytes to prepared draft storage and return their checked retained range.

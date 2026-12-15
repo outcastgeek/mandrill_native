@@ -132,13 +132,13 @@ struct Errors(FailurePolicy):
 
 
 def shared_clock(native_instant: UtcMillis) raises:
-    var construction = PreparedMemory(2)
-    var storage = PreparedMemory(2)
+    var construction = PreparedMemory(2, 512)
+    var storage = PreparedMemory(2, 512)
     var caller = TestWallClock(storage, UtcMillis(-150))
     var reading = wall_now[Environment, map_memory](construction)
-    var first = Environment(PreparedMemory(5), caller.try_clone())
+    var first = Environment(PreparedMemory(5, 512), caller.try_clone())
     var second = Environment(
-        PreparedMemory(5), TestWallClock(storage, UtcMillis(70))
+        PreparedMemory(5, 512), TestWallClock(storage, UtcMillis(70))
     )
     assert_equal(reading.run(first, Errors()).take().value(), Int64(-150))
     assert_equal(
@@ -152,7 +152,7 @@ def shared_clock(native_instant: UtcMillis) raises:
         reading.run(first, Errors()).take().value(), native_instant.value()
     )
 
-    var exhausted = Environment(PreparedMemory(0), caller.try_clone())
+    var exhausted = Environment(PreparedMemory(0, 512), caller.try_clone())
     var refusal = 0
     try:
         _ = reading.run(exhausted, Errors()).take()

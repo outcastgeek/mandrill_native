@@ -1,6 +1,7 @@
 //! Typed named message arguments and checked composite templates.
 
 use super::LocalizationError;
+use effect::memory::{FixedVector, MemoryError};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -267,6 +268,169 @@ pub struct BoundMessage<M: MessageContract> {
     /// Catalogue/message relation retained without constructing M.
     marker: PhantomData<fn() -> M>,
 }
+/// Region-backed template operation storing byte ranges into validated source backing
+/// and static contract field names, avoiding all per-template heap allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreparedPart {
+    /// Half-open UTF-8 byte range into the prepared catalog generation's source buffer.
+    Literal {
+        /// Inclusive byte start offset in the generation source buffer.
+        start: usize,
+        /// Exclusive byte end offset in the generation source buffer.
+        end: usize,
+    },
+    /// Static contract field name validated against `MessageContract::FIELDS`.
+    Field(&'static str),
+}
+
+/// Append one checked non-empty literal range offset by `base_offset` into `output`.
+fn push_prepared_literal(
+    output: &mut FixedVector<'static, PreparedPart>,
+    base_offset: usize,
+    local_start: usize,
+    local_end: usize,
+) -> Result<(), LocalizationError> {
+    let start = base_offset
+        .checked_add(local_start)
+        .ok_or(LocalizationError::Memory(MemoryError::ArithmeticOverflow))?;
+    let end = base_offset
+        .checked_add(local_end)
+        .ok_or(LocalizationError::Memory(MemoryError::ArithmeticOverflow))?;
+    output
+        .push(PreparedPart::Literal { start, end })
+        .map_err(|_| LocalizationError::Memory(MemoryError::NoSlot))
+}
+
+/// Parse `{name}` and doubled-brace escapes directly into regional [`PreparedPart`] slots
+/// referencing `source` at `base_offset` inside the generation's validated UTF-8 buffer.
+pub(super) fn parse_prepared_template(
+    source: &str,
+    base_offset: usize,
+    fields: &[&'static str],
+    output: &mut FixedVector<'static, PreparedPart>,
+) -> Result<(), LocalizationError> {
+    let mut offset = 0_usize;
+    while let Some(remainder) = source.get(offset..) {
+        let Some(relative) = remainder.find(['{', '}']) else {
+            if !remainder.is_empty() {
+                push_prepared_literal(output, base_offset, offset, source.len())?;
+            }
+            return Ok(());
+        };
+        let brace_offset = offset
+            .checked_add(relative)
+            .ok_or(LocalizationError::Memory(MemoryError::ArithmeticOverflow))?;
+        let Some(brace) = source.get(brace_offset..) else {
+            return Err(LocalizationError::Memory(MemoryError::InvalidRange));
+        };
+        if brace.starts_with("{{") || brace.starts_with("}}") {
+            let literal_end = brace_offset
+                .checked_add(1)
+                .ok_or(LocalizationError::Memory(MemoryError::ArithmeticOverflow))?;
+            push_prepared_literal(output, base_offset, offset, literal_end)?;
+            offset = brace_offset
+                .checked_add(2)
+                .ok_or(LocalizationError::Memory(MemoryError::ArithmeticOverflow))?;
+        } else if let Some(field_tail) = brace.strip_prefix('{') {
+            if relative > 0 {
+                push_prepared_literal(output, base_offset, offset, brace_offset)?;
+            }
+            let matching = field_tail.split_once('}');
+            let name = matching.map_or(field_tail, |(name, _)| name);
+            if !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(LocalizationError::Template("field syntax".into()));
+            }
+            let Some((field, _)) = matching else {
+                return Err(LocalizationError::Template("field contract".into()));
+            };
+            if field.is_empty() {
+                return Err(LocalizationError::Template("field contract".into()));
+            }
+            let Some(&contract_field) = fields.iter().find(|&&expected| expected == field) else {
+                return Err(LocalizationError::Template("field contract".into()));
+            };
+            output
+                .push(PreparedPart::Field(contract_field))
+                .map_err(|_| LocalizationError::Memory(MemoryError::NoSlot))?;
+            offset = brace_offset
+                .checked_add(1)
+                .and_then(|after_open| after_open.checked_add(field.len()))
+                .and_then(|after_field| after_field.checked_add(1))
+                .ok_or(LocalizationError::Memory(MemoryError::ArithmeticOverflow))?;
+        } else {
+            return Err(LocalizationError::Template(
+                "unmatched closing brace".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Write validated regional template parts through the checked append destination while
+/// enforcing the aggregate output byte ceiling with zero intermediate heap allocation.
+pub(super) fn write_prepared_parts(
+    source: &[u8],
+    parts: &[PreparedPart],
+    arguments: &impl ArgumentList,
+    culture: &super::CultureId,
+    maximum_bytes: usize,
+    emit: impl FnMut(&str) -> Result<(), LocalizationError>,
+) -> Result<(), LocalizationError> {
+    write_bounded(maximum_bytes, emit, |append| {
+        for part in parts {
+            match part {
+                PreparedPart::Literal { start, end } => {
+                    let bytes = source
+                        .get(*start..*end)
+                        .ok_or(LocalizationError::Memory(MemoryError::InvalidRange))?;
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|_| LocalizationError::Memory(MemoryError::InvalidUtf8Boundary))?;
+                    append(text)?;
+                }
+                PreparedPart::Field(field) => arguments.write_value(field, culture, append)?,
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Materialize an ordinary [`Template`] from regional parts on explicit enumeration calls,
+/// coalescing adjacent literal slices to match [`Template::parse`] structure.
+pub(super) fn template_from_prepared(
+    source: &[u8],
+    parts: &[PreparedPart],
+) -> Result<Template, LocalizationError> {
+    let mut literal = String::new();
+    let mut materialized = Vec::new();
+    for part in parts {
+        match part {
+            PreparedPart::Literal { start, end } => {
+                let bytes = source
+                    .get(*start..*end)
+                    .ok_or(LocalizationError::Memory(MemoryError::InvalidRange))?;
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| LocalizationError::Memory(MemoryError::InvalidUtf8Boundary))?;
+                literal.push_str(text);
+            }
+            PreparedPart::Field(field) => {
+                if !literal.is_empty() {
+                    materialized.push(Part::Text(std::mem::take(&mut literal).into()));
+                }
+                materialized.push(Part::Field(Arc::from(*field)));
+            }
+        }
+    }
+    if !literal.is_empty() {
+        materialized.push(Part::Text(literal.into()));
+    }
+    Ok(Template {
+        parts: materialized.into(),
+    })
+}
+
 /// Static template operation; literals and named placeholders remain distinct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Part {

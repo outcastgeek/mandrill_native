@@ -5,12 +5,23 @@
 //! reloads current security state. Native manager workflows still span independent
 //! acknowledged store transactions rather than one implicit business transaction.
 
-use crate::{IdentityError, capabilities::NativeBackend};
+use crate::{
+    IdentityError,
+    capabilities::NativeBackend,
+    demand::{PartitionDemand, regional_owner_partition_demand},
+};
+use effect::{
+    EffectConstruction, PreparedAdmissionError,
+    memory::{
+        MemoryError, MetadataLock, PreparedMemory, RegionAllocator, RegionId, RegionalOwner,
+        SharedFrameValue,
+    },
+};
 use identity_rs::identity::{
     CompletedAuthentication,
     models::{ConcurrencyStamp, IdentityUser, RoleId, SecurityStamp, UserId},
 };
-use std::{future::Future, sync::Arc};
+use std::{alloc::Layout, future::Future, sync::Arc};
 use time::{Duration, OffsetDateTime};
 
 /// Explicit native UTC function selection; arbitrary environment captures do not
@@ -61,12 +72,69 @@ impl GrantPolicy {
     }
 }
 /// Private definition generation; identical pools do not make different definitions interchangeable.
-pub(crate) struct AuthorityIdentity;
+/// Non-zero-sized so every distinct live `RegionalOwner` or `Arc` occupies a unique address.
+pub(crate) struct AuthorityIdentity(u8);
+
+/// Ordinary or region-owned authority identity generation.
+pub(crate) enum AuthorityIdentityOwner {
+    /// Ordinary heap-shared identity generation.
+    Ordinary(#[doc = "Ordinary shared authority identity."] Arc<AuthorityIdentity>),
+    /// Region-allocated identity generation owned by `PreparedMemory`.
+    Prepared(
+        #[doc = "Region-owned authority identity."]
+        RegionalOwner<AuthorityIdentity, RegionAllocator<'static>>,
+    ),
+    /// Deferred ownership refusal recorded when infallible `Clone` could not retain the owner.
+    Refused(#[doc = "Memory error deferred from infallible clone."] MemoryError),
+}
+
+impl AuthorityIdentityOwner {
+    /// Fallibly retain the same authority identity generation without panicking.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        match self {
+            Self::Ordinary(id) => Ok(Self::Ordinary(Arc::clone(id))),
+            Self::Prepared(id) => Ok(Self::Prepared(id.try_clone()?)),
+            Self::Refused(error) => Err(*error),
+        }
+    }
+
+    /// Compare whether two owners represent the exact same live authority generation.
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ordinary(left), Self::Ordinary(right)) => Arc::ptr_eq(left, right),
+            (Self::Prepared(left), Self::Prepared(right)) => {
+                std::ptr::eq(std::ptr::from_ref(&**left), std::ptr::from_ref(&**right))
+                    && left.0 == right.0
+            }
+            (Self::Ordinary(_), Self::Prepared(_) | Self::Refused(_))
+            | (Self::Prepared(_), Self::Ordinary(_) | Self::Refused(_))
+            | (Self::Refused(_), _) => false,
+        }
+    }
+
+    /// Reject a refused deferred clone with its exact memory error.
+    pub(crate) const fn check_live(&self) -> Result<(), IdentityError> {
+        match self {
+            Self::Ordinary(_) | Self::Prepared(_) => Ok(()),
+            Self::Refused(error) => Err(IdentityError::Admission(PreparedAdmissionError::Memory(
+                *error,
+            ))),
+        }
+    }
+}
+
+impl Clone for AuthorityIdentityOwner {
+    /// Retain the same generation, deferring regional owner-limit refusal without panicking.
+    fn clone(&self) -> Self {
+        self.try_clone().unwrap_or_else(Self::Refused)
+    }
+}
+
 /// Shared immutable verified authority binding; sensitive native version accessors
 /// require owned stamp conversion, not cloning account/request/credential payloads.
 struct GrantBinding {
     /// Exact issuing definition generation.
-    authority: Arc<AuthorityIdentity>,
+    authority: AuthorityIdentityOwner,
     /// Stable native verified account identity.
     user: UserId,
     /// Native credential-invalidating security version.
@@ -125,7 +193,7 @@ pub struct ProtectedRequestGrant {
 /// No Clone/Serialize or public constructor can mint another pending completion.
 pub struct PendingLoginGrant {
     /// Exact issuing definition generation.
-    authority: Arc<AuthorityIdentity>,
+    authority: AuthorityIdentityOwner,
     /// Native verified primary evidence; plaintext request claims never enter this slot.
     session: Arc<identity_rs::identity::SignInSession>,
     /// Expiry from explicit application grant policy.
@@ -152,7 +220,7 @@ pub struct EnrollmentGrant {
 /// Native trusted external verification receipt. It is primary evidence, not an MFA bypass.
 pub struct VerifiedExternalGrant {
     /// Exact selected definition generation.
-    authority: Arc<AuthorityIdentity>,
+    authority: AuthorityIdentityOwner,
     /// Privately minted upstream receipt from its selected external verifier.
     pub(crate) evidence: identity_rs::identity::external::VerifiedExternalIdentity,
     /// Explicit native UTC deadline for consuming this proof in a workflow.
@@ -273,7 +341,7 @@ pub struct RoleGrant {
 #[derive(Clone)]
 struct CachedRequestUser {
     /// Exact issuing authority generation.
-    authority: Arc<AuthorityIdentity>,
+    authority: AuthorityIdentityOwner,
     /// Exact storage identity whose epoch invalidates this cached user on mutation.
     storage: Arc<crate::capabilities::StorageIdentity>,
     /// User-mutation epoch observed prior to loading `user`.
@@ -285,11 +353,53 @@ struct CachedRequestUser {
 }
 
 /// Per-invocation cached user aggregate fenced by the storage mutation epoch.
-struct CachedInvocationUser {
+pub(crate) struct CachedInvocationUser {
     /// User-mutation epoch observed prior to loading `user`.
     epoch: u64,
     /// Verified user aggregate loaded during this invocation.
     user: IdentityUser,
+}
+
+/// Per-invocation user cache backed by a regional `EffectConstruction` frame when
+/// storage tracks mutation epochs, or absent when no epoch tracking exists.
+pub(crate) enum InvocationCache {
+    /// No per-invocation cache (shared definition authority or epoch-less backend).
+    None,
+    /// Regionally captured per-invocation user cache.
+    Prepared(
+        #[doc = "Regionally owned per-invocation user cache cell."]
+        SharedFrameValue<MetadataLock<Option<CachedInvocationUser>>>,
+    ),
+    /// Deferred ownership refusal recorded when infallible `Clone` could not retain the frame.
+    Refused(#[doc = "Memory error deferred from infallible clone."] MemoryError),
+}
+
+impl InvocationCache {
+    /// Exact recipe-frame layout for one regionally captured invocation cache.
+    pub(crate) const fn frame_layout() -> Layout {
+        Layout::new::<MetadataLock<Option<CachedInvocationUser>>>()
+    }
+
+    /// Capture a fresh empty invocation cache cell in the supplied regional construction pool.
+    pub(crate) fn capture<R, E>(storage: &EffectConstruction<R, E>) -> Result<Self, MemoryError> {
+        Ok(Self::Prepared(storage.capture(MetadataLock::new(None))?))
+    }
+
+    /// Fallibly retain the same invocation cache without panicking.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        match self {
+            Self::None => Ok(Self::None),
+            Self::Prepared(cell) => Ok(Self::Prepared(cell.try_clone()?)),
+            Self::Refused(error) => Err(*error),
+        }
+    }
+}
+
+impl Clone for InvocationCache {
+    /// Retain the same cache frame, deferring owner-limit refusal without panicking.
+    fn clone(&self) -> Self {
+        self.try_clone().unwrap_or_else(Self::Refused)
+    }
 }
 
 /// Trusted grant issuer retaining one real `SQLx` backend, clock and explicit policy.
@@ -302,11 +412,25 @@ pub struct IdentityAuthority<B: NativeBackend> {
     /// Validated explicit freshness policy.
     policy: GrantPolicy,
     /// Private owner generation retained by all grants issued by this definition.
-    pub(crate) identity: Arc<AuthorityIdentity>,
+    pub(crate) identity: AuthorityIdentityOwner,
     /// Optional per-invocation user cache (`None` on shared definition authority).
-    invocation_cache: Option<Arc<std::sync::Mutex<Option<CachedInvocationUser>>>>,
+    invocation_cache: InvocationCache,
 }
 impl<B: NativeBackend> IdentityAuthority<B> {
+    /// Exact fresh-partition demand for [`Self::new_prepared`].
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the partition demand cannot be represented.
+    pub fn prepared_partition_demand() -> Result<PartitionDemand, MemoryError> {
+        regional_owner_partition_demand::<AuthorityIdentity>()
+    }
+
+    /// Exact recipe-frame layout required to capture one per-invocation user cache regionally.
+    #[must_use]
+    pub const fn invocation_cache_layout() -> Layout {
+        InvocationCache::frame_layout()
+    }
+
     /// Construct inert checked authority around the selected actual `SQLx` backend.
     ///
     /// # Errors
@@ -329,10 +453,61 @@ impl<B: NativeBackend> IdentityAuthority<B> {
             backend,
             clock,
             policy: policy.validate()?,
-            identity: Arc::new(AuthorityIdentity),
-            invocation_cache: None,
+            identity: AuthorityIdentityOwner::Ordinary(Arc::new(AuthorityIdentity(0))),
+            invocation_cache: InvocationCache::None,
         })
     }
+
+    /// Construct inert checked authority whose private generation owner lives in `PreparedMemory`.
+    ///
+    /// # Errors
+    ///
+    /// Returns configuration errors for incompatible UTC clocks or invalid grant lifetimes,
+    /// or admission memory errors if the regional owner cannot be allocated.
+    pub fn new_prepared(
+        memory: &PreparedMemory<'static>,
+        region: RegionId,
+        backend: B,
+        clock: IdentityClock,
+        policy: GrantPolicy,
+    ) -> Result<Self, IdentityError> {
+        if backend
+            .utc_clock()
+            .is_some_and(|selected| !std::ptr::fn_addr_eq(selected, clock.callable()))
+        {
+            return Err(IdentityError::Configuration(
+                "identity store/component UTC clock mismatch",
+            ));
+        }
+        let policy = policy.validate()?;
+        let allocator = memory
+            .allocator(region)
+            .map_err(|error| IdentityError::Admission(PreparedAdmissionError::Memory(error)))?;
+        let identity = RegionalOwner::try_new_in(AuthorityIdentity(0), allocator)
+            .map_err(|error| IdentityError::Admission(PreparedAdmissionError::Memory(error)))?;
+        Ok(Self {
+            backend,
+            clock,
+            policy,
+            identity: AuthorityIdentityOwner::Prepared(identity),
+            invocation_cache: InvocationCache::None,
+        })
+    }
+
+    /// Fallibly retain this authority handle without panicking on regional owner-limit exhaustion.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if the regional identity or invocation cache cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            backend: self.backend.clone(),
+            clock: self.clock,
+            policy: self.policy,
+            identity: self.identity.try_clone()?,
+            invocation_cache: self.invocation_cache.try_clone()?,
+        })
+    }
+
     /// Borrow the real backend for native interoperation and selected component factories.
     pub const fn backend(&self) -> &B {
         &self.backend
@@ -342,15 +517,19 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         self.clock
     }
     /// Retain the same private grant owner while binding the whole invocation's
-    /// actual native store diagnostic scope into selected HTTP/provider factories.
-    pub(crate) fn with_backend(&self, backend: B) -> Self {
-        Self {
+    /// actual native store diagnostic scope and regional per-invocation user cache.
+    pub(crate) fn with_backend_cache(
+        &self,
+        backend: B,
+        invocation_cache: InvocationCache,
+    ) -> Result<Self, MemoryError> {
+        Ok(Self {
             backend,
             clock: self.clock,
             policy: self.policy,
-            identity: self.identity.clone(),
-            invocation_cache: Some(Arc::new(std::sync::Mutex::new(None))),
-        }
+            identity: self.identity.try_clone()?,
+            invocation_cache,
+        })
     }
     /// Read the backend's current user-mutation epoch if this storage configuration tracks mutations.
     pub(crate) fn current_user_epoch(&self) -> Option<u64> {
@@ -358,7 +537,9 @@ impl<B: NativeBackend> IdentityAuthority<B> {
     }
     /// Verify grant authority ownership and clock bounds without touching storage.
     pub(crate) fn check_self_grant_header(&self, grant: &SelfGrant) -> Result<(), IdentityError> {
-        if !Arc::ptr_eq(&self.identity, &grant.0.authority) {
+        self.identity.check_live()?;
+        grant.0.authority.check_live()?;
+        if !self.identity.same_identity(&grant.0.authority) {
             return Err(IdentityError::WrongConfiguration);
         }
         let now = self.clock.now();
@@ -391,16 +572,14 @@ impl<B: NativeBackend> IdentityAuthority<B> {
     }
     /// Seed this invocation's cache when no user mutation occurred since `epoch`.
     pub(crate) fn seed_invocation_cache_if_unchanged(&self, epoch: u64, user: &IdentityUser) {
-        if let Some(cache) = &self.invocation_cache
+        if let InvocationCache::Prepared(cache) = &self.invocation_cache
             && self.current_user_epoch() == Some(epoch)
         {
             let entry = CachedInvocationUser {
                 epoch,
                 user: user.clone(),
             };
-            *cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry);
+            cache.value().with(|slot| *slot = Some(entry));
         }
     }
     /// Cache a verified user aggregate on the request when storage tracks mutation epochs
@@ -420,8 +599,11 @@ impl<B: NativeBackend> IdentityAuthority<B> {
             return;
         }
         self.seed_invocation_cache_if_unchanged(epoch, &user);
+        let Ok(authority) = self.identity.try_clone() else {
+            return;
+        };
         request.insert_extension(CachedRequestUser {
-            authority: self.identity.clone(),
+            authority,
             storage,
             epoch,
             user: Arc::new(user),
@@ -446,7 +628,7 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         let Some(cached) = cached else {
             return Ok(None);
         };
-        if !Arc::ptr_eq(&cached.authority, &self.identity)
+        if !cached.authority.same_identity(&self.identity)
             || !Arc::ptr_eq(&cached.storage, &storage)
             || cached.epoch != epoch
             || (require_decrypted && !cached.decrypted)
@@ -478,19 +660,23 @@ impl<B: NativeBackend> IdentityAuthority<B> {
     /// Load a current user, reusing this invocation's epoch-fenced cache when valid.
     async fn load_user_cached(&self, id: &UserId) -> Result<IdentityUser, IdentityError> {
         let epoch_before = self.current_user_epoch();
-        if let (Some(cache), Some(epoch)) = (&self.invocation_cache, epoch_before) {
-            let cached = {
-                let guard = cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard
-                    .as_ref()
-                    .filter(|entry| entry.epoch == epoch && entry.user.id() == *id)
-                    .map(|entry| entry.user.clone())
-            };
-            if let Some(user) = cached {
-                return Ok(user);
+        match (&self.invocation_cache, epoch_before) {
+            (InvocationCache::Refused(error), _) => {
+                return Err(IdentityError::Admission(PreparedAdmissionError::Memory(
+                    *error,
+                )));
             }
+            (InvocationCache::Prepared(cache), Some(epoch)) => {
+                let cached = cache.value().with(|slot| {
+                    slot.as_ref()
+                        .filter(|entry| entry.epoch == epoch && entry.user.id() == *id)
+                        .map(|entry| entry.user.clone())
+                });
+                if let Some(user) = cached {
+                    return Ok(user);
+                }
+            }
+            (InvocationCache::None, _) | (InvocationCache::Prepared(_), None) => {}
         }
         let current = self
             .load_user(id)
@@ -503,7 +689,7 @@ impl<B: NativeBackend> IdentityAuthority<B> {
     }
     /// Retain original diagnostics for a current persisted account reload.
     async fn load_user(&self, id: &UserId) -> Result<Option<IdentityUser>, IdentityError> {
-        let backend = self.backend.scoped();
+        let backend = self.backend.try_scoped_or_reuse()?;
         let result = backend
             .find_user_by_id(id)
             .await
@@ -515,7 +701,7 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         &self,
         id: &RoleId,
     ) -> Result<Option<identity_rs::identity::models::IdentityRole>, IdentityError> {
-        let backend = self.backend.scoped();
+        let backend = self.backend.try_scoped_or_reuse()?;
         let result = backend
             .find_role_by_id(id)
             .await
@@ -524,12 +710,16 @@ impl<B: NativeBackend> IdentityAuthority<B> {
     }
     /// Mint an immutable binding only after a trusted native verifier has established identity.
     fn bind(&self, user: &IdentityUser) -> Result<SelfGrant, IdentityError> {
+        let authority = self
+            .identity
+            .try_clone()
+            .map_err(|error| IdentityError::Admission(PreparedAdmissionError::Memory(error)))?;
         let issued = self.clock.now();
         let expires = issued
             .checked_add(self.policy.self_lifetime)
             .ok_or(IdentityError::Configuration("grant expiry overflow"))?;
         Ok(SelfGrant(Arc::new(GrantBinding {
-            authority: self.identity.clone(),
+            authority,
             user: user.id(),
             security: user.security_stamp().clone(),
             concurrency: user.concurrency_stamp().clone(),
@@ -563,7 +753,7 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         token: &str,
     ) -> Result<Option<(SelfGrant, IdentityUser, Option<u64>)>, IdentityError> {
         let epoch_before = self.current_user_epoch();
-        let backend = self.backend.scoped();
+        let backend = self.backend.try_scoped_or_reuse()?;
         let result =
             identity_rs::identity::tokens::validate_access_token(&backend, provider, token)
                 .await
@@ -725,12 +915,16 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         if !decision.allowed || decision.expires_at <= now {
             return Err(IdentityError::Unauthorized);
         }
+        // Mathematical intersection of the authentication grant validity interval
+        // `[issued, actor.expires)` and the authorization decision interval
+        // `[now, decision.expires_at)`: the permission grant holds only while both remain valid.
+        let expires = decision.expires_at.min(actor.0.expires);
         Ok(PermissionGrant {
             actor: actor.clone(),
             action,
             resource,
             revision: decision.revision,
-            expires: decision.expires_at.min(actor.0.expires),
+            expires,
             target: decision.target,
             operation: decision.operation,
         })
@@ -775,7 +969,9 @@ impl<B: NativeBackend> IdentityAuthority<B> {
     ///
     /// Returns a wrong-configuration error when the permission belongs to another authority.
     pub fn scope(&self, permission: PermissionGrant) -> Result<ScopeGrant, IdentityError> {
-        if !Arc::ptr_eq(&self.identity, &permission.actor.0.authority) {
+        self.identity.check_live()?;
+        permission.actor.0.authority.check_live()?;
+        if !self.identity.same_identity(&permission.actor.0.authority) {
             return Err(IdentityError::WrongConfiguration);
         }
         Ok(ScopeGrant { permission })
@@ -812,7 +1008,9 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         permission: PermissionGrant,
         id: RoleId,
     ) -> Result<RoleGrant, IdentityError> {
-        if !Arc::ptr_eq(&self.identity, &permission.actor.0.authority) {
+        self.identity.check_live()?;
+        permission.actor.0.authority.check_live()?;
+        if !self.identity.same_identity(&permission.actor.0.authority) {
             return Err(IdentityError::WrongConfiguration);
         }
         if permission.target() != &PermissionTarget::Role(id) {
@@ -868,8 +1066,12 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         &self,
         session: Arc<identity_rs::identity::SignInSession>,
     ) -> Result<PendingLoginGrant, IdentityError> {
+        let authority = self
+            .identity
+            .try_clone()
+            .map_err(|error| IdentityError::Admission(PreparedAdmissionError::Memory(error)))?;
         Ok(PendingLoginGrant {
-            authority: self.identity.clone(),
+            authority,
             session,
             expires: self
                 .clock
@@ -884,7 +1086,9 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         &self,
         pending: &PendingLoginGrant,
     ) -> Result<(), IdentityError> {
-        if !Arc::ptr_eq(&self.identity, &pending.authority) {
+        self.identity.check_live()?;
+        pending.authority.check_live()?;
+        if !self.identity.same_identity(&pending.authority) {
             return Err(IdentityError::WrongConfiguration);
         }
         if self.clock.now() >= pending.expires {
@@ -919,8 +1123,12 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         let Some(evidence) = proof else {
             return Ok(None);
         };
+        let authority = self
+            .identity
+            .try_clone()
+            .map_err(|error| IdentityError::Admission(PreparedAdmissionError::Memory(error)))?;
         Ok(Some(VerifiedExternalGrant {
-            authority: self.identity.clone(),
+            authority,
             evidence,
             expires: self
                 .clock
@@ -934,7 +1142,9 @@ impl<B: NativeBackend> IdentityAuthority<B> {
         &self,
         grant: &VerifiedExternalGrant,
     ) -> Result<(), IdentityError> {
-        if !Arc::ptr_eq(&self.identity, &grant.authority) {
+        self.identity.check_live()?;
+        grant.authority.check_live()?;
+        if !self.identity.same_identity(&grant.authority) {
             return Err(IdentityError::WrongConfiguration);
         }
         if self.clock.now() >= grant.expires {

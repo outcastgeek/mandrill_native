@@ -16,6 +16,6 @@ def on_memory(error: MemoryError) -> Int:
 
 
 def main() raises:
-    var storage = PreparedMemory(2)
+    var storage = PreparedMemory(2, 512)
     # expected-error: parameter 'R' has 'HasRandom' type, but value has type 'AnyStruct[MemoryOnly]'
     _ = random_sample[MemoryOnly, Int, on_memory](storage)

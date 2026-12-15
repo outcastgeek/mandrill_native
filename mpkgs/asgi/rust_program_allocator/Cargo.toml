@@ -7,10 +7,16 @@ publish = false
 
 [lib]
 name = "asgi_rust_program_allocator"
-crate-type = ["staticlib"]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+# Enable AWS-LC native allocator callbacks sharing this crate's single `#[global_allocator]`.
+aws-lc-allocator = ["dep:effect-sql"]
 
 [dependencies]
 effect = { path = "../../../crates/effect" }
+effect-sql = { path = "../../../crates/effect_sql", default-features = false, features = ["turso", "aws-lc-allocator"], optional = true }
 native-interop = { path = "../../../crates/native_interop" }
 
 [lints.rust]

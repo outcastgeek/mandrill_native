@@ -1437,40 +1437,19 @@ fn retain_selected<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'stati
     entries: &mut CacheIndex<K, A, E>,
     mut choose: impl FnMut(&IndexEntry<K, A, E>) -> bool,
 ) {
-    if entries.iter().next().is_none() {
-        return;
-    }
-    let mut start = 0usize;
-    let mut first_pass = true;
-    while start < entries.len() || first_pass {
-        let mut seen = [std::ptr::null::<Entry<K, A, E>>(); 128];
-        let mut seen_len = 0usize;
+    entries.retain(|entry| choose(entry));
+    let mut index = 0usize;
+    while let Some(ptr) = entries
+        .get(index)
+        .map(|entry| std::ptr::from_ref::<Entry<K, A, E>>(entry))
+    {
         let mut position = 0usize;
         entries.retain(|entry| {
-            if first_pass && !choose(entry) {
-                return false;
-            }
             let current = position;
             position += 1;
-            if current < start {
-                return true;
-            }
-            let ptr = std::ptr::from_ref::<Entry<K, A, E>>(entry);
-            let slice = seen.get(..seen_len).unwrap_or_default();
-            if slice.contains(&ptr) {
-                return false;
-            }
-            if let Some(slot) = seen.get_mut(seen_len) {
-                *slot = ptr;
-                seen_len += 1;
-            }
-            true
+            current <= index || std::ptr::from_ref::<Entry<K, A, E>>(entry) != ptr
         });
-        first_pass = false;
-        start += seen_len;
-        if seen_len < seen.len() {
-            break;
-        }
+        index += 1;
     }
 }
 
@@ -3720,7 +3699,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
             .ok_or(MemoryError::UnsupportedRunContract)
             .and_then(|payloads| payloads.reserve_key().map(|lease| (payloads, lease)))
         {
-            Ok((payloads, lease)) => Ok(payloads.publish_key(lease, key)),
+            Ok((_, lease)) => Ok(Payloads::<K, A, E>::publish_key(lease, key)),
             Err(error) => Err((error, key)),
         }
     }
@@ -3792,7 +3771,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
                 KeyPurpose::Maintenance => payloads.reserve_maintenance_key()?,
             };
             let value = pending.take().ok_or(MemoryError::UnsupportedRunContract)?;
-            *recipe = RecipeKey::Admitted(payloads.publish_key(lease, value));
+            *recipe = RecipeKey::Admitted(Payloads::<K, A, E>::publish_key(lease, value));
         }
         match &*recipe {
             RecipeKey::Admitted(key) => key.try_clone().map(EntryKey::Prepared),
@@ -3914,7 +3893,7 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
             None
         };
         let cancelled = if pending && (self.payloads().is_some() || framed.is_some()) {
-            Some(cancellation.reserve_wait_owned()?)
+            Some(cancellation.reserve_prepared_wait_owned()?)
         } else {
             None
         };
@@ -4647,8 +4626,9 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
         let mut cancelled = std::pin::pin!(async {
             if let Some(cancelled) = cancelled {
                 cancelled.wait().await;
+                Ok(())
             } else {
-                cancellation.cancelled().await;
+                cancellation.cancelled().await
             }
         });
         let mut cancellation_forwarded = false;
@@ -4692,11 +4672,12 @@ impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A,
             }
             match select(changed, cancelled.as_mut()).await {
                 Either::Left(((), _)) => {}
-                Either::Right(((), _)) if independent => {
+                Either::Right((Err(error), _)) => return self.index_error(error).exit(),
+                Either::Right((Ok(()), _)) if independent => {
                     let _ = entry.cancellation.request();
                     cancellation_forwarded = true;
                 }
-                Either::Right(((), _)) => return Exit::Interrupted,
+                Either::Right((Ok(()), _)) => return Exit::Interrupted,
             }
         }
     }

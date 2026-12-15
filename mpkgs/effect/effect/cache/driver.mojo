@@ -293,16 +293,17 @@ struct CacheDriver[
     def join_shutdown(self, mut report: ScopeFinalization[SharedValue[Self.E]]):
         """Join shutdown from a synchronous owner through the native task boundary.
 
-        The local nonraising task cannot escape this call. Its raw callback
-        target remains owned until the standard native wait has returned. This
-        supported synchronous wait may block; async owners use poll_shutdown.
+        Attempts a zero-allocation synchronous poll first; only falls back to a
+        local nonraising cooperative task when shutdown remains pending.
         """
-        var task = create_task(
-            _cooperative_driver_shutdown[Self.E](
-                self.owner._unsafe_data(), self._shutdown, report
+        var context = RunContext()
+        if not self.poll_shutdown(report, context):
+            var task = create_task(
+                _cooperative_driver_shutdown[Self.E](
+                    self.owner._unsafe_data(), self._shutdown, report
+                )
             )
-        )
-        _ = task.wait()
+            _ = task.wait()
         _ = self.owner
 
 
@@ -543,12 +544,42 @@ struct _DriverData[
             ]()
         )
 
+    # Exact cell count consumed per load from the driver's controls region:
+    # - _LoadState reservation, _LoadCapture completion slot, and NoticeTicket
+    comptime LOAD_RESERVATION_CELLS = 3
+    # - Effect.pending_reason_unclassified capture and effect recipe node
+    comptime LOAD_RECIPE_CELLS = 2
+    # - Owned child scope Deferred state and completion receipt
+    comptime CHILD_SCOPE_DEFERRED_CELLS = 2
+    # - Owned child _ResourceCell, _Finalizer, _Registration, and CleanupRecord
+    comptime CHILD_SCOPE_FINALIZER_CELLS = 4
+    # - Owned child scope cancellation link
+    comptime CHILD_SCOPE_CANCELLATION_CELLS = 1
+    # - _MAXStartStorage provider submission cells
+    comptime PROVIDER_START_CELLS = 3
+    # - Forked driver RunContext cancellation link
+    comptime DRIVER_CONTEXT_CELLS = 1
+    # - _QueuedState slot
+    comptime DRIVER_STATE_CELLS = 1
+    # - _prepare_effect_start_checked result slot and jobs array
+    comptime EFFECT_START_RESULT_JOB_CELLS = 2
+    # - _prepare_effect_start_checked output cell and pending operation slot
+    comptime EFFECT_START_OUTPUT_PENDING_CELLS = 2
+
     @staticmethod
     def cells_per_load() -> Int:
-        # Reservation/capture/notice3; recipe2; child Deferred/receipt2,
-        # finalizer/registration/cleanup/cell4 and cancellation link1;
-        # provider3; driver link1/state1; result/jobs2; output/pending2.
-        return 3 + 2 + 7 + 3 + 1 + 1 + 2 + 2
+        return (
+            Self.LOAD_RESERVATION_CELLS
+            + Self.LOAD_RECIPE_CELLS
+            + Self.CHILD_SCOPE_DEFERRED_CELLS
+            + Self.CHILD_SCOPE_FINALIZER_CELLS
+            + Self.CHILD_SCOPE_CANCELLATION_CELLS
+            + Self.PROVIDER_START_CELLS
+            + Self.DRIVER_CONTEXT_CELLS
+            + Self.DRIVER_STATE_CELLS
+            + Self.EFFECT_START_RESULT_JOB_CELLS
+            + Self.EFFECT_START_OUTPUT_PENDING_CELLS
+        )
 
     @staticmethod
     def shutdown(

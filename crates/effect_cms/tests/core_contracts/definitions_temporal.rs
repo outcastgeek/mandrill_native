@@ -2,7 +2,7 @@ use effect_cms::{definitions::*, localization::*, temporal::*};
 use std::sync::Arc;
 
 #[test]
-fn definition_builders_preserve_order_metadata_and_unified_routes() {
+fn definition_builders_preserve_order_metadata_and_unified_routes() -> Result<(), String> {
     let featured = new_featured_resource_list_definition(vec![ResourceListItemMetaDefinition {
         label: "author".into(),
         ..Default::default()
@@ -21,11 +21,26 @@ fn definition_builders_preserve_order_metadata_and_unified_routes() {
             RESOURCE_SECTION_KEY_GRID
         ]
     );
-    assert_eq!(featured.item.meta.to_vec()[0].label, "author");
+    assert_eq!(
+        featured
+            .item
+            .meta
+            .to_vec()
+            .first()
+            .ok_or("missing featured meta")?
+            .label,
+        "author"
+    );
     let results = new_results_resource_list_definition(vec![]);
     assert_eq!(results.layout.as_str(), RESOURCE_LIST_LAYOUT_RESULTS);
     assert_eq!(
-        results.sections.to_vec()[0].key.as_str(),
+        results
+            .sections
+            .to_vec()
+            .first()
+            .ok_or("missing results section")?
+            .key
+            .as_str(),
         RESOURCE_SECTION_KEY_RESULTS
     );
     let section = new_titled_resource_form_section(
@@ -41,7 +56,13 @@ fn definition_builders_preserve_order_metadata_and_unified_routes() {
         (
             section.title_key.as_str(),
             section.description_key.as_str(),
-            section.fields.to_vec()[0].name.as_str()
+            section
+                .fields
+                .to_vec()
+                .first()
+                .ok_or("missing section field")?
+                .name
+                .as_str()
         ),
         ("title.key", "description.key", "content")
     );
@@ -56,50 +77,10 @@ fn definition_builders_preserve_order_metadata_and_unified_routes() {
         ..Default::default()
     });
     assert_eq!(normalized.management_routes.list, "manage");
+    Ok(())
 }
 
-#[test]
-fn registry_retains_nested_aliases_but_copies_outer_values_and_duplicate_order() {
-    let filters = SharedList::new(vec![ResourceFilterDefinition {
-        key: ResourceFilterKey::new(RESOURCE_FILTER_STATUS),
-        param: "initial".into(),
-        ..Default::default()
-    }]);
-    let routes = SharedMap::default();
-    routes.insert(ResourceAuxRoute::new("edit"), "initial".to_owned());
-    let registry = new_definition_registry(vec![ResourceDefinition {
-        kind: ResourceKind::new("sample"),
-        filters: filters.clone(),
-        management_routes: ResourceRouteSet {
-            aux: routes.clone(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }]);
-    assert!(filters.with_element_mut(0, |f| f.param = "changed-input".into()));
-    routes.insert(ResourceAuxRoute::new("edit"), "changed-input".into());
-    let got = registry.definition(&ResourceKind::new("sample")).unwrap();
-    assert_eq!(got.filters.to_vec()[0].param, "changed-input");
-    assert_eq!(
-        got.management_routes
-            .aux
-            .get(&ResourceAuxRoute::new("edit"))
-            .unwrap(),
-        "changed-input"
-    );
-    assert!(
-        got.filters
-            .with_element_mut(0, |f| f.param = "changed-result".into())
-    );
-    got.management_routes
-        .aux
-        .insert(ResourceAuxRoute::new("edit"), "changed-result".into());
-    assert_eq!(filters.to_vec()[0].param, "changed-result");
-    assert_eq!(
-        routes.get(&ResourceAuxRoute::new("edit")).unwrap(),
-        "changed-result"
-    );
-    assert!(registry.definition(&ResourceKind::new("absent")).is_err());
+fn assert_duplicate_registry_order_and_outer_copy() -> Result<(), String> {
     let registry = new_definition_registry(vec![
         ResourceDefinition {
             kind: ResourceKind::new("sample"),
@@ -126,9 +107,83 @@ fn registry_retains_nested_aliases_but_copies_outer_values_and_duplicate_order()
         first.iter().map(|d| d.kind.as_str()).collect::<Vec<_>>(),
         ["sample", "other", "sample"]
     );
-    assert_eq!(first[0].management_routes.list, "new");
-    first[0].kind = ResourceKind::new("changed");
-    assert_eq!(registry.definitions()[0].kind.as_str(), "sample");
+    let head = first.first_mut().ok_or("missing first definition")?;
+    assert_eq!(head.management_routes.list, "new");
+    head.kind = ResourceKind::new("changed");
+    assert_eq!(
+        registry
+            .definitions()
+            .first()
+            .ok_or("missing registry head")?
+            .kind
+            .as_str(),
+        "sample"
+    );
+    Ok(())
+}
+
+#[test]
+fn registry_retains_nested_aliases_but_copies_outer_values_and_duplicate_order()
+-> Result<(), String> {
+    let filters = SharedList::new(vec![ResourceFilterDefinition {
+        key: ResourceFilterKey::new(RESOURCE_FILTER_STATUS),
+        param: "initial".into(),
+        ..Default::default()
+    }]);
+    let routes = SharedMap::default();
+    routes.insert(ResourceAuxRoute::new("edit"), "initial".to_owned());
+    let registry = new_definition_registry(vec![ResourceDefinition {
+        kind: ResourceKind::new("sample"),
+        filters: filters.clone(),
+        management_routes: ResourceRouteSet {
+            aux: routes.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }]);
+    assert!(filters.with_element_mut(0, |f| f.param = "changed-input".into()));
+    routes.insert(ResourceAuxRoute::new("edit"), "changed-input".into());
+    let got = registry
+        .definition(&ResourceKind::new("sample"))
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        got.filters
+            .to_vec()
+            .first()
+            .ok_or("missing sample filter")?
+            .param,
+        "changed-input"
+    );
+    assert_eq!(
+        got.management_routes
+            .aux
+            .get(&ResourceAuxRoute::new("edit"))
+            .ok_or("missing edit route")?,
+        "changed-input"
+    );
+    assert!(
+        got.filters
+            .with_element_mut(0, |f| f.param = "changed-result".into())
+    );
+    got.management_routes
+        .aux
+        .insert(ResourceAuxRoute::new("edit"), "changed-result".into());
+    assert_eq!(
+        filters
+            .to_vec()
+            .first()
+            .ok_or("missing updated filter")?
+            .param,
+        "changed-result"
+    );
+    assert_eq!(
+        routes
+            .get(&ResourceAuxRoute::new("edit"))
+            .ok_or("missing updated edit route")?,
+        "changed-result"
+    );
+    assert!(registry.definition(&ResourceKind::new("absent")).is_err());
+    assert_duplicate_registry_order_and_outer_copy()
 }
 
 #[test]
@@ -150,7 +205,7 @@ fn shared_list_preserves_view_lengths_and_reallocation_independence() {
 }
 
 #[test]
-fn datetime_classification_translation_and_dst_use_declared_zone() {
+fn datetime_classification_translation_and_dst_use_declared_zone() -> Result<(), String> {
     for (date, zone, code) in [
         ("", "America/Toronto", DATE_TIME_VALIDATION_REQUIRED),
         (
@@ -212,7 +267,8 @@ fn datetime_classification_translation_and_dst_use_declared_zone() {
         .2,
         ""
     );
-    let local = local_date_in_time_zone("2026-05-01T01:30:00Z", "America/Toronto").unwrap();
+    let local = local_date_in_time_zone("2026-05-01T01:30:00Z", "America/Toronto")
+        .ok_or("failed to project local date")?;
     assert_eq!(
         (
             local.year(),
@@ -225,9 +281,9 @@ fn datetime_classification_translation_and_dst_use_declared_zone() {
     );
     let now = TemporalInstant::new(
         chrono::DateTime::parse_from_rfc3339("2026-05-01T12:00:00Z")
-            .unwrap()
+            .map_err(|error| error.to_string())?
             .with_timezone(&chrono::Utc),
-        TemporalZone::iana("UTC").unwrap(),
+        TemporalZone::iana("UTC").ok_or("failed to resolve UTC zone")?,
     );
     for (date, want) in [
         ("2026-05-01T14:00:00Z", TEMPORAL_STATUS_TODAY),
@@ -239,6 +295,7 @@ fn datetime_classification_translation_and_dst_use_declared_zone() {
             Some(want)
         );
     }
+    Ok(())
 }
 
 struct French;
@@ -312,10 +369,26 @@ fn temporal_localized_formats_and_duration_precedence_match_source() {
         format_duration(&French, "24750"),
         "2 semaines 3 jours 4 heures 30 minutes"
     );
+    assert_eq!(
+        canonical_minutes_from_structured_parts("", "", "1", "30", 0, 0),
+        Err(DurationPolicyError::NonPositiveStepMinutes { step_minutes: 0 })
+    );
+    assert_eq!(
+        canonical_minutes_from_structured_parts("", "", "1", "30", 1, -1),
+        Err(DurationPolicyError::NegativeMaxMinutes { max_minutes: -1 })
+    );
+    assert_eq!(
+        canonical_minutes_from_structured_parts("", "", "1", "30", 1, 0),
+        Ok(("90".into(), 90, true))
+    );
 }
 
 #[test]
-fn language_normalization_preserves_configured_locales_and_field_suffixes() {
+fn language_normalization_preserves_configured_locales_and_field_suffixes() -> Result<(), String> {
+    assert!(matches!(
+        new_contract_language_normalizer(ContractLanguageNormalizerOptions::default()),
+        Err(LocalizationError::BlankDefaultLanguage)
+    ));
     let normalize = new_contract_language_normalizer(ContractLanguageNormalizerOptions {
         default_language: "en".into(),
         preserve: ["en", "en-us", "fr", "fr-ca", "es", "pt-br"]
@@ -323,7 +396,8 @@ fn language_normalization_preserves_configured_locales_and_field_suffixes() {
             .to_vec(),
         normalize: Some(Arc::new(|s| s.trim().to_lowercase())),
         fallback_key: Some(Arc::new(|s| s.split('-').next().unwrap_or(s).into())),
-    });
+    })
+    .map_err(|error| error.to_string())?;
     for (input, want) in [
         ("", "en"),
         (" en-US ", "en-us"),
@@ -338,6 +412,7 @@ fn language_normalization_preserves_configured_locales_and_field_suffixes() {
         localized_field_name(" content ", "fr-CA", Some(normalize.as_ref())),
         "content_fr_ca"
     );
+    Ok(())
 }
 
 #[test]

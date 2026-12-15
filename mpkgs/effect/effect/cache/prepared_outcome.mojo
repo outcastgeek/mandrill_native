@@ -26,6 +26,7 @@ from ..core.outcome import (
 )
 from ..core.cleanup import _overflow
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     PreparedMemory,
     Partition,
@@ -101,7 +102,7 @@ def cleanup_storage_bytes[
     total = _checked_add(
         total,
         PreparedMemory.storage_bytes(
-            count, frame.size(), max(64, frame.alignment())
+            count, frame.size(), max(CACHE_LINE_ALIGNMENT, frame.alignment())
         ),
     )
     return _checked_add(
@@ -109,7 +110,7 @@ def cleanup_storage_bytes[
         PreparedMemory.storage_bytes(
             _checked_mul(count, 2),
             controls.size(),
-            max(64, controls.alignment()),
+            max(CACHE_LINE_ALIGNMENT, controls.alignment()),
         ),
     )
 
@@ -125,7 +126,7 @@ def prepare_cleanup[
     var frame = pool.frame_layout()
     var frames = plan.partition(
         Partition[_OutcomeFrames](
-            count, frame.size(), max(64, frame.alignment())
+            count, frame.size(), max(CACHE_LINE_ALIGNMENT, frame.alignment())
         )
     )
     var layout = PreparedCleanupReservation[SharedValue[E]].control_layout(
@@ -133,7 +134,9 @@ def prepare_cleanup[
     )
     var controls = plan.partition(
         Partition[_OutcomeControls](
-            _checked_mul(count, 2), layout.size(), max(64, layout.alignment())
+            _checked_mul(count, 2),
+            layout.size(),
+            max(CACHE_LINE_ALIGNMENT, layout.alignment()),
         )
     )
     return (
@@ -171,14 +174,17 @@ struct PreparedOutcomePool[A: Movable & Deinitable, E: Movable & Deinitable](
         var total = PreparedMemory.storage_bytes(
             limits.values,
             SharedValue[Self.A].layout().size(),
-            max(64, SharedValue[Self.A].layout().alignment()),
+            max(CACHE_LINE_ALIGNMENT, SharedValue[Self.A].layout().alignment()),
         )
         total = _checked_add(
             total,
             PreparedMemory.storage_bytes(
                 limits.errors,
                 SharedValue[Self.E].layout().size(),
-                max(64, SharedValue[Self.E].layout().alignment()),
+                max(
+                    CACHE_LINE_ALIGNMENT,
+                    SharedValue[Self.E].layout().alignment(),
+                ),
             ),
         )
         total = _checked_add(
@@ -217,14 +223,20 @@ struct PreparedOutcomePool[A: Movable & Deinitable, E: Movable & Deinitable](
             Partition[_OutcomeValues](
                 limits.values,
                 SharedValue[Self.A].layout().size(),
-                max(64, SharedValue[Self.A].layout().alignment()),
+                max(
+                    CACHE_LINE_ALIGNMENT,
+                    SharedValue[Self.A].layout().alignment(),
+                ),
             )
         )
         var errors = plan.partition(
             Partition[_OutcomeErrors](
                 limits.errors,
                 SharedValue[Self.E].layout().size(),
-                max(64, SharedValue[Self.E].layout().alignment()),
+                max(
+                    CACHE_LINE_ALIGNMENT,
+                    SharedValue[Self.E].layout().alignment(),
+                ),
             )
         )
         var rows = plan.partition(

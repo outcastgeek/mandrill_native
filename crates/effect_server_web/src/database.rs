@@ -4,11 +4,11 @@
 //! leases and cleanup. Only fields supported by this workspace's native sync provider
 //! are projected; revision strings, URLs, credentials and failure details are excluded.
 
-use crate::{effect_fail, effect_map, effect_map_error};
-use effect::Effect;
-use effect::effect;
+use crate::{effect_fail, effect_future, effect_map};
+use effect::{Effect, EffectConstruction, Exit, effect};
 use effect_sql::sql;
 use effect_sql::{SqlClient, SqlError};
+use std::sync::Arc;
 
 /// Immutable supported native sync counters and explicit Unix-second timestamps.
 /// Missing timestamps remain absent; unsupported replica-attempt metadata is not invented.
@@ -37,7 +37,12 @@ pub struct SyncObservation {
     reason = "the statement factory retains the owned native SQL error"
 )]
 pub fn readiness<R: Send + Sync + 'static>(client: &SqlClient) -> Effect<bool, SqlError, R> {
+    let storage = match client.construction::<R>() {
+        Ok(storage) => storage,
+        Err(error) => return effect_fail! { error: SqlError::Memory(error), },
+    };
     effect_map! {
+        storage: &storage,
         program: sql! { scalar; client: client, statement: || sql! { text: "SELECT 1", }, },
         map: |value: i64| value == 1,
     }
@@ -50,28 +55,49 @@ pub fn readiness<R: Send + Sync + 'static>(client: &SqlClient) -> Effect<bool, S
 pub fn readiness_prepared<R: Send + Sync + 'static>(
     client: &SqlClient,
 ) -> Effect<bool, SqlError, R> {
+    let storage = match client.construction::<R>() {
+        Ok(storage) => storage,
+        Err(error) => return effect_fail! { error: SqlError::Memory(error), },
+    };
+    let inner_storage = match storage.try_clone() {
+        Ok(storage) => storage,
+        Err(error) => return Effect::construction_refused(&storage, error),
+    };
     let decoder = effect_sql::row! {
         project: |row| effect_sql::native_column_ref::<i64>(row, "ready"),
     };
     effect! {
         bind;
+        storage: &storage,
         program: sql! { first_prepared; client: client,
             statement: || sql! { text: "SELECT 1 AS ready", }, decoder: decoder,
         },
-        body: |row| match row {
-            Some(value) => effect::effect_sync! { body: move || value == 1, },
-            None => effect_fail! { error: SqlError::RowAbsent, },
+        body: move |row| {
+            row.map_or_else(
+                || effect_fail! { storage: &inner_storage, error: SqlError::RowAbsent, },
+                |value| effect::effect_sync! { storage: &inner_storage, body: move || value == 1, },
+            )
         },
     }
 }
-/// Borrow sync statistics under one existing SQL session and release its native
-/// lease before returning a safe finite projection. Non-sync configurations return
-/// the actual provider's typed unsupported error rather than fabricated zero stats.
+/// Borrow sync statistics under one existing SQL session and release its native lease.
+///
+/// Non-sync configurations return the actual provider's typed unsupported error
+/// rather than fabricated zero stats.
 pub fn sync<R: Send + Sync + 'static>(client: &SqlClient) -> Effect<SyncObservation, SqlError, R> {
+    let storage = match client.construction::<R>() {
+        Ok(storage) => storage,
+        Err(error) => return effect_fail! { error: SqlError::Memory(error), },
+    };
     sql! {
-        session; client: client, body: |session| {
+        session;
+        client: client,
+        body: move |session| {
             sql! {
-                native; client: session, body: |connection| {
+                native;
+                client: session,
+                storage: &storage,
+                body: |connection| {
                     Box::pin(async move {
                         let stats = connection.sync_stats().await.map_err(SqlError::Provider)?;
                         Ok(SyncObservation {
@@ -92,13 +118,65 @@ pub fn sync<R: Send + Sync + 'static>(client: &SqlClient) -> Effect<SyncObservat
 /// Collect a selected native observation and invoke application-owned Effect
 /// presentation. Labels/locale/errors remain application policy; no request is retained.
 pub fn sync_panel<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    storage: &EffectConstruction<R, E>,
     client: &SqlClient,
     inject: impl Fn(SqlError) -> E + Send + Sync + 'static,
     present: impl Fn(SyncObservation) -> Effect<A, E, R> + Send + Sync + 'static,
 ) -> Effect<A, E, R> {
-    effect! {
-    bind;
-    program: effect_map_error! { program: sync(client), map: inject, },
-    body: present,
+    let observation = sync(client);
+    let callbacks = match storage.capture((inject, present)) {
+        Ok(callbacks) => callbacks,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    let on_storage = match storage.try_clone() {
+        Ok(storage) => storage,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    effect_future! {
+        exit_with_context;
+        storage: storage,
+        body: move |environment, context| {
+            let observation = observation.try_clone_recipe();
+            let callbacks = callbacks.try_clone();
+            let on_storage = on_storage.try_clone();
+            async move {
+                let on_storage = match on_storage {
+                    Ok(storage) => storage,
+                    Err(error) => return Exit::Die(effect::Defect::from(error)),
+                };
+                let observation = match observation {
+                    Ok(observation) => observation,
+                    Err(error) => return Exit::Fail(on_storage.capacity_error(error)),
+                };
+                let callbacks = match callbacks {
+                    Ok(callbacks) => callbacks,
+                    Err(error) => return Exit::Fail(on_storage.capacity_error(error)),
+                };
+                let (inject, present) = callbacks.value();
+                match effect! {
+                    run_in_context;
+                    context: context,
+                    program: observation,
+                    environment: Arc::clone(&environment),
+                }
+                .await
+                .map_error(inject)
+                {
+                    Exit::Success(stats) => {
+                        effect! {
+                            run_in_context;
+                            context: context,
+                            program: present(stats),
+                            environment: environment,
+                        }
+                        .await
+                    }
+                    Exit::Fail(error) => Exit::Fail(error),
+                    Exit::Die(defect) => Exit::Die(defect),
+                    Exit::Interrupted => Exit::Interrupted,
+                    Exit::FinalizationFailed(failure) => Exit::FinalizationFailed(failure),
+                }
+            }
+        },
     }
 }

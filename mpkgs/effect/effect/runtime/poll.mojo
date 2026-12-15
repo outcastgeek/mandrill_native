@@ -90,11 +90,15 @@ struct _InheritedCancellation(Movable):
         return _linked_cancellation(self.upstream)
 
 
+comptime COOPERATIVE_POLL_SLICE: Int = 1024
+
+
 struct RunContext(Movable):
     """Per-invocation cooperative interruption, preserved across polls."""
 
     var cancellation_requested: Bool
     var mask_depth: Int
+    var poll_slice: Int
     var _preserve_terminal_success: Bool
     var _storage_mismatch: Bool
     var polls: Int
@@ -122,9 +126,10 @@ struct RunContext(Movable):
     var _unsafe_continuation_frontier: Int
     var _native_suspension: Bool
 
-    def __init__(out self):
+    def __init__(out self, *, poll_slice: Int = COOPERATIVE_POLL_SLICE):
         self.cancellation_requested = False
         self.mask_depth = 0
+        self.poll_slice = poll_slice
         self._preserve_terminal_success = False
         self._storage_mismatch = False
         self.polls = 0
@@ -189,7 +194,7 @@ struct RunContext(Movable):
         The temporary step-frame borrow stays confined to its original poll.
         New root identity is published only after checked admission succeeds.
         """
-        var captured = Self()
+        var captured = Self(poll_slice=self.poll_slice)
         captured.cancellation_requested = self.cancellation_requested
         captured.mask_depth = self.mask_depth
         captured._preserve_terminal_success = self._preserve_terminal_success
@@ -289,7 +294,7 @@ struct RunContext(Movable):
 
     def _cleanup_context(self) raises MemoryError -> Self:
         """Protect cleanup while retaining this run's readiness and trace."""
-        var child = Self()
+        var child = Self(poll_slice=self.poll_slice)
         child.mask_depth = 1
         child.trace = self.trace.try_clone()
         child._owns_wake_cancellation = False
@@ -387,7 +392,7 @@ struct RunContext(Movable):
             _ = self._wake.value().request_cancel()
 
     def _fork(mut self, memory: PreparedMemory) raises MemoryError -> Self:
-        var child = Self()
+        var child = Self(poll_slice=self.poll_slice)
         if case .some(ref selected) = self._work_frames:
             child._work_frames = selected.try_clone()
         if case .some(ref selected) = self._cleanup_frames:

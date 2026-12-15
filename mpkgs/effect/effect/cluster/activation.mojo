@@ -160,9 +160,9 @@ def _acquire[
     ), "activation provider must retain canonical typed identities"
     var typed_address, typed_activation, now, until = args^.into_parts()
     var address = typed_address^._erase()
-    var activation = _ErasedIdentity.from_stable[ActivationId.RoleType, 26](
-        typed_activation^
-    )
+    var activation = _ErasedIdentity.from_stable[
+        ActivationId.RoleType, ActivationId.RoleType.ROLE_TAG
+    ](typed_activation^)
     var result: RawOutcome[R.ActivationStore.Key]
     try:
         result = env.cluster_activation_store().activation_acquire_now(

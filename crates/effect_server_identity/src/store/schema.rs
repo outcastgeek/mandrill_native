@@ -12,9 +12,9 @@ use std::alloc::Layout;
 use std::io;
 use std::num::NonZeroUsize;
 
-/// Stable SQLx migration identity for the first Effect Identity schema, dated
+/// Stable `SQLx` migration identity for the first Effect Identity schema, dated
 /// 2026-10-09 with sequence 0001. It is independent of source locations.
-pub const SCHEMA_MIGRATION_VERSION: i64 = 202610090001;
+pub const SCHEMA_MIGRATION_VERSION: i64 = 202_610_090_001;
 
 /// Version-one schema source. Account snapshots and indexes are private persistence
 /// data; the record codec version never identifies a public HTTP view schema.
@@ -25,12 +25,12 @@ pub const SCHEMA_UP: &str = include_str!("../../migrations/202610090001_identity
 pub const SECURITY_CODEC_VERSION: u16 = 1;
 
 /// Maximum bounded page and per-owner claim/login/role/passkey collection count
-/// required by identity_rs revision 7ba00864's store/user.rs and store/role.rs.
+/// required by `identity_rs` revision 7ba00864's `store/user.rs` and `store/role.rs`.
 pub const NATIVE_COLLECTION_LIMIT: usize = 100;
 /// One extra row used to reject overfull security collections or expose page continuation.
 pub const NATIVE_COLLECTION_LOOKAHEAD: usize = NATIVE_COLLECTION_LIMIT + 1;
 
-/// Recovery-hash capacity from the pinned native UserTwoFactorRecoveryCodeStore.
+/// Recovery-hash capacity from the pinned native `UserTwoFactorRecoveryCodeStore`.
 pub const NATIVE_RECOVERY_LIMIT: usize = 256;
 
 /// Browser-context capacity permitted by the pinned native browser implementation.
@@ -86,6 +86,9 @@ pub struct PreparedSecurityRecords {
 
 impl PreparedSecurityRecords {
     /// Region demand for independently retained lanes and their record buffers.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the demand cannot be represented.
     pub fn storage_bytes(
         invocations: NonZeroUsize,
         records: NonZeroUsize,
@@ -98,7 +101,25 @@ impl PreparedSecurityRecords {
             .checked_add(lane.checked_mul(invocations.get())?)
     }
 
+    /// Exact fresh-partition demand (including `RegionAllocator::fresh_partition_capacity` headers
+    /// and padding) for [`Self::prepare`].
+    ///
+    /// # Errors
+    /// Returns an arithmetic or layout error if the demand cannot be represented.
+    pub fn partition_demand(
+        invocations: NonZeroUsize,
+        records: NonZeroUsize,
+        bytes: Bytes,
+    ) -> Result<crate::demand::PartitionDemand, MemoryError> {
+        let lane = crate::demand::buffer_pool_partition_demand(records.get(), bytes)?;
+        crate::demand::slot_pool_partition_demand::<SecurityLane>(invocations.get())?
+            .checked_add(lane.checked_mul(invocations.get())?)
+    }
+
     /// Prepare actual encoded record bytes and borrowed decode staging.
+    ///
+    /// # Errors
+    /// Returns a memory error if `region` cannot satisfy the lane and buffer demand.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -120,10 +141,22 @@ impl PreparedSecurityRecords {
     /// Check out one exclusive invocation lane, failing when no prepared lane is free.
     pub(super) fn reserve(&self) -> Result<SecurityScope, MemoryError> {
         Ok(SecurityScope {
-            lane: Some(self.lanes.checkout()?.share()),
+            lane: SecurityLaneOwner::Prepared(self.lanes.checkout()?.share()),
             max_bytes: self.max_bytes,
         })
     }
+}
+
+/// Ownership state of an invocation's security-record lane.
+#[derive(Default)]
+enum SecurityLaneOwner {
+    /// Ordinary codec path without prepared regional security-record backing.
+    #[default]
+    Ordinary,
+    /// Admitted prepared regional security-record lane.
+    Prepared(#[doc = "Retained prepared security lane."] SharedSlot<'static, SecurityLane>),
+    /// Deferred ownership refusal recorded when infallible `Clone` could not retain the lane.
+    Refused(#[doc = "Memory error deferred from infallible clone."] MemoryError),
 }
 
 #[derive(Default)]
@@ -131,34 +164,40 @@ impl PreparedSecurityRecords {
 /// An absent lane uses the existing ordinary codec path.
 pub(super) struct SecurityScope {
     /// Selected invocation lane; absence retains the ordinary codec path.
-    lane: Option<SharedSlot<'static, SecurityLane>>,
+    lane: SecurityLaneOwner,
     /// Maximum allowed security-record byte length when a prepared lane is selected.
     max_bytes: Bytes,
 }
 
 impl Clone for SecurityScope {
-    #[expect(
-        clippy::expect_used,
-        reason = "existing native store clones must retain their exact admitted security lane"
-    )]
-    /// Retain the exact selected lane; reference-count refusal follows the native
-    /// Clone contract by panicking instead of switching storage.
+    /// Retain the exact selected lane; reference-count refusal is deferred as a typed
+    /// memory error on subsequent operations instead of panicking or switching storage.
     fn clone(&self) -> Self {
-        self.try_clone()
-            .expect("identity security lane reference count")
+        self.try_clone().unwrap_or_else(|error| Self {
+            lane: SecurityLaneOwner::Refused(error),
+            max_bytes: self.max_bytes,
+        })
     }
 }
 
 impl SecurityScope {
     /// Report whether this invocation owns prepared security-record backing.
-    pub(super) fn is_prepared(&self) -> bool {
-        self.lane.is_some()
+    pub(super) const fn is_prepared(&self) -> bool {
+        matches!(
+            self.lane,
+            SecurityLaneOwner::Prepared(_) | SecurityLaneOwner::Refused(_)
+        )
     }
 
     /// Retain the same lane with an explicit memory-refusal result.
     pub(super) fn try_clone(&self) -> Result<Self, MemoryError> {
+        let lane = match &self.lane {
+            SecurityLaneOwner::Ordinary => SecurityLaneOwner::Ordinary,
+            SecurityLaneOwner::Prepared(lane) => SecurityLaneOwner::Prepared(lane.try_clone()?),
+            SecurityLaneOwner::Refused(error) => return Err(*error),
+        };
         Ok(Self {
-            lane: self.lane.as_ref().map(SharedSlot::try_clone).transpose()?,
+            lane,
             max_bytes: self.max_bytes,
         })
     }
@@ -166,16 +205,17 @@ impl SecurityScope {
     /// Reserve record bytes and retain the lane until those bytes have retired.
     /// Return None only for an invocation that selected ordinary codec storage.
     fn buffer(&self) -> Result<Option<SecurityBuffer>, MemoryError> {
-        self.lane
-            .as_ref()
-            .map(|lane| {
+        match &self.lane {
+            SecurityLaneOwner::Ordinary => Ok(None),
+            SecurityLaneOwner::Refused(error) => Err(*error),
+            SecurityLaneOwner::Prepared(lane) => {
                 let bytes = lane.records.checkout()?;
-                Ok(SecurityBuffer {
+                Ok(Some(SecurityBuffer {
                     bytes,
                     _lane: lane.try_clone()?,
-                })
-            })
-            .transpose()
+                }))
+            }
+        }
     }
 
     /// Serialize the versioned security envelope into this invocation's selected storage.
@@ -214,12 +254,16 @@ impl SecurityScope {
         &self,
         payload: &str,
     ) -> Result<T, SecurityFailure> {
-        if self.lane.is_some() && payload.len() > self.max_bytes.get() {
-            return Err(MemoryError::ValueTooLarge {
-                requested: Bytes::new(payload.len()),
-                capacity: self.max_bytes,
+        match &self.lane {
+            SecurityLaneOwner::Refused(error) => return Err((*error).into()),
+            SecurityLaneOwner::Prepared(_) if payload.len() > self.max_bytes.get() => {
+                return Err(MemoryError::ValueTooLarge {
+                    requested: Bytes::new(payload.len()),
+                    capacity: self.max_bytes,
+                }
+                .into());
             }
-            .into());
+            SecurityLaneOwner::Ordinary | SecurityLaneOwner::Prepared(_) => {}
         }
         decode_security(payload).map_err(SecurityFailure::Native)
     }
@@ -280,7 +324,7 @@ struct SecurityWriter<'a> {
 }
 
 impl io::Write for SecurityWriter<'_> {
-    /// Append the entire slice or preserve the backing refusal and return WriteZero.
+    /// Append the entire slice or preserve the backing refusal and return `WriteZero`.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if let Err(error) = self.bytes.extend_from_slice(bytes) {
             self.refusal = Some(error);

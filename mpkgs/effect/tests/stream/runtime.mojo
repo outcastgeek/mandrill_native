@@ -176,9 +176,11 @@ def unwrap[A: Movable & Deinitable](var value: Exit[A, Int]) raises -> A:
 
 
 def main() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
-    var env = Env(PreparedMemory(16, 1024), PreparedMemory(4), seen.try_clone())
+    var env = Env(
+        PreparedMemory(16, 1024), PreparedMemory(4, 512), seen.try_clone()
+    )
     var construction = PreparedMemory(8, 1024)
     var recipe = collect_stream[Int, Source, Env, 3, source, on_memory](
         3, construction

@@ -2,6 +2,7 @@
 from std.sys import size_of
 from std.utils.lock import BlockingScopedLock
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -121,17 +122,17 @@ struct MemoryClusterMessageStore[
             raise MemoryError(MemoryError.InvalidLayout)
         var total = PreparedMemory.storage_bytes(0, 0)
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Bytes](payloads, bytes_per_payload).storage_bytes(),
         )
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Payloads](
                 payloads, size_of[ByteBuffer]()
             ).storage_bytes(),
         )
         return _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Observations](
                 observation_slots,
                 size_of[PreparedClusterObservationRow[Self.chunks]](),

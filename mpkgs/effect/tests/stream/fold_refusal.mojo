@@ -12,12 +12,14 @@ def fail(mut state: State, var item: Source.Item) -> Exit[Bool, Int]:
 
 
 def main() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
     # Nine working cells: terminal + pending frame + output/accumulator,
     # source + cleanup, and state + two wakes + driver payload.
     # Holding one cell therefore refuses admission before either callback.
-    var env = Env(PreparedMemory(9, 1024), PreparedMemory(1), seen.try_clone())
+    var env = Env(
+        PreparedMemory(9, 1024), PreparedMemory(1, 512), seen.try_clone()
+    )
     var construction = PreparedMemory(4, 1024)
     var recipe = fold_stream[
         Int, Source, State, Env, source, initial, step, on_memory

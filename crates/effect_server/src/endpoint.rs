@@ -37,6 +37,225 @@ where
         }
     }, }
 }
+/// One-shot result effect framed in `storage` when present, or ordinary construction otherwise.
+pub fn from_result_in<A, E, R>(
+    storage: Option<&effect::EffectConstruction<R, E>>,
+    result: Result<A, E>,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    if let Some(storage) = storage {
+        crate::effect_from_result! { once; storage: storage, result: result, }
+    } else {
+        crate::effect_from_result! { once; result: result, }
+    }
+}
+/// Internal invoker adapter shared by [`native_once_in`] and [`native_once_in_args`] so
+/// layout measurement observes the exact `Future` and recipe types executed at runtime.
+trait NativeOnceInvoke<R, F>: Send + 'static {
+    fn invoke(self, env: Arc<R>, context: effect::NativeContext) -> F;
+}
+
+struct OnceFn<Factory>(Factory);
+
+impl<R, F, Factory> NativeOnceInvoke<R, F> for OnceFn<Factory>
+where
+    Factory: FnOnce(Arc<R>, effect::NativeContext) -> F + Send + 'static,
+{
+    fn invoke(self, env: Arc<R>, context: effect::NativeContext) -> F {
+        (self.0)(env, context)
+    }
+}
+
+struct OnceArgs<Arg, F, R> {
+    args: Arg,
+    call: fn(Arg, Arc<R>, effect::NativeContext) -> F,
+}
+
+impl<Arg, F, R> NativeOnceInvoke<R, F> for OnceArgs<Arg, F, R>
+where
+    Arg: Send + 'static,
+    F: 'static,
+    R: 'static,
+{
+    fn invoke(self, env: Arc<R>, context: effect::NativeContext) -> F {
+        (self.call)(self.args, env, context)
+    }
+}
+
+/// Concrete state machine for one-shot native futures so `Start` captures and `Running(F)`
+/// share enum storage rather than doubling stack/frame size across an `async move` block.
+#[allow(clippy::large_enum_variant)]
+enum NativeOnceFuture<I, F, R> {
+    Start {
+        invoker: I,
+        env: Arc<R>,
+        context: effect::NativeContext,
+    },
+    Running(F),
+    Consumed,
+}
+
+impl<A, E, R, I, F> Future for NativeOnceFuture<I, F, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    I: NativeOnceInvoke<R, F>,
+    F: Future<Output = Exit<A, E>> + Send + 'static,
+{
+    type Output = Exit<A, E>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: `Running(F)` is structurally pinned and never moved once entered;
+        // `Start` and `Consumed` contain no pinned state.
+        let this = unsafe { self.get_unchecked_mut() };
+        loop {
+            match this {
+                Self::Start { .. } => {
+                    if let Self::Start {
+                        invoker,
+                        env,
+                        context,
+                    } = std::mem::replace(this, Self::Consumed)
+                    {
+                        *this = Self::Running(invoker.invoke(env, context));
+                    }
+                }
+                Self::Running(future) => {
+                    // SAFETY: `future` stays pinned in place inside `Self::Running` until ready.
+                    let pinned = unsafe { std::pin::Pin::new_unchecked(future) };
+                    let ready = std::task::ready!(pinned.poll(cx));
+                    *this = Self::Consumed;
+                    return std::task::Poll::Ready(ready);
+                }
+                Self::Consumed => {
+                    return std::task::Poll::Ready(Exit::Die(effect::Defect::new(
+                        "native HTTP operation already consumed",
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// One-shot native callback framed in `storage` when present, or ordinary construction otherwise.
+pub fn native_once_in<A, E, R, F>(
+    storage: Option<&effect::EffectConstruction<R, E>>,
+    factory: impl FnOnce(Arc<R>, effect::NativeContext) -> F + Send + 'static,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Future<Output = Exit<A, E>> + Send + 'static,
+{
+    let Some(storage) = storage else {
+        return native_once(factory);
+    };
+    let factory = Mutex::new(Some(OnceFn(factory)));
+    effect_future! {
+        exit_with_context;
+        storage: storage,
+        body: move |env, context| {
+            let invoker = factory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            invoker.map_or_else(
+                || NativeOnceFuture::Consumed,
+                |invoker| NativeOnceFuture::Start {
+                    invoker,
+                    env,
+                    context,
+                },
+            )
+        },
+    }
+}
+
+/// One-shot native callback accepting an explicit `args` bundle and concrete function pointer,
+/// matching [`native_once_in_args_layouts`] bit-for-bit in both recipe and work-frame storage.
+pub fn native_once_in_args<A, E, R, Arg, F>(
+    storage: Option<&effect::EffectConstruction<R, E>>,
+    args: Arg,
+    call: fn(Arg, Arc<R>, effect::NativeContext) -> F,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    Arg: Send + 'static,
+    F: Future<Output = Exit<A, E>> + Send + 'static,
+{
+    let Some(storage) = storage else {
+        return native_once(move |env, context| call(args, env, context));
+    };
+    let slot = Mutex::new(Some(OnceArgs { args, call }));
+    effect_future! {
+        exit_with_context;
+        storage: storage,
+        body: move |env, context| {
+            let invoker = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            invoker.map_or_else(
+                || NativeOnceFuture::Consumed,
+                |invoker| NativeOnceFuture::Start {
+                    invoker,
+                    env,
+                    context,
+                },
+            )
+        },
+    }
+}
+
+/// Exact `(recipe_layout, [pending_work_layout, completion_work_layout])` required by
+/// [`native_once_in_args`] for `call`.
+#[must_use]
+pub fn native_once_in_args_layouts<A, E, R, Arg, F>(
+    _: fn(Arg, Arc<R>, effect::NativeContext) -> F,
+) -> (std::alloc::Layout, [std::alloc::Layout; 2])
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    Arg: Send + 'static,
+    F: Future<Output = Exit<A, E>> + Send + 'static,
+{
+    #[allow(clippy::empty_loop)]
+    const fn witness<A, E, R, Arg, F>(
+        _: Arc<R>,
+        _: effect::NativeContext,
+    ) -> NativeOnceFuture<OnceArgs<Arg, F, R>, F, R>
+    where
+        A: Send + 'static,
+        E: Send + 'static,
+        R: Send + Sync + 'static,
+        Arg: Send + 'static,
+        F: Future<Output = Exit<A, E>> + Send + 'static,
+    {
+        loop {}
+    }
+    let recipe = std::alloc::Layout::new::<(
+        Mutex<Option<OnceArgs<Arg, F, R>>>,
+        fn(effect::memory::MemoryError) -> E,
+    )>();
+    let work: [std::alloc::Layout; 2] = Effect::<A, E, R>::stored_exit_future_with_context_layouts(
+        &(witness::<A, E, R, Arg, F>
+            as fn(Arc<R>, effect::NativeContext) -> NativeOnceFuture<OnceArgs<Arg, F, R>, F, R>),
+    )
+    .into();
+    (recipe, work)
+}
 /// The awaited middleware continuation owns its reply/body delivery and scope lifetime.
 pub type Continuation<E, R> = Arc<dyn Fn() -> Effect<(), E, R> + Send + Sync>;
 /// Request execution middleware over one owned continuation, not a detached native callback.

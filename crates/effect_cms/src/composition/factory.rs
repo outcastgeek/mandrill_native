@@ -9,10 +9,10 @@ use crate::{
     access, commands, definitions, localization::TranslateKeyFunc, queries, rendering,
     resourcepages, routing, seo, validation,
 };
-use effect::memory::MemoryError;
-use effect_server::{ByteFormPolicy, Request};
+use effect_server::{Request, ServerError};
 use std::{
     error::Error,
+    num::NonZeroUsize,
     ops::{Deref, DerefMut},
     sync::Arc,
 };
@@ -59,13 +59,15 @@ impl<E: Send + 'static, R: Send + Sync + 'static> DerefMut
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> DefinitionRuntimeFactoryOptions<E, R> {
-    /// Start factory options with explicit form bounds and principal resolution, leaving optional adapters unselected.
+    /// Start factory options with explicit form bounds, default page size, and principal resolution, leaving optional adapters unselected.
+    #[must_use]
     pub fn new(
-        form_policy: ByteFormPolicy,
+        form_policy: validation::ActionFormPolicy,
+        default_page_size: NonZeroUsize,
         principal_resolver: access::PrincipalResolver<E, R>,
     ) -> Self {
         Self {
-            services: DefinitionServiceSetOptions::new(form_policy),
+            services: DefinitionServiceSetOptions::new(form_policy, default_page_size),
             translate: None,
             route_to_path: None,
             prefix_path: None,
@@ -104,18 +106,22 @@ pub struct DefinitionRuntimeFactory<E: Send + 'static, R: Send + Sync + 'static>
     /// Optional shared prepared service workspaces selected at factory construction.
     prepared: Option<Arc<PreparedDefinitionServices<E>>>,
 }
-#[must_use]
 /// Resolve supplied callbacks and canonical defaults into a reusable definition runtime factory.
+///
+/// # Errors
+/// Returns a [`ServerError`] if constructing the management access policy fails.
 pub fn new_definition_runtime_factory<E: Error + Send + 'static, R: Send + Sync + 'static>(
     options: DefinitionRuntimeFactoryOptions<E, R>,
-) -> DefinitionRuntimeFactory<E, R> {
+) -> Result<DefinitionRuntimeFactory<E, R>, ServerError> {
     build_definition_runtime_factory(options, None, None)
 }
 
 /// Prepare the definition graph and select the access, query, form and command
 /// workspaces used by the existing factory and its resolver methods.
+///
 /// # Errors
-/// Returns a memory error if the supplied definitions cannot be prepared in the selected registry storage.
+/// Returns a [`ServerError`] if the supplied definitions cannot be prepared in the selected
+/// registry storage or if constructing the management access policy fails.
 pub fn new_prepared_definition_runtime_factory<
     E: Error + Send + 'static,
     R: Send + Sync + 'static,
@@ -124,17 +130,12 @@ pub fn new_prepared_definition_runtime_factory<
     registry: DefinitionRegistryStorage<'_>,
     services: Arc<PreparedDefinitionServices<E>>,
     access: Arc<access::PreparedAccessWork<E>>,
-) -> Result<DefinitionRuntimeFactory<E, R>, MemoryError> {
-    options.services = options.services.prepare_definitions(
-        registry.memory,
-        registry.region,
-        registry.capacity,
-    )?;
-    Ok(build_definition_runtime_factory(
-        options,
-        Some(services),
-        Some(access),
-    ))
+) -> Result<DefinitionRuntimeFactory<E, R>, ServerError> {
+    options.services = options
+        .services
+        .prepare_definitions(registry.memory, registry.region, registry.capacity)
+        .map_err(ServerError::Memory)?;
+    build_definition_runtime_factory(options, Some(services), Some(access))
 }
 
 /// Resolve registry, translation, routes, management detection, and access policy with optional prepared owners.
@@ -143,41 +144,49 @@ fn build_definition_runtime_factory<E: Error + Send + 'static, R: Send + Sync + 
     mut options: DefinitionRuntimeFactoryOptions<E, R>,
     prepared: Option<Arc<PreparedDefinitionServices<E>>>,
     access: Option<Arc<access::PreparedAccessWork<E>>>,
-) -> DefinitionRuntimeFactory<E, R> {
-    let resources = options.services.resources.clone().unwrap_or_else(|| {
+) -> Result<DefinitionRuntimeFactory<E, R>, ServerError> {
+    let resources: ResourceRegistry = options.services.resources.clone().unwrap_or_else(|| {
         Arc::new(definitions::new_definition_registry(std::mem::take(
             &mut options.services.definitions,
         )))
     });
-    let translate_key = options
-        .services
-        .translate_key
-        .clone()
-        .unwrap_or_else(|| routing::new_variadic_translate_key_resolver(options.translate));
-    let action_label = options.services.action_label.clone().unwrap_or_else(|| {
-        routing::new_default_action_label_resolver(
-            Some(translate_key.clone()),
-            crate::media::presentation::MEDIA_PICKER_ATTACH_SELECTED_LABEL_KEY,
-        )
-    });
+    let translate_key = options.services.translate_key.clone().map_or_else(
+        || routing::new_variadic_translate_key_resolver(options.translate),
+        |translator| translator,
+    );
+    let action_label = options.services.action_label.clone().map_or_else(
+        || {
+            routing::new_default_action_label_resolver(
+                Some(translate_key.clone()),
+                crate::media::presentation::MEDIA_PICKER_ATTACH_SELECTED_LABEL_KEY,
+            )
+        },
+        |resolver| resolver,
+    );
     let language = options.services.request_language.clone().map(|language| {
         Arc::new(move |request: &Request| {
             crate::byte_text::encoding_text(language(request).as_bytes())
         }) as routing::PathLanguageFunc
     });
-    let route_path = options.services.route_path.clone().unwrap_or_else(|| {
-        routing::new_localized_route_path_builder(
-            options.route_to_path,
-            language,
-            options.prefix_path,
-        )
-    });
-    let is_management = options.services.is_management.clone().unwrap_or_else(|| {
-        routing::new_path_prefix_management_request_detector(
-            options.strip_language_prefix,
-            &options.management_prefix,
-        )
-    });
+    let route_path = options.services.route_path.clone().map_or_else(
+        || {
+            routing::new_localized_route_path_builder(
+                options.route_to_path,
+                language,
+                options.prefix_path,
+            )
+        },
+        |builder| builder,
+    );
+    let is_management = options.services.is_management.clone().map_or_else(
+        || {
+            routing::new_path_prefix_management_request_detector(
+                options.strip_language_prefix,
+                &options.management_prefix,
+            )
+        },
+        |detector| detector,
+    );
     options.services.resources = Some(resources.clone());
     options.services.translate_key = Some(translate_key.clone());
     options.services.action_label = Some(action_label.clone());
@@ -188,11 +197,11 @@ fn build_definition_runtime_factory<E: Error + Send + 'static, R: Send + Sync + 
     }
     let page_renderer = resourcepages::new_resource_page_renderer(options.resource_page_renderer);
     let mut access_policy =
-        access::new_management_access_policy(options.access_policy, options.principal_resolver);
+        access::new_management_access_policy(options.access_policy, options.principal_resolver)?;
     if let Some(access) = access {
         access_policy = access_policy.with_prepared_work(access);
     }
-    DefinitionRuntimeFactory {
+    Ok(DefinitionRuntimeFactory {
         resources,
         translate_key,
         action_label,
@@ -204,7 +213,7 @@ fn build_definition_runtime_factory<E: Error + Send + 'static, R: Send + Sync + 
         resource_page: options.resource_page,
         seo_props: options.seo_props,
         prepared,
-    }
+    })
 }
 #[must_use]
 /// Fill only empty canonical parameter names from the routing defaults.
@@ -234,12 +243,14 @@ impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionRuntimeFacto
     }
 
     /// Clone factory settings with the selected registry, empty binder maps, and defaulted route/canonical hooks.
+    #[must_use]
     pub fn service_set_options(
         &self,
         resources: Option<ResourceRegistry>,
     ) -> DefinitionServiceSetOptions<E, R> {
         let mut options = self.options.clone();
-        options.resources = Some(resources.unwrap_or_else(|| self.resources.clone()));
+        options.resources =
+            Some(resources.map_or_else(|| self.resources.clone(), |registry| registry));
         options.definitions.clear();
         // Source service-set options start with empty binder maps; callers supply their maps.
         options.validation_bindings = validation::Bindings::default();
@@ -284,6 +295,7 @@ impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionRuntimeFacto
         })
     }
     /// Reuse a supplied validation service, otherwise construct one with the supplied binders and factory defaults.
+    #[must_use]
     pub fn resolve_validation_service(
         &self,
         current: Option<ValidationService<E, R>>,
@@ -298,6 +310,7 @@ impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionRuntimeFacto
         build_definition_service_set(options, self.prepared.as_deref()).validation
     }
     /// Reuse a supplied command service, otherwise construct one with the supplied binders and factory defaults.
+    #[must_use]
     pub fn resolve_command_service(
         &self,
         current: Option<commands::CommandService<E, R>>,

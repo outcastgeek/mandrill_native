@@ -1,24 +1,12 @@
 //! Independent startup-prepared body completion records.
 use crate::BodyOutcome;
 use effect::memory::{
-    Admission, AdmissionBundle, Bytes, CapacityUnit, FixedVector, MemoryError, PreparedMemory,
-    RegionAllocator, RegionId, RegionalOwner, SharedSlot, SlotPool,
+    Admission, AdmissionBundle, Bytes, CapacityUnit, FixedVector, MemoryError, MetadataLock,
+    PreparedMemory, RegionAllocator, RegionId, RegionalOwner, SharedSlot, SlotPool,
 };
 use effect::{Cancellation, PreparedLatch, PreparedLatchWait};
-use futures_util::lock::{Mutex, MutexGuard};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-// These gates protect only short ownership moves; no callback, poll or wake runs inside.
-/// Lock a completion-control metadata gate without global allocations; callers keep
-/// polling, wakes and callbacks outside this lock.
-fn control_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    loop {
-        if let Some(guard) = mutex.try_lock() {
-            return guard;
-        }
-        std::hint::spin_loop();
-    }
-}
 
 /// Atomic encoding for a completion record that has not settled.
 const OPEN: u8 = 0;
@@ -37,9 +25,9 @@ struct Record {
     /// Whether disconnection may request cancellation of the body producer.
     armed: AtomicBool,
     /// Cancellation capability installed with publication and taken by the first armed disconnection.
-    cancellation: Mutex<Option<Cancellation>>,
+    cancellation: MetadataLock<Option<Cancellation>>,
     /// Admission quota returned after cancellation and regional control retirement.
-    quota: Mutex<Option<AdmissionBundle<'static, 1>>>,
+    quota: MetadataLock<Option<AdmissionBundle<'static, 1>>>,
 }
 /// Regional control retaining the completion record and its prepared notification latch.
 struct Control {
@@ -63,7 +51,7 @@ pub struct BodyPool {
     /// Rotating start index for O(1) amortized free-control lookup.
     cursor: AtomicUsize,
     /// Optional prepared streaming channels reserved alongside completion records.
-    channels: Option<Arc<crate::prepared_streaming_channel::BodyChannelPool>>,
+    channels: Option<crate::prepared_streaming_channel::BodyChannelPoolOwner>,
     /// Optional slot quota acquired before a body reservation reaches a caller.
     admission: Option<Admission<'static, 1>>,
 }
@@ -105,7 +93,7 @@ pub struct PreparedBodyExitResources<E: Send + 'static> {
     /// Reserved aggregation storage for any body cleanup failures.
     pub(crate) cleanup: effect::CleanupFailures<E>,
     /// Prepared cleanup configuration shared by the selected body resources.
-    pub(crate) config: Arc<effect::PreparedCleanupConfig<E>>,
+    pub(crate) config: effect::PreparedCleanupConfig<E>,
 }
 /// Unpublished reply body reservation bundling completion, channel and cleanup resources.
 pub struct ReplyBodyVacancy<E: Send + 'static> {
@@ -132,6 +120,24 @@ impl BodyPool {
         ControlRef::layout()
             .align()
             .max(BodyPoolOwner::layout().align())
+    }
+    /// Compute exact fresh-partition bytes, alignment, and allocation count for preparing
+    /// a `BodyPoolOwner` (including every record, registry, latch, and regional control).
+    pub(crate) fn partition_demand(
+        records: usize,
+        listeners: usize,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        use crate::partition_demand::{
+            fixed_vector_demand, prepared_latch_demand, regional_owner_demand, slot_pool_demand,
+        };
+        let _ = Self::storage_bytes(records, listeners)?;
+        let per_record =
+            prepared_latch_demand(listeners)?.checked_add(regional_owner_demand::<Control>()?)?;
+        slot_pool_demand::<Record>(records)?
+            .checked_add(fixed_vector_demand::<Cell>(records)?)?
+            .checked_add(slot_pool_demand::<Registry>(1)?)?
+            .checked_add(per_record.checked_mul(records)?)?
+            .checked_add(regional_owner_demand::<Self>()?)
     }
     /// Compute record, registry, latch-listener and regional strong-control payload demand.
     pub(crate) fn storage_bytes(records: usize, listeners: usize) -> Result<Bytes, MemoryError> {
@@ -164,8 +170,8 @@ impl BodyPool {
                 loans: AtomicUsize::new(0),
                 outcome: AtomicU8::new(OPEN),
                 armed: AtomicBool::new(false),
-                cancellation: Mutex::new(None),
-                quota: Mutex::new(None),
+                cancellation: MetadataLock::new(None),
+                quota: MetadataLock::new(None),
             })
         })?;
         let mut controls = FixedVector::prepare(memory.allocator(region)?, records)?;
@@ -211,7 +217,7 @@ impl BodyPool {
             .channels
             .as_mut()
             .ok_or(MemoryError::UnsupportedRunContract)?;
-        Arc::get_mut(channels)
+        RegionalOwner::get_mut(channels)
             .ok_or(MemoryError::Busy)?
             .install_bytes_pool(pool)
     }
@@ -224,7 +230,7 @@ impl BodyPool {
             .channels
             .as_mut()
             .ok_or(MemoryError::UnsupportedRunContract)?;
-        Arc::get_mut(channels)
+        RegionalOwner::get_mut(channels)
             .ok_or(MemoryError::Busy)?
             .install_json_writers(pool)
     }
@@ -244,18 +250,18 @@ impl BodyPool {
     /// Attach already prepared streaming channels once; replacement is refused as Busy.
     pub(crate) fn install_channels(
         &mut self,
-        channels: crate::prepared_streaming_channel::BodyChannelPool,
+        channels: crate::prepared_streaming_channel::BodyChannelPoolOwner,
     ) -> Result<(), MemoryError> {
         if self.channels.is_some() {
             return Err(MemoryError::Busy);
         }
-        self.channels = Some(Arc::new(channels));
+        self.channels = Some(channels);
         Ok(())
     }
     /// Reserve completion, channel and typed exit resources before reply body work begins.
     pub(crate) fn reserve_reply<E: Send + 'static>(
         &self,
-        config: &Arc<effect::PreparedCleanupConfig<E>>,
+        config: &effect::PreparedCleanupConfig<E>,
     ) -> Result<ReplyBodyVacancy<E>, MemoryError> {
         let completion = self.reserve()?;
         let channel = self
@@ -271,7 +277,7 @@ impl BodyPool {
                     effect::PreparedExitMapper::admit(config)?,
                 ],
                 cleanup: config.reserve_failures()?,
-                config: Arc::clone(config),
+                config: config.try_clone()?,
             })
         } else {
             None
@@ -321,7 +327,7 @@ impl BodyPool {
         let waiter = owner.control.latch.wait()?;
         if let Some(admission) = &self.admission {
             let quota = admission.reserve([1], [0])?;
-            *control_lock(&owner.control.record.quota) = Some(quota);
+            owner.control.record.quota.with(|slot| *slot = Some(quota));
         }
         Ok(BodyVacancy {
             waiter,
@@ -355,7 +361,11 @@ impl BodyVacancy {
             owner,
             wait_owner,
         } = self;
-        *control_lock(&owner.control.record.cancellation) = Some(cancellation);
+        owner
+            .control
+            .record
+            .cancellation
+            .with(|slot| *slot = Some(cancellation));
         (
             owner,
             BodyWait {
@@ -381,7 +391,9 @@ impl BodyRef {
         match self.control.record.outcome.load(Ordering::Acquire) {
             COMPLETED => BodyOutcome::Completed,
             DISCONNECTED => BodyOutcome::Disconnected,
-            FAILED | 4..=8 => BodyOutcome::Failed,
+            FAILED | crate::OutputLimit::MIN_CODE..=crate::OutputLimit::MAX_CODE => {
+                BodyOutcome::Failed
+            }
             _ => BodyOutcome::Open,
         }
     }
@@ -420,7 +432,7 @@ impl BodyRef {
         }
         let _ = self.control.latch.open_now();
         if next == DISCONNECTED && self.control.record.armed.load(Ordering::Acquire) {
-            let cancellation = control_lock(&self.control.record.cancellation).take();
+            let cancellation = self.control.record.cancellation.with(Option::take);
             if let Some(cancellation) = cancellation {
                 let _ = cancellation.request();
             }
@@ -450,8 +462,8 @@ impl Drop for ControlOwner {
             drop(control);
             return;
         }
-        quota = control_lock(&control.record.quota).take();
-        let cancellation = control_lock(&control.record.cancellation).take();
+        quota = control.record.quota.with(Option::take);
+        let cancellation = control.record.cancellation.with(Option::take);
         let mut failures = effect::__private::CleanupUnwinds::new();
         failures.capture(|| drop(cancellation));
         failures.capture(|| drop(control));

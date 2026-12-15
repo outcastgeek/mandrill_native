@@ -41,5 +41,6 @@ async fn stock_sqlx_test_attribute_supplies_options(
         .await?;
     assert_eq!(value.0, 0);
     pool.close().await;
+    drop(pool);
     Ok(())
 }

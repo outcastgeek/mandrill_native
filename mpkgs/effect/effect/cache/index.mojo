@@ -2,6 +2,7 @@
 from std.sys import size_of, align_of
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -261,7 +262,7 @@ def _row_bytes[
         PreparedMemory.storage_bytes(
             count,
             max(1, _checked_mul(width, size_of[T]())),
-            max(64, align_of[T]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[T]()),
         ),
         PreparedMemory.storage_bytes(count, size_of[PreparedValues[T]]()),
     )
@@ -276,7 +277,7 @@ def _prepare_rows[
         Partition[_Bytes[Tag]](
             count,
             max(1, _checked_mul(width, size_of[T]())),
-            max(64, align_of[T]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[T]()),
         )
     )
     var rows = plan.partition(

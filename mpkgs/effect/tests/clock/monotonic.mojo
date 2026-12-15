@@ -66,15 +66,15 @@ struct Errors(FailurePolicy):
 
 
 def selected_clock() raises:
-    var construction = PreparedMemory(2)
+    var construction = PreparedMemory(2, 512)
     var reading = clock_now[Environment, Int, refusal](construction)
-    var first = Environment(PreparedMemory(1), TestClock(Duration(3)))
-    var second = Environment(PreparedMemory(1), TestClock(Duration(9)))
+    var first = Environment(PreparedMemory(1, 512), TestClock(Duration(3)))
+    var second = Environment(PreparedMemory(1, 512), TestClock(Duration(9)))
     first.selected.advance(Duration(4))
     assert_equal(reading.run(first, Errors()).take().seconds(), 7)
     assert_equal(reading.run(second, Errors()).take().seconds(), 9)
 
-    var no_frames = Environment(PreparedMemory(0), TestClock())
+    var no_frames = Environment(PreparedMemory(0, 512), TestClock())
     var exhausted = reading.run(no_frames, Errors())
     var error_code = 0
     try:

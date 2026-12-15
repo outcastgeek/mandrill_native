@@ -146,13 +146,13 @@ fn bounded_reservations_do_not_exceed_limit_and_late_results_keep_order()
             let now = a.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = m.fetch_max(now, Ordering::SeqCst);
             let a = Arc::clone(&a);
-            let gate = g.get(input).cloned();
+            let gate = g.get(input).map(|c| c.try_clone().expect("test clone"));
             if let Some(entered) = e.get(input) {
                 let _ = entered.request();
             }
             async move {
                 if let Some(gate) = gate {
-                    gate.cancelled().await;
+                    let _ = gate.cancelled().await;
                 }
                 let _ = a.fetch_sub(1, Ordering::SeqCst);
                 Value(Cell::new(input))
@@ -277,30 +277,30 @@ fn concurrent_failure_cancels_and_joins_started_sibling_release()
     let entered = Cancellation::try_new()?;
     let releasing = Cancellation::try_new()?;
     let finish = Cancellation::try_new()?;
-    let start = entered.clone();
-    let release = releasing.clone();
-    let gate = finish.clone();
+    let start = entered.try_clone().expect("test clone");
+    let release = releasing.try_clone().expect("test clone");
+    let gate = finish.try_clone().expect("test clone");
     let sibling: Effect<Value, Error, Environment> = effect_resource! {
     ensuring; program: effect_future! { body: move |token| {
             let _ = start.request();
             async move {
-                token.cancelled().await;
+                let _ = token.cancelled().await;
                 Value(Cell::new(1))
             }
         }, }, release: { let __dsl_cleanup = effect_try_future! { body: move |_| {
                 let _ = release.request();
-                let gate = gate.clone();
+                let gate = gate.try_clone().expect("test clone");
                 async move {
-                    gate.cancelled().await;
+                    let _ = gate.cancelled().await;
                     Err::<(), _>(Error::Release(Cell::new(2)))
                 }
             }, on_error: |error| error, }; move |_| __dsl_cleanup.clone() },
     };
-    let start = entered.clone();
+    let start = entered.try_clone().expect("test clone");
     let failure: Effect<Value, Error, Environment> = effect_try_future! { body: move |_| {
-        let start = start.clone();
+        let start = start.try_clone().expect("test clone");
         async move {
-            start.cancelled().await;
+            let _ = start.cancelled().await;
             Err::<Value, _>(Error::Body(Cell::new(3)))
         }
     }, on_error: |error| error, };
@@ -343,26 +343,26 @@ fn parent_cancellation_joins_all_concurrent_resources() -> Result<(), Box<dyn st
     let start = Arc::clone(&entered);
     let release = Arc::clone(&releasing);
     let done = Arc::clone(&released);
-    let gate = finish.clone();
+    let gate = finish.try_clone().expect("test clone");
     let program: Effect<Vec<Value>, Error, Environment> = effect_for_each_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: limit(WORKERS), values: (0..WORKERS).collect::<Vec<_>>(), body: move |input| {
                 let input = *input;
                 let start = Arc::clone(&start);
                 let release = Arc::clone(&release);
                 let done = Arc::clone(&done);
-                let gate = gate.clone();
+                let gate = gate.try_clone().expect("test clone");
                 effect_resource! {
     ensuring; program: effect_future! { body: move |token| {
                     let _ = start.fetch_add(1, Ordering::SeqCst);
                     async move {
-                        token.cancelled().await;
+                        let _ = token.cancelled().await;
                         Value(Cell::new(input))
                     }
                 }, }, release: { let __dsl_cleanup = effect_future! { body: move |_| {
                     let _ = release.fetch_add(1, Ordering::SeqCst);
-                    let gate = gate.clone();
+                    let gate = gate.try_clone().expect("test clone");
                     let done = Arc::clone(&done);
                     async move {
-                        gate.cancelled().await;
+                        let _ = gate.cancelled().await;
                         let _ = done.fetch_add(1, Ordering::SeqCst);
                     }
                 }, }; move |_| __dsl_cleanup.clone() },
@@ -440,30 +440,30 @@ fn race_selects_terminal_failure_then_joins_loser_before_returning()
     let entered = Cancellation::try_new()?;
     let releasing = Cancellation::try_new()?;
     let finish = Cancellation::try_new()?;
-    let start = entered.clone();
-    let release = releasing.clone();
-    let gate = finish.clone();
+    let start = entered.try_clone().expect("test clone");
+    let release = releasing.try_clone().expect("test clone");
+    let gate = finish.try_clone().expect("test clone");
     let loser: Effect<Value, Error, Environment> = effect_resource! {
     ensuring; program: effect_future! { body: move |token| {
             let _ = start.request();
             async move {
-                token.cancelled().await;
+                let _ = token.cancelled().await;
                 Value(Cell::new(1))
             }
         }, }, release: { let __dsl_cleanup = effect_try_future! { body: move |_| {
                 let _ = release.request();
-                let gate = gate.clone();
+                let gate = gate.try_clone().expect("test clone");
                 async move {
-                    gate.cancelled().await;
+                    let _ = gate.cancelled().await;
                     Err::<(), _>(Error::Release(Cell::new(2)))
                 }
             }, on_error: |error| error, }; move |_| __dsl_cleanup.clone() },
     };
-    let start = entered.clone();
+    let start = entered.try_clone().expect("test clone");
     let winner: Effect<Value, Error, Environment> = effect_try_future! { body: move |_| {
-        let start = start.clone();
+        let start = start.try_clone().expect("test clone");
         async move {
-            start.cancelled().await;
+            let _ = start.cancelled().await;
             Err::<Value, _>(Error::Body(Cell::new(3)))
         }
     }, on_error: |error| error, };
@@ -501,16 +501,16 @@ fn race_discards_loser_ordinary_error_but_retains_its_cleanup_error()
     let env = Arc::new(Environment::try_default()?);
     let entered = Cancellation::try_new()?;
     let gate = Cancellation::try_new()?;
-    let finish = gate.clone();
+    let finish = gate.try_clone().expect("test clone");
     let child_token = Arc::new(Mutex::new(None::<Cancellation>));
     let token_witness = Arc::clone(&child_token);
-    let start = entered.clone();
+    let start = entered.try_clone().expect("test clone");
     let loser: Effect<Value, Error, Environment> = effect_resource! {
     ensuring; program: effect_uninterruptible! { program: effect_try_future! { body: move |_| {
                 let _ = start.request();
-                let finish = finish.clone();
+                let finish = finish.try_clone().expect("test clone");
                 async move {
-                    finish.cancelled().await;
+                    let _ = finish.cancelled().await;
                     Err::<Value, _>(Error::Body(Cell::new(1)))
                 }
             }, on_error: |error| error, }, }, release: { let __dsl_cleanup = effect_try_sync! { body: { let __dsl_error = || Error::Release(Cell::new(2)); move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }; move |_| __dsl_cleanup.clone() },
@@ -525,11 +525,11 @@ fn race_discards_loser_ordinary_error_but_retains_its_cleanup_error()
        }, }; __dsl_program },
     body: move |()| loser.clone(),
     };
-    let start = entered.clone();
+    let start = entered.try_clone().expect("test clone");
     let winner = effect_future! { body: move |_| {
-        let start = start.clone();
+        let start = start.try_clone().expect("test clone");
         async move {
-            start.cancelled().await;
+            let _ = start.cancelled().await;
             Value(Cell::new(3))
         }
     }, };
@@ -738,27 +738,27 @@ fn cancel_after_winner(boundary: Boundary) -> Result<Exit<(), Error>, effect::me
     let entered = Cancellation::try_new()?;
     let releasing = Cancellation::try_new()?;
     let finish = Cancellation::try_new()?;
-    let start = entered.clone();
-    let release = releasing.clone();
-    let gate = finish.clone();
+    let start = entered.try_clone().expect("test clone");
+    let release = releasing.try_clone().expect("test clone");
+    let gate = finish.try_clone().expect("test clone");
     let loser: Effect<Value, Error, Environment> = effect_resource! {
     ensuring; program: effect_future! { body: move |token| {
             let _ = start.request();
             async move {
-                token.cancelled().await;
+                let _ = token.cancelled().await;
                 Value(Cell::new(1))
             }
         }, }, release: { let __dsl_cleanup = effect_future! { body: move |_| {
             let _ = release.request();
-            let gate = gate.clone();
-            async move { gate.cancelled().await }
+            let gate = gate.try_clone().expect("test clone");
+            async move { let _ = gate.cancelled().await; }
         }, }; move |_| __dsl_cleanup.clone() },
     };
-    let start = entered.clone();
+    let start = entered.try_clone().expect("test clone");
     let winner: Effect<Value, Error, Environment> = effect_uninterruptible! { program: effect_try_future! { body: move |_| {
-        let start = start.clone();
+        let start = start.try_clone().expect("test clone");
         async move {
-            start.cancelled().await;
+            let _ = start.cancelled().await;
             Err::<Value, _>(Error::Body(Cell::new(2)))
         }
     }, on_error: |error| error, }, };
@@ -772,7 +772,7 @@ fn cancel_after_winner(boundary: Boundary) -> Result<Exit<(), Error>, effect::me
             body: move |scope| effect! {
                 bind;
                 program: effect_scope! { fork; scope: scope, program: race.clone(), },
-                body: |_| effect_future! { body: |token| async move { token.cancelled().await }, },
+                body: |_| effect_future! { body: |token| async move { let _ = token.cancelled().await; }, },
             },
         },
     };
@@ -953,30 +953,36 @@ fn cleanup_groups_commit_in_order_before_discarded_primary_destructors()
     let group_token = Arc::new(Mutex::new(None::<Cancellation>));
     let token = Arc::clone(&group_token);
     let count = Arc::clone(&started);
-    let ready = all_entered.clone();
-    let second_gate = second.clone();
-    let third_gate = third.clone();
+    let ready = all_entered.try_clone().expect("test clone");
+    let second_gate = second.try_clone().expect("test clone");
+    let third_gate = third.try_clone().expect("test clone");
     let blocked = Arc::clone(&drop_gate);
     let jobs: Effect<Vec<Value>, Failure, Environment> = effect_for_each_concurrent! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, concurrency: limit(WORKERS), values: vec![Label::FirstBody, Label::SecondBody, Label::ThirdBody], body: move |label| {
                 let label = *label;
                 let count = Arc::clone(&count);
-                let ready = ready.clone();
-                let second = second_gate.clone();
-                let third = third_gate.clone();
+                let ready = ready.try_clone().expect("test clone");
+                let second = second_gate.try_clone().expect("test clone");
+                let third = third_gate.try_clone().expect("test clone");
                 let blocked = Arc::clone(&blocked);
                 let body: Effect<Value, Failure, Environment> = effect_uninterruptible! { program: effect_try_future! { body: move |_| {
                         if count.fetch_add(1, Ordering::SeqCst) + 1 == WORKERS {
                             let _ = ready.request();
                         }
-                        let ready = ready.clone();
-                        let second = second.clone();
-                        let third = third.clone();
+                        let ready = ready.try_clone().expect("test clone");
+                        let second = second.try_clone().expect("test clone");
+                        let third = third.try_clone().expect("test clone");
                         let blocked = Arc::clone(&blocked);
                         async move {
                             match label {
-                                Label::FirstBody => ready.cancelled().await,
-                                Label::SecondBody => second.cancelled().await,
-                                Label::ThirdBody => third.cancelled().await,
+                                Label::FirstBody => {
+                                    let _ = ready.cancelled().await;
+                                }
+                                Label::SecondBody => {
+                                    let _ = second.cancelled().await;
+                                }
+                                Label::ThirdBody => {
+                                    let _ = third.cancelled().await;
+                                }
                                 Label::SecondCleanup | Label::ThirdCleanup => {}
                             }
                             Err::<Value, _>(Failure {
@@ -1158,12 +1164,12 @@ fn projected_task_provider_overrides_one_subtree_without_replacing_root_cancella
     let parent: Effect<Tag, Error, Parent> = service! { env: |_| Tag::Parent, };
     let projected: Effect<Tag, Error, Projected> = service! { env: |_| Tag::Projected, };
     let loser = effect_future! { body: |token| async move {
-        token.cancelled().await;
+        let _ = token.cancelled().await;
         Tag::Projected
     }, };
     let projected = effect_provide_some! { program: effect_race! { storage: &parallel.construction(owned_run_frames::unexpected_capacity).unwrap(), execution: &parallel.execution, program: projected, right: loser, }, project: |parent: &Parent| Projected {
         tasks: Arc::clone(&parent.projected_tasks),
-        cancellation: parent.projected_cancellation.clone(),
+        cancellation: parent.projected_cancellation.try_clone().expect("test clone"),
         reads: Arc::clone(&parent.projected_reads),
     }, };
     const BRANCHES: usize = 2; // One parent branch and one projected race subtree.

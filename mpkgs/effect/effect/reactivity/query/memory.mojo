@@ -8,6 +8,7 @@ from ...cache.prepared_outcome import (
     PreparedOutcomeCapacity,
 )
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     MemoryError,
@@ -164,7 +165,7 @@ struct ReactiveQueryMemory[A: Movable & Deinitable, E: Movable & Deinitable](
             Partition[_Evaluators](
                 limits.queries,
                 limits.evaluator_layout.size(),
-                max(64, limits.evaluator_layout.alignment()),
+                max(CACHE_LINE_ALIGNMENT, limits.evaluator_layout.alignment()),
             )
         )
         return Self(

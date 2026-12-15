@@ -7,7 +7,7 @@ use sqlx::{
 use sqlx_turso::{Turso, TursoArguments, TursoConnection};
 
 #[derive(Debug, Eq, FromRow, PartialEq)]
-/// Derived result record used to verify the facade's ordinary FromRow query path.
+/// Derived result record used to verify the facade's ordinary `FromRow` query path.
 struct Item {
     /// Identifier column decoded into the fixture record.
     id: i64,
@@ -72,6 +72,7 @@ async fn ordinary_query_variants_execute_on_turso() -> sqlx::Result<()> {
         query_scalar_with::<Turso, i64, _>("SELECT id FROM items WHERE id = ?", scalar_arguments)
             .fetch_one(&mut connection)
             .await?;
+    drop(connection);
     assert_eq!(selected, 2);
 
     Ok(())
@@ -119,12 +120,11 @@ async fn query_builder_mapping_and_fetch_shapes_work_on_turso() -> sqlx::Result<
             .await?
             .is_none()
     );
-    assert!(matches!(
-        query::<Turso>("SELECT id FROM items WHERE id = 99")
-            .fetch_one(&mut connection)
-            .await,
-        Err(sqlx::Error::RowNotFound)
-    ));
+    let missing = query::<Turso>("SELECT id FROM items WHERE id = 99")
+        .fetch_one(&mut connection)
+        .await;
+    drop(connection);
+    assert!(matches!(missing, Err(sqlx::Error::RowNotFound)));
 
     Ok(())
 }
@@ -141,6 +141,7 @@ async fn borrowed_text_and_blob_bind_without_copying_the_api_surface() -> sqlx::
         .bind(blob.as_slice())
         .fetch_one(&mut connection)
         .await?;
+    drop(connection);
 
     assert_eq!(row.try_get::<&str, _>("text_value")?, "borrowed");
     assert_eq!(row.try_get::<&[u8], _>("blob_value")?, [1, 2, 3, 4]);

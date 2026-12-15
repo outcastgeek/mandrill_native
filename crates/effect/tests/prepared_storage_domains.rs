@@ -76,6 +76,7 @@ fn prepared_event_page_preserves_payload_across_compaction_and_refuses_while_ret
             bytes_per_identity: Bytes::new(128),
             pages: ONE,
             entries_per_page: ONE,
+            retention_consumers_per_stream: 1,
         },
     ))?;
     let _sealed = prepared.seal();

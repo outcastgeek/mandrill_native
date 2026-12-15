@@ -150,7 +150,9 @@ where
                         Err(error) => return effect::Exit::Die(Defect::from(error)),
                     };
                     let _ = witness.request();
-                    token.cancelled().await;
+                    if let Err(error) = token.cancelled().await {
+                        return effect::Exit::Die(Defect::from(error));
+                    }
                     effect::Exit::Success(())
                 }
             }, }; __dsl_program };
@@ -171,7 +173,9 @@ where
                             Ok(entered) => entered,
                             Err(error) => return effect::Exit::Die(Defect::from(error)),
                         };
-                        entered.cancelled().await;
+                        if let Err(error) = entered.cancelled().await {
+                            return effect::Exit::Die(Defect::from(error));
+                        }
                         effect::Exit::Success(())
                     }
                 }, }; __dsl_program },

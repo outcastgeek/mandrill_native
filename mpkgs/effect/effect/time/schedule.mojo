@@ -67,6 +67,25 @@ struct Duration(Equatable, ImplicitlyCopyable, Movable, Writable):
     def subsec_nanoseconds(self) -> UInt32:
         return self._nanoseconds
 
+    def as_milliseconds(self) -> UInt64:
+        """Whole milliseconds elapsed in this `Duration` (truncating sub-ms ns).
+        """
+        return self._seconds * UInt64(1_000) + UInt64(
+            self._nanoseconds // UInt32(1_000_000)
+        )
+
+    def as_nanoseconds(self) -> UInt64:
+        """Total nanoseconds elapsed in this `Duration` (saturating on u64 overflow).
+        """
+        comptime NS_PER_SEC = UInt64(1_000_000_000)
+        if self._seconds > UInt64.max // NS_PER_SEC:
+            return UInt64.max
+        var secs_ns = self._seconds * NS_PER_SEC
+        var sub_ns = UInt64(self._nanoseconds)
+        if secs_ns > UInt64.max - sub_ns:
+            return UInt64.max
+        return secs_ns + sub_ns
+
     def __eq__(self, other: Self) -> Bool:
         return (
             self._seconds == other._seconds

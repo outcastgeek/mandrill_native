@@ -6,6 +6,7 @@ Usage:
 
 from std.sys import argv
 from effect import (
+    CACHE_LINE_ALIGNMENT,
     Effect,
     EffectConstruction,
     MemoryPlan,
@@ -100,16 +101,20 @@ def main() raises:
         )
     )
     var driver_reg = plan.partition(
-        Partition[AsgiDriverSegment](8192, 4096, alignment=64)
+        Partition[AsgiDriverSegment](8192, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var payload_reg = plan.partition(
-        Partition[AsgiPayloadSegment](16384, 4096, alignment=64)
+        Partition[AsgiPayloadSegment](
+            16384, 4096, alignment=CACHE_LINE_ALIGNMENT
+        )
     )
     var cleanup_reg = plan.partition(
-        Partition[AsgiCleanupSegment](4096, 4096, alignment=64)
+        Partition[AsgiCleanupSegment](
+            4096, 4096, alignment=CACHE_LINE_ALIGNMENT
+        )
     )
     var app_reg = plan.partition(
-        Partition[AppDomainSegment](1024, 4096, alignment=64)
+        Partition[AppDomainSegment](1024, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var sealed = plan^.seal()
 

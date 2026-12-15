@@ -83,7 +83,7 @@ def main() raises:
     var compatibility = view.parse(String("17"), policy, construction)
     assert_equal(compatibility.run(env, Errors()).take(), Int64(17))
     _ = compatibility^
-    var unavailable = Environment(PreparedMemory(0))
+    var unavailable = Environment(PreparedMemory(0, 512))
     var refused = view.parse(String("31"), policy, construction)
     var failure = 0
     try:

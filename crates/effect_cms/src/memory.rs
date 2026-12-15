@@ -1,11 +1,15 @@
 //! Startup backing carried by the caller's CMS effect environment.
 
+use std::alloc::Layout;
+use std::mem::{align_of, size_of};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use effect::memory::{Buffer, Bytes, MemoryError, PreparedMemory, RegionId, SlotPool};
+use effect::memory::{
+    Buffer, Bytes, MemoryError, PreparedMemory, RegionAllocator, RegionId, SlotPool,
+};
 use effect::{Effect, EffectConstruction, effect_try_future};
-use effect_server::{HasRequest, ServerError};
+use effect_server::{HasRequest, PartitionDemand, ServerError};
 
 use crate::content::PreparedCmsContent;
 use crate::forms::{
@@ -51,7 +55,103 @@ pub struct PreparedCmsMemory {
     content: Option<Arc<PreparedCmsContent>>,
 }
 
+/// Round `size` up to a multiple of power-of-two `align`.
+pub(crate) const fn align_up(size: usize, align: usize) -> Result<usize, MemoryError> {
+    if !align.is_power_of_two() {
+        return Err(MemoryError::InvalidLayout);
+    }
+    let Some(rounded) = size.checked_add(align - 1) else {
+        return Err(MemoryError::ArithmeticOverflow);
+    };
+    Ok(rounded & !(align - 1))
+}
+
+/// Exact per-allocation header overhead for a word-aligned `RegionAllocator` allocation.
+pub(crate) fn word_allocation_overhead() -> Result<Bytes, MemoryError> {
+    let word_charge = RegionAllocator::fresh_partition_capacity(Layout::new::<usize>())?.get();
+    word_charge
+        .checked_sub(size_of::<usize>())
+        .map(Bytes::new)
+        .ok_or(MemoryError::InvalidLayout)
+}
+
+/// Exact sequential fresh-partition demand for a `SlotPool<T>` of `count` slots.
+pub(crate) fn slot_pool_demand<T>(count: usize) -> Result<PartitionDemand, MemoryError> {
+    let size = SlotPool::<T>::storage_bytes(count)?.get();
+    let align = if align_of::<T>() >= align_of::<usize>() {
+        align_of::<T>()
+    } else {
+        align_of::<usize>()
+    };
+    let layout = Layout::from_size_align(size, align).map_err(|_| MemoryError::InvalidLayout)?;
+    PartitionDemand::for_layout(layout)
+}
+
+/// Exact sequential fresh-partition demand for a `FixedVector<T>` of `capacity` elements.
+pub(crate) fn fixed_vector_demand<T>(capacity: usize) -> Result<PartitionDemand, MemoryError> {
+    let layout = Layout::array::<T>(capacity).map_err(|_| MemoryError::InvalidLayout)?;
+    PartitionDemand::for_layout(layout)
+}
+
+/// Exact sequential fresh-partition demand for one `Buffer` of `capacity` bytes.
+pub(crate) fn buffer_demand(capacity: Bytes) -> Result<PartitionDemand, MemoryError> {
+    let layout = Layout::array::<u8>(capacity.get()).map_err(|_| MemoryError::InvalidLayout)?;
+    PartitionDemand::for_layout(layout)
+}
+
+/// Exact sequential fresh-partition demand for `PreparedMergedForms`.
+fn merged_forms_partition_demand(
+    capacity: MergedFormCapacity,
+) -> Result<PartitionDemand, MemoryError> {
+    let payload = PreparedMergedForms::storage_bytes(capacity)?;
+    let forms = capacity.forms.get();
+    let word_align = align_of::<usize>();
+    let word_header = word_allocation_overhead()?;
+    let buffer_bytes = capacity.bytes.get();
+    let buffer_pad = align_up(buffer_bytes, word_align)?
+        .checked_sub(buffer_bytes)
+        .ok_or(MemoryError::InvalidLayout)?;
+    let per_form_allocs = 1usize
+        .checked_add(usize::from(buffer_bytes > 0))
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let allocations = 1usize
+        .checked_add(
+            forms
+                .checked_mul(per_form_allocs)
+                .ok_or(MemoryError::ArithmeticOverflow)?,
+        )
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let bytes = payload
+        .checked_add(Bytes::new(buffer_pad).checked_mul(forms)?)?
+        .checked_add(word_header.checked_mul(allocations)?)?;
+    Ok(PartitionDemand {
+        bytes,
+        alignment: word_align,
+        allocations,
+    })
+}
+
 impl PreparedCmsMemory {
+    /// Compute exact fresh-partition byte budget, alignment, and allocation count
+    /// (including `RegionAllocator` headers and rounding) for the common workspaces.
+    ///
+    /// # Errors
+    /// Returns a memory error if any workspace layout or combined demand overflows.
+    pub fn partition_demand(capacity: CmsMemoryCapacity) -> Result<PartitionDemand, MemoryError> {
+        let forms = merged_forms_partition_demand(capacity.forms)?;
+        let validation = PreparedValidationResults::partition_demand(capacity.validation_results)?;
+        let drafts = PreparedLocalizedDrafts::partition_demand(capacity.localized_drafts)?;
+        let frames = slot_pool_demand::<Buffer<'static>>(capacity.event_frames.get())?
+            .checked_add(
+                buffer_demand(capacity.event_frame_bytes)?
+                    .checked_mul(capacity.event_frames.get())?,
+            )?;
+        forms
+            .checked_add(validation)?
+            .checked_add(drafts)?
+            .checked_add(frames)
+    }
+
     /// Compute payload and slot-table demand for the common workspaces.
     /// Account separately for allocator metadata, alignment and other owners.
     ///
@@ -206,6 +306,65 @@ mod tests {
         }
     }
 
+    /// Build minimal single-slot CMS capacities for the form-reader refusal test.
+    const fn minimal_cms_capacity() -> CmsMemoryCapacity {
+        let one = NonZeroUsize::MIN;
+        let text_bytes = Bytes::new(64);
+        CmsMemoryCapacity {
+            forms: MergedFormCapacity {
+                forms: one,
+                pairs: one,
+                bytes: text_bytes,
+                query_segments: one,
+                body_segments: one,
+            },
+            validation_results: ValidationResultCapacity {
+                results: one,
+                issues: one,
+                arguments: 0,
+                path_bytes: text_bytes,
+                text_bytes,
+            },
+            localized_drafts: LocalizedDraftCapacity {
+                snapshots: one,
+                drafts: one,
+                bytes: text_bytes,
+            },
+            event_frames: one,
+            event_frame_bytes: text_bytes,
+        }
+    }
+
+    /// Build a minimal merged-form policy for the form-reader refusal test.
+    const fn minimal_merged_form_policy() -> MergedFormPolicy {
+        let one = NonZeroUsize::MIN;
+        let fields = ByteFieldBounds {
+            count: one,
+            bytes: one,
+        };
+        MergedFormPolicy {
+            urlencoded: ByteFormPolicy {
+                body: BodyLimit::new(one),
+                fields: one,
+                values: fields,
+            },
+            multipart: MultipartPolicy {
+                body: BodyLimit::new(one),
+                part_bytes: one,
+                header_bytes: one,
+                max_headers: one,
+                parts: one,
+                field_bytes: one,
+                memory_bytes: one,
+            },
+            multipart_fields: one,
+            multipart_values: fields,
+            file_memory: 0,
+            query_segments: one,
+            body_segments: one,
+        }
+    }
+
     #[test]
     /// Verify exhausted construction slots reject before request access and release correctly after retry.
     fn prepared_form_reader_refuses_before_touching_the_request()
@@ -222,39 +381,14 @@ mod tests {
         .metadata(region)?
         .alignment(16)?
         .prepare()?;
-        let one = NonZeroUsize::MIN;
-        let text_bytes = Bytes::new(64);
-        let cms = PreparedCmsMemory::prepare(
-            &memory,
-            region,
-            CmsMemoryCapacity {
-                forms: MergedFormCapacity {
-                    forms: one,
-                    pairs: one,
-                    bytes: text_bytes,
-                    query_segments: one,
-                    body_segments: one,
-                },
-                validation_results: ValidationResultCapacity {
-                    results: one,
-                    issues: one,
-                    arguments: 0,
-                    path_bytes: text_bytes,
-                    text_bytes,
-                },
-                localized_drafts: LocalizedDraftCapacity {
-                    snapshots: one,
-                    drafts: one,
-                    bytes: text_bytes,
-                },
-                event_frames: one,
-                event_frame_bytes: text_bytes,
-            },
-        )?;
+        let capacity = minimal_cms_capacity();
+        let demand = PreparedCmsMemory::partition_demand(capacity)?;
+        assert!(demand.bytes >= PreparedCmsMemory::storage_bytes(capacity)?);
+        let cms = PreparedCmsMemory::prepare(&memory, region, capacity)?;
         let layout = Layout::from_size_align(8192, 16)?;
         let recipes = memory.frames(region, 1, layout)?;
         let storage =
-            effect::effect! { construction; pool: &recipes, on_capacity: std::convert::identity, }?;
+            effect::effect! { construction; pool: &recipes, on_capacity: ServerError::Memory, }?;
         let frames = RunFrames::new(
             memory.frames(region, 16, layout)?,
             memory.frames(region, 8, layout)?,
@@ -272,49 +406,33 @@ mod tests {
             request,
             reads: AtomicUsize::new(0),
         });
-        let fields = ByteFieldBounds {
-            count: one,
-            bytes: one,
+        let policy = minimal_merged_form_policy();
+        let read = || {
+            read_prepared_cms_form(
+                &storage,
+                policy,
+                InitializeForm::ParseForm,
+                std::convert::identity,
+            )
         };
-        let policy = MergedFormPolicy {
-            urlencoded: ByteFormPolicy {
-                body: BodyLimit::new(one),
-                fields: one,
-                values: fields,
-            },
-            multipart: MultipartPolicy {
-                body: BodyLimit::new(one),
-                part_bytes: one,
-                header_bytes: one,
-                parts: one,
-                field_bytes: one,
-            },
-            multipart_fields: one,
-            multipart_values: fields,
-            file_memory: 0,
-        };
-        let read =
-            || {
-                read_prepared_cms_form(&storage, policy, InitializeForm::ParseForm, |error| {
-                    match error {
-                        ServerError::Memory(error) => error,
-                        other => panic!("unexpected form error: {other:?}"),
-                    }
-                })
-            };
 
         let held = recipes.reserve::<()>()?;
         let refused = futures_executor::block_on(
             read().run_with_frames(Arc::clone(&environment), frames.try_clone()?),
         );
-        assert!(matches!(refused, effect::Exit::Fail(MemoryError::NoSlot)));
+        assert!(matches!(
+            refused,
+            effect::Exit::Fail(ServerError::Memory(MemoryError::NoSlot))
+        ));
         assert_eq!(environment.reads.load(Ordering::SeqCst), 0);
         drop(held);
 
         let outcome =
             futures_executor::block_on(read().run_with_frames(Arc::clone(&environment), frames));
         let effect::Exit::Success(form) = outcome else {
-            panic!("form read failed: {:?}", outcome.into_failure::<()>().err());
+            return Err(
+                format!("form read failed: {:?}", outcome.into_failure::<()>().err()).into(),
+            );
         };
         assert_eq!(form.values(b"title").next(), Some(b"Draft".as_slice()));
         assert_eq!(environment.reads.load(Ordering::SeqCst), 1);

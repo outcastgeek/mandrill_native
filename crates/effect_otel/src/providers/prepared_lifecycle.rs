@@ -5,6 +5,7 @@ use super::{
     BorrowedProviders, LifecycleError, ProviderAccess, ProviderFactories, ShutdownPolicy,
     build_providers,
 };
+use crate::demand::{PartitionDemand, frame_pool_demand, word_aligned_slabs_demand};
 use crate::{effect_future, effect_scope_acquire, effect_try_blocking, effect_uninterruptible};
 use effect::memory::{
     Bytes, FramePool, FrameReservation, MemoryError, MetadataLock, PreparedMemory, RegionId,
@@ -12,9 +13,9 @@ use effect::memory::{
 };
 use effect::prepared_provider::ProviderWorkingSet;
 use effect::{
-    AdmissionCapacity, Defect, Effect, Exit, HasBlockingExecutor, LibraryDefect, PreparedDeferred,
-    PreparedDeferredError, PreparedDeferredWait, PreparedProviderAdmission, PreparedProviderDrain,
-    ResourceValue, Scope,
+    AdmissionCapacity, Defect, Effect, EffectConstruction, Exit, HasBlockingExecutor,
+    LibraryDefect, PreparedCleanupConfig, PreparedDeferred, PreparedDeferredError,
+    PreparedDeferredWait, PreparedProviderAdmission, PreparedProviderDrain, ResourceValue, Scope,
 };
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -97,13 +98,56 @@ impl<D: ProviderWorkingSet> PreparedProviderLifecycle<D> {
             .checked_add(FramePool::storage_bytes(1, Layout::new::<Lifecycle<D>>())?)
     }
 
-    /// Prepare checked access, retain the exact selected factories, and prehold
-    /// all resources needed by the first close. If these factories already
-    /// specify a stricter native access capacity, retain that limit.
+    /// Exact fresh-partition demand for [`Self::prepare`], including region allocator
+    /// headers, block rounding, and worst-case sequential alignment padding for
+    /// admission, lifecycle owner frame, and completion observer controls.
     ///
     /// # Errors
-    /// Returns the actual arithmetic, regional allocation, admission, observer,
-    /// or ownership refusal before native provider startup.
+    /// Returns an arithmetic or layout error if observer and lifecycle backing
+    /// cannot be represented.
+    pub fn partition_demand(additional_observers: usize) -> Result<PartitionDemand, MemoryError> {
+        // `PreparedProviderAdmission::prepare(..., 1)` allocates 3 word-aligned slabs
+        // (`Event` listener + state + admission state).
+        const ADMISSION_ALLOCATIONS: usize = 3;
+        // `PreparedDeferred::prepare(..., additional)` allocates 4 word-aligned slabs
+        // (outcome + `Event` listener + `Event` state + deferred state).
+        const COMPLETION_ALLOCATIONS: usize = 4;
+
+        let additional = additional_observers
+            .checked_add(1)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let admission = word_aligned_slabs_demand(
+            PreparedProviderAdmission::storage_bytes(1)?,
+            ADMISSION_ALLOCATIONS,
+        )?;
+        let owner = frame_pool_demand(1, Layout::new::<Lifecycle<D>>())?;
+        let completion = word_aligned_slabs_demand(
+            Completion::storage_bytes(additional)?,
+            COMPLETION_ALLOCATIONS,
+        )?;
+        admission.checked_add(owner)?.checked_add(completion)
+    }
+
+    /// Exact fresh-partition byte capacity for [`Self::prepare`].
+    ///
+    /// # Errors
+    /// Returns an arithmetic or layout error if observer and lifecycle backing
+    /// cannot be represented.
+    pub fn partition_bytes(additional_observers: usize) -> Result<Bytes, MemoryError> {
+        Ok(Self::partition_demand(additional_observers)?.partition_bytes)
+    }
+
+    /// Prepare checked access, retain the exact selected factories, and prehold
+    /// all resources needed by the first close.
+    ///
+    /// If `factories` specifies a bounded admission capacity, it must match
+    /// `native_access` exactly; conflicting bounds return
+    /// [`MemoryError::UnsupportedRunContract`] instead of silently clamping.
+    ///
+    /// # Errors
+    /// Returns [`MemoryError::UnsupportedRunContract`] if bounded factory admission
+    /// conflicts with `native_access`, or the actual arithmetic, regional allocation,
+    /// admission, observer, or ownership refusal before native provider startup.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -115,10 +159,11 @@ impl<D: ProviderWorkingSet> PreparedProviderLifecycle<D> {
         let additional = additional_observers
             .checked_add(1)
             .ok_or(MemoryError::ArithmeticOverflow)?;
-        let native_access = match factories.admission {
-            AdmissionCapacity::Unbounded => native_access,
-            AdmissionCapacity::Bounded(selected) => native_access.min(selected),
-        };
+        match factories.admission {
+            AdmissionCapacity::Unbounded => {}
+            AdmissionCapacity::Bounded(selected) if selected == native_access => {}
+            AdmissionCapacity::Bounded(_) => return Err(MemoryError::UnsupportedRunContract),
+        }
         let admission = PreparedProviderAdmission::prepare(memory, region, native_access, 1)?;
         let borrowed_admission = admission.try_clone()?;
         let shutdown_admission = admission.try_clone()?;
@@ -176,9 +221,11 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
     }
 
     /// Acquire native SDK providers after the independent close is already
-    /// admitted. The existing blocking capability runs startup and partial
-    /// rollback within the same accepted startup job.
+    /// admitted, framing the startup Effect in `storage`. The existing blocking
+    /// capability runs startup and partial rollback within the same accepted
+    /// startup job.
     pub fn start<R>(
+        storage: &EffectConstruction<R, PreparedProviderLifecycleError>,
         prepared: PreparedProviderLifecycle<D>,
         policy: ShutdownPolicy,
     ) -> Effect<Self, PreparedProviderLifecycleError, R>
@@ -186,8 +233,10 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
         R: HasBlockingExecutor + Send + Sync + 'static,
     {
         effect_uninterruptible! {
+            storage: storage,
             program: effect_try_blocking! {
                 once;
+                storage: storage,
                 body: move |_| {
                     let native = build_providers(&prepared.factories, policy)
                         .map_err(PreparedProviderLifecycleError::Acquire)?;
@@ -213,8 +262,11 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
         }
     }
 
-    /// Install the same owned providers with a protected prepared close.
+    /// Install the same owned providers with a protected prepared close framed
+    /// in `storage` and `cleanup`.
     pub fn acquire<R>(
+        storage: &EffectConstruction<R, PreparedProviderLifecycleError>,
+        cleanup: &PreparedCleanupConfig<PreparedProviderLifecycleError>,
         scope: Scope<PreparedProviderLifecycleError>,
         prepared: PreparedProviderLifecycle<D>,
         policy: ShutdownPolicy,
@@ -223,9 +275,12 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
         R: HasBlockingExecutor + Send + Sync + 'static,
     {
         let acquired = effect_scope_acquire! {
+            future;
+            storage: storage,
+            cleanup: cleanup,
             scope: scope,
-            acquire: crate::otel! { start_prepared; prepared: prepared, shutdown: policy, },
-            release: |providers| crate::otel! { close; source: providers, },
+            acquire: Self::start(storage, prepared, policy),
+            release: |providers: Self, _, _, _| async move { providers.0.value().close().await },
         };
         drop(scope);
         acquired
@@ -239,10 +294,14 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
         self.0.value().providers.try_clone()
     }
 
-    /// Close once, finish already admitted work, and join the same outcome.
+    /// Close once, finish already admitted work, and join the same outcome,
+    /// framing the close Effect in `storage`.
     /// SDK flush/shutdown work uses the independent preadmitted worker.
     /// End any span this caller still owns before asking its provider to drain.
-    pub fn close<R>(&self) -> Effect<(), PreparedProviderLifecycleError, R>
+    pub fn close<R>(
+        &self,
+        storage: &EffectConstruction<R, PreparedProviderLifecycleError>,
+    ) -> Effect<(), PreparedProviderLifecycleError, R>
     where
         R: Send + Sync + 'static,
     {
@@ -250,13 +309,16 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
             Ok(lifecycle) => lifecycle,
             Err(error) => {
                 return effect::effect_fail! {
+                    storage: storage,
                     error: PreparedProviderLifecycleError::Observe(error),
                 };
             }
         };
         effect_uninterruptible! {
+            storage: storage,
             program: effect_future! {
                 exit_with_context;
+                storage: storage,
                 body: move |_: Arc<R>, _| {
                     let lifecycle = lifecycle.try_clone();
                     async move {

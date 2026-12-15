@@ -24,6 +24,7 @@ pub const NATIVE: ProviderNativeEnvelope = ProviderNativeEnvelope {
 };
 
 /// Prepare the fixture provider region using the default plan preparation entry point.
+#[allow(clippy::redundant_closure_for_method_calls)]
 pub fn memory() -> Result<PreparedMemory<'static>, MemoryError> {
     memory_with(|plan| plan.prepare())
 }

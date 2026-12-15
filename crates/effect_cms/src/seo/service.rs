@@ -151,7 +151,9 @@ pub struct Service<E>
 where
     E: Send + 'static,
 {
+    /// Definition registry supplying resource SEO and sitemap declarations.
     resources: Arc<dyn Registry + Send + Sync>,
+    /// Consumer translation, canonical-route, and validation hooks.
     options: Options<E>,
 }
 

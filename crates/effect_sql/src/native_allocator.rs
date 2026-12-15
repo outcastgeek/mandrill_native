@@ -12,6 +12,21 @@ use effect::memory::{ProgramAllocator, ProgramAllocatorUsage};
 ))]
 mod aws_lc;
 
+/// Minimum process-region alignment required by [`install_aws_lc_allocator`], derived from
+/// `max(max_align_t, align_of::<Header>())` on supported macOS `aarch64`/`x86_64` targets.
+#[cfg(all(
+    target_os = "macos",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub const AWS_LC_REQUIRED_ALIGNMENT: usize = aws_lc::REQUIRED_ALIGNMENT;
+
+/// Minimum process-region alignment constant on unsupported targets.
+#[cfg(not(all(
+    target_os = "macos",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+pub const AWS_LC_REQUIRED_ALIGNMENT: usize = std::mem::align_of::<usize>();
+
 /// Explicit startup refusal; installation performs no heap-backed diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AwsLcInstallError {
@@ -24,7 +39,7 @@ pub enum AwsLcInstallError {
         /// Minimum byte alignment required by the native allocator callbacks.
         required: usize,
     },
-    /// Only non-FIPS macOS aarch64/x86_64 has been audited by this capability.
+    /// Only non-FIPS macOS `aarch64`/`x86_64` has been audited by this capability.
     UnsupportedTarget,
     /// This first-party adapter already attempted one-time installation.
     AlreadyAttempted,
@@ -33,15 +48,24 @@ pub enum AwsLcInstallError {
 }
 impl std::fmt::Display for AwsLcInstallError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::NotActivated => "activate bounded program memory before AWS-LC allocation hooks",
-            Self::InsufficientAlignment { .. } => {
-                "AWS-LC allocator callbacks require 64-byte region alignment"
+        match self {
+            Self::NotActivated => formatter
+                .write_str("activate bounded program memory before AWS-LC allocation hooks"),
+            Self::InsufficientAlignment {
+                supported,
+                required,
+            } => write!(
+                formatter,
+                "AWS-LC allocator callbacks require at least {required}-byte region alignment (supported {supported})"
+            ),
+            Self::UnsupportedTarget => {
+                formatter.write_str("AWS-LC allocator capability is unsupported on this target")
             }
-            Self::UnsupportedTarget => "AWS-LC allocator capability is unsupported on this target",
-            Self::AlreadyAttempted => "AWS-LC allocator hook already attempted",
-            Self::NativeRefused => "AWS-LC rejected allocator callbacks",
-        })
+            Self::AlreadyAttempted => {
+                formatter.write_str("AWS-LC allocator hook already attempted")
+            }
+            Self::NativeRefused => formatter.write_str("AWS-LC rejected allocator callbacks"),
+        }
     }
 }
 impl std::error::Error for AwsLcInstallError {}
@@ -88,11 +112,18 @@ impl AwsLcAllocator {
 /// Route the pinned native AWS-LC heap into already-activated program memory.
 ///
 /// Call at the composition root after preparing/sealing R's static backing and
-/// activating its ProgramAllocator with a region supporting at least 64-byte
-/// alignment, before creating crypto providers, clients,
+/// activating its `ProgramAllocator` with a region supporting at least
+/// [`AWS_LC_REQUIRED_ALIGNMENT`]-byte alignment, before creating crypto providers, clients,
 /// SQL sync connections or worker threads that can use AWS-LC. A startup refusal
 /// must be propagated; continuing with the old native heap would violate the
 /// requested budget. No native allocator is changed on an unsupported target.
+///
+/// # Errors
+/// Returns [`AwsLcInstallError::NotActivated`] if no bounded program region is active,
+/// [`AwsLcInstallError::InsufficientAlignment`] if active alignment is below
+/// [`AWS_LC_REQUIRED_ALIGNMENT`], [`AwsLcInstallError::AlreadyAttempted`] on repeat installation,
+/// [`AwsLcInstallError::NativeRefused`] if AWS-LC rejects the callbacks, or
+/// [`AwsLcInstallError::UnsupportedTarget`] on targets outside macOS `aarch64`/`x86_64`.
 ///
 /// # Safety
 /// This must precede **any** allocation through AWS-LC, including allocations
@@ -115,10 +146,10 @@ pub unsafe fn install_aws_lc_allocator(
     {
         match allocator.active_alignment() {
             None => return Err(AwsLcInstallError::NotActivated),
-            Some(supported) if supported < 64 => {
+            Some(supported) if supported < AWS_LC_REQUIRED_ALIGNMENT => {
                 return Err(AwsLcInstallError::InsufficientAlignment {
                     supported,
-                    required: 64,
+                    required: AWS_LC_REQUIRED_ALIGNMENT,
                 });
             }
             Some(_) => {}

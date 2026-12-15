@@ -24,6 +24,10 @@ impl ProviderWorkerContext for NativeContext {
     fn enter(&self) -> Self::Guard<'_> {
         self.0.enter_prepared_worker()
     }
+    /// Retain another worker-local handle to the selected native runtime.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(self.clone())
+    }
 }
 
 /// The create callback runs on the native-compatible worker, not on the

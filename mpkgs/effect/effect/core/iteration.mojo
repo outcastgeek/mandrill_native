@@ -7,7 +7,7 @@ from .computation import (
     HasMemory,
     _GraphState,
 )
-from .outcome import Defect, FailureReason, Refusal
+from .outcome import Defect, FailureReason, Refusal, LibraryDefect
 from ..memory.storage import MemoryError, PreparedMemory
 from ..runtime.poll import ComposedOperation, RunContext
 
@@ -99,7 +99,7 @@ struct _Iteration[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(4201, "iteration driver lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if self._cursor:

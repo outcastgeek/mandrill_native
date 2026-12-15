@@ -6,8 +6,8 @@ from std.testing import assert_equal
 
 
 def main() raises:
-    var state_memory = PreparedMemory(1)
-    var wait_memory = PreparedMemory(1)
+    var state_memory = PreparedMemory(1, 512)
+    var wait_memory = PreparedMemory(1, 512)
     var deferred = Deferred[Int, Int].prepare(state_memory)
     var cancelled = deferred.wait(wait_memory)
     var refused = False

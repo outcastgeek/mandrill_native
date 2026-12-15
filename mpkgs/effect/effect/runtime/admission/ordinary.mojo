@@ -128,6 +128,11 @@ struct ProviderAdmission(Movable, UnsafeAuditedCapture):
     def stop(self) raises MemoryError -> ProviderDrain:
         return self.try_stop()
 
+    def stop_now(self):
+        """Close admission immediately without reserving a `ProviderDrain` owner.
+        """
+        self._prepared.stop_now()
+
     def try_stop(self) raises MemoryError -> ProviderDrain:
         # A refused retain must leave the original generation open.
         var owner = self._prepared._state.try_clone()

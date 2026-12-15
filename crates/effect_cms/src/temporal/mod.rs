@@ -74,7 +74,7 @@ pub use self::datetime::{
     parse_display_date, parse_display_date_time, temporal_status_at,
 };
 pub use self::duration::{
-    DEFAULT_MAX_MINUTES, DEFAULT_STEP_MINUTES, DurationParts, ParsedDuration, breakdown_duration,
+    DurationParts, DurationPolicyError, ParsedDuration, breakdown_duration,
     canonical_minutes_from_parts, canonical_minutes_from_structured_parts, format_duration,
     normalize_duration_form_values, normalize_duration_value, parse_duration,
     parse_duration_minutes,
@@ -150,8 +150,7 @@ where
         let millis = clock?;
         let status = TemporalInstant::from_utc_millis(millis.value(), local)
             .and_then(|now| temporal_status_at(&date_time, &time_zone, &now))
-            .unwrap_or_default()
-            .to_owned();
+            .map_or_else(String::new, str::to_owned);
         status
     }
 }

@@ -11,7 +11,7 @@ mpkgs/asgi/examples/gateway/
 ├── env.mojo          # GatewayState, GatewayServices, and single-SharedSlot GatewayEnv (R)
 ├── lifespan.mojo     # Linear LifespanHandle startup -> park -> shutdown handler
 ├── policy.mojo       # AsgiPolicy expected-error (422) & defect handling
-├── routes.mojo       # StaticRouteTable, 1-FFI gateway_fast_sync, and full Effect HTTP/WS handlers
+├── routes/           # Semantic route submodules: table, formatters, fast_sync, handlers, dispatch
 └── main.mojo         # Thin entry point: CLI flags, MemoryPlan carving, server.with_host, 0-leak teardown
 ```
 

@@ -16,9 +16,10 @@
 //!
 //! # Nesting depth and stack safety
 //!
-//! A document nesting deeper than `MAX_NESTING_DEPTH` (10,000) is rejected during
-//! validation, so a deeper document yields no values. That contract is preserved
-//! explicitly by the structural pre-check below.
+//! A document nesting deeper than the caller's [`DescriptionJsonPolicy::max_nesting_depth`]
+//! is rejected with [`super::LocalizationError::NestingDepthExceeded`] before decoding.
+//! Malformed or non-object non-blank input returns
+//! [`super::LocalizationError::InvalidDescriptionJson`].
 //!
 //! Decoding **never builds a recursive value tree**, so no deep recursive drop can
 //! occur on any path:
@@ -44,16 +45,24 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::byte_text::encoding_text;
 use crate::validation::trim_unicode_whitespace;
 
+use super::LocalizationError;
 use super::drafts::LocalizedTextDraft;
 use super::normalizer::{NormalizerRef, normalized_language};
 use crate::json_text::normalize_json_string_tokens;
+
+/// Caller-supplied structural policy for decoding localized description JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptionJsonPolicy {
+    /// Maximum allowed structural JSON nesting depth (`{` / `[`).
+    pub max_nesting_depth: NonZeroUsize,
+}
 
 /// Decode localized descriptions into one text draft per requested language.
 ///
@@ -61,14 +70,19 @@ use crate::json_text::normalize_json_string_tokens;
 /// description for the *normalized* language, falling back to the stored
 /// description for the trimmed language when that value is empty or absent.
 /// Stored descriptions are not trimmed.
-#[must_use]
+///
+/// # Errors
+/// Returns [`LocalizationError::NestingDepthExceeded`] if the document nests deeper than
+/// `policy.max_nesting_depth`, or [`LocalizationError::InvalidDescriptionJson`] if non-blank
+/// input is malformed or does not begin with a JSON object.
 pub fn localized_text_drafts_from_description_json(
     langs: &[String],
     raw: impl AsRef<[u8]>,
     normalize: Option<NormalizerRef<'_>>,
-) -> Vec<LocalizedTextDraft> {
-    let values = decode_description_values(raw.as_ref());
-    langs
+    policy: DescriptionJsonPolicy,
+) -> Result<Vec<LocalizedTextDraft>, LocalizationError> {
+    let values = decode_description_values(raw.as_ref(), policy)?;
+    Ok(langs
         .iter()
         .map(|lang| {
             let normalized = normalized_language(lang, normalize);
@@ -76,15 +90,14 @@ pub fn localized_text_drafts_from_description_json(
                 .get(&normalized)
                 .filter(|value| !value.is_empty())
                 .or_else(|| values.get(lang.trim()))
-                .cloned()
-                .unwrap_or_default();
+                .map_or_else(String::new, Clone::clone);
             LocalizedTextDraft {
                 lang: lang.clone(),
                 description: description.into(),
                 required: true,
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Encode localized descriptions as JSON.
@@ -114,17 +127,14 @@ pub fn serialize_localized_text_draft_descriptions(
     encode_string_map(&values)
 }
 
-/// The nesting limit for one JSON document.
-const MAX_NESTING_DEPTH: usize = 10_000;
-
-/// Whether the document nests deeper than the decoder accepts.
+/// Reject documents whose structural nesting exceeds `max_nesting_depth`.
 ///
-/// A document whose structural nesting exceeds `MAX_NESTING_DEPTH` is rejected
-/// while validating it, before any value is produced. The scan below mirrors that
-/// structural measure: only `{`/`[` open a level, brackets inside strings are not
-/// structural, and escaped quotes do not close a string. Malformed input is not
-/// this check's subject — the decoder rejects it separately.
-fn exceeds_nesting_limit(raw: &[u8]) -> bool {
+/// Only `{`/`[` open a level, brackets inside strings are not structural, and
+/// escaped quotes do not close a string. Malformed input is validated separately.
+fn check_nesting_limit(
+    raw: &[u8],
+    max_nesting_depth: NonZeroUsize,
+) -> Result<(), LocalizationError> {
     let mut depth = 0_usize;
     let mut in_string = false;
     let mut escaped = false;
@@ -142,16 +152,22 @@ fn exceeds_nesting_limit(raw: &[u8]) -> bool {
         match byte {
             b'"' => in_string = true,
             b'{' | b'[' => {
-                depth += 1;
-                if depth > MAX_NESTING_DEPTH {
-                    return true;
+                depth = depth
+                    .checked_add(1)
+                    .ok_or(LocalizationError::NestingDepthExceeded {
+                        limit: max_nesting_depth,
+                    })?;
+                if depth > max_nesting_depth.get() {
+                    return Err(LocalizationError::NestingDepthExceeded {
+                        limit: max_nesting_depth,
+                    });
                 }
             }
             b'}' | b']' => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    false
+    Ok(())
 }
 
 /// One decoded description document.
@@ -318,22 +334,34 @@ fn starts_object_document(raw: &[u8]) -> bool {
 
 /// Decode one complete JSON document into its string members.
 ///
-/// The trailing-content check rejects any data after the top-level value. A failed
-/// decode yields no values, and only flat string data is dropped on that path.
-fn decode_description_values(raw: &[u8]) -> BTreeMap<String, String> {
-    if !starts_object_document(raw) || exceeds_nesting_limit(raw) {
-        return BTreeMap::new();
+/// Blank or ASCII-whitespace-only input yields an empty map. Non-blank input must
+/// be a syntactically valid JSON object within `policy.max_nesting_depth`.
+fn decode_description_values(
+    raw: &[u8],
+    policy: DescriptionJsonPolicy,
+) -> Result<BTreeMap<String, String>, LocalizationError> {
+    if raw
+        .iter()
+        .all(|byte| matches!(*byte, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Ok(BTreeMap::new());
     }
+    if !starts_object_document(raw) {
+        return Err(LocalizationError::InvalidDescriptionJson(
+            "expected a JSON object".to_owned(),
+        ));
+    }
+    check_nesting_limit(raw, policy.max_nesting_depth)?;
     let Some(compatible) = normalize_json_string_tokens(raw) else {
-        return BTreeMap::new();
+        return Err(LocalizationError::InvalidDescriptionJson(
+            "invalid JSON string escape".to_owned(),
+        ));
     };
     let mut deserializer = serde_json::Deserializer::from_slice(&compatible);
-    let decoded = DescriptionDocument::deserialize(&mut deserializer)
-        .and_then(|document| deserializer.end().map(|()| document));
-    match decoded {
-        Ok(document) => document.values,
-        Err(_error) => BTreeMap::new(),
-    }
+    let document = DescriptionDocument::deserialize(&mut deserializer)
+        .and_then(|document| deserializer.end().map(|()| document))
+        .map_err(|error| LocalizationError::InvalidDescriptionJson(error.to_string()))?;
+    Ok(document.values)
 }
 
 /// Encode the sorted map as a compact JSON object using the HTML-safe string escaping below.
@@ -379,6 +407,16 @@ fn push_json_string(encoded: &mut String, value: &str) {
 
 /// Append a lowercase hexadecimal Unicode escape for the supplied control-character code.
 fn push_unicode_escape(encoded: &mut String, code: u32) {
-    // Writing into a `String` cannot fail; the result is discarded explicitly.
-    let _ = write!(encoded, "\\u{code:04x}");
+    const DIGITS: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+    encoded.push_str("\\u");
+    for shift in [12u32, 8, 4, 0] {
+        let nibble = usize::try_from((code >> shift) & 0x0f);
+        if let Ok(index) = nibble
+            && let Some(&digit) = DIGITS.get(index)
+        {
+            encoded.push(digit);
+        }
+    }
 }

@@ -27,7 +27,7 @@ fn memory(policy: MemoryPolicy) -> Memory<'static> {
 /// Verify that bounded activation and bootstrap provenance.
 fn bounded_activation_and_bootstrap_provenance() {
     /// Finite static backing serving allocations made before process-root activation.
-    static BOOTSTRAP: StaticBootstrap<32768> = StaticBootstrap::new();
+    static BOOTSTRAP: StaticBootstrap<32768> = StaticBootstrap::with_alignment(256);
     /// Fixture allocator retaining bootstrap provenance after one-way process-root activation.
     static GLOBAL: ProgramAllocator = ProgramAllocator::with_bootstrap(&BOOTSTRAP);
     let layout = Layout::from_size_align(73, 256).unwrap();
@@ -87,7 +87,7 @@ fn bounded_activation_and_bootstrap_provenance() {
 /// Verify that failed reallocation preserves original and never uses bootstrap.
 fn failed_reallocation_preserves_original_and_never_uses_bootstrap() {
     /// Finite static backing serving allocations made before process-root activation.
-    static BOOTSTRAP: StaticBootstrap<32768> = StaticBootstrap::new();
+    static BOOTSTRAP: StaticBootstrap<32768> = StaticBootstrap::with_alignment(256);
     /// Fixture allocator retaining bootstrap provenance after one-way process-root activation.
     static GLOBAL: ProgramAllocator = ProgramAllocator::with_bootstrap(&BOOTSTRAP);
     let memory = memory(MemoryPolicy::BoundedAllocation);
@@ -154,7 +154,7 @@ impl SendPointer {
 /// Verify that concurrent activation and cross thread frees.
 fn concurrent_activation_and_cross_thread_frees() {
     /// Finite static backing serving allocations made before process-root activation.
-    static BOOTSTRAP: StaticBootstrap<32768> = StaticBootstrap::new();
+    static BOOTSTRAP: StaticBootstrap<32768> = StaticBootstrap::with_alignment(256);
     /// Fixture allocator retaining bootstrap provenance after one-way process-root activation.
     static GLOBAL: ProgramAllocator = ProgramAllocator::with_bootstrap(&BOOTSTRAP);
     let layout = Layout::from_size_align(41, 64).unwrap();
@@ -204,7 +204,7 @@ fn undersized_bootstrap_refuses_without_initialization_recursion() {
 /// Verify that allocation and free race with one way activation.
 fn allocation_and_free_race_with_one_way_activation() {
     /// Finite static backing serving allocations made before process-root activation.
-    static BOOTSTRAP: StaticBootstrap<32768> = StaticBootstrap::new();
+    static BOOTSTRAP: StaticBootstrap<32768> = StaticBootstrap::with_alignment(256);
     /// Fixture allocator retaining bootstrap provenance after one-way process-root activation.
     static GLOBAL: ProgramAllocator = ProgramAllocator::with_bootstrap(&BOOTSTRAP);
     let memory = memory(MemoryPolicy::BoundedAllocation);
@@ -323,4 +323,38 @@ fn shared_region_accounts_direct_clients_and_never_spills_to_adjacent_partition(
     drop(adjacent);
     assert_eq!(memory.usage(REGION).unwrap().active_allocations, 0);
     assert_eq!(memory.usage(ADJACENT).unwrap().active_allocations, 0);
+}
+
+#[test]
+/// Verify explicit consumer alignment on `StaticBootstrap` and `activate_process_root_aligned`.
+fn explicit_alignment_is_honored_and_rejects_larger_alignment() {
+    static BOOTSTRAP: StaticBootstrap<16384> = StaticBootstrap::with_alignment(128);
+    static GLOBAL: ProgramAllocator = ProgramAllocator::with_bootstrap(&BOOTSTRAP);
+    let ok_layout = Layout::from_size_align(64, 128).unwrap();
+    let too_aligned = Layout::from_size_align(64, 256).unwrap();
+    // SAFETY: layouts are valid; only non-null pointers are freed with matching layout.
+    unsafe {
+        let early = GLOBAL.alloc(ok_layout);
+        assert!(!early.is_null());
+        assert_eq!(early.addr() % 128, 0);
+        assert!(GLOBAL.alloc(too_aligned).is_null());
+        GLOBAL.dealloc(early, ok_layout);
+    }
+    let root = GLOBAL
+        .activate_process_root_aligned(Bytes::new(128 * 1024), 512)
+        .unwrap();
+    assert_eq!(GLOBAL.active_alignment(), Some(512));
+    // SAFETY: layouts are valid; only non-null pointers are freed with matching layout.
+    unsafe {
+        let aligned = GLOBAL.alloc(Layout::from_size_align(32, 512).unwrap());
+        assert!(!aligned.is_null());
+        assert_eq!(aligned.addr() % 512, 0);
+        assert!(
+            GLOBAL
+                .alloc(Layout::from_size_align(32, 1024).unwrap())
+                .is_null()
+        );
+        GLOBAL.dealloc(aligned, Layout::from_size_align(32, 512).unwrap());
+    }
+    drop(root);
 }

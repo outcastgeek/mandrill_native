@@ -57,7 +57,7 @@ fn record_security_error(
 }
 
 /// One borrowed connection within a kernel-owned operation; it cannot escape run.
-pub(crate) struct StoreConnection<'a> {
+pub(super) struct StoreConnection<'a> {
     /// Borrow serialization makes helper calls share exactly the same native owner.
     connection: Mutex<&'a mut TursoConnection>,
     /// Inline per-operation failure retention; never shared by unrelated calls.
@@ -140,8 +140,8 @@ impl<'a> StoreConnection<'a> {
 }
 
 /// Finite native result owner; rows are moved out one at a time without Clone.
-pub(crate) struct StoreRows<'c> {
-    /// SQLx has already settled statement execution before releasing its borrow.
+pub(super) struct StoreRows<'c> {
+    /// `SQLx` has already settled statement execution before releasing its borrow.
     rows: std::vec::IntoIter<TursoRow>,
     /// Selected security-record lane borrowed from the active connection operation.
     security: &'c SecurityScope,
@@ -176,35 +176,69 @@ impl StoreRows<'_> {
     }
 }
 
+/// Prefix for synthetic protected-account username rows in `effect_identity_users`.
+const PROTECTED_USER_NAME_PREFIX: &[u8] = b"protected:";
+
 /// Stack-formatted lowercase hyphenated UUID text for zero-allocation SQL text binds.
 #[derive(Clone, Copy)]
-pub(crate) struct UuidText {
+pub(super) struct UuidText {
     /// Hyphenated lowercase ASCII bytes of one UUID.
     bytes: [u8; uuid::fmt::Hyphenated::LENGTH],
 }
 
 impl UuidText {
     /// Format one UUID as lowercase hyphenated text without heap allocation.
-    pub(crate) fn from_uuid(uuid: uuid::Uuid) -> Self {
+    pub(super) fn from_uuid(uuid: uuid::Uuid) -> Self {
         let mut bytes = [0u8; uuid::fmt::Hyphenated::LENGTH];
         uuid.hyphenated().encode_lower(&mut bytes);
         Self { bytes }
     }
 
-    /// Borrow the formatted UUID text.
-    pub(crate) fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes).unwrap_or_default()
+    /// Borrow the formatted UUID text with checked UTF-8 conversion.
+    pub(super) const fn try_as_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.bytes)
     }
 }
 
-/// Move or encode one native binding into SQLx's owned argument representation.
-pub(crate) trait StoreValue {
-    /// Encode once; SQLx's driver owns any unavoidable borrowed-byte conversion.
+/// Optional UUID cursor that binds `""` when absent without heap allocation.
+#[derive(Clone, Copy)]
+pub(super) struct CursorUuidText(
+    #[doc = "Present exclusive UUID cursor or empty-string lower bound."] Option<UuidText>,
+);
+
+impl CursorUuidText {
+    /// Wrap an optional UUID into a stack-formatted exclusive cursor parameter.
+    pub(super) fn from_option(uuid: Option<uuid::Uuid>) -> Self {
+        Self(uuid.map(UuidText::from_uuid))
+    }
+}
+
+/// Stack-formatted `"protected:<uuid>"` text for zero-allocation SQL text binds.
+#[derive(Clone, Copy)]
+pub(super) struct ProtectedUserName {
+    /// `"protected:"` followed by lowercase hyphenated UUID ASCII bytes.
+    bytes: [u8; PROTECTED_USER_NAME_PREFIX.len() + uuid::fmt::Hyphenated::LENGTH],
+}
+
+impl ProtectedUserName {
+    /// Format `"protected:<uuid>"` on the stack without heap allocation.
+    pub(super) fn from_uuid(uuid: uuid::Uuid) -> Self {
+        let mut bytes = [0u8; PROTECTED_USER_NAME_PREFIX.len() + uuid::fmt::Hyphenated::LENGTH];
+        let (prefix, rest) = bytes.split_at_mut(PROTECTED_USER_NAME_PREFIX.len());
+        prefix.copy_from_slice(PROTECTED_USER_NAME_PREFIX);
+        uuid.hyphenated().encode_lower(rest);
+        Self { bytes }
+    }
+}
+
+/// Move or encode one native binding into `SQLx`'s owned argument representation.
+pub(super) trait StoreValue {
+    /// Encode once; `SQLx`'s driver owns any unavoidable borrowed-byte conversion.
     fn append(self, arguments: &mut TursoArguments) -> Result<(), sqlx::Error>;
 }
 /// Encode the ordered tuple accepted by schema-local native commands.
-pub(crate) trait StoreParams {
-    /// Build the SQLx buffer without a blanket Clone or untyped value conversion.
+pub(super) trait StoreParams {
+    /// Build the `SQLx` buffer without a blanket Clone or untyped value conversion.
     fn arguments(self) -> Result<TursoArguments, sqlx::Error>;
 }
 impl StoreParams for () {
@@ -214,11 +248,11 @@ impl StoreParams for () {
     }
 }
 
-/// Generate concrete SQLx encoding implementations; the native argument buffer
+/// Generate concrete `SQLx` encoding implementations; the native argument buffer
 /// performs necessary ownership conversion for borrowed text/blob bindings.
 macro_rules! store_value {
     ($($value:ty),+ $(,)?) => { $(impl StoreValue for $value {
-        /// Delegate the concrete native representation to SQLx's encoder.
+        /// Delegate the concrete native representation to `SQLx`'s encoder.
         fn append(self, arguments: &mut TursoArguments) -> Result<(), sqlx::Error> {
             arguments.add(self).map_err(sqlx::Error::Encode)
         }
@@ -238,9 +272,30 @@ store_value!(
 );
 
 impl StoreValue for UuidText {
-    /// Bind the stack-formatted UUID text directly into SQLx's argument buffer.
+    /// Bind the stack-formatted UUID text directly into `SQLx`'s argument buffer.
     fn append(self, arguments: &mut TursoArguments) -> Result<(), sqlx::Error> {
-        self.as_str().append(arguments)
+        self.try_as_str()
+            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?
+            .append(arguments)
+    }
+}
+
+impl StoreValue for CursorUuidText {
+    /// Bind the formatted cursor UUID or empty lower bound directly into `SQLx`'s argument buffer.
+    fn append(self, arguments: &mut TursoArguments) -> Result<(), sqlx::Error> {
+        match self.0 {
+            Some(uuid) => uuid.append(arguments),
+            None => "".append(arguments),
+        }
+    }
+}
+
+impl StoreValue for ProtectedUserName {
+    /// Bind the stack-formatted `"protected:<uuid>"` text directly into `SQLx`'s argument buffer.
+    fn append(self, arguments: &mut TursoArguments) -> Result<(), sqlx::Error> {
+        std::str::from_utf8(&self.bytes)
+            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?
+            .append(arguments)
     }
 }
 

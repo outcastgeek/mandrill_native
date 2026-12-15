@@ -14,7 +14,7 @@ def unexpected(reason: FailureReason[Int]) -> Int:
 
 
 def main() raises:
-    var memory = PreparedMemory(8)
+    var memory = PreparedMemory(8, 512)
     var deferred = Deferred[Int, Int].prepare(memory)
     var initial = deferred.try_share()
     assert_equal(Bool(initial), False)

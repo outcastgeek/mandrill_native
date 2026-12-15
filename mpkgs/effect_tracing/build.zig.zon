@@ -1,0 +1,10 @@
+.{
+    .name = .mojo_effect_tracing_build,
+    .fingerprint = 0xb9fd515e1e356b4d,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "effect_tracing", "include", "rust" },
+}

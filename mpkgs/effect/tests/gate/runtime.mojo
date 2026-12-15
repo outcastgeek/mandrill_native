@@ -8,7 +8,7 @@ from effect.concurrent.semaphore import SemaphoreError
 
 def main() raises:
     var state = PreparedMemory(1, PreparedGate.storage_bytes(0))
-    var waiters = PreparedMemory(1)
+    var waiters = PreparedMemory(1, 512)
     var gate = PreparedGate(state, waiters)
     var retained = gate.try_clone()
     var context = RunContext()

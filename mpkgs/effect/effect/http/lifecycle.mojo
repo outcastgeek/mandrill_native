@@ -1,4 +1,5 @@
 """Native response ownership, abort, read-drain and close retirement."""
+from ..core.defect import LibraryDefect
 from std.atomic import Atomic
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
@@ -389,7 +390,7 @@ struct HttpResponseClose[B: HttpBody, ErrorType: Movable & Deinitable](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(5103, "HTTP retirement driver lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def poll(
         mut self, mut context: RunContext
@@ -399,7 +400,9 @@ struct HttpResponseClose[B: HttpBody, ErrorType: Movable & Deinitable](
         if not self._state:
             self._done = True
             return Outcome[NoneType, Self.E].failure(
-                Self.E.defected(Defect(5104, "HTTP response released twice"))
+                Self.E.defected(
+                    Defect.library(LibraryDefect.ResourceReleasedTwice)
+                )
             )
         var ready = self._state.value().value().poll(context)
         self._done = Bool(ready)

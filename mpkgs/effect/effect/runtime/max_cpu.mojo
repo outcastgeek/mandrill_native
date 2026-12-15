@@ -27,6 +27,7 @@ from ..core.computation import (
     _cancel_success,
 )
 from ..core.outcome import (
+    LibraryDefect,
     Outcome,
     ErrorDomain,
     FailurePolicy,
@@ -584,7 +585,7 @@ struct MAXParallelOperation[
             admitted.batch.value().cancellation.flag.store(1)
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(1, "MAX CPU driver dropped"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def classify(
         self, var outcome: Outcome[Self.A, Self.E]
@@ -615,7 +616,7 @@ struct MAXParallelOperation[
     ) -> PrimaryOutcome[Self.P.E]:
         if lost:
             return PrimaryOutcome[Self.P.E].defected(
-                Defect(1, "MAX CPU driver dropped")
+                Defect.library(LibraryDefect.RunDriverDropped)
             )
         if self._status != TaskStatus.success:
             return PrimaryOutcome[Self.P.E].provider_failed(
@@ -1591,7 +1592,7 @@ struct _EffectForkResult[
                     )
                 self.outcome = Exit[Self.A, Self.E].failure(
                     FailureReason[Self.E].defected(
-                        Defect(3, "native Effect child failed")
+                        Defect.library(LibraryDefect.NativeChildFailed)
                     )
                 )
             if self.race_witness:
@@ -1817,7 +1818,7 @@ struct EffectFiberOperation[
         if self._result._unsafe_mut_pointer()[].outcome:
             return self._result._unsafe_mut_pointer()[].outcome.take()
         return Outcome[Self.A, Self.E].failure(
-            Self.E.defected(Defect(2, "Effect child result missing"))
+            Self.E.defected(Defect.library(LibraryDefect.ChildResultMissing))
         )
 
     def settle_driver_loss(mut self) -> Self.E:

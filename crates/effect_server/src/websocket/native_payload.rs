@@ -53,6 +53,7 @@ mod tests {
         }
     }
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn native_payload_moves_preserve_pointer_and_retire_existing_region_owner()
     -> Result<(), Box<dyn std::error::Error>> {
         let region = RegionId(0);
@@ -112,7 +113,7 @@ mod tests {
         drop(native);
         assert!(matches!(pool.try_checkout(), Err(MemoryError::NoSlot)));
         assert_eq!(retired.load(Ordering::SeqCst), 0);
-        let (_, allocations) = crate::prepared_native_bytes::tests::counted(|| drop(alias));
+        let ((), allocations) = crate::prepared_native_bytes::tests::counted(|| drop(alias));
         assert_eq!(allocations, 0);
         assert_eq!(retired.load(Ordering::SeqCst), 1);
         assert!(pool.try_checkout().is_ok());
@@ -138,7 +139,7 @@ mod tests {
         let alias = native.clone();
         drop(native);
         assert!(matches!(pool.try_checkout(), Err(MemoryError::NoSlot)));
-        let (_, allocations) = crate::prepared_native_bytes::tests::counted(|| drop(alias));
+        let ((), allocations) = crate::prepared_native_bytes::tests::counted(|| drop(alias));
         assert_eq!(allocations, 0);
         let slot = pool.try_checkout()?;
         assert!(slot.is_empty());
@@ -170,7 +171,9 @@ mod tests {
                 assert_eq!(text.as_ptr(), text_address);
                 assert_eq!(text.as_str(), "é payload");
             }
-            _ => return Err("text adapter changed message kind".into()),
+            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Close(_) => {
+                return Err("text adapter changed message kind".into());
+            }
         }
         let mut text = String::with_capacity(32);
         text.push_str("spare é");
@@ -184,7 +187,9 @@ mod tests {
                 assert_eq!(text.as_ptr(), address);
                 assert_eq!(text.as_str(), "spare é");
             }
-            _ => return Err("spare text changed message kind".into()),
+            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Close(_) => {
+                return Err("spare text changed message kind".into());
+            }
         }
         Ok(())
     }

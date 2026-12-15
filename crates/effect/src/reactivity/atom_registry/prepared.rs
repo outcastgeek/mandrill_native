@@ -3,13 +3,14 @@
 use super::{AtomId, AtomKind, AtomRegistryError};
 use crate::PubSubShutdown;
 use crate::memory::{
-    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SlotLease, SlotPool,
+    Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool,
+    WeakSlot,
 };
 use crate::reactivity::{PreparedInvalidationError, PreparedInvalidationRegistry};
 use crate::stream::{PreparedChunkPool, PreparedChunkValues};
 use std::alloc::Layout;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Physical capacities for the selected atom graph and its retained outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +44,8 @@ impl PreparedAtomRegistryCapacity {
         let edges = layout::<Edge>(self.edges.get())?;
         let work = layout::<AtomId>(self.atoms.get())?
             .checked_add(layout::<AtomId>(self.dependencies.get())?)?;
-        nodes
+        SlotPool::<Mutex<PreparedGraph>>::storage_bytes(1)?
+            .checked_add(nodes)?
             .checked_add(edges)?
             .checked_add(SlotPool::<Work>::storage_bytes(self.operations.get())?)?
             .checked_add(work.checked_mul(self.operations.get())?)?
@@ -100,15 +102,46 @@ impl Drop for Workspace {
     }
 }
 
+/// Weak regional graph identity preserving cloning refusals as typed `MemoryError`s.
+enum GraphOwner {
+    Live(WeakSlot<'static, Mutex<PreparedGraph>>),
+    Refused(MemoryError),
+}
+
+impl Clone for GraphOwner {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Live(graph) => graph.try_clone().map_or_else(Self::Refused, Self::Live),
+            Self::Refused(error) => Self::Refused(*error),
+        }
+    }
+}
+
 /// An exact registration fence. It cannot authorize a replacement with the same ID.
 #[derive(Clone)]
 pub struct PreparedAtomOwner {
-    graph: Weak<Mutex<PreparedGraph>>,
+    graph: GraphOwner,
     id: AtomId,
     stamp: NonZeroU64,
 }
 
 impl PreparedAtomOwner {
+    /// Retain another handle to this atom registration fence with checked regional ownership.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if the graph owner reference count cannot grow.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        let graph = match &self.graph {
+            GraphOwner::Live(graph) => GraphOwner::Live(graph.try_clone()?),
+            GraphOwner::Refused(error) => return Err(*error),
+        };
+        Ok(Self {
+            graph,
+            id: self.id.clone(),
+            stamp: self.stamp,
+        })
+    }
+
     #[must_use]
     /// Borrow the atom identity retained by this prepared registration.
     pub const fn id(&self) -> &AtomId {
@@ -283,7 +316,7 @@ impl From<PreparedInvalidationError> for PreparedAtomRegistryError {
 
 /// Selected native graph storage for atom registration, dependency tracking and invalidation.
 pub struct PreparedAtomRegistry {
-    graph: Arc<Mutex<PreparedGraph>>,
+    graph: SharedSlot<'static, Mutex<PreparedGraph>>,
     operations: SlotPool<'static, Work>,
     evaluations: SlotPool<'static, Observations>,
     snapshots: PreparedChunkPool<AtomId>,
@@ -302,14 +335,15 @@ impl PreparedAtomRegistry {
         invalidations: Arc<PreparedInvalidationRegistry>,
     ) -> Result<Self, MemoryError> {
         capacity.storage_bytes()?;
-        let graph = PreparedGraph {
+        let mut graph = Some(Mutex::new(PreparedGraph {
             disposed: false,
             next_stamp: Some(NonZeroU64::MIN),
             nodes: FixedVector::prepare(memory.allocator(region)?, capacity.atoms.get())?,
             edges: FixedVector::prepare(memory.allocator(region)?, capacity.edges.get())?,
-        };
+        }));
+        let graph_pool = memory.slots(region, 1, |_| graph.take().ok_or(MemoryError::NoSlot))?;
         Ok(Self {
-            graph: Arc::new(Mutex::new(graph)),
+            graph: graph_pool.checkout()?.share(),
             operations: memory.slots(region, capacity.operations.get(), |_| {
                 Ok(Work {
                     walk: FixedVector::prepare(memory.allocator(region)?, capacity.atoms.get())?,
@@ -339,11 +373,12 @@ impl PreparedAtomRegistry {
         &self.invalidations
     }
 
-    fn check_owner(&self, owner: &PreparedAtomOwner) -> Result<(), AtomRegistryError> {
-        if !owner.graph.ptr_eq(&Arc::downgrade(&self.graph)) {
-            return Err(AtomRegistryError::StaleOwner(owner.id.clone()));
+    fn check_owner(&self, owner: &PreparedAtomOwner) -> Result<(), PreparedAtomRegistryError> {
+        match &owner.graph {
+            GraphOwner::Live(graph) if graph.matches_shared(&self.graph) => Ok(()),
+            GraphOwner::Live(_) => Err(AtomRegistryError::StaleOwner(owner.id.clone()).into()),
+            GraphOwner::Refused(error) => Err(PreparedAtomRegistryError::Memory(*error)),
         }
-        Ok(())
     }
 
     fn check_identity(&self, id: &AtomId) -> Result<(), MemoryError> {
@@ -365,6 +400,7 @@ impl PreparedAtomRegistry {
         id: AtomId,
         kind: AtomKind,
     ) -> Result<PreparedAtomOwner, PreparedAtomRegistryError> {
+        let owner_graph = self.graph.downgrade()?;
         let mut graph = self
             .graph
             .lock()
@@ -395,7 +431,7 @@ impl PreparedAtomRegistry {
         graph.advance_stamp(stamp);
         drop(graph);
         Ok(PreparedAtomOwner {
-            graph: Arc::downgrade(&self.graph),
+            graph: GraphOwner::Live(owner_graph),
             id,
             stamp,
         })

@@ -149,7 +149,10 @@ def main() raises:
     var decoded = codec.decode_once(value^, construction)
     assert_equal(calls.value().load(), Int64(0))
     var unavailable = DecodeEnv(
-        PreparedMemory(0), buffers.try_clone(), full_policy, calls.try_clone()
+        PreparedMemory(0, 512),
+        buffers.try_clone(),
+        full_policy,
+        calls.try_clone(),
     )
     assert_equal(
         code(decoded.run(unavailable, Errors())), SchemaIssueKind.memory_refused

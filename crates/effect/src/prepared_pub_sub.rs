@@ -7,9 +7,9 @@ use crate::{
     PreparedPayloadLink, PreparedPayloadPool, PreparedPayloadReservation, PreparedPayloadView,
     PubSubError, PubSubOptions, ReplayPolicy,
 };
-use std::sync::{Arc, Mutex};
-/// Lease alias keeping a checked-out subscriber record alive for a subscription or operation.
-type SubRef<T> = Arc<SlotLease<'static, Subscriber<T>>>;
+use std::sync::Mutex;
+/// Regional shared slot keeping a checked-out subscriber record alive for a subscription or operation.
+type SubRef<T> = SharedSlot<'static, Subscriber<T>>;
 
 /// Caller-selected physical capacities. Logical buffering remains in `PubSubOptions`.
 #[derive(Clone, Copy, Debug)]
@@ -186,8 +186,8 @@ struct Hub<T: Send + Sync + 'static> {
     space: prepared_notification::Event,
     /// Pool storing payloads retained by subscribers and readers.
     payloads: PreparedPayloadPool<T>,
-    /// Physical records retained for reuse once all lease aliases have retired.
-    subscribers: Mutex<FixedVector<'static, SubRef<T>>>,
+    /// Physical subscriber pool recycling slots automatically once all aliases retire.
+    subscribers: SlotPool<'static, Subscriber<T>>,
     /// Pool supplying bounded scratch to concurrent publications.
     publishers: SlotPool<'static, PublishScratch<T>>,
     /// Pool supplying independent scratch to subscription close.
@@ -219,15 +219,9 @@ pub struct PreparedPubSubDemand {
     pub shutdown_notifications: usize,
     /// Retired-view slots held independently for shutdown.
     pub shutdown_retired_views: usize,
-    /// Startup System Arc controls; one per physical subscriber record.
-    /// Private aliases are limited by admitted subscribers, take listeners,
-    /// publishers and shutdown owners. Each alias clones an existing Arc; a
-    /// record can be reused only after every alias retires and `Arc::get_mut`
-    /// confirms the registry is the unique owner.
+    /// Startup System Arc controls (zero: subscriber ownership uses regional `SharedSlot`).
     pub startup_system_arc_controls: usize,
-    /// Bytes in the controls' `SlotLease` payloads (count times its layout size).
-    /// Arc headers, padding and System allocator rounding are additional; this
-    /// is not an exact heap or RSS measurement.
+    /// Startup System Arc payload bytes (zero: subscriber ownership uses regional `SharedSlot`).
     pub startup_system_arc_payload_bytes: Bytes,
 }
 /// Compute the array layout in bytes, reporting invalid sizes before reservation.
@@ -282,7 +276,6 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
         let bytes = SlotPool::<Hub<T>>::storage_bytes(1)?
             .checked_add(PreparedPayloadPool::<T>::storage_bytes(capacity.payloads)?)?
             .checked_add(SlotPool::<Subscriber<T>>::storage_bytes(s)?)?
-            .checked_add(array::<SubRef<T>>(s)?)?
             .checked_add(
                 array::<Option<PreparedPayloadView<T>>>(options.capacity.get())?.checked_mul(s)?,
             )?
@@ -310,8 +303,8 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
             links_per_publication: links,
             shutdown_notifications: s,
             shutdown_retired_views: retired,
-            startup_system_arc_controls: s,
-            startup_system_arc_payload_bytes: array::<SlotLease<'static, Subscriber<T>>>(s)?,
+            startup_system_arc_controls: 0,
+            startup_system_arc_payload_bytes: Bytes::new(0),
         })
     }
 }
@@ -410,11 +403,6 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
                 )?,
             })
         })?;
-        let mut registry = FixedVector::prepare(memory.allocator(region)?, s)?;
-        for _ in 0..s {
-            registry.push_reserved(Arc::new(subscribers.checkout()?));
-        }
-        let subscribers = Mutex::new(registry);
         let closes = memory.slots(region, s, |_| {
             Ok(CloseScratch {
                 discarded: FixedRing::prepare(memory.allocator(region)?, options.capacity.get())?,
@@ -584,24 +572,8 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
     ) -> Result<(Option<PreparedPayloadView<T>>, PreparedSubscription<T>), PreparedPubSubError>
     {
         let hub = self.try_clone()?;
-        let selected = {
-            let mut registry = self
-                .hub
-                .subscribers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut selected = None;
-            for cell in registry.as_mut_slice() {
-                if Arc::get_mut(cell).is_some() {
-                    selected = Some(Arc::clone(cell));
-                    break;
-                }
-            }
-            drop(registry);
-            selected
-        };
-        let subscriber = selected.ok_or(PreparedPubSubError::Memory(MemoryError::NoSlot))?;
-        let index_owner = Arc::clone(&subscriber);
+        let subscriber = self.hub.subscribers.checkout()?.share();
+        let index_owner = subscriber.try_clone()?;
         let mut close = CloseOwner {
             slot: self.hub.closes.checkout()?,
         };
@@ -677,9 +649,11 @@ impl<T: Send + Sync + 'static> PreparedSubscription<T> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(index) = state.subscribers.as_slice().iter().position(|entry| {
-            entry.id == self.id && Arc::ptr_eq(&entry.subscriber, &self.subscriber)
-        }) else {
+        let Some(index) =
+            state.subscribers.as_slice().iter().position(|entry| {
+                entry.id == self.id && entry.subscriber.same_slot(&self.subscriber)
+            })
+        else {
             return false;
         };
         let Some(removed) = state.subscribers.remove_at(index) else {
@@ -786,7 +760,7 @@ impl<T: Send + Sync + 'static> PreparedSubscription<T> {
         token: &crate::PreparedCancellation,
     ) -> Result<PreparedSubscriptionTake<T>, MemoryError> {
         let listener = self.subscriber.changed.listen()?;
-        let subscriber = Arc::clone(&self.subscriber);
+        let subscriber = self.subscriber.try_clone()?;
         let hub = self.hub.try_clone()?;
         let wait = token.cancelled()?;
         let token = token.try_clone()?;
@@ -816,7 +790,7 @@ impl<T: Send + Sync + 'static> PreparedSubscription<T> {
         let result = (|| {
             Ok::<_, MemoryError>((
                 self.subscriber.changed.listen()?,
-                Arc::clone(&self.subscriber),
+                self.subscriber.try_clone()?,
                 self.hub.try_clone()?,
             ))
         })();
@@ -854,10 +828,11 @@ impl<T: Send + Sync + 'static> std::future::Future for PreparedSubscriptionTake<
             return std::task::Poll::Ready(crate::Exit::Interrupted);
         }
         let closed = state.closed;
-        let found =
-            state.subscribers.as_mut_slice().iter_mut().find(|entry| {
-                entry.id == this.id && Arc::ptr_eq(&entry.subscriber, &this.subscriber)
-            });
+        let found = state
+            .subscribers
+            .as_mut_slice()
+            .iter_mut()
+            .find(|entry| entry.id == this.id && entry.subscriber.same_slot(&this.subscriber));
         let backpressure = matches!(
             this.hub.hub.options.overflow,
             crate::PubSubOverflow::Backpressure
@@ -1231,11 +1206,19 @@ fn attempt_locked<T: Send + Sync + 'static>(
     if guard.is_some_and(|guard| !guard(value)) {
         return Attempt::Skipped;
     }
+    for entry in state.subscribers.as_slice() {
+        match entry.subscriber.try_clone() {
+            Ok(subscriber) => notifications.push_reserved(subscriber),
+            Err(error) => {
+                notifications.clear();
+                return Attempt::Failed(PubSubError::Memory(error));
+            }
+        }
+    }
     // Takes, subscription changes, close and every other publication hold this
     // same hub gate before touching a buffer. Its preflight length stays valid.
     let mut delivered = 0;
     for entry in state.subscribers.as_mut_slice() {
-        notifications.push_reserved(Arc::clone(&entry.subscriber));
         if entry.buffered == limit {
             entry.dropped += 1;
             if matches!(options.overflow, crate::PubSubOverflow::DropNewest) {
@@ -1569,16 +1552,25 @@ impl<T: Send + Sync + 'static> PreparedPubSub<T> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let Some(slot) = reserved else {
+        let Some(mut slot) = reserved else {
             return Err(MemoryError::ConstructionUnbound);
         };
-        scratch = PublishOwner { slot };
         for entry in state.subscribers.as_slice() {
-            scratch
-                .get()
-                .notifications
-                .push_reserved(Arc::clone(&entry.subscriber));
+            match entry.subscriber.try_clone() {
+                Ok(subscriber) => slot.notifications.push_reserved(subscriber),
+                Err(error) => {
+                    slot.notifications.clear();
+                    *self
+                        .hub
+                        .shutdown
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slot);
+                    drop(state);
+                    return Err(error);
+                }
+            }
         }
+        scratch = PublishOwner { slot };
         state.closed = true;
         while let Some(value) = state.history.pop_front() {
             scratch.get().discarded.push_reserved(value);

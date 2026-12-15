@@ -16,7 +16,7 @@ from ..hydration.types import (
 from ..hydration.operations import export_atom, import_atom
 from ...core.computation import Effect, EffectConstruction, HasMemory
 from ...core.capture import UnsafeAuditedCapture, require_owned_capture
-from ...core.outcome import Outcome, FailureReason, Defect
+from ...core.outcome import Outcome, FailureReason, Defect, LibraryDefect
 from ...runtime.poll import RunContext, PendingOperation
 from ...memory.storage import PreparedMemory, MemoryError, SharedSlot
 from ...encoding.bytes import SharedPreparedBytes
@@ -313,9 +313,7 @@ struct _ConditionalCall[S: KeyValueStore](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect(6110, "persisted atom conditional operation abandoned")
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if self.operation:

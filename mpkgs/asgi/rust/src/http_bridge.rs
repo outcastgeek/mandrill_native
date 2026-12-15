@@ -5,7 +5,8 @@
 //! single-shot response fast-path.
 
 use crate::abi::{
-    ASGI_EVENT_HTTP_DISCONNECT, ASGI_EVENT_HTTP_REQUEST, ASGI_QUICK_BODY_MOJO_OWNED,
+    ASGI_EVENT_HTTP_DISCONNECT, ASGI_EVENT_HTTP_REQUEST, ASGI_HTTP_VERSION_10,
+    ASGI_HTTP_VERSION_11, ASGI_HTTP_VERSION_20, ASGI_HTTP_VERSION_30, ASGI_QUICK_BODY_MOJO_OWNED,
     ASGI_QUICK_BODY_NONE, ASGI_QUICK_BODY_STATIC, ASGI_QUICK_MAX_HEADERS, ASGI_SCOPE_HTTP,
     AsgiExtensionEntry, AsgiForeignBytes, AsgiHeaderPair, AsgiHostCapacities, AsgiMojoOwnedBytes,
     AsgiQuickReply, AsgiReceiveEvent, AsgiScopeHeaderView, AsgiSlice, AsgiStatus,
@@ -18,18 +19,20 @@ use crate::extension_hooks::OwnedExtensionEntry;
 use crate::lifespan_bridge::LifespanInvocation;
 use crate::wake_bridge::WakeBridge;
 use crate::ws_bridge::WsInvocation;
-use axum::body::Body;
-use bytes::Bytes;
-use effect::memory::PreparedMemory;
-use effect_server::{OutputLimit, Request};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
+use effect::memory::{PreparedMemory, RegionAllocator, RegionalOwner};
+use effect_server::native::axum::body::Body;
+use effect_server::native::bytes::Bytes;
+use effect_server::native::http::{
+    self, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
+};
+use effect_server::{BodyStatus, OutputLimit, Request, check_output_headers};
 use http_body::{Body as HttpBody, Frame};
+use mojo_effect_bridge::allocator::StackIpBuf;
 use percent_encoding::percent_decode;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::io::{Cursor, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -55,7 +58,10 @@ impl ByteRange {
     #[inline]
     fn slice(self, buf: &[u8]) -> &[u8] {
         let end = self.start.saturating_add(self.len);
-        buf.get(self.start..end).unwrap_or(&[])
+        let Some(slice) = buf.get(self.start..end) else {
+            return &[];
+        };
+        slice
     }
 }
 
@@ -66,82 +72,6 @@ fn push_range(buf: &mut Vec<u8>, bytes: &[u8]) -> ByteRange {
     ByteRange {
         start,
         len: bytes.len(),
-    }
-}
-
-#[inline]
-fn write_u8_decimal(buf: &mut [u8; 48], mut pos: usize, val: u8) -> usize {
-    if val >= 100 {
-        if let Some(slot) = buf.get_mut(pos) {
-            *slot = b'0' + (val / 100);
-        }
-        pos += 1;
-        if let Some(slot) = buf.get_mut(pos) {
-            *slot = b'0' + ((val / 10) % 10);
-        }
-        pos += 1;
-    } else if val >= 10 {
-        if let Some(slot) = buf.get_mut(pos) {
-            *slot = b'0' + (val / 10);
-        }
-        pos += 1;
-    }
-    if let Some(slot) = buf.get_mut(pos) {
-        *slot = b'0' + (val % 10);
-    }
-    pos + 1
-}
-
-/// Stack-formatted IP string (IPv6 max text length is 39 bytes, fits in 48 bytes with 0 allocs).
-struct StackIpBuf {
-    bytes: [u8; 48],
-    len: usize,
-}
-
-impl StackIpBuf {
-    const fn empty() -> Self {
-        Self {
-            bytes: [0; 48],
-            len: 0,
-        }
-    }
-
-    fn format_ip(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(v4) => {
-                let [a, b, c, d] = v4.octets();
-                let mut bytes = [0u8; 48];
-                let mut pos = write_u8_decimal(&mut bytes, 0, a);
-                if let Some(slot) = bytes.get_mut(pos) {
-                    *slot = b'.';
-                }
-                pos += 1;
-                pos = write_u8_decimal(&mut bytes, pos, b);
-                if let Some(slot) = bytes.get_mut(pos) {
-                    *slot = b'.';
-                }
-                pos += 1;
-                pos = write_u8_decimal(&mut bytes, pos, c);
-                if let Some(slot) = bytes.get_mut(pos) {
-                    *slot = b'.';
-                }
-                pos += 1;
-                pos = write_u8_decimal(&mut bytes, pos, d);
-                Self { bytes, len: pos }
-            }
-            IpAddr::V6(v6) => {
-                let mut bytes = [0u8; 48];
-                let mut cursor = Cursor::new(bytes.as_mut_slice());
-                let _ = write!(cursor, "{v6}");
-                let len = usize::try_from(cursor.position()).unwrap_or(0);
-                Self { bytes, len }
-            }
-        }
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        self.bytes.get(..self.len).unwrap_or(&[])
     }
 }
 
@@ -175,11 +105,22 @@ fn decode_path_bytes(raw: &[u8]) -> Cow<'_, [u8]> {
 #[inline]
 const fn encode_http_version(version: Version) -> u8 {
     match version {
-        Version::HTTP_10 => 10,
-        Version::HTTP_2 => 20,
-        Version::HTTP_3 => 30,
-        _ => 11,
+        Version::HTTP_10 => ASGI_HTTP_VERSION_10,
+        Version::HTTP_2 => ASGI_HTTP_VERSION_20,
+        Version::HTTP_3 => ASGI_HTTP_VERSION_30,
+        _ => ASGI_HTTP_VERSION_11,
     }
+}
+
+fn validated_header_limits(capacities: &AsgiHostCapacities) -> Result<(usize, usize), AsgiStatus> {
+    let max_fields =
+        usize::try_from(capacities.max_response_header_fields).map_err(|_| AsgiStatus::Config)?;
+    let max_bytes =
+        usize::try_from(capacities.max_response_header_bytes).map_err(|_| AsgiStatus::Config)?;
+    if max_fields == 0 || max_bytes == 0 {
+        return Err(AsgiStatus::Config);
+    }
+    Ok((max_fields, max_bytes))
 }
 
 /// Zero-`Vec` stack-local scope projection borrowing directly from `effect_server::Request`
@@ -195,7 +136,7 @@ pub struct BorrowedScope<'a> {
     raw_path: &'a [u8],
     root_path: &'a [u8],
     query_string: &'a [u8],
-    client_host: StackIpBuf,
+    client_host: Option<StackIpBuf>,
     server_host: HostBytes<'a>,
     header_count: usize,
     extension_count: usize,
@@ -251,10 +192,9 @@ impl<'a> BorrowedScope<'a> {
         let path = decode_path_bytes(raw_path);
         let query_string = request.uri().query().map_or(&[][..], str::as_bytes);
         let peer = request.with_extensions(|ext| ext.get::<SocketAddr>().copied());
-        let (client_host, client_port) = peer.map_or_else(
-            || (StackIpBuf::empty(), 0),
-            |addr| (StackIpBuf::format_ip(addr.ip()), addr.port()),
-        );
+        let (client_host, client_port) = peer.map_or((None, 0), |addr| {
+            (Some(StackIpBuf::format_ip(addr.ip())), addr.port())
+        });
         let scheme: &'static [u8] = if kind == ASGI_SCOPE_HTTP {
             b"http"
         } else {
@@ -299,7 +239,9 @@ impl<'a> BorrowedScope<'a> {
             raw_path: AsgiSlice::from_bytes(self.raw_path),
             root_path: AsgiSlice::from_bytes(self.root_path),
             query_string: AsgiSlice::from_bytes(self.query_string),
-            client_host: AsgiSlice::from_bytes(self.client_host.as_bytes()),
+            client_host: AsgiSlice::from_bytes(
+                self.client_host.as_ref().map_or(&[], StackIpBuf::as_bytes),
+            ),
             server_host: AsgiSlice::from_bytes(self.server_host.as_bytes()),
             header_count: self.header_count,
             extension_count: self.extension_count,
@@ -419,10 +361,10 @@ impl ScopeMetadata {
         let path_bytes = decoded_path.as_ref();
         let query_bytes = request.uri().query().map_or(&[][..], str::as_bytes);
         let peer = request.with_extensions(|ext| ext.get::<SocketAddr>().copied());
-        let (client_ip, client_port) = peer.map_or_else(
-            || (StackIpBuf::empty(), 0),
-            |addr| (StackIpBuf::format_ip(addr.ip()), addr.port()),
-        );
+        let (client_ip, client_port) = peer.map_or((None, 0), |addr| {
+            (Some(StackIpBuf::format_ip(addr.ip())), addr.port())
+        });
+        let client_ip_bytes = client_ip.as_ref().map_or(&[][..], StackIpBuf::as_bytes);
 
         let scheme_bytes: &[u8] = if kind == ASGI_SCOPE_HTTP {
             b"http"
@@ -441,7 +383,7 @@ impl ScopeMetadata {
             + raw_path_bytes.len()
             + root_path_bytes.len()
             + query_bytes.len()
-            + client_ip.as_bytes().len()
+            + client_ip_bytes.len()
             + server_host_bytes.len();
         for (name, value) in request.headers() {
             total_bytes = total_bytes
@@ -456,7 +398,7 @@ impl ScopeMetadata {
         let raw_path = push_range(&mut buf, raw_path_bytes);
         let root_path = push_range(&mut buf, root_path_bytes);
         let query_string = push_range(&mut buf, query_bytes);
-        let client_host = push_range(&mut buf, client_ip.as_bytes());
+        let client_host = push_range(&mut buf, client_ip_bytes);
         let server_host = push_range(&mut buf, server_host_bytes);
 
         let mut headers = Vec::with_capacity(request.headers().len());
@@ -654,7 +596,7 @@ fn parse_header_value(bytes: &[u8]) -> Result<HeaderValue, AsgiStatus> {
 }
 
 /// Parse and validate response headers against the consumer's `AsgiHostCapacities`
-/// in a single pass matching `effect_server::check_output_headers` bounds.
+/// delegating final field/byte enforcement directly to `effect_server::check_output_headers`.
 ///
 /// # Errors
 /// Returns `AsgiStatus::Invalid` for malformed names/values or `AsgiStatus::OutputLimit`
@@ -667,8 +609,8 @@ pub unsafe fn parse_and_validate_headers(
     header_count: usize,
     max_fields: usize,
     max_bytes: usize,
-    _field_err: OutputLimit,
-    _byte_err: OutputLimit,
+    field_err: OutputLimit,
+    byte_err: OutputLimit,
 ) -> Result<HeaderMap, AsgiStatus> {
     if header_count == 0 {
         return Ok(HeaderMap::new());
@@ -682,29 +624,22 @@ pub unsafe fn parse_and_validate_headers(
     let mut map = HeaderMap::with_capacity(header_count);
     // SAFETY: caller passed `header_count` contiguous `AsgiHeaderPair` entries (`header_count > 0`).
     let pairs = unsafe { core::slice::from_raw_parts(headers_ptr, header_count) };
-    let mut total_bytes = 0usize;
     for pair in pairs {
         // SAFETY: slice pointers are valid for the synchronous FFI call duration.
         let name_bytes = unsafe { pair.name.as_bytes() }.ok_or(AsgiStatus::Invalid)?;
         let value_bytes = unsafe { pair.value.as_bytes() }.ok_or(AsgiStatus::Invalid)?;
         let name = parse_header_name(name_bytes)?;
         let value = parse_header_value(value_bytes)?;
-        total_bytes = total_bytes
-            .checked_add(name.as_str().len())
-            .and_then(|n| n.checked_add(value.as_bytes().len()))
-            .ok_or(AsgiStatus::OutputLimit)?;
-        if total_bytes > max_bytes {
-            return Err(AsgiStatus::OutputLimit);
-        }
         map.append(name, value);
     }
+    check_output_headers(&map, max_fields, max_bytes, field_err, byte_err)
+        .map_err(|_| AsgiStatus::OutputLimit)?;
     Ok(map)
 }
 
 #[must_use]
-const fn is_bodyless_status(status: StatusCode) -> bool {
-    let code = status.as_u16();
-    (code >= 100 && code < 200) || code == 204 || code == 205 || code == 304
+fn is_bodyless_status(status: StatusCode) -> bool {
+    BodyStatus::new(status).is_err()
 }
 
 /// Release any Mojo-owned body inside an unused `AsgiQuickReply` so payload slots never leak.
@@ -745,8 +680,7 @@ pub unsafe fn build_quick_reply_response(
     if header_count > ASGI_QUICK_MAX_HEADERS {
         return Err(AsgiStatus::OutputLimit);
     }
-    let max_fields = usize::try_from(capacities.max_response_header_fields).unwrap_or(64);
-    let max_bytes = usize::try_from(capacities.max_response_header_bytes).unwrap_or(16_384);
+    let (max_fields, max_bytes) = validated_header_limits(capacities)?;
     let headers = unsafe {
         parse_and_validate_headers(
             reply.headers.as_ptr(),
@@ -799,7 +733,7 @@ struct HttpState {
 
 /// Live ASGI 3.0 HTTP invocation state shared between `MojoEffectFuture` and C-ABI calls.
 pub struct HttpInvocation {
-    memory: Arc<PreparedMemory<'static>>,
+    memory: RegionalOwner<PreparedMemory<'static>, RegionAllocator<'static>>,
     bridge_allocator: BridgeAllocatorCache,
     capacities: AsgiHostCapacities,
     is_head_request: bool,
@@ -813,7 +747,7 @@ pub struct HttpInvocation {
 impl HttpInvocation {
     #[must_use]
     pub fn new(
-        memory: Arc<PreparedMemory<'static>>,
+        memory: RegionalOwner<PreparedMemory<'static>, RegionAllocator<'static>>,
         capacities: AsgiHostCapacities,
         method: &Method,
         inbound_body: Body,
@@ -967,9 +901,16 @@ impl HttpInvocation {
         if bodyless && has_trailers {
             return AsgiStatus::Protocol;
         }
-        let max_fields = usize::try_from(self.capacities.max_response_header_fields).unwrap_or(64);
-        let max_bytes =
-            usize::try_from(self.capacities.max_response_header_bytes).unwrap_or(16_384);
+        let (max_fields, max_bytes) = match validated_header_limits(&self.capacities) {
+            Ok(limits) => limits,
+            Err(status) => return status,
+        };
+        let Ok(frames_cap) = usize::try_from(self.capacities.body_frames_per_request) else {
+            return AsgiStatus::Config;
+        };
+        if frames_cap == 0 {
+            return AsgiStatus::Config;
+        }
         let headers = match unsafe {
             parse_and_validate_headers(
                 headers_ptr,
@@ -995,8 +936,6 @@ impl HttpInvocation {
             return AsgiStatus::Protocol;
         };
 
-        let frames_cap =
-            usize::try_from(self.capacities.body_frames_per_request.max(1)).unwrap_or(1);
         let response_body = if self.is_head_request || bodyless {
             guard.body_tx = None;
             Body::empty()
@@ -1154,9 +1093,10 @@ impl HttpInvocation {
         header_count: usize,
         more_trailers: bool,
     ) -> AsgiStatus {
-        let max_fields = usize::try_from(self.capacities.max_response_header_fields).unwrap_or(64);
-        let max_bytes =
-            usize::try_from(self.capacities.max_response_header_bytes).unwrap_or(16_384);
+        let (max_fields, max_bytes) = match validated_header_limits(&self.capacities) {
+            Ok(limits) => limits,
+            Err(status) => return status,
+        };
         let trailers = match unsafe {
             parse_and_validate_headers(
                 headers_ptr,
@@ -1246,9 +1186,10 @@ impl HttpInvocation {
         if bodyless && !bytes.is_empty() {
             return AsgiStatus::Protocol;
         }
-        let max_fields = usize::try_from(self.capacities.max_response_header_fields).unwrap_or(64);
-        let max_bytes =
-            usize::try_from(self.capacities.max_response_header_bytes).unwrap_or(16_384);
+        let (max_fields, max_bytes) = match validated_header_limits(&self.capacities) {
+            Ok(limits) => limits,
+            Err(status) => return status,
+        };
         let headers = match unsafe {
             parse_and_validate_headers(
                 headers_ptr,
@@ -1372,8 +1313,12 @@ impl HttpInvocation {
             return false;
         }
 
-        let max_chunk =
-            usize::try_from(self.capacities.max_body_chunk_bytes.max(1)).unwrap_or(65_536);
+        let Ok(max_chunk) = usize::try_from(self.capacities.max_body_chunk_bytes) else {
+            return false;
+        };
+        if max_chunk == 0 {
+            return false;
+        }
 
         loop {
             let Some(body) = guard.inbound_body.as_mut() else {
@@ -1473,6 +1418,13 @@ impl AsgiInvocation {
             tag: InvocationTag::Live,
             scope,
             body: InvocationBody::Http(http),
+        }
+    }
+
+    /// Trigger graceful `1001 Going Away` shutdown on a WebSocket invocation when the host stops.
+    pub fn request_ws_shutdown(&self) {
+        if let InvocationBody::WebSocket(ws) = &self.body {
+            ws.request_server_shutdown();
         }
     }
 

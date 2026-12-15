@@ -1,8 +1,8 @@
 use crate::NativeError;
+use crate::demand::{PartitionDemand, fixed_vector_demand, slot_pool_demand};
 use effect::memory::{
     Buffer, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SlotLease, SlotPool,
 };
-use effect::{Defect, LibraryDefect};
 #[cfg(feature = "server")]
 use opentelemetry::propagation::Extractor;
 use opentelemetry::propagation::Injector;
@@ -40,6 +40,32 @@ impl PreparedPropagationCapacity {
         SlotPool::<Carrier>::storage_bytes(self.carriers.get())?
             .checked_add(total.checked_mul(self.carriers.get())?)
     }
+
+    /// Exact fresh-partition demand for [`PreparedPropagationCarriers::prepare`],
+    /// including region allocator headers, block rounding, and worst-case sequential
+    /// alignment padding for the carrier pool and per-carrier text, field, and value tables.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested
+    /// carrier, field, value, or text backing cannot be represented.
+    pub fn partition_demand(self) -> Result<PartitionDemand, MemoryError> {
+        let text_layout =
+            Layout::array::<u8>(self.bytes.get()).map_err(|_| MemoryError::InvalidLayout)?;
+        let per_carrier = PartitionDemand::for_layout(text_layout)?
+            .checked_add(fixed_vector_demand::<Field>(self.fields.get())?)?
+            .checked_add(fixed_vector_demand::<Range<usize>>(self.values.get())?)?;
+        slot_pool_demand::<Carrier>(self.carriers.get())?
+            .checked_add(per_carrier.checked_mul(self.carriers.get())?)
+    }
+
+    /// Exact fresh-partition byte capacity for [`PreparedPropagationCarriers::prepare`].
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the requested
+    /// carrier, field, value, or text backing cannot be represented.
+    pub fn partition_bytes(self) -> Result<Bytes, MemoryError> {
+        Ok(self.partition_demand()?.partition_bytes)
+    }
 }
 
 /// Startup-provisioned scratch owners for selected native propagation.
@@ -49,6 +75,12 @@ pub struct PreparedPropagationCarriers {
 }
 
 impl PreparedPropagationCarriers {
+    /// Exact frame layout required to retain [`Self`] inside a [`effect::memory::FramePool`].
+    #[must_use]
+    pub const fn control_frame_layout() -> Layout {
+        Layout::new::<Self>()
+    }
+
     /// Allocate actual carrier records and text backing in the selected region.
     ///
     /// # Errors
@@ -73,7 +105,7 @@ impl PreparedPropagationCarriers {
     /// Admit one operation’s backing before constructing or publishing its payload.
     pub(super) fn reserve(&self) -> Result<CarrierLease, NativeError> {
         Ok(CarrierLease {
-            carrier: self.carriers.checkout().map_err(capacity_error)?,
+            carrier: self.carriers.checkout().map_err(NativeError::Memory)?,
             refusal: None,
         })
     }
@@ -174,7 +206,7 @@ impl CarrierLease {
     /// Commit successfully staged fields to the destination, or forward the native log record to the wrapped processor.
     pub(super) fn emit(&self, output: &mut dyn Injector) -> Result<(), NativeError> {
         if let Some(error) = self.refusal {
-            return Err(capacity_error(error));
+            return Err(NativeError::Memory(error));
         }
         for field in self.carrier.fields.as_slice() {
             if let Some((key, value)) = self
@@ -192,7 +224,7 @@ impl CarrierLease {
     #[cfg(feature = "server")]
     /// Capture incoming HTTP headers in the carrier and retain any capacity refusal.
     pub(super) fn capture_headers(&mut self, headers: &http::HeaderMap) -> Result<(), NativeError> {
-        self.stage_headers(headers).map_err(capacity_error)
+        self.stage_headers(headers).map_err(NativeError::Memory)
     }
 
     #[cfg(feature = "server")]
@@ -279,9 +311,4 @@ impl Extractor for CarrierLease {
                 .collect(),
         )
     }
-}
-
-/// Translate physical storage refusal into the adapter’s bounded-capacity error.
-const fn capacity_error(_: MemoryError) -> NativeError {
-    NativeError::Native(Defect::library(LibraryDefect::ProviderCapacityFull))
 }

@@ -37,9 +37,6 @@ pub const MEDIA_STATUS_READY: &str = "ready";
 /// An archived media status.
 pub const MEDIA_STATUS_ARCHIVED: &str = "archived";
 
-/// The default media library page size.
-pub const DEFAULT_MEDIA_LIBRARY_PAGE_SIZE: i64 = 24;
-
 /// The newest-first media sort.
 pub const MEDIA_SORT_NEWEST: &str = "newest";
 /// The oldest-first media sort.

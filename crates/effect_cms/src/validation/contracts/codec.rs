@@ -209,7 +209,12 @@ pub(super) fn nullable(codec: ContractCodec) -> ContractCodec {
     codec! {
         transform_pure;
         source: json_nullable(codec),
-        decode: |value| Ok(value.unwrap_or(JsonValue::Null)),
+        decode: |value| {
+            let Some(present) = value else {
+                return Ok(JsonValue::Null);
+            };
+            Ok(present)
+        },
         encode: |value| {
             if matches!(value, JsonValue::Null) {
                 Ok(None)
@@ -369,9 +374,8 @@ fn required_presence(
         if object.contains_key(*name) {
             continue;
         }
-        let segment: Arc<str> = Arc::from(*name);
-        let missing = SchemaIssue::new(SchemaIssueKind::MissingField(Arc::clone(&segment)))
-            .at(IssueSegment::Field(segment));
+        let missing = SchemaIssue::new(SchemaIssueKind::StaticMissingField(name))
+            .at(IssueSegment::StaticField(name));
         if active.errors == SchemaErrorMode::First {
             if let Some(budget) = budget.as_ref() {
                 let before = budget.used();
@@ -398,10 +402,12 @@ fn required_presence(
         }
         issues.push(missing);
     }
-    match issues.len() {
-        0 => Ok(JsonValue::Object(serde_json::Map::new())),
-        1 => Err(issues.remove(0)),
-        _ => Err(SchemaIssue::new(SchemaIssueKind::Multiple).with_children(issues)),
+    if issues.len() > 1 {
+        Err(SchemaIssue::new(SchemaIssueKind::Multiple).with_children(issues))
+    } else if let Some(issue) = issues.pop() {
+        Err(issue)
+    } else {
+        Ok(JsonValue::Object(serde_json::Map::new()))
     }
 }
 

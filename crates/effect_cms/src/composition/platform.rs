@@ -223,6 +223,7 @@ pub struct MediaAssetServiceBinder<E: Send + 'static, R: Send + Sync + 'static> 
     service: Arc<dyn media::runtime::MediaAssetService<E, R> + Send + Sync>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> MediaAssetServiceBinder<E, R> {
+    #[must_use]
     /// Retain the media service for delegation into validation and command binding maps.
     pub fn new(service: Arc<dyn media::runtime::MediaAssetService<E, R> + Send + Sync>) -> Self {
         Self { service }

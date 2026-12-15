@@ -166,9 +166,9 @@ struct _Frame(ImplicitlyCopyable):
 
 
 struct _Document(Movable):
-    var nodes: BufferLease
-    var text: ByteBuffer
-    var stack: BufferLease
+    var nodes: Optional[BufferLease]
+    var text: Optional[ByteBuffer]
+    var stack: Optional[BufferLease]
     var used: Int
     var _growing: Optional[PreparedMemory]
 
@@ -195,14 +195,46 @@ struct _Document(Movable):
         self.used = 0
         self._growing = None
 
+    def __init__(out self, *, var growing: PreparedMemory):
+        self.nodes = None
+        self.text = None
+        self.stack = None
+        self.used = 0
+        self._growing = growing^
+
     @staticmethod
     def growing(memory: PreparedMemory) raises MemoryError -> Self:
-        var document = Self(memory, PreparedJsonParserCapacity(4, 8, 1))
-        document._growing = memory.try_clone()
-        return document^
+        return Self(growing=memory.try_clone())
+
+    def node_capacity(self) -> Int:
+        if not self.nodes:
+            return 0
+        return len(self.nodes.value()) // size_of[_Node]()
+
+    def text_len(self) -> Int:
+        if not self.text:
+            return 0
+        return len(self.text.value())
+
+    def stack_capacity(self) -> Int:
+        if not self.stack:
+            return 0
+        return len(self.stack.value()) // size_of[_Frame]()
+
+    def clear_text(mut self):
+        if self.text:
+            self.text.value().clear()
+
+    def extend_text(
+        mut self, bytes: Span[mut=False, UInt8, _]
+    ) raises MemoryError:
+        if len(bytes) == 0:
+            return
+        self.reserve_text(_checked_add(self.text_len(), len(bytes)))
+        self.text.value().extend(bytes)
 
     def reserve_nodes(mut self, needed: Int) raises MemoryError:
-        var capacity = len(self.nodes) // size_of[_Node]()
+        var capacity = self.node_capacity()
         if needed <= capacity:
             return
         if not self._growing:
@@ -227,16 +259,16 @@ struct _Document(Movable):
         )
         # SAFETY: only the initialized scalar-node prefix is copied. Both
         # backing owners remain alive until the complete copy is installed.
-        if self.used > 0:
+        if self.used > 0 and self.nodes:
             unsafe_memcpy(
                 dest=target, src=self._unsafe_node(0), count=self.used
             )
-            _ = self.nodes.address()
+            _ = self.nodes.value().address()
             _ = replacement.address()
         self.nodes = replacement^
 
     def reserve_text(mut self, needed: Int) raises MemoryError:
-        var capacity = len(self.text._storage)
+        var capacity = len(self.text.value()._storage) if self.text else 0
         if needed <= capacity:
             return
         if not self._growing:
@@ -253,13 +285,14 @@ struct _Document(Movable):
             else:
                 raise error^
         var replacement = ByteBuffer(storage^)
-        replacement.extend(self.text.as_span())
+        if self.text:
+            replacement.extend(self.text.value().as_span())
         self.text = replacement^
 
     def reserve_stack(
         mut self, needed: Int, initialized: Int
     ) raises MemoryError:
-        var capacity = len(self.stack) // size_of[_Frame]()
+        var capacity = self.stack_capacity()
         if needed <= capacity:
             return
         if not self._growing:
@@ -279,15 +312,15 @@ struct _Document(Movable):
                 )
             else:
                 raise error^
-        var previous = Pointer[_Frame, MutUntrackedOrigin](
-            unsafe_from_address=self.stack.address()
-        )
-        var target = Pointer[_Frame, MutUntrackedOrigin](
-            unsafe_from_address=replacement.address()
-        )
-        if initialized > 0:
+        if initialized > 0 and self.stack:
+            var previous = Pointer[_Frame, MutUntrackedOrigin](
+                unsafe_from_address=self.stack.value().address()
+            )
+            var target = Pointer[_Frame, MutUntrackedOrigin](
+                unsafe_from_address=replacement.address()
+            )
             unsafe_memcpy(dest=target, src=previous, count=initialized)
-            _ = self.stack.address()
+            _ = self.stack.value().address()
             _ = replacement.address()
         self.stack = replacement^
 
@@ -295,15 +328,11 @@ struct _Document(Movable):
         # SAFETY obligation on this private primitive: index names one admitted
         # node. Public readers check it; parser checks before initialization.
         return Pointer[_Node, MutUntrackedOrigin](
-            unsafe_from_address=self.nodes.address()
+            unsafe_from_address=self.nodes.value().address()
         ).unsafe_offset(index)
 
     def read(self, index: Int) raises SchemaIssue -> _Node:
-        if (
-            index < 0
-            or index >= self.used
-            or index >= len(self.nodes) // size_of[_Node]()
-        ):
+        if index < 0 or index >= self.used or index >= self.node_capacity():
             raise SchemaIssue(SchemaIssueKind.invalid_definition)
         # SAFETY: initialized nodes occupy exactly the prefix checked above.
         return self._unsafe_node(index)[]
@@ -311,14 +340,17 @@ struct _Document(Movable):
     def text_span(
         self, start: Int, length: Int
     ) raises SchemaIssue -> Span[mut=False, UInt8, origin_of(self)]:
+        var current = self.text_len()
         if (
             start < 0
             or length < 0
-            or start > len(self.text)
-            or length > len(self.text) - start
+            or start > current
+            or length > current - start
         ):
             raise SchemaIssue(SchemaIssueKind.invalid_definition)
-        var text = self.text.as_span()
+        if not self.text:
+            return Span[mut=False, UInt8, origin_of(self)]()
+        var text = self.text.value().as_span()
         # SAFETY: self retains the byte allocation, and the range is checked.
         return Span(
             unsafe_ptr=Pointer[UInt8, origin_of(self)](
@@ -506,7 +538,7 @@ struct PreparedJsonParserPool(Movable):
         except error:
             raise SchemaIssue.limit(SchemaResource.RepresentationChecks)
         document.value().used = 0
-        document.value().text.clear()
+        document.value().clear_text()
         # SAFETY: document^ is explicitly consumed only after all parser accesses
         # below. The parser is lexical and stores no owner-erased input capture.
         var parser = _Parser[origin](
@@ -578,7 +610,7 @@ struct PreparedJsonParserPool(Movable):
         except error:
             raise SchemaIssue.backing(error)
         document.value().used = 0
-        document.value().text.clear()
+        document.value().clear_text()
         var parser = _Parser(
             input,
             Pointer[_Document, MutUntrackedOrigin](
@@ -1140,7 +1172,7 @@ struct _Parser[origin: ImmOrigin](Movable):
     def _frame(self, index: Int) -> Pointer[_Frame, MutUntrackedOrigin]:
         # SAFETY: every caller checks stack bounds before initializing/reading.
         return Pointer[_Frame, MutUntrackedOrigin](
-            unsafe_from_address=self._unsafe_document[].stack.address(),
+            unsafe_from_address=self._unsafe_document[].stack.value().address(),
         ).unsafe_offset(index)
 
     def _syntax(self) -> SchemaIssue:
@@ -1178,9 +1210,9 @@ struct _Parser[origin: ImmOrigin](Movable):
             return
         try:
             self._unsafe_document[].reserve_text(
-                _checked_add(len(self._unsafe_document[].text), 1)
+                _checked_add(self._unsafe_document[].text_len(), 1)
             )
-            self._unsafe_document[].text.append(byte)
+            self._unsafe_document[].text.value().append(byte)
         except error:
             raise SchemaIssue.backing(error)
 
@@ -1208,9 +1240,9 @@ struct _Parser[origin: ImmOrigin](Movable):
             return
         try:
             self._unsafe_document[].reserve_text(
-                _checked_add(len(self._unsafe_document[].text), count)
+                _checked_add(self._unsafe_document[].text_len(), count)
             )
-            self._unsafe_document[].text.extend(bytes)
+            self._unsafe_document[].text.value().extend(bytes)
         except error:
             raise SchemaIssue.backing(error)
 
@@ -1248,7 +1280,7 @@ struct _Parser[origin: ImmOrigin](Movable):
         if self._read() != UInt8(34):
             raise self._syntax()
         var wire_start = self._position
-        var start = len(self._unsafe_document[].text)
+        var start = self._unsafe_document[].text_len()
         var input_len = len(self._input)
         while True:
             var run_start = self._position
@@ -1281,7 +1313,7 @@ struct _Parser[origin: ImmOrigin](Movable):
                         SchemaIssueKind.invalid_utf8,
                         wire_start + error.valid_up_to(),
                     )
-                return start, len(self._unsafe_document[].text) - start
+                return start, self._unsafe_document[].text_len() - start
             if byte < UInt8(32):
                 raise self._syntax()
             var escaped = self._read()
@@ -1358,7 +1390,7 @@ struct _Parser[origin: ImmOrigin](Movable):
             self._digits()
             if begin == self._position:
                 raise self._syntax()
-        var start = len(self._unsafe_document[].text)
+        var start = self._unsafe_document[].text_len()
         self._write_span(
             Span(
                 unsafe_ptr=self._input.unsafe_ptr().unsafe_offset(first),
@@ -1722,7 +1754,7 @@ struct _Parser[origin: ImmOrigin](Movable):
             var node = self._unsafe_document[].read(cursor)
             if node.parent < 0:
                 break
-            if count >= len(self._unsafe_document[].stack) // size_of[_Frame]():
+            if count >= self._unsafe_document[].stack_capacity():
                 raise SchemaIssue.backing(MemoryError(MemoryError.NoSlot))
             self._frame(count).unsafe_write(_Frame(cursor, 0, 0))
             count += 1

@@ -116,6 +116,12 @@ pub struct RunObserver<A: Send + 'static, E: Send + 'static> {
 /// Driver and single-consumer observer sharing one completion owner.
 type RunPair<A, E> = (RunDriver<A, E>, RunObserver<A, E>);
 
+/// Exact layout of the shared completion cell reserved by `owned_in` for `(A, E)`.
+#[must_use]
+pub const fn completion_layout<A, E>() -> std::alloc::Layout {
+    std::alloc::Layout::new::<Completion<A, E>>()
+}
+
 /// Reserve the future and completion storage, returning its driver and outcome observer.
 ///
 /// # Errors

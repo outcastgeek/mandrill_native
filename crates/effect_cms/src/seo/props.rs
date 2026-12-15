@@ -21,8 +21,8 @@
 //!   declared filter values; a repeated multi-all filter contributes its normalized
 //!   values in order.
 //! - Hreflang alternates are built for each non-blank language in the supplied order;
-//!   `x-default` uses the `en` path prefix, and an absent request yields no
-//!   alternates.
+//!   `x-default` uses the caller-supplied default language path prefix, and an absent
+//!   request yields no alternates.
 //!
 //! # Effects
 //!
@@ -30,6 +30,8 @@
 //! read and no capability is resolved after construction.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use effect_server::Request;
@@ -42,15 +44,61 @@ use crate::definitions::{
 };
 use crate::localization::TranslateKeyFunc;
 use crate::queries::{
-    DEFAULT_MAX_FILTER_VALUES, FilterValueOptions, QueryService, QueryValues, ResourceListQuery,
+    FilterValueOptions, QueryError, QueryService, QueryValues, ResourceListQuery,
     SEARCH_QUERY_PARAM, SORT_QUERY_PARAM, filter_query_param, normalize_filter_values,
     resource_filter_mode, resource_url_with_query,
 };
+use crate::text_format::TextFormatError;
 
 use super::structured::{
     ItemListEntry, MetaTag, StructuredVideo, collection_list_json_ld_blocks, video_open_graph_meta,
     video_twitter_card, video_twitter_meta,
 };
+
+/// Typed failure returned when filtered-list SEO text projection violates a query or formatting bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FilteredSEOError {
+    /// Normalizing multi-value filter selections exceeded the configured limit.
+    Query(
+        /// Underlying query normalization error.
+        QueryError,
+    ),
+    /// Formatting the translated SEO pattern exceeded the configured width limit or failed to write.
+    Format(
+        /// Underlying text formatting error.
+        TextFormatError,
+    ),
+}
+
+impl fmt::Display for FilteredSEOError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Query(error) => fmt::Display::fmt(error, formatter),
+            Self::Format(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for FilteredSEOError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Query(error) => Some(error),
+            Self::Format(error) => Some(error),
+        }
+    }
+}
+
+impl From<QueryError> for FilteredSEOError {
+    fn from(error: QueryError) -> Self {
+        Self::Query(error)
+    }
+}
+
+impl From<TextFormatError> for FilteredSEOError {
+    fn from(error: TextFormatError) -> Self {
+        Self::Format(error)
+    }
+}
 
 /// One hreflang alternate link.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -235,6 +283,10 @@ pub struct ResourceFilteredSEOInput<C> {
     pub filter_labels: BTreeMap<ResourceFilterKey, String>,
     /// The translation port.
     pub translate_key: Option<TranslateKeyFunc<C>>,
+    /// Optional explicit upper bound on multi-value filter items; `None` imposes no artificial cap.
+    pub max_filter_values: Option<NonZeroUsize>,
+    /// Optional explicit upper bound on percent-format width; `None` imposes no artificial cap beyond `usize::MAX`.
+    pub max_format_width: Option<usize>,
 }
 
 /// Aggregates the SEO projection inputs used by page composition.
@@ -328,14 +380,24 @@ pub fn collection_seo_props(input: CollectionSEOPropsInput) -> SEOProps {
 }
 
 /// Apply the filtered-list title pattern.
-#[must_use]
-pub fn resource_filtered_list_seo_title<C>(input: &ResourceFilteredSEOInput<C>) -> String {
+///
+/// # Errors
+/// Returns [`FilteredSEOError::Query`] if filter value normalization exceeds `max_filter_values`,
+/// or [`FilteredSEOError::Format`] if pattern width exceeds `max_format_width` or formatting fails.
+pub fn resource_filtered_list_seo_title<C>(
+    input: &ResourceFilteredSEOInput<C>,
+) -> Result<String, FilteredSEOError> {
     filtered_seo_text(input, &input.base_title, "contentmgmt.seo.filtered_title")
 }
 
 /// Apply the filtered-list description pattern.
-#[must_use]
-pub fn resource_filtered_list_seo_description<C>(input: &ResourceFilteredSEOInput<C>) -> String {
+///
+/// # Errors
+/// Returns [`FilteredSEOError::Query`] if filter value normalization exceeds `max_filter_values`,
+/// or [`FilteredSEOError::Format`] if pattern width exceeds `max_format_width` or formatting fails.
+pub fn resource_filtered_list_seo_description<C>(
+    input: &ResourceFilteredSEOInput<C>,
+) -> Result<String, FilteredSEOError> {
     filtered_seo_text(
         input,
         &input.base_description,
@@ -348,46 +410,55 @@ pub fn resource_filtered_list_seo_description<C>(input: &ResourceFilteredSEOInpu
 /// The base text is trimmed. A blank base is still the fallback value. The pattern is
 /// consulted only for a filtered query with a translation port, and a blank pattern
 /// or one that returns the key unchanged falls back to the base text.
-fn filtered_seo_text<C>(input: &ResourceFilteredSEOInput<C>, base: &str, key: &str) -> String {
+fn filtered_seo_text<C>(
+    input: &ResourceFilteredSEOInput<C>,
+    base: &str,
+    key: &str,
+) -> Result<String, FilteredSEOError> {
     let base = base.trim();
     if !input.query.filtered() {
-        return base.to_owned();
+        return Ok(base.to_owned());
     }
     let Some(translate) = input.translate_key.as_ref() else {
-        return base.to_owned();
+        return Ok(base.to_owned());
     };
-    let filter_text = resource_filtered_seo_filter_text(&input.query, &input.filter_labels);
+    let filter_text = resource_filtered_seo_filter_text(
+        &input.query,
+        &input.filter_labels,
+        input.max_filter_values,
+    )?;
     if filter_text.is_empty() {
-        return base.to_owned();
+        return Ok(base.to_owned());
     }
     let pattern = translate(&input.context, key);
     let pattern = pattern.trim();
     if pattern.is_empty() || pattern == key {
-        return base.to_owned();
+        return Ok(base.to_owned());
     }
-    format_filtered_pattern(pattern, base, &filter_text)
-        .trim()
-        .to_owned()
+    let max_width = input.max_format_width.unwrap_or(usize::MAX);
+    let formatted = format_filtered_pattern(pattern, base, &filter_text, max_width)?;
+    Ok(formatted.trim().to_owned())
 }
 
 /// Join the selected filter values into the display text used by the patterns.
 ///
 /// Each stored value collection is normalized (trimmed, deduplicated, sorted and
-/// capped by the query owner's filter options) and joined with `, `. A declared label
+/// validated against the query owner's filter options) and joined with `, `. A declared label
 /// prefixes the joined values when it is not blank, and the parts are joined with
 /// `; `.
 fn resource_filtered_seo_filter_text(
     query: &ResourceListQuery,
     labels: &BTreeMap<ResourceFilterKey, String>,
-) -> String {
+    max_filter_values: Option<NonZeroUsize>,
+) -> Result<String, QueryError> {
     let options = FilterValueOptions {
         sort: true,
         lowercase: false,
-        max_values: DEFAULT_MAX_FILTER_VALUES,
+        max_values: max_filter_values,
     };
     let mut parts: Vec<String> = Vec::new();
     for (key, selected) in &query.filter_values {
-        let values = normalize_filter_values(selected, &options);
+        let values = normalize_filter_values(selected, &options)?;
         if values.is_empty() {
             continue;
         }
@@ -403,50 +474,61 @@ fn resource_filtered_seo_filter_text(
             parts.push(format!("{label}: {value_text}"));
         }
     }
-    parts.join("; ")
+    Ok(parts.join("; "))
 }
 
 /// Format the two supplied strings through the shared percent-format boundary.
-fn format_filtered_pattern(pattern: &str, base: &str, filter_text: &str) -> String {
-    crate::text_format::format_strings(pattern, &[base, filter_text])
+fn format_filtered_pattern(
+    pattern: &str,
+    base: &str,
+    filter_text: &str,
+    max_width: usize,
+) -> Result<String, TextFormatError> {
+    crate::text_format::format_strings(pattern, &[base, filter_text], max_width)
 }
 
 /// Build the filtered-list canonical URL.
 ///
 /// The request is accepted for the resolver contract and is not read; the admitted
 /// query's encoded values are appended to the supplied base path.
-#[must_use]
+///
+/// # Errors
+/// Returns [`QueryError`] if normalizing any multi-all filter exceeds `max_filter_values`.
 pub fn resource_filtered_canonical_url(
     _request: &Request,
     base_path: &str,
     query: &ResourceListQuery,
     filter_definitions: &[ResourceFilterDefinition],
-) -> String {
-    resource_url_with_query(
-        base_path,
-        &resource_filtered_query_values(query, filter_definitions),
-    )
+    max_filter_values: Option<NonZeroUsize>,
+) -> Result<String, QueryError> {
+    let values = resource_filtered_query_values(query, filter_definitions, max_filter_values)?;
+    Ok(resource_url_with_query(base_path, &values))
 }
 
 /// Build the filtered-list hreflang alternates.
 ///
-/// A blank language is skipped. `x-default` uses the `en` path prefix. An absent
-/// request yields no alternates. The base URL keeps the request host; the
-/// direct transport TLS fact takes precedence. Otherwise a recognized forwarded
-/// protocol selects the scheme, with `http` as the fallback.
-#[must_use]
+/// A blank language is skipped. `x-default` uses `default_language` as its path prefix
+/// (and is skipped when `default_language` is blank). An absent request yields no
+/// alternates. The base URL keeps the request host; the direct transport TLS fact takes
+/// precedence. Otherwise a recognized forwarded protocol selects the scheme, with `http`
+/// as the fallback.
+///
+/// # Errors
+/// Returns [`QueryError`] if normalizing any multi-all filter exceeds `max_filter_values`.
 pub fn resource_filtered_hreflangs(
     request: Option<&Request>,
     path_without_lang: &str,
     query: &ResourceListQuery,
     filter_definitions: &[ResourceFilterDefinition],
     langs: &[String],
-) -> Vec<Hreflang> {
+    default_language: &str,
+    max_filter_values: Option<NonZeroUsize>,
+) -> Result<Vec<Hreflang>, QueryError> {
     let Some(request) = request else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let path_without_lang = ensure_leading_slash(path_without_lang);
-    let values = resource_filtered_query_values(query, filter_definitions);
+    let values = resource_filtered_query_values(query, filter_definitions, max_filter_values)?;
     let base_url = request_base_url(Some(request));
     let mut hreflangs = Vec::with_capacity(langs.len());
     for lang in langs {
@@ -454,14 +536,22 @@ pub fn resource_filtered_hreflangs(
         if lang.is_empty() {
             continue;
         }
-        let path_lang = if lang == "x-default" { "en" } else { lang };
-        let path = format!("/{}{}", path_lang.trim_matches('/'), path_without_lang);
+        let path_lang = if lang == "x-default" {
+            default_language.trim()
+        } else {
+            lang
+        };
+        let path_lang = path_lang.trim_matches('/');
+        if path_lang.is_empty() {
+            continue;
+        }
+        let path = format!("/{path_lang}{path_without_lang}");
         hreflangs.push(Hreflang {
             lang: lang.to_owned(),
             url: format!("{base_url}{}", resource_url_with_query(&path, &values)),
         });
     }
-    hreflangs
+    Ok(hreflangs)
 }
 
 /// Encode the admitted query's search, sort and filter values.
@@ -470,11 +560,14 @@ pub fn resource_filtered_hreflangs(
 /// contributes its query parameter: search/sort filters mirror the corresponding
 /// query field, a multi-all filter contributes its normalized values when any exist,
 /// and every other filter contributes its trimmed single value when it is not blank.
-#[must_use]
+///
+/// # Errors
+/// Returns [`QueryError`] if normalizing any multi-all filter exceeds `max_filter_values`.
 pub fn resource_filtered_query_values(
     query: &ResourceListQuery,
     filter_definitions: &[ResourceFilterDefinition],
-) -> QueryValues {
+    max_filter_values: Option<NonZeroUsize>,
+) -> Result<QueryValues, QueryError> {
     let mut values = QueryValues::new();
     let search = query.search.trim();
     if !search.is_empty() {
@@ -506,9 +599,9 @@ pub fn resource_filtered_query_values(
                         &FilterValueOptions {
                             sort: true,
                             lowercase: false,
-                            max_values: DEFAULT_MAX_FILTER_VALUES,
+                            max_values: max_filter_values,
                         },
-                    );
+                    )?;
                     if !filter_values.is_empty() {
                         values.insert(param.into(), filter_values);
                     }
@@ -522,7 +615,7 @@ pub fn resource_filtered_query_values(
             }
         }
     }
-    values
+    Ok(values)
 }
 
 /// Project an SEO view model into render props.
@@ -563,7 +656,9 @@ pub fn seo_props_from_view_model(
     props
 }
 
+/// Borrowed query factory for synchronous SEO page projection.
 type SeoPageQuery<'a, Query> = dyn Fn(&Request, &ResourceKind) -> Query + 'a;
+/// Borrowed page renderer for synchronous SEO page projection.
 type SeoPageRenderer<'a, Query, Page, RenderError> =
     dyn Fn(&Request, &ResourceKind, Query) -> Result<Option<Page>, RenderError> + 'a;
 

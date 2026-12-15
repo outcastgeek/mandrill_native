@@ -96,6 +96,7 @@ where
 {
     Arc::new(move |execution, owner, router, mounter| {
         effect_map! {
+            storage: &execution.storage,
             program: crate::cms! {
                 register_routes;
                 service: service,

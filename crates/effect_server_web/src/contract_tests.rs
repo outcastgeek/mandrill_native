@@ -35,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-/// Two workers are the existing TokioTasks adapter's minimum parallel provider.
+/// Two workers are the existing `TokioTasks` adapter's minimum parallel provider.
 const FIXTURE_WORKERS: usize = 2;
 /// The availability case admits two independently scheduled probe workers.
 const FIXTURE_PROBE_PARALLELISM: usize = 2;
@@ -100,7 +100,7 @@ fn environment()
         Arc::new(Environment {
             clock: TokioClock::new(runtime),
             tasks,
-            request,
+            request: request?,
         }),
     ))
 }
@@ -243,23 +243,27 @@ fn local_admission_and_scope_permit() -> Result<(), Box<dyn std::error::Error>> 
     assert!(control.decision(AdmissionClass::Mutation).is_err());
     let (runtime, env) = environment()?;
     let admission = SessionAdmission::new(NonZeroUsize::MIN);
-    let selected = admission.clone();
+    let selected = admission.try_clone()?;
     let funding = TestExecution::new(WebError::Memory)?;
+    let acquire_storage = funding.storage.try_clone()?;
     let owned = effect_scope! {
-    storage: &funding.storage, execution: &funding.execution,
-    body: move |scope| {
-            let owner = selected.clone();
+        storage: &funding.storage, execution: &funding.execution,
+        body: move |scope| {
+            let owner = match selected.try_clone() {
+                Ok(owner) => owner,
+                Err(error) => return Effect::construction_refused(&acquire_storage, error),
+            };
             effect_map! {
-                program: selected
-                .acquire(scope, |_| WebError::Rejected("capacity")), map: move |()| assert_eq!(owner.active(), 1), }
+                storage: &acquire_storage,
+                program: selected.acquire(&acquire_storage, scope, |_| WebError::Rejected("capacity")),
+                map: move |()| assert_eq!(owner.active(), 1),
+            }
         },
     };
     let outcome = runtime.block_on(owned.run_with_frames(env.clone(), funding.frames));
     assert!(matches!(outcome, Exit::Success(())), "{outcome:?}");
     assert_eq!(admission.active(), 0);
-    runtime
-        .block_on(env.tasks.stop().wait())
-        .expect("provider drains");
+    runtime.block_on(env.tasks.stop()?.wait())?;
     Ok(())
 }
 /// One typed catalogue identity and argument contract, with no generic stringifier.
@@ -278,11 +282,18 @@ impl MessageContract for Greeting {
     /// Exact argument order accepted by the template.
     const FIELDS: &'static [&'static str] = &["customer"];
 }
-/// Valid reload updates a new generation; malformed replacement preserves the
-/// previous generation and an already pinned request keeps its original text.
-#[test]
-fn catalog_reload_failure_and_request_pin() -> Result<(), Box<dyn std::error::Error>> {
-    let (runtime, env) = environment()?;
+/// Prepare regional runtime, scopes, and localization storage for catalog reload tests.
+#[allow(clippy::type_complexity)]
+fn prepare_localization_fixture() -> Result<
+    (
+        effect::memory::Memory<'static>,
+        effect::memory::RunFrames,
+        effect::PreparedScopedExecution<LocalizationError>,
+        crate::localization::LocalizationRuntimeMemory<Messages>,
+        effect::EffectConstruction<Environment, LocalizationError>,
+    ),
+    Box<dyn std::error::Error>,
+> {
     const REGION: effect::memory::RegionId = effect::memory::RegionId(182);
     let bytes = effect::memory::Bytes::new(32 * 1024 * 1024);
     let memory = effect::memory::MemoryPlan::new(
@@ -318,7 +329,15 @@ fn catalog_reload_failure_and_request_pin() -> Result<(), Box<dyn std::error::Er
         &memory, REGION, 1, 4, &gates, &recipes, &execution,
     )?;
     let startup = effect! {construction;pool:&recipes,on_capacity:LocalizationError::Memory,}?;
-    let _memory = memory.seal();
+    Ok((memory.seal(), frames, execution, services, startup))
+}
+
+/// Valid reload updates a new generation; malformed replacement preserves the
+/// previous generation and an already pinned request keeps its original text.
+#[test]
+fn catalog_reload_failure_and_request_pin() -> Result<(), Box<dyn std::error::Error>> {
+    let (runtime, env) = environment()?;
+    let (_memory, frames, execution, services, startup) = prepare_localization_fixture()?;
     let version = Arc::new(AtomicUsize::new(0));
     let source = version.clone();
     let culture = CultureId::new("en-CA")?;
@@ -367,24 +386,26 @@ fn catalog_reload_failure_and_request_pin() -> Result<(), Box<dyn std::error::Er
         },
         missing: MissingMessage::Fail,
     }?;
-    let request = env.request.clone();
+    let request = env.request.try_clone()?;
     let outer = startup.try_clone()?;
     let program = effect_scope! {
     storage: &outer, execution: &execution,
     body: move |scope| {
             let version = version.clone();
-            let request = request.clone();
+            let request = request.try_clone();
             effect! {
      bind;
      program: localization.scoped(scope, |error| error, &services, &startup),
      body: move |catalog| {
-                let version = version.clone(); let request = request.clone();
+                let version = version.clone(); let request = request.as_ref().map_err(|error| *error).and_then(Request::try_clone);
                 effect_future! {
                     exit_with_context; body: move |environment: Arc<Environment>, context| {
-                    let catalog = catalog.try_clone().map_err(LocalizationError::Memory); let version = version.clone(); let request = request.clone();
+                    let catalog = catalog.try_clone().map_err(LocalizationError::Memory); let version = version.clone(); let request = request.as_ref().map_err(|error| *error).and_then(Request::try_clone).map_err(LocalizationError::Memory);
                     async move {
                         let catalog=match catalog{Ok(catalog)=>catalog,Err(error)=>return Exit::Fail(error)};
-                        let Exit::Success(pinned) = context.run(catalog.for_request(request.clone()), environment.clone()).await else { return Exit::Fail(LocalizationError::Admission); };
+                        let request=match request{Ok(request)=>request,Err(error)=>return Exit::Fail(error)};
+                        let first_request=match request.try_clone(){Ok(request)=>request,Err(error)=>return Exit::Fail(LocalizationError::Memory(error))};
+                        let Exit::Success(pinned) = context.run(catalog.for_request(first_request), environment.clone()).await else { return Exit::Fail(LocalizationError::Admission); };
                         let message = match message_arguments! { message: Message::<Greeting>::new(), field("customer", String::from("Maya")); } { Ok(message) => message, Err(error) => return Exit::Fail(error) };
                         assert_eq!(pinned.text(&message).as_deref(), Ok("Ready for Maya"));
                         version.store(1, Ordering::Release);
@@ -407,9 +428,7 @@ fn catalog_reload_failure_and_request_pin() -> Result<(), Box<dyn std::error::Er
         runtime.block_on(program.run_with_frames(env.clone(), frames.try_clone()?)),
         Exit::Success(())
     ));
-    runtime
-        .block_on(env.tasks.stop().wait())
-        .expect("provider drains");
+    runtime.block_on(env.tasks.stop()?.wait())?;
     Ok(())
 }
 /// A cached finite response still executes its authorization/precondition gate on
@@ -481,21 +500,21 @@ fn finite_output_gate_before_retained_hit() -> Result<(), Box<dyn std::error::Er
                 |error| error,
             ),
      body: move |cache| {
-                let second = cache.clone();
-                let third = cache.clone();
+                let second_cache = Arc::new(cache);
                 let next_audience = next_audience.clone();
+                let first_reply = second_cache.reply();
                 effect! {
      bind;
-     program: cache.reply(),
+     program: first_reply,
      body: move |_| {
-                    let third = third.clone();
+                    let third_cache = Arc::clone(&second_cache);
                     let next_audience = next_audience.clone();
                     effect! {
      bind;
-     program: second.reply(),
+     program: second_cache.reply(),
      body: move |_| {
                         next_audience.store(1, Ordering::Release);
-                        effect_map! { program: third.reply(), map: |_| (), }
+                        effect_map! { program: third_cache.reply(), map: |_| (), }
                     },
      }
                 },
@@ -509,22 +528,22 @@ fn finite_output_gate_before_retained_hit() -> Result<(), Box<dyn std::error::Er
     assert!(matches!(outcome, Exit::Success(())));
     assert_eq!(gates.load(Ordering::Acquire), 3);
     assert_eq!(renders.load(Ordering::Acquire), 2);
-    runtime
-        .block_on(env.tasks.stop().wait())
-        .expect("provider drains");
+    runtime.block_on(env.tasks.stop()?.wait())?;
     Ok(())
 }
 /// Required readiness failure rejects traffic; optional health failure degrades;
 /// liveness remains separately classified and completed signals survive timeout.
 #[test]
 fn distinct_availability_and_deadline_results() -> Result<(), Box<dyn std::error::Error>> {
-    let (runtime, env) = environment()?;
     use crate::availability::{AvailabilityScopes, CollectionFailure, ProbeFailure};
+    let (runtime, env) = environment()?;
     let parallelism = positive(FIXTURE_PROBE_PARALLELISM)?;
+    let top = TestExecution::new(AvailabilityError::Memory)?;
     let collection = TestExecution::new(CollectionFailure::Memory)?;
     let probe = TestExecution::new(ProbeFailure::Memory)?;
     let frames = collection.frames.try_clone()?;
     let scopes = AvailabilityScopes {
+        storage: top.storage,
         collection_storage: collection.storage,
         collection_execution: collection.execution,
         probe_storage: probe.storage,
@@ -544,7 +563,7 @@ fn distinct_availability_and_deadline_results() -> Result<(), Box<dyn std::error
             // settles; the timeout then joins this loser before reporting expiry.
             effect_future! {
                 with_env; body: |_: Arc<Environment>, cancellation| async move {
-                cancellation.cancelled().await;
+                let _ = cancellation.cancelled().await;
                 false
             }, },
         );
@@ -597,8 +616,6 @@ fn distinct_availability_and_deadline_results() -> Result<(), Box<dyn std::error
         return Err("liveness did not settle".into());
     };
     assert!(live.accepting_traffic && !live.degraded);
-    runtime
-        .block_on(env.tasks.stop().wait())
-        .expect("provider drains");
+    runtime.block_on(env.tasks.stop()?.wait())?;
     Ok(())
 }

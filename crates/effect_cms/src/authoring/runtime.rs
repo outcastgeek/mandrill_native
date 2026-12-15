@@ -32,12 +32,12 @@ use effect::{
 };
 use effect_server::{BodyStatus, ByteFormData, Reply, Request, ServerError, reply};
 
-use super::contracts::AuthoringLanguageNormalizer;
 use super::contracts::{
-    AuthoringAccessCheck, AuthoringHandlerError, AuthoringStatusTextFunc,
-    AuthoringTranslationError, AuthoringTranslationField, AuthoringTranslationPatchOptions,
-    AuthoringTranslationRequest, AuthoringTranslationSignals, AuthoringTranslator,
-    LocalizedAuthoringTranslationPatchDefaults, PatchOptionsFunc, SignalsForWidgetFunc,
+    AuthoringAccessCheck, AuthoringConfigError, AuthoringHandlerError, AuthoringLanguageNormalizer,
+    AuthoringStatusTextFunc, AuthoringTranslationError, AuthoringTranslationField,
+    AuthoringTranslationPatchOptions, AuthoringTranslationRequest, AuthoringTranslationSignals,
+    AuthoringTranslator, LocalizedAuthoringTranslationPatchDefaults, PatchOptionsFunc,
+    SignalsForWidgetFunc,
 };
 use super::patch::{
     AuthoringTranslationPatch, authoring_translation_failure_patch,
@@ -60,9 +60,6 @@ use crate::routing::{RouteHandler, translate as translate_key};
 /// A completed authoring reply effect with its existing handler error channel.
 type AuthoringReplyEffect<A, T, R> =
     Effect<Reply<AuthoringHandlerError<A, T>, R>, AuthoringHandlerError<A, T>, R>;
-
-/// The default localized authoring translation deadline.
-pub const DEFAULT_AUTHORING_TRANSLATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The ready-label key.
 pub const AUTHORING_TRANSLATION_READY_LABEL_KEY: &str = "localized_tabs.auto_translate_ready";
@@ -99,7 +96,7 @@ where
     pub translation_scopes: AuthoringTranslationScopes<T, R>,
     /// The consumer's translation callback; absent keeps the unavailable branch.
     pub translator: Option<AuthoringTranslator<T, R>>,
-    /// The per-target deadline; zero performs the call without a deadline.
+    /// The explicit positive per-target deadline; zero is rejected with [`AuthoringConfigError::InvalidTimeout`].
     pub timeout: Duration,
     /// The consumer's access decision.
     pub require_access: Option<AuthoringAccessCheck<A, T, R>>,
@@ -113,8 +110,8 @@ where
     pub unavailable_status_text: Option<AuthoringStatusTextFunc>,
     /// Resolves the failed status text.
     pub failed_status_text: Option<AuthoringStatusTextFunc>,
-    /// The source's status code for a failed response write.
-    pub internal_error_status_code: u16,
+    /// The validated response status used when precommit response delivery fails.
+    pub internal_error_status: BodyStatus,
     /// Optional native consumer write boundary.
     pub deliver_patch: Option<AuthoringPatchDelivery<A, T, R>>,
     /// The native form-read policy.
@@ -134,7 +131,7 @@ where
     pub translation_scopes: AuthoringTranslationScopes<T, R>,
     /// The consumer's translation callback; absent keeps the unavailable branch.
     pub translator: Option<AuthoringTranslator<T, R>>,
-    /// The per-target deadline; zero selects the local default.
+    /// The explicit positive per-target deadline; zero is rejected with [`AuthoringConfigError::InvalidTimeout`].
     pub timeout: Duration,
     /// The consumer's access decision.
     pub require_access: Option<AuthoringAccessCheck<A, T, R>>,
@@ -142,8 +139,8 @@ where
     pub translate_key: Option<TranslateKeyFunc<Request>>,
     /// The caller's language normalizer.
     pub normalize_language: Option<AuthoringLanguageNormalizer>,
-    /// The source's status code for a failed response write.
-    pub internal_error_status_code: u16,
+    /// The validated response status used when precommit response delivery fails.
+    pub internal_error_status: BodyStatus,
     /// Optional native consumer write boundary.
     pub deliver_patch: Option<AuthoringPatchDelivery<A, T, R>>,
     /// The native form-read policy.
@@ -170,14 +167,21 @@ where
     T: Send + 'static,
     R: Send + Sync + 'static,
 {
+    /// Validated localized authoring options retained by the service.
     options: LocalizedAuthoringTranslationHandlerOptions<A, T, R>,
+    /// Optional prepared merged-form workspace bound to this service.
     form_input: Option<PreparedAuthoringInput<A, T>>,
 }
 
+/// Maps prepared form-read server failures into the authoring handler error family.
 type AuthoringFormFailure<A, T> =
     Arc<dyn Fn(ServerError) -> AuthoringHandlerError<A, T> + Send + Sync>;
+
+/// Caller-prepared merged-form storage and error mapper retained by an authoring handler.
 struct PreparedAuthoringInput<A, T> {
+    /// Prepared merged-form workspace pool.
     forms: Arc<PreparedMergedForms>,
+    /// Adapter converting server form errors into handler errors.
     on_error: AuthoringFormFailure<A, T>,
 }
 impl<A, T> Clone for PreparedAuthoringInput<A, T> {
@@ -210,12 +214,20 @@ where
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
     /// Construct the service from its complete configuration.
-    #[must_use]
-    pub const fn new(options: LocalizedAuthoringTranslationHandlerOptions<A, T, R>) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthoringConfigError::InvalidTimeout`] when `options.timeout` is zero.
+    pub fn new(
+        options: LocalizedAuthoringTranslationHandlerOptions<A, T, R>,
+    ) -> Result<Self, AuthoringConfigError> {
+        if options.timeout.is_zero() {
+            return Err(AuthoringConfigError::InvalidTimeout);
+        }
+        Ok(Self {
             options,
             form_input: None,
-        }
+        })
     }
 
     /// Select shared CMS form backing for the ordinary authoring route handler.
@@ -269,7 +281,7 @@ where
         require_access: options.require_access.clone(),
         translate_key: options.translate_key.clone(),
         normalize_language: options.normalize_language.clone(),
-        internal_error_status_code: options.internal_error_status_code,
+        internal_error_status: options.internal_error_status,
         deliver_patch: options.deliver_patch.clone(),
         form_policy: options.form_policy,
         form: options.form.clone(),
@@ -334,18 +346,25 @@ pub fn localized_authoring_translation_patch_options(
 }
 
 /// Build the localized authoring translation handler.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`AuthoringConfigError::InvalidTimeout`] when `options.timeout` is zero.
 pub fn new_localized_authoring_translation_handler<A, T, R>(
     options: LocalizedAuthoringTranslationHandlerOptions<A, T, R>,
-) -> RouteHandler<AuthoringHandlerError<A, T>, R>
+) -> Result<RouteHandler<AuthoringHandlerError<A, T>, R>, AuthoringConfigError>
 where
     A: Send + 'static,
     T: std::fmt::Display + Send + 'static,
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
-    localized_handler(options, None)
+    if options.timeout.is_zero() {
+        return Err(AuthoringConfigError::InvalidTimeout);
+    }
+    Ok(localized_handler(options, None))
 }
 
+/// Construct the localized authoring handler from validated options.
 fn localized_handler<A, T, R>(
     options: LocalizedAuthoringTranslationHandlerOptions<A, T, R>,
     form_input: Option<PreparedAuthoringInput<A, T>>,
@@ -355,11 +374,6 @@ where
     T: std::fmt::Display + Send + 'static,
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
-    let timeout = if options.timeout.is_zero() {
-        DEFAULT_AUTHORING_TRANSLATION_TIMEOUT
-    } else {
-        options.timeout
-    };
     let translate_key_port = options.translate_key.clone();
     let normalize_language = options.normalize_language.clone();
     let patch_key = translate_key_port.clone();
@@ -370,7 +384,7 @@ where
         AuthoringTranslationHandlerOptions {
             translation_scopes: options.translation_scopes,
             translator: options.translator,
-            timeout,
+            timeout: options.timeout,
             require_access: options.require_access,
             widget_key_field_name: LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME.to_owned(),
             signals_for_widget: Some(Arc::new(|widget_key: &InputBytes| {
@@ -402,7 +416,7 @@ where
                     AUTHORING_TRANSLATION_FAILED_LABEL_KEY,
                 )
             })),
-            internal_error_status_code: options.internal_error_status_code,
+            internal_error_status: options.internal_error_status,
             deliver_patch: options.deliver_patch.clone(),
             form_policy: options.form_policy,
             form: options.form.clone(),
@@ -412,39 +426,52 @@ where
 }
 
 /// Build the authoring translation handler.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`AuthoringConfigError::InvalidTimeout`] when `options.timeout` is zero.
 pub fn new_authoring_translation_handler<A, T, R>(
     options: AuthoringTranslationHandlerOptions<A, T, R>,
-) -> RouteHandler<AuthoringHandlerError<A, T>, R>
+) -> Result<RouteHandler<AuthoringHandlerError<A, T>, R>, AuthoringConfigError>
 where
     A: Send + 'static,
     T: std::fmt::Display + Send + 'static,
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
-    make_handler(options, None)
+    if options.timeout.is_zero() {
+        return Err(AuthoringConfigError::InvalidTimeout);
+    }
+    Ok(make_handler(options, None))
 }
 
 /// Select shared prepared form backing for the existing authoring handler.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`AuthoringConfigError::InvalidTimeout`] when `options.timeout` is zero.
 pub fn new_prepared_authoring_translation_handler<A, T, R>(
     options: AuthoringTranslationHandlerOptions<A, T, R>,
     memory: &crate::PreparedCmsMemory,
     on_error: impl Fn(ServerError) -> AuthoringHandlerError<A, T> + Send + Sync + 'static,
-) -> RouteHandler<AuthoringHandlerError<A, T>, R>
+) -> Result<RouteHandler<AuthoringHandlerError<A, T>, R>, AuthoringConfigError>
 where
     A: Send + 'static,
     T: std::fmt::Display + Send + 'static,
     R: HasClock + HasLogger + HasTaskSpawner + Send + Sync + 'static,
 {
-    make_handler(
+    if options.timeout.is_zero() {
+        return Err(AuthoringConfigError::InvalidTimeout);
+    }
+    Ok(make_handler(
         options,
         Some(PreparedAuthoringInput {
             forms: memory.forms().clone(),
             on_error: Arc::new(on_error),
         }),
-    )
+    ))
 }
 
+/// Construct the route handler closure from validated authoring options.
 fn make_handler<A, T, R>(
     options: AuthoringTranslationHandlerOptions<A, T, R>,
     form_input: Option<PreparedAuthoringInput<A, T>>,
@@ -611,9 +638,13 @@ where
     T: Send + 'static,
     R: Send + Sync + 'static,
 {
+    /// Patch options used to build the failure signal patch if translation fails.
     failure_options: AuthoringTranslationPatchOptions,
+    /// Signals targeted by the failure status patch.
     failure_signals: AuthoringTranslationSignals,
+    /// Shared handler configuration.
     handler_options: Arc<AuthoringTranslationHandlerOptions<A, T, R>>,
+    /// Clock reading recorded when translation began.
     started: Duration,
 }
 
@@ -697,22 +728,25 @@ where
     R: Send + Sync + 'static,
 {
     let fallback = resolved_status_text(options.failed_status_text.as_ref(), request);
-    let reply = write_authoring_translation_signal_patch(patch, signals, &fallback);
-    let Some(deliver) = &options.deliver_patch else {
-        return effect_sync! {once;body:move || reply};
+    let status = options.internal_error_status;
+    let Ok(reply) = write_authoring_translation_signal_patch(patch, signals, &fallback) else {
+        return effect_sync! { once; body: move || authoring_write_failure_reply(status) };
     };
-    let delivery = effect_map_error! { program:deliver(request,reply),map:AuthoringHandlerError::<A,T>::Delivery };
-    let status = options.internal_error_status_code;
-    effect_recover! {program:delivery,recover:move |_failure|effect_sync!{once;body:move ||authoring_write_failure_reply(status)}}
+    let Some(deliver) = &options.deliver_patch else {
+        return effect_sync! { once; body: move || reply };
+    };
+    let delivery = effect_map_error! { program: deliver(request, reply), map: AuthoringHandlerError::<A, T>::Delivery };
+    effect_recover! {
+        program: delivery,
+        recover: move |_failure| effect_sync! { once; body: move || authoring_write_failure_reply(status) },
+    }
 }
 
 /// Precommit fallback for a consumer write adapter; postcommit delivery stays native.
+#[must_use]
 pub fn authoring_write_failure_reply<E: Send + 'static, R: Send + Sync + 'static>(
-    status: u16,
+    status: BodyStatus,
 ) -> Reply<E, R> {
-    let code = http::StatusCode::from_u16(if status == 0 { 500 } else { status })
-        .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
-    let status = BodyStatus::new(code).unwrap_or(BodyStatus::Ok);
     reply! {status(status);header(http::header::X_CONTENT_TYPE_OPTIONS,http::HeaderValue::from_static("nosniff"));text("\n".to_owned());}
 }
 
@@ -780,12 +814,7 @@ where
 fn authoring_translation_field_byte_summary(fields: &[AuthoringTranslationField]) -> String {
     let mut parts = Vec::with_capacity(fields.len());
     for field in fields {
-        let name = field.name.trim();
-        let name = if name.is_empty() {
-            "field".to_owned()
-        } else {
-            crate::byte_text::encoding_text(name.as_bytes())
-        };
+        let name = crate::byte_text::encoding_text(field.name.trim().as_bytes());
         parts.push(format!("{name}:{}", field.value.len()));
     }
     parts.join(",")

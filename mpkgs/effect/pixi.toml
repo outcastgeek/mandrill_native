@@ -9,19 +9,19 @@ max-core = "==26.8.0.dev2026120405"
 zig = ">=0.17.1,<0.18"
 
 [tasks]
-package = { cmd = "zig build -j1 -p dist packages -Dlibrary=effect", cwd = "../.." }
-build = { cmd = "zig build -p dist libraries -j1 -Dlibrary=effect -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "all" }] }
-build-shared = { cmd = "zig build -p dist shared-libraries -j1 -Dlibrary=effect -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "all" }] }
-check-native-static = { cmd = "zig build -p dist check-libraries-static -j1 -Dlibrary=effect -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }] }
-check-native-shared = { cmd = "zig build -p dist check-libraries-shared -j1 -Dlibrary=effect -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }] }
+package = { cmd = "zig build -j4 -p dist packages -Dlibrary=effect", cwd = "../.." }
+build = { cmd = "zig build -p dist libraries -j4 -Dlibrary=effect -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "all" }] }
+build-shared = { cmd = "zig build -p dist shared-libraries -j4 -Dlibrary=effect -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "all" }] }
+check-native-static = { cmd = "zig build -p dist check-libraries-static -j4 -Dlibrary=effect -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }] }
+check-native-shared = { cmd = "zig build -p dist check-libraries-shared -j4 -Dlibrary=effect -Dtarget-name={{ target }}", cwd = "../..", args = [{ arg = "target", default = "macos-arm64" }] }
 check-native-contract = { cmd = "mojo build --num-threads 4 -O1 --emit object -I dist/mojo -I mpkgs/effect mpkgs/effect/tests/native/contract.mojo -o /tmp/effect-native-contract.o && rm -f /tmp/effect-native-contract.o", cwd = "../..", depends-on = ["package"] }
 test-native-contract = { cmd = "mojo run --num-threads 4 -O1 -I dist/mojo -I mpkgs/effect mpkgs/effect/tests/native/contract.mojo", cwd = "../..", depends-on = ["package"] }
-build-pattern-backend = { cmd = "zig build -j1 -p dist pattern-backend -Dtarget={{ target }}", args = [{ arg = "target", default = "native" }], description = "Compile the selected target's optional static pattern backend" }
-check-sources = { cmd = "zig build check-sources -j1", depends-on = ["package"] }
-check-examples = { cmd = "zig build check-examples -j1", depends-on = ["package"] }
-check-all-sources = { cmd = "zig build check-sources check-examples -j1", depends-on = ["package"] }
-check-source = { cmd = 'zig build check-sources check-examples -j1 -Dcheck-source="{{ source }}"', depends-on = ["package"], args = [{ arg = "source" }] }
-check-integration = { cmd = "zig build check-integration -j1", depends-on = ["package"] }
+build-pattern-backend = { cmd = "zig build -j4 -p dist pattern-backend -Dtarget={{ target }}", args = [{ arg = "target", default = "native" }], description = "Compile the selected target's optional static pattern backend" }
+check-sources = { cmd = "zig build check-sources -j4", depends-on = ["package"] }
+check-examples = { cmd = "zig build check-examples -j4", depends-on = ["package"] }
+check-all-sources = { cmd = "zig build check-sources check-examples -j4", depends-on = ["package"] }
+check-source = { cmd = 'zig build check-sources check-examples -j4 -Dcheck-source="{{ source }}"', depends-on = ["package"], args = [{ arg = "source" }] }
+check-integration = { cmd = "zig build check-integration -j4", depends-on = ["package"] }
 check-compiler-compile-only = { cmd = "EFFECT_COMPILE_ONLY=1 MODULAR_CRASH_REPORTING_ENABLED=0 mojo --num-threads 4 tests/compiler/run.mojo" }
 test-compiler = { cmd = "MODULAR_CRASH_REPORTING_ENABLED=0 mojo --num-threads 4 tests/compiler/run.mojo" }
 audit-visibility = { cmd = "MODULAR_CRASH_REPORTING_ENABLED=0 mojo --num-threads 4 tests/compiler/audit.mojo", depends-on = ["package"] }

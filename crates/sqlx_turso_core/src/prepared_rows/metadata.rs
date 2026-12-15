@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Sentinel stored in `ReferenceState::fast` once ownership count hands off to the locked carry path.
 const OVERFLOW_SENTINEL: usize = usize::MAX;
-/// Column count above which `ColumnStorage::index` lazily builds a shared hash map.
-const COLUMN_NAME_INDEX_THRESHOLD: usize = 8;
 
 /// `Base-(usize::MAX` + 1) exact count. Normal ownership uses only the inline
 /// digit; exceptional carry storage uses the same allocator as the header.
@@ -158,6 +156,7 @@ impl<T> Owner<T> {
         value: T,
         allocator: SharedAllocator,
     ) -> Result<Self, super::PreparedTursoRowMemoryError> {
+        let high_allocator = allocator.try_clone()?;
         let block = allocator
             .allocate(Self::layout())
             .map_err(|_| super::PreparedTursoRowMemoryError::Allocation)?;
@@ -168,7 +167,7 @@ impl<T> Owner<T> {
             pointer.as_ptr().write(Header {
                 references: ReferenceState::new(References {
                     inline: 0,
-                    high: Vec::new_in(allocator.clone()),
+                    high: Vec::new_in(high_allocator),
                 }),
                 allocator,
                 value,
@@ -264,7 +263,7 @@ impl<T> Owner<T> {
     /// Acquire another counted reference without cloning or moving the payload.
     pub(super) fn try_clone(&self) -> Result<Self, super::PreparedTursoRowMemoryError> {
         self.retain_with(|required, allocator| {
-            let mut growth = Vec::new_in(allocator.clone());
+            let mut growth = Vec::new_in(allocator.try_clone()?);
             growth
                 .try_reserve_exact(required)
                 .map_err(|_| super::PreparedTursoRowMemoryError::Allocation)?;
@@ -446,15 +445,15 @@ impl Metadata {
         name_bytes: usize,
         type_bytes: usize,
     ) -> Result<Owner<Self>, Error> {
-        let values = super::vector(allocator.clone(), columns)?;
+        let values = super::vector(allocator.try_clone()?, columns)?;
         let names = Owner::try_new(
             super::vector(
-                allocator.clone(),
+                allocator.try_clone()?,
                 name_bytes
                     .checked_add(type_bytes)
                     .ok_or(Error::ArithmeticOverflow)?,
             )?,
-            allocator.clone(),
+            allocator.try_clone()?,
         )?;
         Owner::try_new(
             Self {
@@ -481,6 +480,25 @@ impl Metadata {
             .and_then(|n| n.checked_add(type_bytes))
             .and_then(|n| n.checked_add(Owner::<Buffer<u8>>::layout().size()))
             .and_then(|n| n.checked_add(Owner::<Self>::layout().size()))
+            .ok_or(Error::ArithmeticOverflow)
+    }
+    /// Compute allocator-charged partition bytes for one metadata snapshot using `charge`.
+    pub(super) fn partition_demand(
+        columns: usize,
+        name_bytes: usize,
+        type_bytes: usize,
+        charge: &mut impl FnMut(Layout) -> Result<usize, Error>,
+    ) -> Result<usize, Error> {
+        let columns_layout =
+            Layout::array::<TursoColumn>(columns).map_err(|_| Error::ArithmeticOverflow)?;
+        let names_len = name_bytes
+            .checked_add(type_bytes)
+            .ok_or(Error::ArithmeticOverflow)?;
+        let names_layout = Layout::array::<u8>(names_len).map_err(|_| Error::ArithmeticOverflow)?;
+        charge(columns_layout)?
+            .checked_add(charge(names_layout)?)
+            .and_then(|n| n.checked_add(charge(Owner::<Buffer<u8>>::layout()).ok()?))
+            .and_then(|n| n.checked_add(charge(Owner::<Self>::layout()).ok()?))
             .ok_or(Error::ArithmeticOverflow)
     }
     /// Copy complete names and declared types, publishing columns only within prepared capacities.
@@ -544,11 +562,12 @@ impl Metadata {
     }
 }
 
-/// Ordinary shared column metadata with a lazily built name map.
+/// Ordinary shared column metadata.
 pub struct NativeMetadata {
     /// Prepared or ordinary column vector retained by this metadata snapshot.
     columns: Vec<TursoColumn>,
-    /// Lazily built shared name map for wide ordinary result sets and `SQLx` Any conversion.
+    #[cfg(feature = "any")]
+    /// Lazily built shared name map required only at the `SQLx` Any conversion boundary.
     column_names:
         std::sync::OnceLock<std::sync::Arc<sqlx_core::HashMap<sqlx_core::ext::ustr::UStr, usize>>>,
 }
@@ -600,19 +619,25 @@ impl ColumnStorage {
         }
         Self::Ordinary(std::sync::Arc::new(NativeMetadata {
             columns,
+            #[cfg(feature = "any")]
             column_names: std::sync::OnceLock::new(),
         }))
     }
     /// Resolve exact column names; internally captured duplicates select the final matching ordinal.
     ///
-    /// Regional metadata always scans its pre-admitted slice so lookups never allocate on the
-    /// global heap outside `R`.
+    /// Both ordinary and regional metadata scan their pre-admitted column slice directly without
+    /// lazy global-heap map promotion.
     pub(crate) fn index(&self, name: &str) -> Option<usize> {
         use sqlx_core::column::Column;
         match self {
             Self::Empty => None,
             Self::External { names, .. } => names.get(name).copied(),
-            Self::Ordinary(owner) => lookup_column_index(&owner.columns, &owner.column_names, name),
+            Self::Ordinary(owner) => owner
+                .columns
+                .iter()
+                .rev()
+                .find(|column| column.name() == name)
+                .map(Column::ordinal),
             Self::Regional(owner) => owner
                 .columns
                 .iter()
@@ -651,28 +676,6 @@ impl ColumnStorage {
     }
 }
 
-/// Resolve a column name via linear scan for narrow results or a lazily built map for wide results.
-fn lookup_column_index(
-    columns: &[TursoColumn],
-    column_names: &std::sync::OnceLock<
-        std::sync::Arc<sqlx_core::HashMap<sqlx_core::ext::ustr::UStr, usize>>,
-    >,
-    name: &str,
-) -> Option<usize> {
-    use sqlx_core::column::Column;
-    if columns.len() > COLUMN_NAME_INDEX_THRESHOLD {
-        return column_names
-            .get_or_init(|| crate::column::collect_column_names(columns))
-            .get(name)
-            .copied();
-    }
-    columns
-        .iter()
-        .rev()
-        .find(|column| column.name() == name)
-        .map(Column::ordinal)
-}
-
 #[cfg(test)]
 /// Counted regional ownership, allocator refusal, and unwind-safe payload retirement contracts.
 mod tests {
@@ -702,17 +705,22 @@ mod tests {
         }
     }
     /// Create a tracked allocator and externally observable live-byte/allocation counters for ownership contracts.
-    fn allocator() -> (SharedAllocator, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    fn tracked_allocator() -> (TrackedAllocator, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let live = Arc::new(AtomicUsize::new(0));
         let allocations = Arc::new(AtomicUsize::new(0));
         (
-            SharedAllocator(Arc::new(TrackedAllocator {
+            TrackedAllocator {
                 live: live.clone(),
                 allocations: allocations.clone(),
-            })),
+            },
             live,
             allocations,
         )
+    }
+    /// Create a self-hosted shared allocator and externally observable live-byte/allocation counters.
+    fn allocator() -> Result<(SharedAllocator, Arc<AtomicUsize>, Arc<AtomicUsize>), Error> {
+        let (tracked, live, allocations) = tracked_allocator();
+        Ok((SharedAllocator::try_new(tracked)?, live, allocations))
     }
     #[test]
     /// Verify that the selected allocator backs the header and cross-thread retention frees it exactly once.
@@ -728,11 +736,14 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let (allocator, live, allocations) = allocator();
+        let (allocator, live, allocations) = allocator()?;
         let drops = Arc::new(AtomicUsize::new(0));
         let owner = Owner::try_new(Value(drops.clone()), allocator)?;
-        assert_eq!(live.load(Ordering::SeqCst), Owner::<Value>::layout().size());
-        assert_eq!(allocations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            SharedAllocator::layout::<TrackedAllocator>().size() + Owner::<Value>::layout().size()
+        );
+        assert_eq!(allocations.load(Ordering::SeqCst), 2);
         let other = owner.clone();
         drop(owner);
         assert!(std::thread::spawn(move || drop(other)).join().is_ok());
@@ -743,7 +754,7 @@ mod tests {
     #[test]
     /// Verify low-digit wrap, borrow and exclusivity in the exact ownership counter.
     fn exact_counter_two_digit_carry_borrow_and_uniqueness() -> Result<(), Error> {
-        let (allocator, live, _) = allocator();
+        let (allocator, live, _) = allocator()?;
         let mut owner = Owner::try_new(7u64, allocator)?;
         // Verify fast-to-slow sentinel handoff right before usize::MAX.
         {
@@ -762,7 +773,7 @@ mod tests {
             );
             let references = header.references.lock();
             assert_eq!(references.inline, usize::MAX);
-            assert!(references.high.is_empty());
+            assert_eq!(references.high, [] as [usize; 0]);
         }
         assert!(owner.get_mut().is_none());
         drop(handoff);
@@ -824,13 +835,13 @@ mod tests {
         let live = Arc::new(AtomicUsize::new(0));
         let allocations = Arc::new(AtomicUsize::new(0));
         let refuse = Arc::new(AtomicBool::new(false));
-        let allocator = SharedAllocator(Arc::new(RefusingAllocator {
+        let allocator = SharedAllocator::try_new(RefusingAllocator {
             tracked: TrackedAllocator {
                 live: live.clone(),
                 allocations,
             },
             refuse: refuse.clone(),
-        }));
+        })?;
         let owner = Owner::try_new(7u64, allocator)?;
         {
             // SAFETY: this live owner retains the exact initialized header.
@@ -870,15 +881,18 @@ mod tests {
                 std::panic::resume_unwind(Box::new("metadata owner test destructor"));
             }
         }
-        let (allocator, live, allocations) = allocator();
-        let owner = Owner::try_new(Panics, allocator.clone())?;
+        let (allocator, live, allocations) = allocator()?;
+        let owner = Owner::try_new(Panics, allocator.try_clone()?)?;
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner))).is_err());
-        assert_eq!(live.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            SharedAllocator::layout::<TrackedAllocator>().size()
+        );
         let next = Owner::try_new(17u64, allocator)?;
         assert_eq!(*next, 17);
         drop(next);
         assert_eq!(live.load(Ordering::SeqCst), 0);
-        assert_eq!(allocations.load(Ordering::SeqCst), 2);
+        assert_eq!(allocations.load(Ordering::SeqCst), 3);
         Ok(())
     }
 
@@ -887,7 +901,6 @@ mod tests {
     async fn prepared_row_owners_charge_exactly_and_escaped_bytes_pin_their_cell()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use super::super::{PreparedTursoRowsCapacity, PreparedTursoRowsPool};
-        use futures_util::TryStreamExt;
         use sqlx_core::{
             connection::ConnectOptions,
             decode::Decode,
@@ -903,10 +916,13 @@ mod tests {
             column_name_bytes: 8,
             column_type_bytes: 8,
         };
-        let demand = capacity.demand::<SharedAllocator>()?;
-        let (allocator, live, allocations) = allocator();
+        let demand = capacity.demand::<TrackedAllocator>()?;
+        let exact_partition =
+            capacity.partition_demand::<TrackedAllocator>(|layout| Ok(layout.size()))?;
+        let (allocator, live, allocations) = tracked_allocator();
         let pool = PreparedTursoRowsPool::prepare(allocator, capacity)?;
-        assert_eq!(demand.startup_arc_controls, 1);
+        assert_eq!(demand.startup_arc_controls, 0);
+        assert_eq!(exact_partition, demand.requested_vector_bytes);
         assert_eq!(live.load(Ordering::SeqCst), demand.requested_vector_bytes);
         let startup_allocations = allocations.load(Ordering::SeqCst);
 
@@ -923,6 +939,7 @@ mod tests {
         };
         let bytes = ValueRef::to_owned(&row.try_get_raw(0)?);
         drop((row, cursor));
+        drop(connection);
         assert!(matches!(pool.reserve(), Err(Error::NoSlot)));
         assert_eq!(allocations.load(Ordering::SeqCst), startup_allocations);
         drop(pool);
@@ -948,8 +965,9 @@ mod tests {
         let connection = database.connect()?;
         let statement = connection.prepare("SELECT 1 AS x, 2 AS x").await?;
         let native = statement.columns();
-        let (allocator, live, _) = allocator();
-        let mut metadata = Metadata::prepare(allocator.clone(), 2, 2, 0)?;
+        drop((statement, connection, database));
+        let (allocator, live, _) = allocator()?;
+        let mut metadata = Metadata::prepare(allocator.try_clone()?, 2, 2, 0)?;
         let columns = Metadata::capture(&mut metadata, &native)?;
         let row = crate::TursoRow::with_shared_columns(
             columns,
@@ -980,7 +998,10 @@ mod tests {
         );
         drop(Metadata::capture(&mut metadata, &native)?);
         drop(metadata);
-        assert_eq!(live.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            SharedAllocator::layout::<TrackedAllocator>().size()
+        );
         let mut too_small = Metadata::prepare(allocator, 2, 1, 0)?;
         assert!(matches!(
             Metadata::capture(&mut too_small, &native),
@@ -996,16 +1017,16 @@ mod tests {
 /// Exercise metadata sharing and cursor admission through native database queries.
 mod cursor_tests {
     use super::*;
-    use futures_util::TryStreamExt;
     use sqlx_core::{
         column::Column,
-        connection::ConnectOptions,
+        connection::{ConnectOptions, Connection},
         executor::Executor,
         row::Row,
         sql_str::{AssertSqlSafe, SqlSafeStr},
     };
     #[tokio::test]
-    /// Verify that escaped metadata occupies its slot and refusal occurs before native query execution.
+    /// Verify that escaped metadata occupies its slot, prepared cursors do not pollute `StatementCache`,
+    /// and refusal occurs before native query execution.
     async fn normal_prepared_cursor_retains_escaped_metadata_and_refuses_before_query()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut connection = crate::TursoConnectOptions::new().connect().await?;
@@ -1025,9 +1046,13 @@ mod cursor_tests {
                 permit,
             )
             .await?;
-        let row = match cursor.try_next().await? {
-            Some(either::Either::Right(row)) => row,
-            _ => return Err("expected prepared result row".into()),
+        assert_eq!(
+            connection.cached_statements_size(),
+            0,
+            "prepared incremental cursors must not populate ordinary StatementCache metadata"
+        );
+        let Some(either::Either::Right(row)) = cursor.try_next().await? else {
+            return Err("expected prepared result row".into());
         };
         assert_eq!(row.try_get::<i64, _>("kept")?, 7);
         let escaped = row.columns().first().ok_or(Error::Capacity)?.clone();
@@ -1087,6 +1112,7 @@ mod cursor_tests {
                 "metadata admission ran the mutating query before refusal"
             );
         }
+        drop(connection);
         Ok(())
     }
 }

@@ -10,7 +10,7 @@ static GLOBAL: ProgramAllocator = ProgramAllocator::with_bootstrap(&BOOTSTRAP);
 
 /// Select one budget before building the example's providers. The process
 /// allocator permanently retains the same backing used by the returned handle.
-pub(crate) fn initialize(
+pub fn initialize(
     total: usize,
 ) -> Result<&'static RegionAllocator<'static>, ProgramAllocatorError> {
     let _root = GLOBAL.activate_process_root(Bytes::new(total))?;
@@ -26,7 +26,7 @@ pub(crate) fn initialize(
     dead_code,
     reason = "examples without an explicit scoped recipe only use the process root"
 )]
-pub(crate) struct ScopedExecution<R: Send + Sync + 'static, E: Send + 'static> {
+pub struct ScopedExecution<R: Send + Sync + 'static, E: Send + 'static> {
     pub storage: effect::EffectConstruction<R, E>,
     pub execution: effect::PreparedScopedExecution<E>,
     pub scopes: effect::PreparedScopePool<E>,
@@ -37,7 +37,7 @@ pub(crate) struct ScopedExecution<R: Send + Sync + 'static, E: Send + 'static> {
     dead_code,
     reason = "examples without an explicit scoped recipe only use the process root"
 )]
-pub(crate) fn scoped<R, E>(
+pub fn scoped<R, E>(
     backing: &'static RegionAllocator<'static>,
     name: &'static str,
     on_capacity: fn(MemoryError) -> E,

@@ -16,7 +16,13 @@ from ..memory.buffer import PreparedValues
 from ..time.duration import UtcMillis
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.computation import Effect, HasMemory
-from ..core.outcome import Outcome, FailureReason, Defect, Refusal
+from ..core.outcome import (
+    Outcome,
+    FailureReason,
+    Defect,
+    Refusal,
+    LibraryDefect,
+)
 from ..runtime.poll import PendingOperation, RunContext
 from std.builtin.rebind import rebind_var
 
@@ -213,7 +219,7 @@ struct _QueueCall[S: PersistedQueueStore](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(5110, "queue operation abandoned"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if case .some(ref operation) = self.operation:

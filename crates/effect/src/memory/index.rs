@@ -12,6 +12,13 @@ pub struct FixedIndex<'a, K, V> {
     entries: FixedVector<'a, (K, V)>,
 }
 impl<'a, K: Eq, V> FixedIndex<'a, K, V> {
+    /// Checked byte footprint of the backing array for `capacity` entries, excluding allocator headers and alignment.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the entry array layout overflows.
+    pub fn storage_bytes(capacity: usize) -> Result<super::Bytes, MemoryError> {
+        FixedVector::<'_, (K, V)>::storage_bytes(capacity)
+    }
     ///
     /// # Errors
     /// Returns the actual layout or collection-reservation refusal for fixed index backing.

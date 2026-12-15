@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fs, io,
+    fs,
+    io::{self, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -44,7 +45,7 @@ enum DrainProbe {
 }
 
 impl DrainProbe {
-    fn name(self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
             Self::KeepOpen => "keep-open",
             Self::Release => "release",
@@ -127,7 +128,7 @@ struct Response {
 }
 
 impl Response {
-    fn expect(&self, status: u16, contains: &str) -> TestResult<()> {
+    fn require(&self, status: u16, contains: &str) -> TestResult<()> {
         let body = String::from_utf8_lossy(&self.body);
         if self.status != status || !body.contains(contains) {
             return Err(failed(format!(
@@ -182,13 +183,13 @@ impl Browser {
         &mut self,
         port: u16,
         path: &str,
-        post: Option<(&'static [u8], Option<&str>)>,
+        payload: Option<(&'static [u8], Option<&str>)>,
     ) -> TestResult<Response> {
         let mut headers = HeaderMap::new();
         if !self.cookies.is_empty() {
             headers.insert(header::COOKIE, self.cookie_header().parse()?);
         }
-        let (method, body) = match post {
+        let (method, body) = match payload {
             Some((body, csrf)) => {
                 headers.insert(header::ORIGIN, format!("http://127.0.0.1:{port}").parse()?);
                 if !body.is_empty() {
@@ -222,7 +223,7 @@ impl Browser {
 
     async fn csrf(&mut self, port: u16) -> TestResult<String> {
         let reply = self.request(port, "/identity/csrf", None).await?;
-        reply.expect(200, "\"token\"")?;
+        reply.require(200, "\"token\"")?;
         let payload: Value = serde_json::from_slice(&reply.body)?;
         payload
             .get("token")
@@ -237,43 +238,43 @@ async fn request_contract(port: u16) -> TestResult<()> {
     browser
         .request(port, "/menu", None)
         .await?
-        .expect(200, MENU)?;
+        .require(200, MENU)?;
     browser
         .request(port, "/health", None)
         .await?
-        .expect(200, "neighborhood-cafe")?;
+        .require(200, "neighborhood-cafe")?;
     browser
         .request(port, "/pickup", None)
         .await?
-        .expect(401, "Sign in to view your own pickup order.")?;
+        .require(401, "Sign in to view your own pickup order.")?;
     let token = browser.csrf(port).await?;
     let credentials = br#"{"username":"maya","password":"Cafe-Demo-Pickup-42!"}"#;
     browser
         .request(port, "/identity/login", Some((credentials, Some(&token))))
         .await?
-        .expect(200, "Signed in. Your pickup order is ready to view.")?;
+        .require(200, "Signed in. Your pickup order is ready to view.")?;
     browser
         .request(port, "/pickup", None)
         .await?
-        .expect(200, "Maya, your order is ready.")?;
+        .require(200, "Maya, your order is ready.")?;
     let collect = "/identity/pickup/collect";
     browser
         .request(port, collect, Some((b"", None)))
         .await?
-        .expect(403, "")?;
+        .require(403, "")?;
     let token = browser.csrf(port).await?;
     browser
         .request(port, collect, Some((b"", Some(&token))))
         .await?
-        .expect(200, "Collection recorded.")?;
+        .require(200, "Collection recorded.")?;
     browser
         .request(port, collect, Some((b"", Some(&token))))
         .await?
-        .expect(200, "Already collected; no second collection was recorded.")?;
+        .require(200, "Already collected; no second collection was recorded.")?;
     browser
         .request(port, "/pickup", None)
         .await?
-        .expect(200, "Collected")
+        .require(200, "Collected")
 }
 
 struct RetainedRequests {
@@ -368,7 +369,7 @@ async fn refusal(port: u16, queued: bool) -> TestResult<Value> {
     let seconds = start.elapsed().as_secs_f64();
     match outcome {
         Ok(Ok(response)) => {
-            response.expect(503, REFUSAL)?;
+            response.require(503, REFUSAL)?;
             if queued && seconds < 2.5 {
                 return Err(failed(format!(
                     "HTTP 503 arrived after {seconds:.3}s, before the configured 2.5s queue wait"
@@ -403,7 +404,7 @@ async fn menu_ready(process: &mut Child, port: u16, seconds: u64) -> TestResult<
             send(port, Method::GET, "/menu", HeaderMap::new(), b""),
         )
         .await
-            && reply.expect(200, MENU).is_ok()
+            && reply.require(200, MENU).is_ok()
         {
             return Ok(());
         }
@@ -477,9 +478,11 @@ async fn load(port: u16, workers: usize, seconds: u64) -> TestResult<Value> {
     times.sort_unstable_by(f64::total_cmp);
     let duration = started.elapsed().as_secs_f64();
     let percentiles = [50, 95, 99].map(|percent| times.get(times.len() * percent / 100).copied());
+    let attempts = u32::try_from(total.values().sum::<u64>())
+        .map_err(|_| failed("attempt count exceeded u32 range"))?;
     Ok(json!({
         "workers": workers, "seconds": duration, "outcomes": total,
-        "attempts_per_second": total.values().sum::<u64>() as f64 / duration,
+        "attempts_per_second": f64::from(attempts) / duration,
         "latency_samples": times.len(), "p50_p95_p99_ms": percentiles,
     }))
 }
@@ -638,22 +641,22 @@ async fn execute(
     Ok(retained.sockets)
 }
 
-fn run(
-    binary: &Path,
-    evidence: &Path,
+struct RunConfig<'a> {
+    binary: &'a Path,
+    evidence: &'a Path,
     port: u16,
     queued: bool,
     seconds: u64,
     linux_service_limits: bool,
     probe: Option<DrainProbe>,
-) -> TestResult<()> {
-    fs::create_dir(evidence)?;
-    let evidence = evidence.canonicalize()?;
-    let settings = fixture(&evidence.join("state"), port, queued)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
+}
+
+fn spawn_cafe_service(
+    binary: &Path,
+    evidence: &Path,
+    linux_service_limits: bool,
+    settings: &BTreeMap<&'static str, String>,
+) -> TestResult<Child> {
     let log = fs::File::create(evidence.join("service.log"))?;
     let mut command = if linux_service_limits {
         let mut command = Command::new("systemd-run");
@@ -670,71 +673,162 @@ fn run(
     } else {
         Command::new(binary)
     };
-    let mut service = command
+    Ok(command
         .env_remove("CAFE_QUEUE_CAPACITY")
-        .envs(&settings)
+        .envs(settings)
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
-        .spawn()?;
-    let pid = service.id();
-    let mut stages = BTreeMap::new();
+        .spawn()?)
+}
+
+fn spawn_memory_sampler(
+    pid: u32,
+    phase: &Arc<Mutex<&'static str>>,
+    done: &Arc<AtomicBool>,
+) -> thread::JoinHandle<Vec<Value>> {
     let start = Instant::now();
+    let phase = phase.clone();
+    let done = done.clone();
+    thread::spawn(move || {
+        let mut samples = Vec::new();
+        while !done.load(Ordering::Acquire) {
+            let current = *phase.lock().unwrap_or_else(PoisonError::into_inner);
+            samples.push(json!({
+                "seconds": start.elapsed().as_secs_f64(),
+                "phase": current,
+                "memory": memory_sample(pid),
+            }));
+            thread::sleep(Duration::from_millis(500));
+        }
+        samples
+    })
+}
+
+async fn execute_drain_probe(
+    service: &mut Child,
+    port: u16,
+    probe: DrainProbe,
+    phase: &Mutex<&'static str>,
+    stages: &mut BTreeMap<&'static str, Value>,
+) -> TestResult<Vec<TcpStream>> {
+    menu_ready(service, port, 30).await?;
+    *phase.lock().unwrap_or_else(PoisonError::into_inner) = "shutdown_pressure";
+    let count = if matches!(probe, DrainProbe::SaturatedRelease) {
+        CAPACITY
+    } else {
+        1
+    };
+    let retained = retained_requests(port, count).await?;
+    if count == 1 && retained.sockets.len() != count {
+        return Err(failed(format!(
+            "Could not confirm the admitted body read: {:?}",
+            retained.unconfirmed
+        )));
+    }
+    if matches!(probe, DrainProbe::Disconnect) {
+        drop(retained.sockets);
+        sleep(Duration::from_millis(100)).await;
+        menu_ready(service, port, 10).await?;
+        stages.insert("recovered_after_disconnect", json!(true));
+        Ok(Vec::new())
+    } else {
+        stages.insert(
+            "connections_held_for_shutdown",
+            json!(retained.sockets.len()),
+        );
+        stages.insert("unconfirmed_before_shutdown", json!(retained.unconfirmed));
+        Ok(retained.sockets)
+    }
+}
+
+fn write_report_and_verify(
+    config: &RunConfig<'_>,
+    evidence: &Path,
+    settings: &BTreeMap<&'static str, String>,
+    stages: &BTreeMap<&'static str, Value>,
+    samples: &[Value],
+    result: TestResult<Vec<TcpStream>>,
+    shutdown: TestResult<Value>,
+) -> TestResult<()> {
+    let scope = if config.linux_service_limits {
+        check_service_scope(samples)
+    } else {
+        Ok(())
+    };
+    let expected_capacity = u64::try_from(CAPACITY).ok();
+    let saturated = (config.probe.is_none()
+        || matches!(config.probe, Some(DrainProbe::SaturatedRelease)))
+    .then(|| {
+        stages
+            .get("connections_held_for_shutdown")
+            .and_then(Value::as_u64)
+            == expected_capacity
+    });
+    let report = json!({
+        "host_os": std::env::consts::OS, "host_arch": std::env::consts::ARCH,
+        "binary": config.binary, "linux_service_limits": config.linux_service_limits,
+        "drain_probe": config.probe.map(DrainProbe::name),
+        "settings": settings, "stages": stages, "memory_samples": samples,
+        "failure": result.as_ref().err().map(ToString::to_string),
+        "scope_failure": scope.as_ref().err().map(ToString::to_string),
+        "saturated_for_shutdown": saturated,
+        "shutdown": shutdown.as_ref().ok(),
+        "shutdown_failure": shutdown.as_ref().err().map(ToString::to_string),
+    });
+    let report_path = evidence.join("report.json");
+    fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+    writeln!(io::stdout().lock(), "{}", report_path.display())?;
+    // The deadline probe alone retains its stalled client through process exit.
+    drop(result?);
+    scope?;
+    if shutdown?.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(failed("Café did not complete normal SIGINT drain"));
+    }
+    if saturated == Some(false) {
+        return Err(failed(
+            "Shutdown stage did not demonstrate the configured active capacity",
+        ));
+    }
+    Ok(())
+}
+
+fn run(config: &RunConfig<'_>) -> TestResult<()> {
+    fs::create_dir(config.evidence)?;
+    let evidence = config.evidence.canonicalize()?;
+    let settings = fixture(&evidence.join("state"), config.port, config.queued)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let mut service = spawn_cafe_service(
+        config.binary,
+        &evidence,
+        config.linux_service_limits,
+        &settings,
+    )?;
+    let mut stages = BTreeMap::new();
     let phase = Arc::new(Mutex::new("startup"));
     let done = Arc::new(AtomicBool::new(false));
-    let samples = {
-        let phase = phase.clone();
-        let done = done.clone();
-        thread::spawn(move || {
-            let mut samples = Vec::new();
-            while !done.load(Ordering::Acquire) {
-                let current = *phase.lock().unwrap_or_else(PoisonError::into_inner);
-                samples.push(
-                    json!({"seconds": start.elapsed().as_secs_f64(), "phase": current,
-                                    "memory": memory_sample(pid)}),
-                );
-                thread::sleep(Duration::from_millis(500));
-            }
-            samples
-        })
-    };
+    let samples = spawn_memory_sampler(service.id(), &phase, &done);
 
     let mut result = runtime.block_on(async {
-        if let Some(probe) = probe {
-            menu_ready(&mut service, port, 30).await?;
-            *phase.lock().unwrap_or_else(PoisonError::into_inner) = "shutdown_pressure";
-            let count = if matches!(probe, DrainProbe::SaturatedRelease) {
-                CAPACITY
-            } else {
-                1
-            };
-            let retained = retained_requests(port, count).await?;
-            if count == 1 && retained.sockets.len() != count {
-                return Err(failed(format!(
-                    "Could not confirm the admitted body read: {:?}",
-                    retained.unconfirmed
-                )));
-            }
-            if matches!(probe, DrainProbe::Disconnect) {
-                drop(retained.sockets);
-                sleep(Duration::from_millis(100)).await;
-                menu_ready(&mut service, port, 10).await?;
-                stages.insert("recovered_after_disconnect", json!(true));
-                Ok(Vec::new())
-            } else {
-                stages.insert(
-                    "connections_held_for_shutdown",
-                    json!(retained.sockets.len()),
-                );
-                stages.insert("unconfirmed_before_shutdown", json!(retained.unconfirmed));
-                Ok(retained.sockets)
-            }
+        if let Some(probe) = config.probe {
+            execute_drain_probe(&mut service, config.port, probe, &phase, &mut stages).await
         } else {
-            execute(&mut service, port, queued, seconds, &phase, &mut stages).await
+            execute(
+                &mut service,
+                config.port,
+                config.queued,
+                config.seconds,
+                &phase,
+                &mut stages,
+            )
+            .await
         }
     });
     *phase.lock().unwrap_or_else(PoisonError::into_inner) = "shutdown";
     let shutdown = stop(&mut service, || {
-        if !matches!(probe, Some(DrainProbe::KeepOpen))
+        if !matches!(config.probe, Some(DrainProbe::KeepOpen))
             && let Ok(retained) = &mut result
         {
             thread::sleep(Duration::from_millis(100));
@@ -749,44 +843,9 @@ fn run(
     let samples = samples
         .join()
         .map_err(|_| failed("memory sample thread failed"))?;
-    let scope = if linux_service_limits {
-        check_service_scope(&samples)
-    } else {
-        Ok(())
-    };
-    let saturated =
-        (probe.is_none() || matches!(probe, Some(DrainProbe::SaturatedRelease))).then(|| {
-            stages
-                .get("connections_held_for_shutdown")
-                .and_then(Value::as_u64)
-                == Some(CAPACITY as u64)
-        });
-    let report = json!({
-        "host_os": std::env::consts::OS, "host_arch": std::env::consts::ARCH,
-        "binary": binary, "linux_service_limits": linux_service_limits,
-        "drain_probe": probe.map(DrainProbe::name),
-        "settings": settings, "stages": stages, "memory_samples": samples,
-        "failure": result.as_ref().err().map(ToString::to_string),
-        "scope_failure": scope.as_ref().err().map(ToString::to_string),
-        "saturated_for_shutdown": saturated,
-        "shutdown": shutdown.as_ref().ok(),
-        "shutdown_failure": shutdown.as_ref().err().map(ToString::to_string),
-    });
-    let report_path = evidence.join("report.json");
-    fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
-    println!("{}", report_path.display());
-    // The deadline probe alone retains its stalled client through process exit.
-    drop(result?);
-    scope?;
-    if shutdown?.get("success").and_then(Value::as_bool) != Some(true) {
-        return Err(failed("Café did not complete normal SIGINT drain"));
-    }
-    if saturated == Some(false) {
-        return Err(failed(
-            "Shutdown stage did not demonstrate the configured active capacity",
-        ));
-    }
-    Ok(())
+    write_report_and_verify(
+        config, &evidence, &settings, &stages, &samples, result, shutdown,
+    )
 }
 
 fn main() -> TestResult<()> {
@@ -814,7 +873,7 @@ fn main() -> TestResult<()> {
                     Some("release") => Some(DrainProbe::Release),
                     Some("disconnect") => Some(DrainProbe::Disconnect),
                     Some("saturated-release") => Some(DrainProbe::SaturatedRelease),
-                    _ => return Err(failed(usage)),
+                    Some(_) | None => return Err(failed(usage)),
                 };
             }
             Some("--port") => {
@@ -831,16 +890,16 @@ fn main() -> TestResult<()> {
                     .filter(|seconds| *seconds > 0)
                     .ok_or_else(|| failed(usage))?;
             }
-            _ => return Err(failed(usage)),
+            Some(_) | None => return Err(failed(usage)),
         }
     }
-    run(
-        &binary,
-        &evidence,
+    run(&RunConfig {
+        binary: &binary,
+        evidence: &evidence,
         port,
         queued,
         seconds,
         linux_service_limits,
         probe,
-    )
+    })
 }

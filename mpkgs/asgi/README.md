@@ -78,7 +78,7 @@ var server = (
 var exit = run_effect_exit(server^.run[on_mem](construction), env^)
 ```
 
-See [examples/gateway/](examples/gateway/) for the complete runnable 512 MB consumer program split across `budget.mojo`, `env.mojo`, `lifespan.mojo`, `policy.mojo`, `routes.mojo`, and `main.mojo`.
+See [examples/gateway/](examples/gateway/) for the complete runnable 512 MB consumer program split across `budget.mojo`, `env.mojo`, `lifespan.mojo`, `policy.mojo`, `routes/` (`table.mojo`, `formatters.mojo`, `fast_sync.mojo`, `handlers.mojo`, `dispatch.mojo`), and `main.mojo`.
 
 ## Pixi Task Reference
 

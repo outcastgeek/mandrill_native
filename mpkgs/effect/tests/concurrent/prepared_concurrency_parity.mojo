@@ -13,6 +13,7 @@ from effect import (
     Defect,
     Finalization,
     MemoryPlan,
+    MemoryLayout,
     PreparedMemory,
     MemoryError,
     PreparedCleanupPool,
@@ -238,7 +239,18 @@ def test_watch_native_wake_and_pool() raises:
 def test_subscription_ref_and_cancellation_parity() raises:
     var plan = MemoryPlan(4 * 1024 * 1024)
     var cap = SubscriptionRefMemoryCapacity(
-        BoundedQueueCapacity(4), .drop_oldest
+        BoundedQueueCapacity(4),
+        .drop_oldest,
+        hubs=1,
+        payloads=8,
+        subscribers=8,
+        links=16,
+        operations=8,
+        listeners=8,
+        recipes=32,
+        cleanup_slots=8,
+        cleanup_failures=4,
+        recipe_layout=MemoryLayout(4096, 64),
     )
     var mem = SubscriptionRefMemory[Int].prepare(plan, cap)
     var work = PreparedMemory(128, 8192)

@@ -31,6 +31,11 @@ pub enum OtelMetricError {
     WrongKind,
     /// Exact native representation is unavailable for this integer/duration.
     PrecisionLoss,
+    /// Physical regional storage or ownership admission was refused.
+    Memory(
+        #[doc = "Original typed memory refusal retained for this failure."]
+        effect::memory::MemoryError,
+    ),
     /// A native instrument or policy callback panicked.
     Native(#[doc = "Original typed cause retained for this failure."] effect::Defect),
 }
@@ -314,10 +319,10 @@ impl OtelMetricRecorder {
         capacity: PreparedOtelMetricCapacity,
     ) -> Result<Self, OtelMetricError> {
         let entries = prepared::Registry::prepare(memory, region, &policy, capacity)
-            .map_err(prepared::capacity_error)?;
-        let allocator = memory.allocator(region).map_err(prepared::capacity_error)?;
+            .map_err(OtelMetricError::Memory)?;
+        let allocator = memory.allocator(region).map_err(OtelMetricError::Memory)?;
         let entries = PreparedRegistryOwner::try_new_in(entries, allocator)
-            .map_err(prepared::capacity_error)?;
+            .map_err(OtelMetricError::Memory)?;
         Self::with_registry(providers, scope, policy, Registry::Prepared(entries))
     }
 
@@ -671,12 +676,12 @@ fn admit_series(
     Ok(attributes)
 }
 
-/// Preserve closed admission separately from overflow or native diagnostics.
+/// Preserve closed admission and regional memory refusals separately from native diagnostics.
 fn admission_error(error: crate::NativeError) -> OtelMetricError {
     match error {
         crate::NativeError::ProviderClosed => OtelMetricError::ProviderClosed,
-        other @ (crate::NativeError::Memory(_)
-        | crate::NativeError::NoActiveSpan
+        crate::NativeError::Memory(error) => OtelMetricError::Memory(error),
+        other @ (crate::NativeError::NoActiveSpan
         | crate::NativeError::Parent(_)
         | crate::NativeError::Native(_)) => OtelMetricError::Native(other.into_defect()),
     }

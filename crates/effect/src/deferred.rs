@@ -393,7 +393,7 @@ impl<A: Send + 'static, E: Send + 'static> Deferred<A, E> {
                 return Ok(Some(outcome));
             }
             let changed = pin!(changed);
-            let cancelled = pin!(cancellation.cancelled());
+            let cancelled = pin!(cancellation.try_cancelled().map_err(Defect::from)?);
             let _ = select(changed, cancelled).await;
         }
     }

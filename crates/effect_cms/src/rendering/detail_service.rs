@@ -30,8 +30,11 @@ pub struct DetailService<E>
 where
     E: Send + 'static,
 {
+    /// Definition registry used to look up detail resource schemas.
     resources: Arc<dyn Registry + Send + Sync>,
+    /// SEO service computing page metadata for detail surfaces.
     seo: SEOService<E>,
+    /// Consumer callbacks and page validator for detail pages.
     options: DetailPageOptions<E>,
 }
 

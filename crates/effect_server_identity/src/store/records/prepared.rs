@@ -17,6 +17,9 @@ pub struct PreparedRecordMemory {
 
 impl PreparedRecordMemory {
     /// Checked demand for reusable buffers and their lease controls.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the demand cannot be represented.
     pub fn storage_bytes(
         operations: NonZeroUsize,
         bytes_per_record: NonZeroUsize,
@@ -27,7 +30,25 @@ impl PreparedRecordMemory {
             .checked_add(Bytes::new(buffer.size()).checked_mul(operations.get())?)
     }
 
+    /// Exact fresh-partition demand (including `RegionAllocator::fresh_partition_capacity` headers
+    /// and padding) for [`Self::prepare`].
+    ///
+    /// # Errors
+    /// Returns an arithmetic or layout error if the demand cannot be represented.
+    pub fn partition_demand(
+        operations: NonZeroUsize,
+        bytes_per_record: NonZeroUsize,
+    ) -> Result<crate::demand::PartitionDemand, MemoryError> {
+        crate::demand::buffer_pool_partition_demand(
+            operations.get(),
+            Bytes::new(bytes_per_record.get()),
+        )
+    }
+
     /// Allocate the selected record working set in the supplied startup region.
+    ///
+    /// # Errors
+    /// Returns a memory error if `region` cannot satisfy the record buffer demand.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -65,11 +86,16 @@ impl PreparedRecordMemory {
     }
 }
 
-/// A codec for the selected working set. Decoded owned values belong to the codec
-/// and may outlive the reserved borrowed bytes. Supply a bounded native value type
-/// or an independently admitted owner when a decoded value must retain its backing.
+/// A codec for the selected working set.
+///
+/// Decoded owned values belong to the codec and may outlive the reserved borrowed
+/// bytes. Supply a bounded native value type or an independently admitted owner
+/// when a decoded value must retain its backing.
 pub trait PreparedRecordCodec<A>: RecordCodec<A> {
     /// Encode directly into the real admitted record buffer.
+    ///
+    /// # Errors
+    /// Returns a record error if encoding or bounded buffer writing fails.
     #[expect(
         clippy::result_large_err,
         reason = "preserves the established typed codec ABI"
@@ -77,6 +103,9 @@ pub trait PreparedRecordCodec<A>: RecordCodec<A> {
     fn encode_prepared(&self, value: &A, writer: &mut RecordWriter<'_>) -> Result<(), RecordError>;
 
     /// Validate the version and decode from a borrowed bounded secret buffer.
+    ///
+    /// # Errors
+    /// Returns a record error if the version is unsupported or decoding fails.
     #[expect(
         clippy::result_large_err,
         reason = "preserves the established typed codec ABI"
@@ -96,6 +125,9 @@ pub struct RecordWriter<'a> {
 
 impl RecordWriter<'_> {
     /// Append bytes atomically against the installed record policy.
+    ///
+    /// # Errors
+    /// Returns a memory error if appending exceeds the configured record limit or buffer capacity.
     pub fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), MemoryError> {
         let overflow = self
             .buffer

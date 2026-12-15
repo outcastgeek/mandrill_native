@@ -14,7 +14,9 @@ use std::{future::Future, marker::PhantomData, ops::ControlFlow, pin::Pin, sync:
 
 /// Prepared ownership and invocation for effectful row programs.
 mod prepared;
-use effect::memory::{ErasedSharedFrame, MemoryError, PreparedMemory, RegionId, SharedFrameValue};
+use effect::memory::{
+    Bytes, ErasedSharedFrame, FramePool, MemoryError, PreparedMemory, RegionId, SharedFrameValue,
+};
 use prepared::{RegionalProgram, RegionalRun};
 
 pub use crate::column_identity::ColumnKey;
@@ -748,6 +750,15 @@ struct ProjectionBackend<F>(
     F,
 );
 
+/// Exact region and partition bytes required to prepare a regional [`RowDecoder`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreparedRowDecoderDemand {
+    /// Requested frame and slot storage bytes (excluding allocator overhead).
+    pub region_bytes: Bytes,
+    /// Exact worst-case partition bytes (including allocator headers and alignment slack) in one region.
+    pub partition_bytes: Bytes,
+}
+
 /// Reusable native row decoder. Static projections carry only function pointers;
 /// captured projections and async programs retain explicitly selected regional owners.
 #[must_use]
@@ -788,6 +799,87 @@ impl<A: Send + 'static> Future for RowInvocation<A> {
     }
 }
 impl<A: Send + 'static, R: Send + Sync + 'static> RowDecoder<A, R> {
+    /// Exact region and partition bytes required by [`RowDecoder::pure_in`] for closure type `F`.
+    ///
+    /// # Errors
+    /// Returns a memory error if the frame layout or byte count overflows.
+    pub fn pure_in_demand<F>() -> Result<PreparedRowDecoderDemand, MemoryError>
+    where
+        F: Fn(&TursoRow) -> Result<A, RowError> + Send + Sync + 'static,
+    {
+        let layout = std::alloc::Layout::new::<ProjectionBackend<F>>();
+        Ok(PreparedRowDecoderDemand {
+            region_bytes: FramePool::storage_bytes(1, layout)?,
+            partition_bytes: crate::demand_math::frame_pool_partition_bytes(1, layout)?,
+        })
+    }
+
+    /// Exact region and partition bytes required by [`RowDecoder::pure_in`] inferred from `project`.
+    ///
+    /// # Errors
+    /// Returns a memory error if the frame layout or byte count overflows.
+    pub fn pure_in_demand_for<F>(_project: &F) -> Result<PreparedRowDecoderDemand, MemoryError>
+    where
+        F: Fn(&TursoRow) -> Result<A, RowError> + Send + Sync + 'static,
+    {
+        Self::pure_in_demand::<F>()
+    }
+
+    /// Exact region and partition bytes required by [`RowDecoder::pure_with_env_in`] for closure type `F`.
+    ///
+    /// # Errors
+    /// Returns a memory error if the frame layout or byte count overflows.
+    pub fn pure_with_env_in_demand<F>() -> Result<PreparedRowDecoderDemand, MemoryError>
+    where
+        F: Fn(&TursoRow, &R) -> Result<A, RowError> + Send + Sync + 'static,
+    {
+        let layout = std::alloc::Layout::new::<ProjectionBackend<F>>();
+        Ok(PreparedRowDecoderDemand {
+            region_bytes: FramePool::storage_bytes(1, layout)?,
+            partition_bytes: crate::demand_math::frame_pool_partition_bytes(1, layout)?,
+        })
+    }
+
+    /// Exact region and partition bytes required by [`RowDecoder::pure_with_env_in`] inferred from `project`.
+    ///
+    /// # Errors
+    /// Returns a memory error if the frame layout or byte count overflows.
+    pub fn pure_with_env_in_demand_for<F>(
+        _project: &F,
+    ) -> Result<PreparedRowDecoderDemand, MemoryError>
+    where
+        F: Fn(&TursoRow, &R) -> Result<A, RowError> + Send + Sync + 'static,
+    {
+        Self::pure_with_env_in_demand::<F>()
+    }
+
+    /// Exact region and partition bytes required by [`RowDecoder::from_program`] for `runs`.
+    ///
+    /// # Errors
+    /// Returns a memory error if any frame/slot layout or combined byte count overflows.
+    pub fn program_demand<F, P>(runs: usize) -> Result<PreparedRowDecoderDemand, MemoryError>
+    where
+        F: Fn(RowContext<R>) -> P + Send + Sync + 'static,
+        P: Future<Output = Result<A, Exit<A, RowError>>> + Send + 'static,
+    {
+        RegionalProgram::<A, R>::demand::<F, P>(runs)
+    }
+
+    /// Exact region and partition bytes required by [`RowDecoder::from_program`] inferred from `factory`.
+    ///
+    /// # Errors
+    /// Returns a memory error if any frame/slot layout or combined byte count overflows.
+    pub fn program_demand_for<F, P>(
+        _factory: &F,
+        runs: usize,
+    ) -> Result<PreparedRowDecoderDemand, MemoryError>
+    where
+        F: Fn(RowContext<R>) -> P + Send + Sync + 'static,
+        P: Future<Output = Result<A, Exit<A, RowError>>> + Send + 'static,
+    {
+        Self::program_demand::<F, P>(runs)
+    }
+
     /// Provision exact factory, pending-future, driver/footer and completion slots
     /// in the caller's selected region before sealing. Zero runs is valid and
     /// refuses before invoking the factory. The borrowed execution capability
@@ -972,6 +1064,7 @@ impl<A: Send + 'static, R: Send + Sync + 'static> RowDecoder<A, R> {
         }
     }
     #[cfg(test)]
+    #[expect(clippy::result_large_err, reason = "retains the native SQL row error")]
     /// Start the prepared row program and translate admission failure into the row error channel.
     fn start(&self, context: RowContext<R>) -> Result<RowInvocation<A>, RowError> {
         self.program
@@ -979,7 +1072,7 @@ impl<A: Send + 'static, R: Send + Sync + 'static> RowDecoder<A, R> {
             .ok_or(RowError::MissingBorrowedDecoder)?
             .start(context)
             .map(RowInvocation::Program)
-            .map_err(|error| error.into_row_error())
+            .map_err(prepared::RowAdmissionError::into_row_error)
     }
     /// Preserve the original row/environment/context and the per-row resource scope.
     pub async fn decode(
@@ -1166,4 +1259,4 @@ pub fn choice_text<A: Send + 'static, R: Send + Sync + 'static>(
 
 #[cfg(test)]
 /// Regression tests for row invocation admission, ownership, and cleanup.
-pub(crate) mod carrier_tests;
+pub mod carrier_tests;

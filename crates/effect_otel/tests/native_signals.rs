@@ -13,6 +13,14 @@ use tokio::join;
 /// Shared cafe example environment, provider configuration, and explicit telemetry storage.
 mod cafe_telemetry;
 #[path = "../../effect/tests/support/scope_memory.rs"]
+#[allow(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "Shared test support module from crates/effect"
+)]
 /// Shared prepared scope funding used by the integration-test environment.
 pub mod scope_memory;
 use cafe_telemetry::{Environment, TelemetryCapacity};
@@ -116,7 +124,7 @@ fn native_child(name: &'static str) -> Effect<SpanContext, NativeError, Environm
     bind;
     program: future,
     body: |native: SpanContext| {
-               let expected = native.clone();
+               let expected = native;
                effect_try_blocking! { body: move |_| {
                        let actual = opentelemetry::Context::current()
                            .span()
@@ -135,6 +143,10 @@ fn native_child(name: &'static str) -> Effect<SpanContext, NativeError, Environm
 /// Concurrent/nested native work restores its parent and exports typed signals
 /// once through the selected native subscriber/SDK stack.
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "End-to-end multi-signal propagation and assertion fixture"
+)]
 fn parent_native_carrier_and_signal_mapping() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = runtime()?;
     let spans = InMemorySpanExporter::default();
@@ -154,8 +166,8 @@ fn parent_native_carrier_and_signal_mapping() -> Result<(), Box<dyn std::error::
     let logger = SdkLoggerProvider::builder()
         .with_simple_exporter(logs.clone())
         .build();
-    let providers = BorrowedProviders::new(&traces, &meter, &logger);
-    let environment = Arc::new(environment(runtime.clone(), providers.clone())?);
+    let providers = BorrowedProviders::new(&traces, &meter, &logger)?;
+    let environment = Arc::new(environment(runtime.clone(), providers.try_clone()?)?);
     let scopes = scope_memory::ScopeMemory::prepare_parallel(2, 1)?;
     let construction = scopes.construction(NativeError::Memory)?;
     let execution = scopes.execution.try_clone()?;
@@ -324,22 +336,33 @@ fn parent_native_carrier_and_signal_mapping() -> Result<(), Box<dyn std::error::
     let emitted = logs.get_emitted_logs()?;
     assert_eq!(emitted.len(), 3);
     assert_eq!(
-        emitted[0]
+        emitted
+            .first()
+            .ok_or("missing first log")?
             .record
             .trace_context()
             .map(|context| context.span_id),
         Some(root.span_context.span_id())
     );
-    assert!(emitted[1].record.trace_context().is_none());
+    assert!(
+        emitted
+            .get(1)
+            .ok_or("missing second log")?
+            .record
+            .trace_context()
+            .is_none()
+    );
     assert_eq!(
-        emitted[2]
+        emitted
+            .get(2)
+            .ok_or("missing third log")?
             .record
             .trace_context()
             .map(|context| (context.trace_id, context.span_id)),
         Some((expected_trace, expected_parent))
     );
     let exported = metrics.get_finished_metrics()?;
-    assert!(exported.iter().flat_map(|batch| batch.scope_metrics()).flat_map(|scope| scope.metrics()).any(|metric| metric.name() == "cafe.orders" && metric.unit() == "{order}" && matches!(metric.data(), opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(opentelemetry_sdk::metrics::data::MetricData::Sum(sum)) if sum.data_points().any(|point| point.value() == 1))));
+    assert!(exported.iter().flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics).flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics).any(|metric| metric.name() == "cafe.orders" && metric.unit() == "{order}" && matches!(metric.data(), opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(opentelemetry_sdk::metrics::data::MetricData::Sum(sum)) if sum.data_points().any(|point| point.value() == 1))));
     let mut outbound = HashMap::new();
     propagation.inject(
         &OtelContext::from_native(
@@ -357,12 +380,8 @@ fn parent_native_carrier_and_signal_mapping() -> Result<(), Box<dyn std::error::
     drop(providers);
     assert!(!spans.is_shutdown_called());
     assert!(!logs.is_shutdown_called());
-    runtime
-        .block_on(environment.tasks.stop().wait())
-        .expect("provider drains");
-    runtime
-        .block_on(environment.blocking.stop().wait())
-        .expect("provider drains");
+    runtime.block_on(environment.tasks.stop()?.wait())?;
+    runtime.block_on(environment.blocking.stop()?.wait())?;
     logger.shutdown()?;
     traces.shutdown()?;
     meter.shutdown()?;
@@ -383,10 +402,7 @@ fn gauge_latency_precision_and_identity() -> Result<(), Box<dyn std::error::Erro
                 .build(),
         )
         .build();
-    let env = environment(
-        runtime.clone(),
-        BorrowedProviders::new(&traces, &meter, &logs),
-    )?;
+    let env = environment(runtime, BorrowedProviders::new(&traces, &meter, &logs)?)?;
     let gauge = MetricDescriptor::new(
         MetricName::new("cafe.subscriptions")?,
         MetricKind::Gauge,
@@ -417,8 +433,8 @@ fn gauge_latency_precision_and_identity() -> Result<(), Box<dyn std::error::Erro
     ));
     meter.force_flush()?;
     let data = exporter.get_finished_metrics()?;
-    assert!(data.iter().flat_map(|b| b.scope_metrics()).flat_map(|s| s.metrics()).any(|m| m.name() == "cafe.wait" && m.unit() == "ns" && matches!(m.data(), opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram)) if histogram.data_points().any(|point| point.count() == 1 && point.sum() == 17))));
-    assert!(data.iter().flat_map(|b| b.scope_metrics()).flat_map(|s| s.metrics()).any(|m| m.name() == "cafe.subscriptions" && matches!(m.data(), opentelemetry_sdk::metrics::data::AggregatedMetrics::I64(opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge)) if gauge.data_points().any(|point| point.value() == -2))));
+    assert!(data.iter().flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics).flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics).any(|m| m.name() == "cafe.wait" && m.unit() == "ns" && matches!(m.data(), opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram)) if histogram.data_points().any(|point| point.count() == 1 && point.sum() == 17))));
+    assert!(data.iter().flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics).flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics).any(|m| m.name() == "cafe.subscriptions" && matches!(m.data(), opentelemetry_sdk::metrics::data::AggregatedMetrics::I64(opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge)) if gauge.data_points().any(|point| point.value() == -2))));
     logs.shutdown()?;
     traces.shutdown()?;
     meter.shutdown()?;
@@ -435,13 +451,14 @@ fn owned_close_and_partial_acquisition_failure() -> Result<(), Box<dyn std::erro
     let host_logs = SdkLoggerProvider::builder().build();
     let env = Arc::new(environment(
         runtime.clone(),
-        BorrowedProviders::new(&host_traces, &host_meter, &host_logs),
+        BorrowedProviders::new(&host_traces, &host_meter, &host_logs)?,
     )?);
     let spans = InMemorySpanExporter::default();
     let logs = InMemoryLogExporter::default();
     let trace = spans.clone();
     let logger = logs.clone();
     let factories = ProviderFactories::new(
+        effect::AdmissionCapacity::Unbounded,
         move |builder| Ok(builder.with_simple_exporter(trace.clone()).build()),
         |builder| Ok(builder.build()),
         move |builder| Ok(builder.with_simple_exporter(logger.clone()).build()),
@@ -462,12 +479,13 @@ fn owned_close_and_partial_acquisition_failure() -> Result<(), Box<dyn std::erro
     assert!(spans.is_shutdown_called());
     assert!(logs.is_shutdown_called());
     assert!(matches!(
-        owned.borrowed().ensure_open(),
+        owned.borrowed()?.ensure_open(),
         Err(NativeError::ProviderClosed)
     ));
     let rollback_exporter = InMemorySpanExporter::default();
     let acquired = rollback_exporter.clone();
     let failed = ProviderFactories::new(
+        effect::AdmissionCapacity::Unbounded,
         move |builder| Ok(builder.with_simple_exporter(acquired.clone()).build()),
         |_| Err(NativeError::Parent(Arc::from("fixture meter acquisition"))),
         |builder| Ok(builder.build()),
@@ -475,12 +493,8 @@ fn owned_close_and_partial_acquisition_failure() -> Result<(), Box<dyn std::erro
     let failed = runtime.block_on(OwnedProviders::start(failed, policy).run(env.clone()));
     assert!(matches!(failed, Exit::Fail(_)));
     assert!(rollback_exporter.is_shutdown_called());
-    runtime
-        .block_on(env.tasks.stop().wait())
-        .expect("provider drains");
-    runtime
-        .block_on(env.blocking.stop().wait())
-        .expect("provider drains");
+    runtime.block_on(env.tasks.stop()?.wait())?;
+    runtime.block_on(env.blocking.stop()?.wait())?;
     host_logs.shutdown()?;
     host_traces.shutdown()?;
     host_meter.shutdown()?;

@@ -110,7 +110,7 @@ async fn typed_input_and_native_escape_ownership() -> Result<(), Box<dyn std::er
         .with_native_body(|body| async move {
             body.collect()
                 .await
-                .map(|bytes| bytes.to_bytes())
+                .map(http_body_util::Collected::to_bytes)
                 .map_err(|error| ServerError::Transport(effect::Defect::new(error.to_string())))
         })
         .await?;
@@ -132,6 +132,7 @@ async fn typed_input_and_native_escape_ownership() -> Result<(), Box<dyn std::er
 }
 /// Negotiation exclusions and conditional HEAD avoid invoking lazy renderers.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn std::error::Error>>
 {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -147,6 +148,7 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
         request: head.try_clone()?,
     });
     let scope_memory = crate::scope_test_memory::ScopeMemory::prepare()?;
+    let prepare_storage = scope_memory.storage.try_clone()?;
     let preparing = effect_scope! {
     storage: &scope_memory.storage, execution: &scope_memory.execution,
     body: move |scope| {
@@ -169,6 +171,7 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
                 },
                 Arc::new(|error| error),
                 None,
+                Some(&prepare_storage),
             )
         },
     };
@@ -253,6 +256,7 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
         request: get.try_clone()?,
     });
     let scope_memory = crate::scope_test_memory::ScopeMemory::prepare()?;
+    let prepare_storage = scope_memory.storage.try_clone()?;
     let preparing = effect_scope! {
     storage: &scope_memory.storage, execution: &scope_memory.execution,
     body: move |scope| {
@@ -274,6 +278,7 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
                 },
                 Arc::new(|error| error),
                 None,
+                Some(&prepare_storage),
             )
         },
     };

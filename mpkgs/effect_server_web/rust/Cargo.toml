@@ -1,0 +1,86 @@
+[package]
+name = "effect-server-web-mojo-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[lib]
+name = "effect_server_web_bridge"
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+identity = [
+    "effect-server-web/identity",
+    "dep:effect-server-identity-mojo-bridge",
+]
+otel = [
+    "effect-server-web/otel",
+    "asgi-server-core/otel",
+    "dep:effect-otel-mojo-bridge",
+]
+sqlx-turso = [
+    "effect-server-web/sqlx-turso",
+    "dep:effect-sql-mojo-bridge",
+    "dep:effect-sql",
+]
+prometheus = [
+    "effect-server-web/prometheus",
+    "dep:prometheus",
+]
+
+[dependencies]
+mojo-effect-bridge = { path = "../../../native_build/mojo_effect_bridge" }
+asgi-server-core = { path = "../../asgi/rust" }
+effect = { path = "../../../crates/effect" }
+effect-tokio = { path = "../../../crates/effect_tokio" }
+effect-server = { path = "../../../crates/effect_server", features = ["http1", "http2", "websocket"] }
+effect-server-web = { path = "../../../crates/effect_server_web" }
+native-interop = { path = "../../../crates/native_interop" }
+tower-http = { version = "0.7.1", default-features = false, features = ["cors", "compression-full", "set-header", "fs", "limit", "trace"] }
+zstd = { version = "=0.14.3", default-features = false, features = ["with-rust-allocator"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "fs"] }
+getrandom = "0.2.17"
+
+# Optional sibling bridges and feature backends
+prometheus = { version = "0.14.0", optional = true, default-features = false }
+effect-server-identity-mojo-bridge = { path = "../../effect_server_identity/rust", optional = true }
+effect-otel-mojo-bridge = { path = "../../effect_otel/rust", optional = true }
+effect-sql-mojo-bridge = { path = "../../effect_sql/rust", optional = true }
+effect-sql = { path = "../../../crates/effect_sql", default-features = false, features = ["turso", "sync"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+debug = false
+
+[lints.rust]
+warnings = { level = "deny", priority = -1 }
+dead_code = "deny"
+unused_imports = "deny"
+unused_must_use = "deny"
+unused_variables = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+indexing_slicing = "deny"
+fallible_impl_from = "deny"
+wildcard_enum_match_arm = "deny"
+unneeded_field_pattern = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+disallowed_methods = "deny"
+
+# Standalone package outside root Cargo workspace so crates/* stay 100% untouched.
+[workspace]

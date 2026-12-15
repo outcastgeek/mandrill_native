@@ -42,8 +42,11 @@ const PROCESS: RegionId = RegionId(92);
 /// Region identifier funding memory control and metadata storage.
 const CONTROL: RegionId = RegionId(93);
 /// Convert a nonzero fixture capacity into its typed representation.
-fn nz(value: usize) -> NonZeroUsize {
-    NonZeroUsize::new(value).unwrap()
+const fn nz(value: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(value) {
+        Some(nonzero) => nonzero,
+        None => NonZeroUsize::MIN,
+    }
 }
 /// Temporary directory owner removed when the integration scenario ends.
 struct Directory(
@@ -55,8 +58,12 @@ impl Directory {
         let mut bytes = [0; 64];
         let mut name = std::io::Cursor::new(&mut bytes[..]);
         write!(name, "effect-app-program-root-{}", std::process::id())?;
-        let length = name.position() as usize;
-        let name = std::str::from_utf8(&bytes[..length]).unwrap();
+        let length = usize::try_from(name.position())
+            .map_err(|_| std::io::Error::other("directory name length overflow"))?;
+        let slice = bytes
+            .get(..length)
+            .ok_or_else(|| std::io::Error::other("directory name slice out of bounds"))?;
+        let name = std::str::from_utf8(slice).map_err(std::io::Error::other)?;
         let path = std::env::temp_dir().join(name);
         std::fs::create_dir(&path)?;
         Ok(Self(path))
@@ -70,6 +77,7 @@ impl Drop for Directory {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 /// Verify that actual application providers run and shutdown share the configured root.
 fn actual_application_providers_run_and_shutdown_share_the_configured_root()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -152,18 +160,15 @@ fn actual_application_providers_run_and_shutdown_share_the_configured_root()
         effect_tokio::RuntimeOwner::Regional(_)
     ));
     assert_eq!(app.memory_report().reserved, limits.total_bytes);
-    assert_eq!(
-        app.program_memory_report().unwrap().reserved,
-        Bytes::new(BACKING_BYTES)
-    );
+    let report = app
+        .program_memory_report()
+        .ok_or("missing program memory report")?;
+    assert_eq!(report.reserved, Bytes::new(BACKING_BYTES));
     assert_eq!(observer.usage(DATA)?.active_allocations, 1);
-    assert!(
-        app.program_allocator_usage()
-            .unwrap()
-            .process
-            .allocation_calls
-            > 0
-    );
+    let usage = app
+        .program_allocator_usage()
+        .ok_or("missing program allocator usage")?;
+    assert!(usage.process.allocation_calls > 0);
     let refused = managed_application(&limited, &scopes.execution);
     drop(single_recipe.reserve::<()>()?);
     let outcome = app.app.runtime.block_on(

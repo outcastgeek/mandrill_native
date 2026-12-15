@@ -11,7 +11,7 @@ struct LocalView[origin: ImmOrigin](Movable):
 
 def hold() raises -> ErasedLease:
     var local = 42
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var view = LocalView(Pointer(to=local).as_imm())
     # expected-error: stored capture contains a borrowed reference or opaque field
     return memory.reserve[type_of(view)]().initialize(view^).erase()

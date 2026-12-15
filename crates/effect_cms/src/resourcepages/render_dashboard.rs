@@ -69,24 +69,38 @@ pub fn resource_dashboard_search_form(
         }),
     )
 }
-#[must_use]
 /// Render media search, count/filter chips, and recent rows with pagination or the configured empty state.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError`] when pagination targets contain an invalid or overflowing page number.
 pub fn media_dashboard_workbench(
     c: ResourceRenderContext<'_>,
     p: &ContentDashboardPageVM,
     token: &str,
     field: &str,
-) -> Markup {
-    html! {div class="space-y-5" {
+) -> Result<Markup, crate::media::MediaError> {
+    let panel_body = with_shared(
+        p.primary_section.rows.as_ref(),
+        |rows| -> Result<Markup, crate::media::MediaError> {
+            if rows.is_empty() {
+                Ok(
+                    html! {div class="p-8" {(emptystate::EmptyState(&emptystate::EmptyStateProps{title:p.primary_section.empty_title.clone(),description:p.primary_section.empty_description.clone(),..Default::default()},Markup::default()))}},
+                )
+            } else {
+                let pagination = media_dashboard_pagination(c, &p.primary_section.pagination)?;
+                Ok(
+                    html! {(resourceui::ResultList(&resourceui::ResultListProps::default(),html!{@for row in rows {(media_dashboard_workbench_row(c,row,token,field))}}))(pagination)},
+                )
+            }
+        },
+    )?;
+    Ok(html! {div class="space-y-5" {
         (resourceui::Toolbar(&resourceui::ToolbarProps::default(),html!{
             (resourceui::Split(&resourceui::SplitProps::default(),html!{div class="min-w-0 flex-1" {(resource_dashboard_search_form(c,&p.search))}(with_shared(p.stats.as_ref(), |stats| html! {@if !stats.is_empty(){(resourceui::StatGroup(&resourceui::StatGroupProps::default(),html!{@for stat in stats {(media_dashboard_stat_chip(stat))}}))}}))}))
             (with_shared(p.filters.as_ref(), |filters| html! {@if !filters.is_empty(){(resourceui::FilterGroup(&resourceui::FilterGroupProps{aria_label:c.t("common.filter"),class:"mt-4 border-t border-border pt-4".into(),..Default::default()},html!{@for filter in filters {(media_dashboard_filter_chip(filter))}}))}}))
         }))
-        (resourceui::Panel(&resourceui::PanelProps{title:p.primary_section.title.clone(),description:media_dashboard_result_description(c,&p.search),no_padding:true,..Default::default()},with_shared(p.primary_section.rows.as_ref(), |rows| html!{
-            @if rows.is_empty(){div class="p-8" {(emptystate::EmptyState(&emptystate::EmptyStateProps{title:p.primary_section.empty_title.clone(),description:p.primary_section.empty_description.clone(),..Default::default()},Markup::default()))}}
-            @else {(resourceui::ResultList(&resourceui::ResultListProps::default(),html!{@for row in rows {(media_dashboard_workbench_row(c,row,token,field))}}))(media_dashboard_pagination(c,&p.primary_section.pagination))}
-        })))
-    }}
+        (resourceui::Panel(&resourceui::PanelProps{title:p.primary_section.title.clone(),description:media_dashboard_result_description(c,&p.search),no_padding:true,..Default::default()},panel_body))
+    }})
 }
 #[must_use]
 /// Render a formatted statistic chip with a recognized optional icon.
@@ -291,17 +305,55 @@ pub fn media_dashboard_result_description(
         format!("{}: {value}", c.t("common.search"))
     }
 }
-#[must_use]
 /// Render previous/next page navigation only when the dashboard has multiple pages.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError`] when computing a page link receives a non-positive or overflowing page number.
 pub fn media_dashboard_pagination(
     c: ResourceRenderContext<'_>,
     p: &DashboardPaginationVM,
-) -> Markup {
-    html! {@if p.total_pages>1 {(resourceui::PaginationBar(&resourceui::PaginationBarProps{aria_label:c.t_args("common.pagination.page_label",&[p.current_page.to_string(),p.total_pages.to_string()]),..Default::default()},html!{
-        @if p.current_page>1 {(button::ButtonWithLeadingIcon(&button::ButtonProps{as_element:shared::ELEMENT_A,href:crate::media::presentation::media_dashboard_page_href(c.request,&p.base_href,&p.page_param,p.current_page-1),variant:shared::VARIANT_OUTLINE,size:shared::SIZE_SM,..Default::default()},icons::ChevronLeft(&icons::IconProps{size:shared::SIZE_SM,..Default::default()}),html!{(c.t("common.pagination.previous"))}))}
-        span class="text-sm text-muted-foreground" {(p.current_page) " / " (p.total_pages)}
-        @if p.current_page<p.total_pages {(button::ButtonWithTrailingIcon(&button::ButtonProps{as_element:shared::ELEMENT_A,href:crate::media::presentation::media_dashboard_page_href(c.request,&p.base_href,&p.page_param,p.current_page+1),variant:shared::VARIANT_OUTLINE,size:shared::SIZE_SM,..Default::default()},icons::ChevronRight(&icons::IconProps{size:shared::SIZE_SM,..Default::default()}),html!{(c.t("common.pagination.next"))}))}
-    }))}}
+) -> Result<Markup, crate::media::MediaError> {
+    if p.total_pages <= 1 {
+        return Ok(Markup::default());
+    }
+    let prev_href = if p.current_page > 1 {
+        Some(crate::media::presentation::media_dashboard_page_href(
+            c.request,
+            &p.base_href,
+            &p.page_param,
+            p.current_page - 1,
+        )?)
+    } else {
+        None
+    };
+    let next_href = if p.current_page < p.total_pages {
+        let next_page = p
+            .current_page
+            .checked_add(1)
+            .ok_or(crate::media::MediaError::Overflow("dashboard next page"))?;
+        Some(crate::media::presentation::media_dashboard_page_href(
+            c.request,
+            &p.base_href,
+            &p.page_param,
+            next_page,
+        )?)
+    } else {
+        None
+    };
+    Ok(resourceui::PaginationBar(
+        &resourceui::PaginationBarProps {
+            aria_label: c.t_args(
+                "common.pagination.page_label",
+                &[p.current_page.to_string(), p.total_pages.to_string()],
+            ),
+            ..Default::default()
+        },
+        html! {
+            @if let Some(href) = prev_href {(button::ButtonWithLeadingIcon(&button::ButtonProps{as_element:shared::ELEMENT_A,href,variant:shared::VARIANT_OUTLINE,size:shared::SIZE_SM,..Default::default()},icons::ChevronLeft(&icons::IconProps{size:shared::SIZE_SM,..Default::default()}),html!{(c.t("common.pagination.previous"))}))}
+            span class="text-sm text-muted-foreground" {(p.current_page) " / " (p.total_pages)}
+            @if let Some(href) = next_href {(button::ButtonWithTrailingIcon(&button::ButtonProps{as_element:shared::ELEMENT_A,href,variant:shared::VARIANT_OUTLINE,size:shared::SIZE_SM,..Default::default()},icons::ChevronRight(&icons::IconProps{size:shared::SIZE_SM,..Default::default()}),html!{(c.t("common.pagination.next"))}))}
+        },
+    ))
 }
 #[must_use]
 /// Resolve the declared action icon, inferring plus for a blank icon with a new-item destination.

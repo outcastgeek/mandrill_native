@@ -10,6 +10,7 @@ from ..pub_sub import (
 from ..pub_sub_capacity import PubSubPublicationCapacity, native_count
 from .publication_rows import _PublicationRow
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -80,7 +81,7 @@ struct PubSubPublicationMemory[T: Movable & Deinitable](
                 Partition[_Payloads](
                     retained,
                     payload_layout.size(),
-                    max(64, payload_layout.alignment()),
+                    max(CACHE_LINE_ALIGNMENT, payload_layout.alignment()),
                 )
             )
             ^._seal_backing()
@@ -89,7 +90,7 @@ struct PubSubPublicationMemory[T: Movable & Deinitable](
             Partition[_PublicationRows](
                 publishers,
                 size_of[_PublicationRow[Self.T]](),
-                max(64, align_of[_PublicationRow[Self.T]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_PublicationRow[Self.T]]()),
             )
         )
 

@@ -7,7 +7,7 @@ fn context() -> MediaRenderContext<'static> {
 }
 fn contains(html: &str, markers: &[&str]) {
     for marker in markers {
-        assert!(html.contains(marker), "missing {marker:?}: {html}")
+        assert!(html.contains(marker), "missing {marker:?}: {html}");
     }
 }
 #[test]
@@ -52,8 +52,14 @@ fn single_video_uses_player_before_prepared_shortcode_and_multiple_items_use_pag
     assert_eq!(two.matches("<video-player").count(), 2);
     contains(&two, &["recordingSlideCurrent", "slide-pager"]);
 }
+fn strip_attr<'a>(rendered: &'a str, prefix: &str, suffix: &str) -> Result<&'a str, String> {
+    rendered
+        .strip_prefix(prefix)
+        .and_then(|value| value.strip_suffix(suffix))
+        .ok_or_else(|| format!("unexpected fixture wrapper: {rendered}"))
+}
 #[test]
-fn document_slide_and_shortcode_picker_never_use_document_as_image() {
+fn document_slide_and_shortcode_picker_never_use_document_as_image() -> Result<(), String> {
     let deck = media_slide_deck(
         context(),
         &MediaSlideDeckProps {
@@ -85,6 +91,7 @@ fn document_slide_and_shortcode_picker_never_use_document_as_image() {
             ..Default::default()
         },
     )
+    .map_err(|error| error.to_string())?
     .into_string();
     assert!(!modal.contains("src=\"/cdn/manual.pdf\""));
     contains(
@@ -110,53 +117,41 @@ fn document_slide_and_shortcode_picker_never_use_document_as_image() {
         }],
         ..Default::default()
     };
-    let rendered = media_shortcode_modal(context(), &props).into_string();
+    let rendered = media_shortcode_modal(context(), &props)
+        .map_err(|error| error.to_string())?
+        .into_string();
     let action = format!(
         "const form = document.getElementById('{}'); if (form instanceof HTMLFormElement) {{ form.requestSubmit(); }}",
         js_string(&shortcode_filter_form_id(&props).to_string())
     );
-    let escaped = maud::html! {span data-action=(action){}}.into_string();
-    let escaped = escaped
-        .strip_prefix("<span data-action=\"")
-        .and_then(|value| value.strip_suffix("\"></span>"))
-        .expect("escaped action fixture");
+    let escaped_raw = maud::html! {span data-action=(action){}}.into_string();
+    let escaped = strip_attr(&escaped_raw, "<span data-action=\"", "\"></span>")?;
     assert!(rendered.contains(&format!("data-on:input__debounce.250ms=\"{escaped}\"")));
     assert!(rendered.contains(&format!("data-on:change=\"{escaped}\"")));
     let page_action = format!(
         "evt.preventDefault(); const form = document.getElementById('{}'); if (form instanceof HTMLFormElement) {{ const pageInput = form.querySelector('input[name=\"page\"]'); if (pageInput instanceof HTMLInputElement) {{ pageInput.value = '1'; }} form.requestSubmit(); }}",
         js_string(&shortcode_filter_form_id(&props).to_string())
     );
-    let page_action = maud::html! {span data-action=(page_action){}}.into_string();
-    let page_action = page_action
-        .strip_prefix("<span data-action=\"")
-        .and_then(|value| value.strip_suffix("\"></span>"))
-        .expect("escaped pagination fixture");
+    let page_action_raw = maud::html! {span data-action=(page_action){}}.into_string();
+    let page_action = strip_attr(&page_action_raw, "<span data-action=\"", "\"></span>")?;
     assert!(rendered.contains(&format!("data-on:click=\"{page_action}\"")));
-    let form_id = maud::html! {span id=(shortcode_filter_form_id(&props)){}}.into_string();
-    let form_id = form_id
-        .strip_prefix("<span id=\"")
-        .and_then(|value| value.strip_suffix("\"></span>"))
-        .expect("escaped form fixture");
+    let form_id_raw = maud::html! {span id=(shortcode_filter_form_id(&props)){}}.into_string();
+    let form_id = strip_attr(&form_id_raw, "<span id=\"", "\"></span>")?;
     assert!(rendered.contains(&format!("form=\"{form_id}\"")));
     assert!(rendered.contains(&format!("id=\"{form_id}\"")));
-
     for suffix in ["title", "description"] {
-        let expected =
+        let expected_raw =
             maud::html! {span id=(format!("{}-{suffix}",props.dialog_id)){}}.into_string();
-        let expected = expected
-            .strip_prefix("<span id=\"")
-            .and_then(|value| value.strip_suffix("\"></span>"))
-            .expect("escaped identifier fixture");
+        let expected = strip_attr(&expected_raw, "<span id=\"", "\"></span>")?;
         assert!(rendered.contains(&format!("id=\"{expected}\"")));
-        assert!(rendered.contains(&format!(
-            "{}=\"{expected}\"",
-            if suffix == "title" {
-                "aria-labelledby"
-            } else {
-                "aria-describedby"
-            }
-        )));
+        let attr = if suffix == "title" {
+            "aria-labelledby"
+        } else {
+            "aria-describedby"
+        };
+        assert!(rendered.contains(&format!("{attr}=\"{expected}\"")));
     }
+    Ok(())
 }
 #[test]
 fn attachment_manager_preserves_drag_mutation_and_owner_form_protocol() {
@@ -249,7 +244,8 @@ fn inline_drawer_paths_use_server_preview_and_stable_form_target() {
     assert!(!html.contains("@get(&#39;/cdn/image.jpg"));
 }
 #[test]
-fn picker_and_shortcode_content_layer_overlays_and_preserve_selection_forms() {
+fn picker_and_shortcode_content_layer_overlays_and_preserve_selection_forms() -> Result<(), String>
+{
     let picker = media_picker(
         context(),
         &MediaPickerPageVM {
@@ -267,6 +263,7 @@ fn picker_and_shortcode_content_layer_overlays_and_preserve_selection_forms() {
         },
         &MediaPickerRenderOptions::default(),
     )
+    .map_err(|error| error.to_string())?
     .into_string();
     contains(
         &picker,
@@ -287,14 +284,17 @@ fn picker_and_shortcode_content_layer_overlays_and_preserve_selection_forms() {
             ..Default::default()
         },
     )
+    .map_err(|error| error.to_string())?
     .into_string();
     contains(
         &modal,
         &["z-index:1000002;", "z-index:1000003;", "data-signals="],
     );
+    Ok(())
 }
 #[test]
-fn library_pagination_submits_explicit_filter_form_without_javascript_defaults() {
+fn library_pagination_submits_explicit_filter_form_without_javascript_defaults()
+-> Result<(), String> {
     let html = media_library_pagination(
         context(),
         &MediaLibraryPaginationProps {
@@ -307,6 +307,7 @@ fn library_pagination_submits_explicit_filter_form_without_javascript_defaults()
             ..Default::default()
         },
     )
+    .map_err(|error| error.to_string())?
     .into_string();
     contains(
         &html,
@@ -319,11 +320,13 @@ fn library_pagination_submits_explicit_filter_form_without_javascript_defaults()
             "form.requestSubmit()",
         ],
     );
-    assert!(
+    assert_eq!(
         media_library_pagination(context(), &MediaLibraryPaginationProps::default())
-            .into_string()
-            .is_empty()
+            .map_err(|error| error.to_string())?
+            .into_string(),
+        ""
     );
+    Ok(())
 }
 #[test]
 fn return_focus_and_scroll_unlock_wait_until_overlay_removal() {
@@ -379,5 +382,5 @@ fn inline_preview_helper_keeps_stored_path_and_server_resolves_preview() {
         "https://cdn.example/stored.jpg"
     );
     assert_eq!(props.preview_root_id, props.preview.root_id);
-    assert!(!props.preview_root_id.is_empty());
+    assert_ne!(props.preview_root_id, "");
 }

@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn extracted_writer_and_existing_descriptors_remain_inert() {
     let _: BodyProgram<ServerError, ()> = stream! {
         body: |writer| {
-            let writer = writer.clone();
             writer.write(effect_server::native::bytes::Bytes::from_static(b"ready"))
         },
     };

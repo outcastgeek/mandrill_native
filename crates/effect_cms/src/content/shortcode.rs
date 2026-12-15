@@ -119,6 +119,21 @@ pub struct PreparedShortcodeRenderer {
     limits: ShortcodeRenderLimits,
 }
 impl PreparedShortcodeRenderer {
+    /// Compute exact fresh-partition byte budget, alignment, and allocation count
+    /// (including `RegionAllocator` headers and rounding).
+    ///
+    /// # Errors
+    /// Returns a memory error if output pool or buffer layout demand overflows.
+    pub fn partition_demand(
+        calls: NonZeroUsize,
+        limits: ShortcodeRenderLimits,
+    ) -> Result<effect_server::PartitionDemand, MemoryError> {
+        crate::memory::slot_pool_demand::<Buffer<'static>>(calls.get())?.checked_add(
+            crate::memory::buffer_demand(Bytes::new(limits.html_bytes.get()))?
+                .checked_mul(calls.get())?,
+        )
+    }
+
     /// Size the regional output storage. The resolver's native Markup is a separate owner.
     ///
     /// # Errors

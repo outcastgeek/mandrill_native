@@ -60,9 +60,9 @@ struct Errors(FailurePolicy):
 
 def main() raises:
     var work = PreparedMemory(12, 1024)
-    var slots = PreparedMemory(1)
+    var slots = PreparedMemory(1, 512)
     var flags = PreparedMemory(1, 256)
-    var construction = PreparedMemory(3)
+    var construction = PreparedMemory(3, 512)
     var weight = PositiveWeight(1)
     var semaphore = PreparedSemaphore(flags, weight, 1)
     var recipe = acquire_permit[Environment](weight, construction)
@@ -71,7 +71,7 @@ def main() raises:
     var initial = held.take()
 
     var no_waiters = Environment(
-        work.try_clone(), PreparedMemory(0), semaphore.try_clone()
+        work.try_clone(), PreparedMemory(0, 512), semaphore.try_clone()
     )
     var refusal = 0
     try:

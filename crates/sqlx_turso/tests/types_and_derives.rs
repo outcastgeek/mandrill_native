@@ -85,10 +85,30 @@ async fn supported_types_and_stock_derives_round_trip() -> sqlx::Result<()> {
         time_datetime
     );
 
+    verify_optional_type_families(&mut connection).await?;
+
+    let derived = sqlx::query_as::<Turso, DerivedRow>("SELECT 7 AS id, 'derived' AS name")
+        .fetch_one(&mut connection)
+        .await?;
+    drop(connection);
+    assert_eq!(
+        derived,
+        DerivedRow {
+            id: UserId(7),
+            name: "derived".to_owned(),
+        }
+    );
+
+    Ok(())
+}
+
+async fn verify_optional_type_families(
+    connection: &mut sqlx_turso::TursoConnection,
+) -> sqlx::Result<()> {
     let bytes = types::BString::from(vec![9_u8, 8, 7]);
     let row = sqlx::query::<Turso>("SELECT ? AS bytes")
         .bind(bytes.clone())
-        .fetch_one(&mut connection)
+        .fetch_one(&mut *connection)
         .await?;
     assert_eq!(row.try_get::<types::BString, _>("bytes")?, bytes);
 
@@ -96,7 +116,7 @@ async fn supported_types_and_stock_derives_round_trip() -> sqlx::Result<()> {
         .map_err(sqlx::Error::config)?;
     let row = sqlx::query::<Turso>("SELECT ? AS value")
         .bind(big_decimal.clone())
-        .fetch_one(&mut connection)
+        .fetch_one(&mut *connection)
         .await?;
     assert_eq!(row.try_get::<types::BigDecimal, _>("value")?, big_decimal);
 
@@ -104,7 +124,7 @@ async fn supported_types_and_stock_derives_round_trip() -> sqlx::Result<()> {
         types::Decimal::from_str("7922816251426433759354395.0335").map_err(sqlx::Error::config)?;
     let row = sqlx::query::<Turso>("SELECT ? AS value")
         .bind(decimal)
-        .fetch_one(&mut connection)
+        .fetch_one(&mut *connection)
         .await?;
     assert_eq!(row.try_get::<types::Decimal, _>("value")?, decimal);
 
@@ -112,7 +132,7 @@ async fn supported_types_and_stock_derives_round_trip() -> sqlx::Result<()> {
         types::ipnet::IpNet::from_str("2001:db8:1234::/48").map_err(sqlx::Error::config)?;
     let row = sqlx::query::<Turso>("SELECT ? AS value")
         .bind(ip_net)
-        .fetch_one(&mut connection)
+        .fetch_one(&mut *connection)
         .await?;
     assert_eq!(row.try_get::<types::ipnet::IpNet, _>("value")?, ip_net);
 
@@ -120,7 +140,7 @@ async fn supported_types_and_stock_derives_round_trip() -> sqlx::Result<()> {
         types::ipnetwork::IpNetwork::from_str("192.0.2.0/27").map_err(sqlx::Error::config)?;
     let row = sqlx::query::<Turso>("SELECT ? AS value")
         .bind(ip_network)
-        .fetch_one(&mut connection)
+        .fetch_one(&mut *connection)
         .await?;
     assert_eq!(
         row.try_get::<types::ipnetwork::IpNetwork, _>("value")?,
@@ -131,7 +151,7 @@ async fn supported_types_and_stock_derives_round_trip() -> sqlx::Result<()> {
         .map_err(sqlx::Error::config)?;
     let row = sqlx::query::<Turso>("SELECT ? AS value")
         .bind(mac_address)
-        .fetch_one(&mut connection)
+        .fetch_one(&mut *connection)
         .await?;
     assert_eq!(
         row.try_get::<types::mac_address::MacAddress, _>("value")?,
@@ -143,20 +163,8 @@ async fn supported_types_and_stock_derives_round_trip() -> sqlx::Result<()> {
         .collect::<types::BitVec>();
     let row = sqlx::query::<Turso>("SELECT ? AS value")
         .bind(bits.clone())
-        .fetch_one(&mut connection)
+        .fetch_one(&mut *connection)
         .await?;
     assert_eq!(row.try_get::<types::BitVec, _>("value")?, bits);
-
-    let derived = sqlx::query_as::<Turso, DerivedRow>("SELECT 7 AS id, 'derived' AS name")
-        .fetch_one(&mut connection)
-        .await?;
-    assert_eq!(
-        derived,
-        DerivedRow {
-            id: UserId(7),
-            name: "derived".to_owned(),
-        }
-    );
-
     Ok(())
 }

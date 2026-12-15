@@ -84,10 +84,9 @@ pub use self::composition_helpers::{
     new_translate_key_resolver, new_variadic_translate_key_resolver,
 };
 pub use self::managed_routes::{
-    AccessControl, AccessControlError, DEFAULT_ASYNC_SYNC_ATTEMPTS, DEFAULT_ASYNC_SYNC_RETRY_DELAY,
-    DEFAULT_ASYNC_SYNC_SLOTS, DEFAULT_ROUTE_CATEGORY, ManagedRoute, ManagedRouteError,
-    ManagedRouteMounter, ManagedRouteRegistration, ManagedStartError, MetadataSync,
-    MetadataSyncError, Options, PERMISSION_MODE_ALL, PERMISSION_MODE_ANY, PermissionByName,
+    AccessControl, AccessControlError, ManagedRoute, ManagedRouteError, ManagedRouteMounter,
+    ManagedRouteRegistration, ManagedStartError, MetadataSync, MetadataSyncError,
+    MetadataSyncPolicy, Options, PERMISSION_MODE_ALL, PERMISSION_MODE_ANY, PermissionByName,
     PermissionGuard, PermissionMiddleware, PermissionMode, PermissionRequirementBuilder,
     PreparedManagedRouteCapacity, PreparedManagedRouteStorage, RegisteredRoutes,
     RouteByPathAndMethod, RouteCatalogue, RouteDraft, RouteExecution, RouteHandler,
@@ -134,7 +133,11 @@ const _: fn() = || {
             &ManagedRoute<E, R>,
         ) -> Result<Option<ManagedRouteRegistration<E, R>>, AccessControlError> =
             AccessControl::protect;
-        let _: fn(&str, Option<RoutePathBuilder>, http::StatusCode) -> RouteHandler<E, R> =
+        let _: fn(
+            &str,
+            Option<RoutePathBuilder>,
+            http::StatusCode,
+        ) -> Result<RouteHandler<E, R>, effect_server::ServerError> =
             new_query_preserving_route_redirect_handler;
         let _: fn(
             Option<&crate::commands::MutationResult>,

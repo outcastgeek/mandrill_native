@@ -10,8 +10,41 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Region identity used by the global process allocator.
 const PROCESS_ROOT: RegionId = RegionId::named("program.process");
-/// Alignment supported by the process root and static bootstrap backing.
-const PROGRAM_ALIGNMENT: usize = 4096;
+/// Allocator state before any process region has been claimed.
+const STATE_INACTIVE: u8 = 0;
+/// Allocator state while one caller holds the exclusive activation claim.
+const STATE_ACTIVATING: u8 = 1;
+/// Allocator state once the sealed process region has been published.
+const STATE_ACTIVE: u8 = 2;
+/// Allocator state after automatic startup process-root preparation failed permanently.
+const STATE_FAILED: u8 = 3;
+/// Static bootstrap state before first allocation triggers initialization.
+const BOOTSTRAP_UNINITIALIZED: u8 = 0;
+/// Static bootstrap state while one caller initializes the borrowed region.
+const BOOTSTRAP_INITIALIZING: u8 = 1;
+/// Static bootstrap state once initialization has published or permanently refused.
+const BOOTSTRAP_READY: u8 = 2;
+
+/// Query the host operating system's virtual-memory page alignment without allocating.
+#[cfg(unix)]
+fn os_page_alignment() -> Result<usize, MemoryError> {
+    unsafe extern "C" {
+        /// POSIX/BSD query returning the host system's memory page size in bytes.
+        fn getpagesize() -> std::ffi::c_int;
+    }
+    // SAFETY: `getpagesize` is an allocation-free, thread-safe OS query taking no arguments.
+    let size = unsafe { getpagesize() };
+    usize::try_from(size)
+        .ok()
+        .filter(|value| value.is_power_of_two())
+        .ok_or(MemoryError::InvalidLayout)
+}
+
+/// Fallback host alignment on non-Unix targets without a page-size syscall binding.
+#[cfg(not(unix))]
+const fn os_page_alignment() -> Result<usize, MemoryError> {
+    Ok(std::mem::align_of::<usize>())
+}
 
 /// Activation is one-way. Independent composition roots must share the installed
 /// memory owner rather than replacing it while global pointers remain live.
@@ -124,6 +157,8 @@ pub struct ProgramAllocator {
     bootstrap: Option<&'static dyn Bootstrap>,
     /// Optional total budget used for exactly-once first-allocation process activation.
     startup_budget: Option<Bytes>,
+    /// Optional explicit alignment for first-allocation process activation; `None` queries OS page alignment.
+    startup_alignment: Option<usize>,
     /// Atomic count of observed allocation or checkout attempts.
     calls: AtomicUsize,
     /// Atomic count of allocation or checkout refusal observations.
@@ -146,33 +181,45 @@ impl ProgramAllocator {
     #[must_use]
     /// Construct an inactive allocator without bootstrap or automatic process backing.
     pub const fn new() -> Self {
-        Self::configured(None, None)
+        Self::configured(None, None, None)
     }
 
     #[must_use]
     /// Configure bounded startup backing used before the process region is activated.
     pub const fn with_bootstrap<const N: usize>(bootstrap: &'static StaticBootstrap<N>) -> Self {
-        Self::configured(Some(bootstrap), None)
+        Self::configured(Some(bootstrap), None, None)
     }
 
     /// Select a fixed total before a harness or other framework owns startup.
-    /// The first global allocation prepares the root without using this adapter.
-    /// A rejected root is permanent and all allocation requests then return null.
+    /// The first global allocation prepares the root using the host OS page
+    /// alignment without using this adapter. A rejected root is permanent and
+    /// all allocation requests then return null.
     #[must_use]
     pub const fn with_process_root(total: Bytes) -> Self {
-        Self::configured(None, Some(total))
+        Self::configured(None, Some(total), None)
+    }
+
+    /// Select a fixed total and explicit alignment before a harness or other
+    /// framework owns startup. The first global allocation prepares the root
+    /// without using this adapter. A rejected root is permanent and all
+    /// allocation requests then return null.
+    #[must_use]
+    pub const fn with_process_root_aligned(total: Bytes, alignment: usize) -> Self {
+        Self::configured(None, Some(total), Some(alignment))
     }
 
     /// Construct inactive allocator state with the selected bootstrap source and optional first-allocation root budget.
     const fn configured(
         bootstrap: Option<&'static dyn Bootstrap>,
         startup_budget: Option<Bytes>,
+        startup_alignment: Option<usize>,
     ) -> Self {
         Self {
-            state: AtomicU8::new(0),
+            state: AtomicU8::new(STATE_INACTIVE),
             active: UnsafeCell::new(None),
             bootstrap,
             startup_budget,
+            startup_alignment,
             calls: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
             frees: AtomicUsize::new(0),
@@ -187,28 +234,35 @@ impl ProgramAllocator {
     fn start_on_first_allocation(&self, total: Bytes) {
         if self
             .state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire)
+            .compare_exchange(
+                STATE_INACTIVE,
+                STATE_ACTIVATING,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            )
             .is_ok()
         {
-            match self
-                .prepare_process_root(total)
+            let alignment = self.startup_alignment.map_or_else(os_page_alignment, Ok);
+            match alignment
+                .and_then(|align| self.prepare_process_root(total, align))
                 .and_then(|root| root.allocator(PROCESS_ROOT))
             {
                 Ok(allocator) => {
                     // SAFETY: this thread owns the exclusive activation claim.
                     unsafe { self.publish(allocator) };
                 }
-                Err(_) => self.state.store(3, Ordering::Release),
+                Err(_) => self.state.store(STATE_FAILED, Ordering::Release),
             }
             return;
         }
-        while self.state.load(Ordering::Acquire) == 1 {
+        while self.state.load(Ordering::Acquire) == STATE_ACTIVATING {
             std::hint::spin_loop();
         }
     }
     /// Prepare a process-only root within a total that includes the static adapter
-    /// and its bootstrap. The sealed region stays available for late global frees
-    /// after the returned composition-root handle is dropped.
+    /// and its bootstrap, using the host OS page alignment. The sealed region
+    /// stays available for late global frees after the returned composition-root
+    /// handle is dropped.
     ///
     /// # Errors
     /// Returns actual root-memory preparation or activation failure, including insufficient total budget, unsupported policy, or a prior activation.
@@ -216,15 +270,35 @@ impl ProgramAllocator {
         &'static self,
         total: Bytes,
     ) -> Result<Memory<'static>, ProgramAllocatorError> {
+        let alignment = os_page_alignment().map_err(ProgramAllocatorError::Memory)?;
+        self.activate_process_root_aligned(total, alignment)
+    }
+
+    /// Prepare a process-only root with a consumer-selected alignment within a
+    /// total that includes the static adapter and its bootstrap. The sealed
+    /// region stays available for late global frees after the returned
+    /// composition-root handle is dropped.
+    ///
+    /// # Errors
+    /// Returns actual root-memory preparation or activation failure, including invalid alignment, insufficient total budget, unsupported policy, or a prior activation.
+    pub fn activate_process_root_aligned(
+        &'static self,
+        total: Bytes,
+        alignment: usize,
+    ) -> Result<Memory<'static>, ProgramAllocatorError> {
         let root = self
-            .prepare_process_root(total)
+            .prepare_process_root(total, alignment)
             .map_err(ProgramAllocatorError::Memory)?;
         self.activate(&root, PROCESS_ROOT)?;
         Ok(root)
     }
 
     /// Subtract static adapter and bootstrap demand, then prepare a bounded process region within the remaining total.
-    fn prepare_process_root(&self, total: Bytes) -> Result<Memory<'static>, MemoryError> {
+    fn prepare_process_root(
+        &self,
+        total: Bytes,
+        alignment: usize,
+    ) -> Result<Memory<'static>, MemoryError> {
         let static_bytes = Bytes::new(std::mem::size_of::<Self>()).checked_add(Bytes::new(
             self.bootstrap.map_or(0, Bootstrap::storage_bytes),
         ))?;
@@ -240,11 +314,11 @@ impl ProgramAllocator {
         }];
         let plan = MemoryPlan::new(backing, &partitions)?
             .policy(MemoryPolicy::BoundedAllocation)
-            .alignment(PROGRAM_ALIGNMENT)?
+            .alignment(alignment)?
             .metadata(PROCESS_ROOT)?;
         let control = super::storage::align_up(
             plan.control_layout_in::<std::alloc::System>()?.size(),
-            PROGRAM_ALIGNMENT,
+            alignment,
         )?;
         let required = static_bytes.checked_add(Bytes::new(control))?.checked_add(
             RegionAllocator::fresh_partition_capacity(Layout::new::<u8>())?,
@@ -274,7 +348,12 @@ impl ProgramAllocator {
             .allocator(region)
             .map_err(ProgramAllocatorError::Memory)?;
         self.state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(
+                STATE_INACTIVE,
+                STATE_ACTIVATING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
             .map_err(|_| ProgramAllocatorError::AlreadyActivated)?;
         // SAFETY: this thread owns the exclusive activation claim.
         unsafe { self.publish(allocator) };
@@ -285,7 +364,7 @@ impl ProgramAllocator {
     unsafe fn publish(&self, allocator: RegionAllocator<'static>) {
         // SAFETY: no reader accesses active until the release publication.
         unsafe { *self.active.get() = Some(allocator) };
-        self.state.store(2, Ordering::Release);
+        self.state.store(STATE_ACTIVE, Ordering::Release);
     }
     /// Borrow the immutable, permanently retained execution allocator. Callers
     /// may carry this explicit capability in R for fallible allocator-aware
@@ -322,7 +401,7 @@ impl ProgramAllocator {
     }
     /// Borrow the activated process allocator only after its publication state is visible.
     fn active(&self) -> Option<&RegionAllocator<'static>> {
-        if self.state.load(Ordering::Acquire) != 2 {
+        if self.state.load(Ordering::Acquire) != STATE_ACTIVE {
             return None;
         }
         // SAFETY: published once and immutable thereafter; borrow retains self.
@@ -348,7 +427,10 @@ unsafe impl GlobalAlloc for ProgramAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         increment(&self.calls);
         if let Some(total) = self.startup_budget
-            && self.state.load(Ordering::Acquire) < 2
+            && matches!(
+                self.state.load(Ordering::Acquire),
+                STATE_INACTIVE | STATE_ACTIVATING
+            )
         {
             self.start_on_first_allocation(total);
         }
@@ -477,37 +559,52 @@ trait Bootstrap: Sync {
 /// control storage and alignment loss. Lazy initialization uses only these
 /// bytes and never calls the global heap. Early allocations remain owned here
 /// after activation and can be freed from any thread. Unsupported alignment
-/// (>4096), undersized backing, or exhaustion returns null. This capability
-/// intentionally exposes no reusable mutable slice.
+/// (exceeding the configured alignment or host OS page alignment), undersized
+/// backing, or exhaustion returns null. This capability intentionally exposes
+/// no reusable mutable slice.
 pub struct StaticBootstrap<const N: usize> {
-    /// One-way initialization state: `0` uninitialized, `1` initializing, `2` ready.
+    /// One-way initialization state (`BOOTSTRAP_UNINITIALIZED` -> `BOOTSTRAP_INITIALIZING` -> `BOOTSTRAP_READY`).
     state: AtomicU8,
+    /// Optional explicit alignment; `None` queries the host OS page alignment on initialization.
+    alignment: Option<usize>,
     /// Original allocator retained for matching final deallocation.
     allocator: UnsafeCell<Option<RegionAllocator<'static>>>,
     /// Retained byte backing charged to the selected memory region.
     bytes: UnsafeCell<[MaybeUninit<u8>; N]>,
 }
-// SAFETY: `allocator` is written once under the 0 -> 1 `state` CAS and published
-// with Release (`state = 2`); readers use Acquire. `bytes` is exclusively handed
-// to borrowed storage once during initialization, then accessed through its
+// SAFETY: `allocator` is written once under the `BOOTSTRAP_UNINITIALIZED -> BOOTSTRAP_INITIALIZING`
+// `state` CAS and published with Release (`BOOTSTRAP_READY`); readers use Acquire. `bytes` is
+// exclusively handed to borrowed storage once during initialization, then accessed through its
 // synchronized `RegionAllocator`.
 unsafe impl<const N: usize> Sync for StaticBootstrap<N> {}
 impl<const N: usize> StaticBootstrap<N> {
     #[must_use]
-    /// Create the fixed static bootstrap block before any allocation is attempted.
+    /// Create the fixed static bootstrap block using the host OS page alignment.
     pub const fn new() -> Self {
+        Self::configured(None)
+    }
+
+    #[must_use]
+    /// Create the fixed static bootstrap block with a consumer-selected alignment.
+    pub const fn with_alignment(alignment: usize) -> Self {
+        Self::configured(Some(alignment))
+    }
+
+    /// Construct an uninitialized static bootstrap block with the selected alignment mode.
+    const fn configured(alignment: Option<usize>) -> Self {
         Self {
-            state: AtomicU8::new(0),
+            state: AtomicU8::new(BOOTSTRAP_UNINITIALIZED),
+            alignment,
             allocator: UnsafeCell::new(None),
             bytes: UnsafeCell::new([MaybeUninit::uninit(); N]),
         }
     }
     /// Return the published bootstrap allocator, initializing it once on first use.
     fn allocator(&'static self) -> Option<&'static RegionAllocator<'static>> {
-        if self.state.load(Ordering::Acquire) != 2 {
+        if self.state.load(Ordering::Acquire) != BOOTSTRAP_READY {
             self.initialize();
         }
-        // SAFETY: `state == 2` is published with Release after writing
+        // SAFETY: `BOOTSTRAP_READY` is published with Release after writing
         // `allocator` once; it remains immutable for the process lifetime.
         unsafe { (&*self.allocator.get()).as_ref() }
     }
@@ -515,32 +612,40 @@ impl<const N: usize> StaticBootstrap<N> {
     fn initialize(&'static self) {
         if self
             .state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire)
+            .compare_exchange(
+                BOOTSTRAP_UNINITIALIZED,
+                BOOTSTRAP_INITIALIZING,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            )
             .is_ok()
         {
-            // SAFETY: this thread holds the exclusive 0 -> 1 initialization claim;
-            // no reader accesses `allocator` or `bytes` until `state == 2`.
+            // SAFETY: this thread holds the exclusive initialization claim;
+            // no reader accesses `allocator` or `bytes` until `BOOTSTRAP_READY`.
             unsafe {
                 let region = RegionId(0);
                 let partitions = [Partition {
                     id: region,
                     capacity: Bytes::new(N),
                 }];
-                let prepared = MemoryPlan::new(Bytes::new(N), &partitions)
-                    .and_then(|plan| {
-                        plan.policy(MemoryPolicy::BoundedAllocation)
-                            .alignment(PROGRAM_ALIGNMENT)
-                    })
-                    .and_then(|plan| plan.metadata(region))
-                    .and_then(|plan| plan.prepare_borrowed(&mut *self.bytes.get()));
+                let alignment = self.alignment.map_or_else(os_page_alignment, Ok);
+                let prepared = alignment.and_then(|align| {
+                    MemoryPlan::new(Bytes::new(N), &partitions)
+                        .and_then(|plan| {
+                            plan.policy(MemoryPolicy::BoundedAllocation)
+                                .alignment(align)
+                        })
+                        .and_then(|plan| plan.metadata(region))
+                        .and_then(|plan| plan.prepare_borrowed(&mut *self.bytes.get()))
+                });
                 if let Ok(prepared) = prepared {
                     *self.allocator.get() = prepared.seal().allocator(region).ok();
                 }
             }
-            self.state.store(2, Ordering::Release);
+            self.state.store(BOOTSTRAP_READY, Ordering::Release);
             return;
         }
-        while self.state.load(Ordering::Acquire) == 1 {
+        while self.state.load(Ordering::Acquire) == BOOTSTRAP_INITIALIZING {
             std::hint::spin_loop();
         }
     }
@@ -572,7 +677,7 @@ impl<const N: usize> Bootstrap for StaticBootstrap<N> {
     /// # Safety
     /// The pointer and layout must describe a live allocation from this exact region or allocator; it must no longer be accessed and must be returned exactly once.
     unsafe fn deallocate(&'static self, pointer: *mut u8, layout: Layout) {
-        if self.state.load(Ordering::Acquire) != 2 {
+        if self.state.load(Ordering::Acquire) != BOOTSTRAP_READY {
             return;
         }
         // SAFETY: matching pointer implies successful initialization; retained

@@ -124,6 +124,23 @@ pub enum PreparedValidationArgument<'a> {
 }
 
 impl PreparedValidationResults {
+    /// Compute exact fresh-partition byte budget, alignment, and allocation count
+    /// (including `RegionAllocator` headers and rounding) for prepared validation results.
+    ///
+    /// # Errors
+    /// Returns a memory error if an issue/argument layout or combined demand overflows.
+    pub fn partition_demand(
+        capacity: ValidationResultCapacity,
+    ) -> Result<effect_server::PartitionDemand, MemoryError> {
+        let per_result = crate::memory::fixed_vector_demand::<IssueRecord>(capacity.issues.get())?
+            .checked_add(crate::memory::fixed_vector_demand::<ArgumentRecord>(
+                capacity.arguments,
+            )?)?
+            .checked_add(crate::memory::buffer_demand(capacity.text_bytes)?)?;
+        crate::memory::slot_pool_demand::<ResultStorage>(capacity.results.get())?
+            .checked_add(per_result.checked_mul(capacity.results.get())?)
+    }
+
     /// Size the real slot records and their constituent storage.
     /// Allocator headers and alignment are accounted by the caller's memory plan.
     ///
@@ -197,11 +214,10 @@ impl ValidationResultReservation {
         let action = append(&mut storage.text, action)?;
         let code = append(&mut storage.text, code)?;
         storage.push_schema_group(issue, self.path_bytes, group_depth.get())?;
-        let message = storage
-            .issues
-            .as_slice()
-            .first()
-            .map_or(0..0, |issue| issue.text[9].clone());
+        let message = storage.issues.as_slice().first().map_or(0..0, |issue| {
+            let [.., message] = &issue.text;
+            message.clone()
+        });
         Ok(PreparedValidationResult {
             storage: self.storage,
             action,
@@ -297,7 +313,7 @@ impl ResultStorage {
         } else {
             VALIDATION_ISSUE_SCOPE_FIELD
         };
-        let leading = raw.len() - raw.trim_start().len();
+        let leading = raw.len().saturating_sub(raw.trim_start().len());
         let path = (path_start + leading)..(path_start + leading + raw.trim().len());
         let source = append(&mut self.text, VALIDATION_ISSUE_SOURCE_CUE)?;
         let scope = append(&mut self.text, scope)?;
@@ -306,7 +322,7 @@ impl ResultStorage {
             let message = append_fmt(&mut self.text, message)?;
             let raw_message = text_at(self.text.as_slice(), &message);
             let end = message.start + raw_message.trim_end().len();
-            let start = end - raw_message.trim().len();
+            let start = end.saturating_sub(raw_message.trim().len());
             let first = self.arguments.len();
             for (name, value) in lengths.into_iter().flatten() {
                 let name = append(&mut self.text, name)?;
@@ -420,9 +436,12 @@ fn append_fmt(
 ) -> Result<Range<usize>, MemoryError> {
     let start = output.len();
     let mut writer = BufferWriter::new(output);
-    writer
-        .write_fmt(value)
-        .map_err(|_| writer.memory_error().unwrap_or(MemoryError::InvalidRange))?;
+    if writer.write_fmt(value).is_err() {
+        let Some(error) = writer.memory_error() else {
+            return Err(MemoryError::InvalidRange);
+        };
+        return Err(error);
+    }
     Ok(start..output.len())
 }
 
@@ -433,10 +452,20 @@ fn append(buffer: &mut Buffer<'_>, text: &str) -> Result<Range<usize>, MemoryErr
 }
 
 fn text_at<'a>(bytes: &'a [u8], range: &Range<usize>) -> &'a str {
-    bytes
-        .get(range.clone())
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .unwrap_or_default()
+    let Some(slice) = bytes.get(range.clone()) else {
+        return "";
+    };
+    let Ok(text) = std::str::from_utf8(slice) else {
+        return "";
+    };
+    text
+}
+
+fn slice_at<T>(items: &[T], range: Range<usize>) -> &[T] {
+    let Some(slice) = items.get(range) else {
+        return &[];
+    };
+    slice
 }
 
 impl PreparedValidationResult {
@@ -486,7 +515,7 @@ impl PreparedValidationResult {
                 section_key: text_at(bytes, section_key),
                 message_key: text_at(bytes, message_key),
                 message: text_at(bytes, message),
-                arguments: arguments.get(issue.arguments.clone()).unwrap_or_default(),
+                arguments: slice_at(arguments, issue.arguments.clone()),
                 bytes,
             }
         })

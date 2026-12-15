@@ -110,36 +110,36 @@ struct Environment(HasMemory, HasMetricRecorder):
 
 
 struct Errors(FailurePolicy):
-    comptime E = MetricError
+    comptime E = PreparedMetricError
 
     def __init__(out self):
         pass
 
-    def refusal(self, var reason: Refusal) -> MetricError:
-        return MetricError(MetricError.CapacityReached)
+    def refusal(self, var reason: Refusal) -> PreparedMetricError:
+        return PreparedMetricError(MetricError(MetricError.CapacityReached))
 
-    def interruption(self) -> MetricError:
-        return MetricError(101)
+    def interruption(self) -> PreparedMetricError:
+        return PreparedMetricError(MetricError(101))
 
-    def provider_failure(self, reason: ProviderFailure) -> MetricError:
-        return MetricError(102)
+    def provider_failure(self, reason: ProviderFailure) -> PreparedMetricError:
+        return PreparedMetricError(MetricError(102))
 
-    def defect(self, var reason: Defect) -> MetricError:
-        return MetricError(103)
+    def defect(self, var reason: Defect) -> PreparedMetricError:
+        return PreparedMetricError(MetricError(103))
 
     def finalization(
-        self, var reason: Finalization[MetricError]
-    ) -> MetricError:
-        return MetricError(104)
+        self, var reason: Finalization[PreparedMetricError]
+    ) -> PreparedMetricError:
+        return PreparedMetricError(MetricError(104))
 
 
-def on_memory(reason: MemoryError) -> MetricError:
-    return MetricError(MetricError.CapacityReached)
+def on_memory(reason: MemoryError) -> PreparedMetricError:
+    return PreparedMetricError(reason)
 
 
 def metric_factory(
     var input: MetricSample, mut env: Environment
-) -> Effect[NoneType, MetricError, Environment]:
+) -> Effect[NoneType, PreparedMetricError, Environment]:
     return record_metric[Environment, on_memory](input^, env.memory())
 
 
@@ -217,7 +217,10 @@ def ordinary() raises:
     try:
         recorder.record(extra)
     except error:
-        refused = error.code == MetricError.CapacityReached
+        refused = (
+            error.kind == PreparedMetricError.Metric
+            and error.metric().value().code == MetricError.CapacityReached
+        )
     assert_equal(refused, True)
     var env = Environment(PreparedMemory(12, 4096), alias^)
     var construction = PreparedMemory(12, 4096)

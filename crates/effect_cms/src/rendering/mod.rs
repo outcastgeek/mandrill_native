@@ -105,14 +105,18 @@ pub use self::detail_pages::{
 };
 pub use self::detail_service::{DetailService, new_detail_service};
 pub use self::detail_vms::{ExtrasVM, FieldVM, LinkVM, PageVM, SectionVM};
-pub use self::error::RenderingError;
-pub use self::list_freshness::{resource_freshness_kind, resource_freshness_kind_at};
+pub use self::error::{PaginationError, RenderingError};
+pub use self::list_freshness::{
+    FreshnessError, FreshnessPolicy, resource_freshness_kind, resource_freshness_kind_at,
+};
 pub use self::list_items::{
-    ResourceListItemMetaState, ResourceListItemState, ResourceListSectionState, ResourceListState,
-    build_resource_list_items, build_resource_list_items_for_kind, build_resource_list_sections,
+    FeaturedSectionSplit, ResourceListItemMetaState, ResourceListItemState,
+    ResourceListSectionState, ResourceListState, build_resource_list_items,
+    build_resource_list_items_for_kind, build_resource_list_sections,
     build_resource_list_sections_for_kind, resource_list_meta_states, resource_meta_state_link,
     resource_meta_state_value, resource_split_list_sections,
 };
+pub(crate) use self::list_pages::calc_total_pages;
 pub use self::list_pages::{
     ResourceListFrame, ResourceListPageContext, ResourceListPageState, build_definition_list_page,
     build_definition_list_page_with_items, build_resource_list_frame, build_resource_list_page,

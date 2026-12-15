@@ -131,6 +131,13 @@ impl<E: Send + 'static> FutureContext<E> {
     pub fn prepared_trace(&self) -> Option<&PreparedTraceContext> {
         (self.prepared_trace)(&self.state)
     }
+    /// Poll this operation's one pre-admitted cancellation notification registration directly.
+    pub fn poll_cancelled(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<super::super::PreparedCancellationObservation> {
+        (self.wait)(&mut self.state, cx)
+    }
     /// Reuses this operation's one pre-admitted notification registration.
     pub async fn cancelled(&mut self) -> super::super::PreparedCancellationObservation {
         std::future::poll_fn(|cx| (self.wait)(&mut self.state, cx)).await

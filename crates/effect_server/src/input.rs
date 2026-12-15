@@ -1228,8 +1228,14 @@ impl Request {
     ) -> Result<AdmittedBody, ServerError> {
         match self.take_endpoint_bytes(|leases| &mut leases.body)? {
             Some(buffer) => {
-                let limit = limit.bytes().min(buffer.capacity().get());
-                read_prepared_bounded(body, buffer, limit)
+                let capacity = buffer.capacity().get();
+                if limit.bytes() > capacity {
+                    return Err(ServerError::Memory(MemoryError::ValueTooLarge {
+                        requested: effect::memory::Bytes::new(limit.bytes()),
+                        capacity: effect::memory::Bytes::new(capacity),
+                    }));
+                }
+                read_prepared_bounded(body, buffer, limit.bytes())
                     .await
                     .map(AdmittedBody::Prepared)
             }
@@ -2273,7 +2279,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> RequestInpu
         RequestInput::new(effect_provide_some! { program: self.effect.clone(), project: project, })
     }
 }
-/// Incremental multipart policy with separate body/part/header/field resource bounds.
+/// Incremental multipart policy with separate body/part/header/field/memory resource bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MultipartPolicy {
     /// Maximum complete encoded body bytes.
@@ -2282,10 +2288,14 @@ pub struct MultipartPolicy {
     pub part_bytes: NonZeroUsize,
     /// Maximum combined native part-header bytes.
     pub header_bytes: NonZeroUsize,
+    /// Maximum total header occurrences across multipart parts.
+    pub max_headers: NonZeroUsize,
     /// Maximum number of parts.
     pub parts: NonZeroUsize,
     /// Maximum decoded field text bytes.
     pub field_bytes: NonZeroUsize,
+    /// Explicit in-memory budget for decoded fields, part headers, and retained metadata.
+    pub memory_bytes: NonZeroUsize,
 }
 /// Multipart owner; callbacks borrow native parts only while this parser remains alive.
 pub struct MultipartReader {
@@ -2437,7 +2447,11 @@ impl MultipartPart<'_> {
     pub async fn text(&mut self) -> Result<String, ServerError> {
         let mut bytes = Vec::new();
         while let Some(chunk) = self.chunk().await? {
-            if bytes.len().saturating_add(chunk.len()) > self.field_bytes.get() {
+            let next_len = bytes
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(|| ServerError::Limit("multipart field".into()))?;
+            if next_len > self.field_bytes.get() {
                 return Err(ServerError::Limit("multipart field".into()));
             }
             bytes.extend_from_slice(&chunk);
@@ -2542,6 +2556,46 @@ impl MultipartFieldDestination for OwnedMultipartFields {
     }
 }
 
+/// Account wire and in-memory header bytes for one multipart part using exact type sizes.
+fn account_multipart_part_headers(
+    headers: &HeaderMap,
+    policy: MultipartPolicy,
+    headers_remaining: usize,
+    remaining: u128,
+) -> Result<(usize, u128), ServerError> {
+    let header_count = headers.values().count();
+    if header_count > headers_remaining {
+        return Err(ServerError::Limit("multipart headers".into()));
+    }
+    let header_name_overhead = std::mem::size_of::<http::header::HeaderName>() as u128;
+    let header_value_overhead = std::mem::size_of::<http::header::HeaderValue>() as u128;
+    let mut header_bytes = 0usize;
+    let mut header_memory = std::mem::size_of::<HeaderMap>() as u128;
+    for name in headers.keys() {
+        header_memory = header_memory
+            .checked_add(name.as_str().len() as u128)
+            .and_then(|bytes| bytes.checked_add(header_name_overhead))
+            .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
+        for value in &headers.get_all(name) {
+            header_bytes = header_bytes
+                .checked_add(name.as_str().len())
+                .and_then(|bytes| bytes.checked_add(value.as_bytes().len()))
+                .ok_or_else(|| ServerError::Limit("multipart headers".into()))?;
+            header_memory = header_memory
+                .checked_add(value.as_bytes().len() as u128)
+                .and_then(|bytes| bytes.checked_add(header_value_overhead))
+                .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
+        }
+    }
+    if header_bytes > policy.header_bytes.get() {
+        return Err(ServerError::Limit("multipart headers".into()));
+    }
+    if header_memory > remaining {
+        return Err(ServerError::Limit("multipart memory".into()));
+    }
+    Ok((header_count, header_memory))
+}
+
 /// Streams accounted multipart input into the selected field destination.
 async fn collect_accounted_multipart_into<T: MultipartFieldDestination>(
     body: Body,
@@ -2559,44 +2613,45 @@ async fn collect_accounted_multipart_into<T: MultipartFieldDestination>(
     let mut parser = Multipart::from_request(request, &())
         .await
         .map_err(|error| ServerError::MultipartRejection(error.to_string()))?;
-    let mut remaining = file_memory.saturating_add(10 * 1024 * 1024) as u128;
+    let mut remaining = (policy.memory_bytes.get() as u128)
+        .checked_add(file_memory as u128)
+        .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
     let mut file_remaining = file_memory as u128;
-    let mut headers_remaining = 10_000usize;
+    let mut headers_remaining = policy.max_headers.get();
     let mut part_count = 0usize;
+    let field_entry_overhead = (std::mem::size_of::<Vec<u8>>() as u128)
+        .checked_mul(2)
+        .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
+    let file_name_overhead = std::mem::size_of::<Option<String>>() as u128;
     while let Some(mut part) = parser.next_field().await.map_err(ServerError::Multipart)? {
-        part_count += 1;
+        part_count = part_count
+            .checked_add(1)
+            .ok_or_else(|| ServerError::Limit("multipart count".into()))?;
         if part_count > policy.parts.get() {
             return Err(ServerError::Limit("multipart count".into()));
         }
-        let header_count = part.headers().values().count();
-        if header_count > headers_remaining {
-            return Err(ServerError::Limit("multipart headers".into()));
-        }
-        let mut header_bytes = 0usize;
-        let mut header_memory = 400u128;
-        for name in part.headers().keys() {
-            header_memory += name.as_str().len() as u128 + 200;
-            for value in &part.headers().get_all(name) {
-                header_bytes = header_bytes
-                    .saturating_add(name.as_str().len())
-                    .saturating_add(value.as_bytes().len());
-                header_memory += value.as_bytes().len() as u128;
-            }
-        }
-        if header_bytes > policy.header_bytes.get() {
-            return Err(ServerError::Limit("multipart headers".into()));
-        }
-        if header_memory > remaining {
-            return Err(ServerError::Limit("multipart memory".into()));
-        }
+        let (header_count, header_memory) =
+            account_multipart_part_headers(part.headers(), policy, headers_remaining, remaining)?;
         let name = part.name().unwrap_or("").as_bytes();
         let named = !name.is_empty();
-        let file = part.file_name().is_some_and(|name| !name.is_empty());
+        let file_name = part.file_name().filter(|name| !name.is_empty());
+        let file = file_name.is_some();
         if named && file {
-            headers_remaining -= header_count;
+            headers_remaining = headers_remaining
+                .checked_sub(header_count)
+                .ok_or_else(|| ServerError::Limit("multipart headers".into()))?;
         }
         if named {
-            let charge = name.len() as u128 + 200 + if file { header_memory + 300 } else { 0 };
+            let mut charge = (name.len() as u128)
+                .checked_add(field_entry_overhead)
+                .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
+            if let Some(file_name) = file_name {
+                charge = charge
+                    .checked_add(header_memory)
+                    .and_then(|bytes| bytes.checked_add(file_name.len() as u128))
+                    .and_then(|bytes| bytes.checked_add(file_name_overhead))
+                    .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
+            }
             remaining = remaining
                 .checked_sub(charge)
                 .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
@@ -2623,8 +2678,12 @@ async fn collect_accounted_multipart_into<T: MultipartFieldDestination>(
             }
         }
         if named && file && (length as u128) <= file_remaining {
-            file_remaining -= length as u128;
-            remaining = remaining.saturating_sub(length as u128);
+            file_remaining = file_remaining
+                .checked_sub(length as u128)
+                .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
+            remaining = remaining
+                .checked_sub(length as u128)
+                .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
         } else if named && !file {
             destination.finish_field()?;
         }
@@ -2663,9 +2722,11 @@ async fn collect_multipart_fields(
                 }
                 let mut value = Vec::new();
                 while let Some(chunk) = part.chunk().await? {
-                    if chunk.len() > policy.field_bytes.get().saturating_sub(value.len())
-                        || chunk.len() > bounds.bytes.get().saturating_sub(value.len())
-                    {
+                    let next_len = value
+                        .len()
+                        .checked_add(chunk.len())
+                        .ok_or_else(|| ServerError::Limit("multipart field".into()))?;
+                    if next_len > policy.field_bytes.get() || next_len > bounds.bytes.get() {
                         return Err(ServerError::Limit("multipart field".into()));
                     }
                     value.extend_from_slice(&chunk);
@@ -2720,7 +2781,11 @@ async fn read_prepared_bounded(
         let frame = frame
             .map_err(|error| ServerError::Transport(effect::Defect::new(error.to_string())))?;
         if let Some(bytes) = frame.data_ref() {
-            if bytes.len() > limit.saturating_sub(buffer.len()) {
+            let next_len = buffer
+                .len()
+                .checked_add(bytes.len())
+                .ok_or_else(|| ServerError::Limit("body bytes".into()))?;
+            if next_len > limit {
                 return Err(ServerError::Limit("body bytes".into()));
             }
             buffer

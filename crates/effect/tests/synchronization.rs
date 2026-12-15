@@ -762,7 +762,7 @@ fn replaced_reference_payloads_are_destroyed_outside_the_value_gate() -> Result<
     let reference = AtomicRef::new(State {
         marker: Marker::Value,
         _drop: Some(DropGate {
-            entered: entered.clone(),
+            entered: entered.try_clone().expect("test clone"),
             release: released,
         }),
     });
@@ -776,8 +776,8 @@ fn replaced_reference_payloads_are_destroyed_outside_the_value_gate() -> Result<
     });
     // An explicit destructor entry signal, with an external harness deadline.
     let entered_wait: Effect<(), Payload> = effect_future! { body: move |_| {
-        let entered = entered.clone();
-        async move { entered.cancelled().await }
+        let entered = entered.try_clone().expect("test clone");
+        async move { let _ = entered.cancelled().await; }
     }, };
     assert_eq!(run(entered_wait, Arc::new(()))?, Exit::Success(()));
     let inspect: Effect<Marker, Payload> = reference.with(|state| state.marker);
@@ -817,7 +817,7 @@ fn rejected_deferred_candidates_are_destroyed_outside_the_completion_gate() -> R
     let rejected = deferred.succeed(State {
         marker: Marker::Later,
         _drop: Some(DropGate {
-            entered: entered.clone(),
+            entered: entered.try_clone().expect("test clone"),
             release: released,
         }),
     });
@@ -826,8 +826,8 @@ fn rejected_deferred_candidates_are_destroyed_outside_the_completion_gate() -> R
         assert!(send.send(block_on(rejected.run(Arc::new(())))).is_ok());
     });
     let entered_wait: Effect<(), Payload> = effect_future! { body: move |_| {
-        let entered = entered.clone();
-        async move { entered.cancelled().await }
+        let entered = entered.try_clone().expect("test clone");
+        async move { let _ = entered.cancelled().await; }
     }, };
     assert_eq!(run(entered_wait, Arc::new(()))?, Exit::Success(()));
     let shared = success(run(deferred.await_shared(), Arc::new(()))?)?;

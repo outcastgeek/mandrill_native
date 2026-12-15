@@ -61,14 +61,19 @@ pub fn content_video_structured_video(
 }
 
 /// Select the hero item index.
-#[must_use]
-pub fn select_content_media_hero_index(items: &[ContentMediaItem]) -> i64 {
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::Overflow`] if the hero item index exceeds `i64::MAX`.
+pub fn select_content_media_hero_index(
+    items: &[ContentMediaItem],
+) -> Result<i64, crate::media::MediaError> {
     for (index, item) in items.iter().enumerate() {
         if normalize_media_attachment_role(&item.role) == MEDIA_ATTACHMENT_ROLE_HERO {
-            return i64::try_from(index).unwrap_or(i64::MAX);
+            return i64::try_from(index)
+                .map_err(|_| crate::media::MediaError::Overflow("content media hero index"));
         }
     }
-    if items.is_empty() { -1 } else { 0 }
+    Ok(if items.is_empty() { -1 } else { 0 })
 }
 
 /// Derive hero props from a content media item.
@@ -228,15 +233,17 @@ pub fn build_content_video_media_view(
 }
 
 /// Build the media collection view.
-#[must_use]
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::Overflow`] if the hero item index exceeds `i64::MAX`.
 pub fn build_content_media_collection_view(
     options: &ContentMediaCollectionViewOptions,
-) -> ContentMediaCollectionView {
+) -> Result<ContentMediaCollectionView, crate::media::MediaError> {
     let items = parse_content_media_json(&options.media_json)
         .ok()
         .flatten()
         .unwrap_or_default();
-    let hero_index = select_content_media_hero_index(&items);
+    let hero_index = select_content_media_hero_index(&items)?;
     let hero = usize::try_from(hero_index)
         .ok()
         .and_then(|index| items.get(index))
@@ -251,7 +258,7 @@ pub fn build_content_media_collection_view(
     );
     let share_image_url =
         content_media_share_image_url(hero.as_ref(), options.resolve_absolute_url.as_ref());
-    ContentMediaCollectionView {
+    Ok(ContentMediaCollectionView {
         hero_block: content_hero_media_props(
             hero.as_ref(),
             &options.title,
@@ -261,7 +268,7 @@ pub fn build_content_media_collection_view(
         media_models: items,
         slide_items,
         share_image_url,
-    }
+    })
 }
 
 /// Build the hero detail section props.

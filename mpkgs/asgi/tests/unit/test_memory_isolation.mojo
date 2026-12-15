@@ -3,6 +3,7 @@
 from std.ffi import c_size_t
 from std.testing import assert_equal, assert_false, assert_true
 from effect import (
+    CACHE_LINE_ALIGNMENT,
     Effect,
     EffectConstruction,
     MemoryError,
@@ -15,17 +16,22 @@ from effect import (
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import (
     ASGI_PROTOCOL_HTTP1_AND_HTTP2,
+    ASGI_TOKIO_MIN_WORKER_THREADS,
     AsgiBytes,
     AsgiError,
     AsgiHostCapacities,
+    AsgiProgramAllocatorUsage,
     AsgiRustSegmentBudget,
     AsgiTokioConfig,
     AsgiTokioRuntime,
     BodyStatus,
+    CAsgiProgramAllocatorUsage,
     HasTokioRuntime,
     HttpStatus,
     MemoryBudgetBlueprint,
+    ProgramBudgetProof,
     ProtocolSpec,
+    SegmentDecl,
     StaticHeader,
     StaticMethod,
     asgi_tokio_blocking,
@@ -117,7 +123,7 @@ def test_comptime_validators_and_abi_lock():
 
     comptime Blueprint = MemoryBudgetBlueprint[
         512 * 1024 * 1024,
-        64,
+        CACHE_LINE_ALIGNMENT,
         _RustSeg,
         128 * 1024 * 1024,
         _DriverSeg,
@@ -132,7 +138,9 @@ def test_comptime_validators_and_abi_lock():
         64 * 1024 * 1024,
     ]
     _ = Blueprint()
-    Blueprint.verify_driver_slot_layout[AsgiError, _IsoEnv, 4096, 64]()
+    Blueprint.verify_driver_slot_layout[
+        AsgiError, _IsoEnv, 4096, CACHE_LINE_ALIGNMENT
+    ]()
     Blueprint.verify_rust_subpartitions[
         64 * 1024 * 1024,
         8 * 1024 * 1024,
@@ -142,19 +150,30 @@ def test_comptime_validators_and_abi_lock():
         6 * 1024 * 1024,
         0,
     ]()
+    comptime Proof = ProgramBudgetProof[
+        512 * 1024 * 1024,
+        CACHE_LINE_ALIGNMENT,
+        Tuple[
+            SegmentDecl[_RustSeg, 128 * 1024 * 1024],
+            SegmentDecl[_DriverSeg, 64 * 1024 * 1024],
+            SegmentDecl[_PayloadSeg, 128 * 1024 * 1024],
+            SegmentDecl[_CleanupSeg, 32 * 1024 * 1024],
+        ],
+    ]
+    _ = Proof()
 
 
 def test_mojo_segment_isolation_and_bytes_reclamation() raises:
     # Single root MemoryPlan with physically disjoint Payload, Driver, and Cleanup segments.
-    var plan = MemoryPlan(4 * 1024 * 1024, alignment=64)
+    var plan = MemoryPlan(4 * 1024 * 1024, alignment=CACHE_LINE_ALIGNMENT)
     var driver_reg = plan.partition(
-        Partition[_DriverSeg](64, 4096, alignment=64)
+        Partition[_DriverSeg](64, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var payload_reg = plan.partition(
-        Partition[_PayloadSeg](4, 4096, alignment=64)
+        Partition[_PayloadSeg](4, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var cleanup_reg = plan.partition(
-        Partition[_CleanupSeg](16, 4096, alignment=64)
+        Partition[_CleanupSeg](16, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var sealed = plan^.seal()
 
@@ -164,13 +183,13 @@ def test_mojo_segment_isolation_and_bytes_reclamation() raises:
     var payload_alloc = RegionAllocator(payload_mem)
 
     # Exhaust all 4 slots of AsgiPayloadSegment!
-    var a0 = payload_alloc.allocate_bytes(1024, 64)
-    var a1 = payload_alloc.allocate_bytes(1024, 64)
-    var a2 = payload_alloc.allocate_bytes(1024, 64)
-    var a3 = payload_alloc.allocate_bytes(1024, 64)
+    var a0 = payload_alloc.allocate_bytes(1024, CACHE_LINE_ALIGNMENT)
+    var a1 = payload_alloc.allocate_bytes(1024, CACHE_LINE_ALIGNMENT)
+    var a2 = payload_alloc.allocate_bytes(1024, CACHE_LINE_ALIGNMENT)
+    var a3 = payload_alloc.allocate_bytes(1024, CACHE_LINE_ALIGNMENT)
     var refused = False
     try:
-        _ = payload_alloc.allocate_bytes(1024, 64)
+        _ = payload_alloc.allocate_bytes(1024, CACHE_LINE_ALIGNMENT)
     except:
         refused = True
     assert_true(refused)
@@ -218,6 +237,10 @@ def test_rust_segment_lifecycle_and_outer_tokio_runner() raises:
         blocking_admission_limit=UInt32(4),
         prepared_timers=UInt32(16),
         install_os_signal_cancel=False,
+        diag_entries=UInt32(64),
+        diag_messages=UInt32(64),
+        diag_bytes_per_message=UInt32(256),
+        diag_snapshots=UInt32(2),
     )
     var cap = AsgiHostCapacities(
         max_connections=UInt32(8),
@@ -246,7 +269,7 @@ def test_rust_segment_lifecycle_and_outer_tokio_runner() raises:
     )
     var floor = query_rust_demand(tokio_cfg, cap)
     assert_true(floor.min_total_bytes > 0)
-    var align = max(64, floor.required_alignment)
+    var align = max(CACHE_LINE_ALIGNMENT, floor.required_alignment)
 
     var host_meta = floor.min_host_meta_bytes + 512 * 1024
     var tokio_b = floor.min_tokio_bytes + 128 * 1024
@@ -275,7 +298,7 @@ def test_rust_segment_lifecycle_and_outer_tokio_runner() raises:
         Partition[_RustSeg](1, rust_seg_cap, alignment=align)
     )
     var driver_reg = plan.partition(
-        Partition[_DriverSeg](256, 4096, alignment=64)
+        Partition[_DriverSeg](256, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var sealed = plan^.seal()
 
@@ -318,8 +341,157 @@ def test_rust_segment_lifecycle_and_outer_tokio_runner() raises:
     _ = sealed^
 
 
+def test_tokio_config_rejection_and_program_allocator_types() raises:
+    var valid_cfg = AsgiTokioConfig(
+        worker_threads=ASGI_TOKIO_MIN_WORKER_THREADS,
+        max_blocking_threads=UInt32(2),
+        task_admission_limit=UInt32(16),
+        blocking_admission_limit=UInt32(4),
+        prepared_timers=UInt32(0),
+        install_os_signal_cancel=False,
+        diag_entries=UInt32(64),
+        diag_messages=UInt32(64),
+        diag_bytes_per_message=UInt32(256),
+        diag_snapshots=UInt32(2),
+    )
+    assert_true(valid_cfg.is_valid())
+    var cap = AsgiHostCapacities(
+        max_connections=UInt32(8),
+        max_concurrent_requests=UInt32(8),
+        max_queued_requests=UInt32(4),
+        queue_wait_ms=UInt32(500),
+        body_frames_per_request=UInt32(4),
+        max_body_chunk_bytes=UInt32(8192),
+        native_byte_buffers=UInt32(8),
+        native_bytes_per_buffer=UInt32(8192),
+        max_response_header_fields=UInt32(16),
+        max_response_header_bytes=UInt32(2048),
+        max_ws_connections=UInt32(2),
+        ws_max_message_bytes=UInt32(16384),
+        ws_read_buffer_bytes=UInt32(8192),
+        ws_write_buffer_bytes=UInt32(8192),
+        ws_max_write_buffer_bytes=UInt32(16384),
+        ws_max_frame_bytes=UInt32(8192),
+        max_scope_extensions=UInt32(4),
+        drain_timeout_ms=UInt32(1000),
+        http1_header_timeout_ms=UInt32(5000),
+        idle_timeout_ms=UInt32(10000),
+        protocols=ASGI_PROTOCOL_HTTP1_AND_HTTP2,
+        enable_websockets=True,
+        enable_lifespan=True,
+    )
+    var floor = query_rust_demand(valid_cfg, cap)
+
+    # Zero diag_* or worker_threads < MIN_WORKER_THREADS must fail with Config (no hidden defaults).
+    var bad_workers = valid_cfg
+    bad_workers.worker_threads = UInt32(1)
+    assert_false(bad_workers.is_valid())
+    var bad_entries = valid_cfg
+    bad_entries.diag_entries = UInt32(0)
+    assert_false(bad_entries.is_valid())
+    var bad_msgs = valid_cfg
+    bad_msgs.diag_messages = UInt32(0)
+    assert_false(bad_msgs.is_valid())
+    var bad_bytes = valid_cfg
+    bad_bytes.diag_bytes_per_message = UInt32(0)
+    assert_false(bad_bytes.is_valid())
+    var bad_snaps = valid_cfg
+    bad_snaps.diag_snapshots = UInt32(0)
+    assert_false(bad_snaps.is_valid())
+
+    var rejected_count = 0
+    for idx in range(5):
+        var cfg = bad_workers
+        if idx == 1:
+            cfg = bad_entries
+        elif idx == 2:
+            cfg = bad_msgs
+        elif idx == 3:
+            cfg = bad_bytes
+        elif idx == 4:
+            cfg = bad_snaps
+        try:
+            _ = query_rust_demand(cfg, cap)
+        except err:
+            if err.is_config():
+                rejected_count += 1
+    assert_equal(rejected_count, 5)
+
+    # Negative optional_process_bytes must be rejected by validate_budget.
+    var valid_budget = AsgiRustSegmentBudget(
+        total_segment_bytes=floor.min_total_bytes + 1024 * 1024,
+        alignment=max(CACHE_LINE_ALIGNMENT, floor.required_alignment),
+        host_meta_bytes=floor.min_host_meta_bytes,
+        tokio_bytes=floor.min_tokio_bytes,
+        requests_bytes=floor.min_requests_bytes,
+        bodies_bytes=floor.min_bodies_bytes,
+        websocket_bytes=floor.min_websocket_bytes,
+        bridge_bytes=floor.min_bridge_bytes,
+        optional_process_bytes=0,
+    )
+    var bad_budget = valid_budget
+    bad_budget.optional_process_bytes = -64
+    var budget_err = floor.validate_budget(bad_budget)
+    var budget_err_is_config = False
+    if case .some(err) = budget_err:
+        budget_err_is_config = err.is_config()
+    assert_true(budget_err_is_config)
+
+    # Verify AsgiTokioRuntime.prepare rejects invalid config and negative budget with zero leaked slots.
+    var plan = MemoryPlan(2 * 1024 * 1024, alignment=CACHE_LINE_ALIGNMENT)
+    var rust_reg = plan.partition(
+        Partition[_RustSeg](1, 1024 * 1024, alignment=CACHE_LINE_ALIGNMENT)
+    )
+    var driver_reg = plan.partition(
+        Partition[_DriverSeg](32, 4096, alignment=CACHE_LINE_ALIGNMENT)
+    )
+    var sealed = plan^.seal()
+    var rust_mem = rust_reg.select(RegionKey[_RustSeg]()).try_clone()
+    var driver_mem = driver_reg.select(RegionKey[_DriverSeg]()).try_clone()
+    var rust_alloc = RegionAllocator(rust_mem)
+    var bad_cfg_rejected = False
+    try:
+        _ = AsgiTokioRuntime.prepare(
+            rust_alloc, driver_mem, valid_budget, bad_entries
+        )
+    except err:
+        bad_cfg_rejected = err.is_config()
+    assert_true(bad_cfg_rejected)
+    var bad_budget_rejected = False
+    try:
+        _ = AsgiTokioRuntime.prepare(
+            rust_alloc, driver_mem, bad_budget, valid_cfg
+        )
+    except err:
+        bad_budget_rejected = err.is_config()
+    assert_true(bad_budget_rejected)
+    assert_equal(rust_mem.usage().active, 0)
+    assert_equal(driver_mem.usage().active, 0)
+    _ = sealed^
+
+    # Verify CAsgiProgramAllocatorUsage C-ABI layout mapping.
+    var raw_usage = CAsgiProgramAllocatorUsage(
+        c_size_t(10),
+        c_size_t(1),
+        c_size_t(8),
+        c_size_t(4096),
+        c_size_t(8192),
+        c_size_t(65536),
+        c_size_t(1048576),
+    )
+    var usage = AsgiProgramAllocatorUsage.from_c(raw_usage)
+    assert_equal(usage.allocation_calls, 10)
+    assert_equal(usage.refused_calls, 1)
+    assert_equal(usage.deallocation_calls, 8)
+    assert_equal(usage.live_payload_bytes, 4096)
+    assert_equal(usage.high_water_payload_bytes, 8192)
+    assert_equal(usage.bootstrap_reserved_bytes, 65536)
+    assert_equal(usage.process_reserved_bytes, 1048576)
+
+
 def main() raises:
     test_comptime_validators_and_abi_lock()
     test_mojo_segment_isolation_and_bytes_reclamation()
     test_rust_segment_lifecycle_and_outer_tokio_runner()
+    test_tokio_config_rejection_and_program_allocator_types()
     print("PASS: test_memory_isolation")

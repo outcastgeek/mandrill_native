@@ -235,17 +235,19 @@ impl PendingUpgrade {
             (ownership_failure, error)
         };
         #[cfg(test)]
-        if let Some(failure) = self
-            .0
-            .cleanup_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
         {
-            drop(ownership_failure);
-            drop(error);
-            drop(acknowledgement);
-            return Err(ServerError::Transport(failure));
+            let failure = self
+                .0
+                .cleanup_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(failure) = failure {
+                drop(ownership_failure);
+                drop(error);
+                drop(acknowledgement);
+                return Err(ServerError::Transport(failure));
+            }
         }
         drop(acknowledgement);
         if let Some(error) = ownership_failure {

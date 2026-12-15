@@ -75,6 +75,11 @@ fn atomic_rows(
     bytes_method: &TokenStream,
 ) -> syn::Result<TokenStream> {
     let client = fields.transform("client", |value, _| Ok(quote!(&(#value))))?;
+    let storage = if fields.contains("storage") {
+        Some(fields.take("storage")?)
+    } else {
+        None
+    };
     let source = fields.take(source_field)?;
     let output = if !fields.contains("decoder")
         && ["column", "kind", "buffers"]
@@ -85,11 +90,17 @@ fn atomic_rows(
         let kind = fields.take("kind")?;
         let rows = fields.take("rows")?;
         let buffers = fields.take("buffers")?;
-        quote!(#client.#bytes_method(#source, #column, #kind, #rows, #buffers))
+        storage.map_or_else(
+            || quote!(#client.#bytes_method(#source, #column, #kind, #rows, #buffers)),
+            |storage| quote!(#client.#bytes_method(#storage, #source, #column, #kind, #rows, #buffers)),
+        )
     } else {
         let decoder = fields.take("decoder")?;
         let rows = fields.take("rows")?;
-        quote!(#client.#typed_method(#source, #decoder, #rows))
+        storage.map_or_else(
+            || quote!(#client.#typed_method(#source, #decoder, #rows)),
+            |storage| quote!(#client.#typed_method(#storage, #source, #decoder, #rows)),
+        )
     };
     fields.finish(output)
 }
@@ -1281,6 +1292,21 @@ fn operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream>
     fields.finish(output)
 }
 
+/// Emit a SQL operation call, prepending an optional `storage` argument when supplied.
+fn call_with_optional_storage(
+    fields: &mut crate::domain_expand::Fields,
+    receiver: &TokenStream,
+    method: &TokenStream,
+    args: &TokenStream,
+) -> syn::Result<TokenStream> {
+    if fields.contains("storage") {
+        let storage = fields.take("storage")?;
+        Ok(quote!(#receiver #method(#storage, #args)))
+    } else {
+        Ok(quote!(#receiver #method(#args)))
+    }
+}
+
 /// Emit the selected SQL operation with its typed callback and scope boundaries.
 fn operation_output(
     mode: &str,
@@ -1290,19 +1316,14 @@ fn operation_output(
     path: &TokenStream,
 ) -> syn::Result<TokenStream> {
     use crate::domain_expand::BodyCategory;
-    Ok(match mode {
+    match mode {
         "execute" | "scalar" => {
             let statement = fields.take("statement")?;
-            if mode == "execute" && fields.contains("storage") {
-                let storage = fields.take("storage")?;
-                quote!(#receiver #method(#storage,#statement))
-            } else {
-                quote!(#receiver #method(#statement))
-            }
+            call_with_optional_storage(fields, receiver, method, &quote!(#statement))
         }
         "batch" => {
             let statements = fields.take("statements")?;
-            quote!(#receiver #method(#statements))
+            call_with_optional_storage(fields, receiver, method, &quote!(#statements))
         }
         "query" | "first" | "first_prepared" => {
             let statement = fields.take("statement")?;
@@ -1311,12 +1332,12 @@ fn operation_output(
                 let memory = fields.take("memory")?;
                 if fields.contains("storage") {
                     let storage = fields.take("storage")?;
-                    quote!(#receiver #method(#statement, #decoder, #memory, #storage))
+                    Ok(quote!(#receiver #method(#statement, #decoder, #memory, #storage)))
                 } else {
-                    quote!(#receiver #method(#statement, #decoder, #memory))
+                    Ok(quote!(#receiver #method(#statement, #decoder, #memory)))
                 }
             } else {
-                quote!(#receiver #method(#statement, #decoder))
+                call_with_optional_storage(fields, receiver, method, &quote!(#statement, #decoder))
             }
         }
         "fold" | "fold_effect" => {
@@ -1334,7 +1355,9 @@ fn operation_output(
             )?;
             let storage = fields.take("storage")?;
             let execution = fields.take("execution")?;
-            quote!(#receiver #method(#storage, #execution, #statement, #decoder, #initial, #step))
+            Ok(
+                quote!(#receiver #method(#storage, #execution, #statement, #decoder, #initial, #step)),
+            )
         }
         "native" => {
             let body = fields.transform("body", |expr, inline| {
@@ -1353,7 +1376,7 @@ fn operation_output(
                     __sql_native_callback(#callback)
                 }))
             })?;
-            quote!(#receiver native(#body))
+            call_with_optional_storage(fields, receiver, &quote!(native), &body)
         }
         _ => {
             let owner = if mode == "session" {
@@ -1384,9 +1407,9 @@ fn operation_output(
                     __sql_scope_callback(#callback)
                 }))
             })?;
-            quote!(#receiver #method(#body))
+            call_with_optional_storage(fields, receiver, method, &body)
         }
-    })
+    }
 }
 
 /// Keep owned input and captures in each invocation's typed Effect body.

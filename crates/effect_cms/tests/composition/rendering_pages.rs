@@ -4,7 +4,7 @@ use effect_cms::{dashboards, definitions::*, rendering::*, resourcepages::*};
 use maud::html;
 use std::{collections::BTreeMap, sync::Arc};
 #[path = "../support/native_http.rs"]
-pub(super) mod native_http;
+pub mod native_http;
 
 #[test]
 fn item_builders_skip_blank_keys_keep_meta_positions_and_children() -> Result<(), String> {
@@ -20,7 +20,6 @@ fn item_builders_skip_blank_keys_keep_meta_positions_and_children() -> Result<()
                 ..Default::default()
             },
         ]),
-        ..Default::default()
     };
     let states = vec![
         ResourceListItemState {
@@ -49,7 +48,7 @@ fn item_builders_skip_blank_keys_keep_meta_positions_and_children() -> Result<()
     assert_eq!(meta.len(), 2);
     assert_eq!(meta.first().ok_or("meta")?.href, "/ada");
     assert_eq!(meta.last().ok_or("second meta")?.label, "date");
-    assert!(meta.last().ok_or("second")?.value.is_empty());
+    assert_eq!(meta.last().ok_or("second")?.value, "");
     assert_eq!(item.children.as_ref().ok_or("children")?.len(), 1);
     Ok(())
 }
@@ -58,11 +57,11 @@ fn item_builders_skip_blank_keys_keep_meta_positions_and_children() -> Result<()
 fn list_frame_recovers_expected_failure_but_preserves_interruption() -> Result<(), String> {
     let request = request("/?page=2")?;
     let kind = ResourceKind::new("article");
-    let source: ListPageSource<String, ()> = Arc::new(
-        |_, _, _| effect_try_sync! {body:||Err::<ResourceListPageVM,_>("load failed".into())},
-    );
+    let source: ListPageSource<RenderingError<String>, ()> = Arc::new(|_, _, _| {
+        effect_try_sync! {body: || Err::<ResourceListPageVM, _>(RenderingError::Consumer("load failed".into()))}
+    });
     let options = FrameBuilderOptions {
-        default_page_size: 3,
+        default_page_size: Some(nz(3)),
         rendering: Some(RenderingCallbacks {
             list_page: Some(source),
             detail_page: None,
@@ -84,9 +83,31 @@ fn list_frame_recovers_expected_failure_but_preserves_interruption() -> Result<(
     ))?;
     assert_eq!(frame.total_pages, 3);
     assert_eq!(frame.page, 2);
-    assert!(frame.page_vm.title.is_empty());
+    assert_eq!(frame.page_vm.title, "");
     assert!(frame.is_logged_in && frame.can_create);
-    let source: ListPageSource<String, ()> =
+    let zero_page_exit = futures_executor::block_on(
+        build_resource_list_frame(
+            &ResourceListPageContext {
+                request: &request,
+                kind: &kind,
+                manage: false,
+                page: 1,
+                page_size: 0,
+                total: 7,
+            },
+            false,
+            false,
+            FrameBuilderOptions::<RenderingError<String>, ()>::default(),
+        )
+        .run(Arc::new(())),
+    );
+    assert!(matches!(
+        zero_page_exit,
+        Exit::Fail(RenderingError::Pagination(
+            PaginationError::NonPositivePageSize { page_size: 0 }
+        ))
+    ));
+    let source: ListPageSource<RenderingError<String>, ()> =
         Arc::new(|_, _, _| effect_future! {exit_with_context;body:|_,_|async{Exit::Interrupted}});
     let options = FrameBuilderOptions {
         rendering: Some(RenderingCallbacks {
@@ -124,7 +145,7 @@ fn definition_page_updates_same_seo_handle_and_hreflangs() -> Result<(), String>
         ..Default::default()
     });
     let retained = seo.clone();
-    let options = DefinitionResourcePageBuilderOptions::<String, ()> {
+    let options = DefinitionResourcePageBuilderOptions::<RenderingError<String>, ()> {
         list_seo: Some(Arc::new(move |_, _| {
             let seo = seo.clone();
             effect_sync! {body:move||seo.clone()}
@@ -177,7 +198,6 @@ fn detail_sections_apply_override_preserve_html_and_skip_empty_body() -> Result<
                 ..Default::default()
             },
         ]),
-        ..Default::default()
     };
     let state = BTreeMap::from([(
         ResourceSectionKey::new("body"),
@@ -212,13 +232,31 @@ fn resource_form_renderer_preserves_domain_attributes_and_editor_requirement() -
         attrs: BTreeMap::from([("data-client:custom".into(), "<value>&\"".into())]),
         ..Default::default()
     };
-    assert!(resource_form_field_view(c, &field, &Default::default()).is_err());
+    assert!(resource_form_field_view(c, &field, &ResourceFormRenderOptions::default()).is_err());
     field.prepared_editor = Some(html! {textarea name="body" {"prepared"}});
-    let markup = resource_form_field_view(c, &field, &Default::default())
+    let markup = resource_form_field_view(c, &field, &ResourceFormRenderOptions::default())
         .map_err(|e| e.to_string())?
         .into_string();
     assert!(markup.contains("data-client:custom=\"&lt;value&gt;&amp;&quot;\""));
     assert!(markup.contains("<textarea"));
+    let textarea = ResourceFieldVM {
+        kind: ResourceFieldKind::new(RESOURCE_FIELD_KIND_TEXT_AREA),
+        name: "summary".into(),
+        label: "Summary".into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        resource_form_field_view(c, &textarea, &ResourceFormRenderOptions::default()),
+        Err(ResourceRenderError::MissingTextareaRows(ref name)) if name == "summary"
+    ));
+    let textarea_options = ResourceFormRenderOptions {
+        default_textarea_rows: Some(std::num::NonZeroU32::MIN.saturating_add(3)),
+        ..Default::default()
+    };
+    let textarea_markup = resource_form_field_view(c, &textarea, &textarea_options)
+        .map_err(|e| e.to_string())?
+        .into_string();
+    assert!(textarea_markup.contains("rows=\"4\""));
     let actions = management_form_submit_actions(
         &[ManagementFormActionProps {
             name: FORM_SUBMIT_ACTION_FIELD_NAME.into(),
@@ -318,9 +356,9 @@ fn search_and_pagination_deliver_ordered_native_sse_events() -> Result<(), Strin
         "/items?b=2"
     );
     assert_eq!(resource_search_sse_url("/%ZZ"), "/%ZZ");
-    let handler: native_http::Handler<String> = Arc::new(
-        |_| effect_sync! {body:||write_resource_search_replacement("#items",html!{div {"one\ntwo"}},"next","/items?page=2&patch=replace","loading","hasMore",true)},
-    );
+    let handler: native_http::Handler<String> = Arc::new(|_| {
+        effect_try_sync! {body: || write_resource_search_replacement("#items", html!{div {"one\ntwo"}}, "next", "/items?page=2&patch=replace", "loading", "hasMore", true).map_err(|error| error.to_string())}
+    });
     let response = native_http::deliver(handler, Arc::new(|e| e.to_string()), |e| e.to_string())?;
     assert_eq!(response.status, http::StatusCode::OK);
     assert_eq!(
@@ -345,9 +383,9 @@ fn search_and_pagination_deliver_ordered_native_sse_events() -> Result<(), Strin
     assert!(response.body.contains("/items?page=2"));
     assert!(!response.body.contains("patch=replace"));
     for has_more in [true, false] {
-        let handler: native_http::Handler<String> = Arc::new(
-            move |_| effect_sync! {body:move||write_paginated_component_stream("#items",&[html!{p {"first"}},html!{p {"second"}}],"/items?page=3","next","loading","hasMore",has_more)},
-        );
+        let handler: native_http::Handler<String> = Arc::new(move |_| {
+            effect_try_sync! {body: move || write_paginated_component_stream("#items", &[html!{p {"first"}}, html!{p {"second"}}], "/items?page=3", "next", "loading", "hasMore", has_more).map_err(|error| error.to_string())}
+        });
         let response =
             native_http::deliver(handler, Arc::new(|e| e.to_string()), |e| e.to_string())?;
         assert!(response.body.contains("data: mode append"));
@@ -414,18 +452,46 @@ fn dashboard_actions_filter_invalid_and_preserve_order() -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn prepared_form_and_maud_reply_cross_the_native_http_boundary() -> Result<(), String> {
-    use effect::effect;
-    use effect::memory::{BufferView, Bytes, MemoryError, MemoryPlan, Partition, RegionId};
-    use effect_cms::forms::{
-        InitializeForm, MergedFormCapacity, MergedFormPolicy, PreparedMergedForms,
-    };
-    use effect_server::{BodyLimit, MultipartPolicy, ServerError};
+const fn prepared_form_policy() -> effect_cms::forms::MergedFormPolicy {
+    use effect_server::{BodyLimit, MultipartPolicy};
+    use std::num::NonZeroUsize;
+    let one = NonZeroUsize::MIN;
+    let urlencoded = policy();
+    effect_cms::forms::MergedFormPolicy {
+        urlencoded,
+        multipart: MultipartPolicy {
+            body: BodyLimit::new(one),
+            part_bytes: one,
+            header_bytes: one,
+            max_headers: one,
+            parts: one,
+            field_bytes: one,
+            memory_bytes: one,
+        },
+        multipart_fields: one,
+        multipart_values: urlencoded.values,
+        file_memory: 0,
+        query_segments: one.saturating_add(3),
+        body_segments: one.saturating_add(3),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn prepare_form_reply_memory(
+    total: effect::memory::Bytes,
+) -> Result<
+    (
+        Arc<effect_cms::forms::PreparedMergedForms>,
+        Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
+        effect::memory::Memory<'static>,
+    ),
+    String,
+> {
+    use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+    use effect_cms::forms::{MergedFormCapacity, PreparedMergedForms};
     use std::num::NonZeroUsize;
 
     let region = RegionId::named("cms-http-fixture");
-    let total = Bytes::new(128 * 1024);
     let capacity = [Partition {
         id: region,
         capacity: total,
@@ -454,31 +520,41 @@ fn prepared_form_and_maud_reply_cross_the_native_http_boundary() -> Result<(), S
             .buffers(region, 1, Bytes::new(1024))
             .map_err(|error| error.to_string())?,
     );
-    let memory = memory.seal();
-    let urlencoded = policy();
-    let form_policy = MergedFormPolicy {
-        urlencoded,
-        multipart: MultipartPolicy {
-            body: BodyLimit::new(one),
-            part_bytes: one,
-            header_bytes: one,
-            parts: one,
-            field_bytes: one,
-        },
-        multipart_fields: one,
-        multipart_values: urlencoded.values,
-        file_memory: 0,
-    };
+    Ok((forms, output, memory.seal()))
+}
+
+#[test]
+fn prepared_form_and_maud_reply_cross_the_native_http_boundary() -> Result<(), String> {
+    use effect::memory::{BufferView, Bytes, MemoryError};
+    use effect::{effect, effect_from_result};
+    use effect_cms::forms::InitializeForm;
+    use effect_server::ServerError;
+
+    let total = Bytes::new(128 * 1024);
+    let (forms, output, memory) = prepare_form_reply_memory(total)?;
+    let form_policy = prepared_form_policy();
 
     let response = native_http::deliver_at(
         Arc::new(move |request| {
-            let request = request.clone();
             let forms = forms.clone();
             let output = output.clone();
+            let request = match request.try_clone() {
+                Ok(request) => request,
+                Err(error) => {
+                    return effect_try_sync! {
+                        once;
+                        body: move || Err(ServerError::Memory(error)),
+                    };
+                }
+            };
             effect! {
-                let request = request.clone();
+                let request = request.try_clone();
                 let forms = forms.clone();
                 let output = output.clone();
+                let request = effect_from_result! {
+                    once;
+                    result: request.map_err(ServerError::Memory),
+                }?;
                 let first = forms.read(&request, form_policy, InitializeForm::ParseForm, std::convert::identity)?;
                 assert_eq!(first.values(b"title").collect::<Vec<_>>(), [b"<news>".as_slice()]);
                 let probe = forms.read::<ServerError, native_http::Env>(
@@ -511,8 +587,11 @@ fn prepared_form_and_maud_reply_cross_the_native_http_boundary() -> Result<(), S
     )?;
     assert_eq!(response.status, http::StatusCode::OK);
     assert_eq!(
-        response.headers[http::header::CONTENT_TYPE],
-        "text/html",
+        response
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/html"),
         "{}",
         response.body
     );

@@ -8,7 +8,7 @@ __async def observe(mut waiter: DeferredWait[Int, Int]):
 
 
 def main() raises:
-    var memory = PreparedMemory(2)
+    var memory = PreparedMemory(2, 512)
     var deferred = Deferred[Int, Int].prepare(memory)
     var waiter = deferred.wait(memory)
     var control = waiter.cancellation()

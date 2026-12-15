@@ -39,21 +39,55 @@ use crate::{
 use effect::Effect;
 use effect_server::Request;
 
-/// Fallback number of items displayed on a picker page.
-pub const DEFAULT_MEDIA_PICKER_PAGE_SIZE: i64 = 8;
-/// Fallback number of items displayed in shortcode tooling.
-pub const DEFAULT_MEDIA_SHORTCODE_PAGE_SIZE: i64 = 4;
+/// Errors produced while assembling the media management service and routes.
+#[derive(Debug)]
+pub enum MediaServiceError {
+    /// Media configuration, pagination, identity, or clock validation failed.
+    Media(
+        /// The underlying media validation failure.
+        crate::media::MediaError,
+    ),
+    /// Managed route assembly failed.
+    Route(
+        /// The underlying managed-route failure.
+        crate::routing::ManagedRouteError,
+    ),
+}
+
+impl std::fmt::Display for MediaServiceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Media(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Route(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for MediaServiceError {}
+
+impl From<crate::media::MediaError> for MediaServiceError {
+    fn from(error: crate::media::MediaError) -> Self {
+        Self::Media(error)
+    }
+}
+
+impl From<crate::routing::ManagedRouteError> for MediaServiceError {
+    fn from(error: crate::routing::ManagedRouteError) -> Self {
+        Self::Route(error)
+    }
+}
+
 /// Consumer runtime, endpoint capabilities, translation hooks, and policy for complete media management.
 pub struct MediaAssetManagementOptions<E: Send + 'static, R: Send + Sync + 'static> {
     /// Canonical consumer asset/attachment runtime used across media flows.
     pub runtime: MediaAssetStoreRuntime<E, R>,
     /// Resource classification used for definition lookup and mutations.
     pub resource_kind: ResourceKind,
-    /// Configured library list page size.
+    /// Configured library list page size (must be strictly positive).
     pub library_page_size: i64,
-    /// Configured picker page size, with a canonical fallback when nonpositive.
+    /// Configured picker page size (must be strictly positive).
     pub picker_page_size: i64,
-    /// Configured shortcode page size, with a canonical fallback when nonpositive.
+    /// Configured shortcode page size (must be strictly positive).
     pub shortcode_page_size: i64,
     /// Shared decoded-form policy and native reply publication capabilities.
     pub io: MediaFlowIO<E, R>,
@@ -131,9 +165,30 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for MediaAssetManagement
         }
     }
 }
-/// Use a positive configured page size, otherwise retain the supplied fallback.
-const fn page_size(value: i64, fallback: i64) -> i64 {
-    if value > 0 { value } else { fallback }
+/// Validate that all configured management page sizes are strictly positive.
+const fn validate_management_page_sizes<E: Send + 'static, R: Send + Sync + 'static>(
+    options: &MediaAssetManagementOptions<E, R>,
+) -> Result<(i64, i64, i64), crate::media::MediaError> {
+    if options.library_page_size <= 0 {
+        return Err(crate::media::MediaError::InvalidPageSize(
+            options.library_page_size,
+        ));
+    }
+    if options.picker_page_size <= 0 {
+        return Err(crate::media::MediaError::InvalidPageSize(
+            options.picker_page_size,
+        ));
+    }
+    if options.shortcode_page_size <= 0 {
+        return Err(crate::media::MediaError::InvalidPageSize(
+            options.shortcode_page_size,
+        ));
+    }
+    Ok((
+        options.library_page_size,
+        options.picker_page_size,
+        options.shortcode_page_size,
+    ))
 }
 /// Build a request-aware translated message resolver using the configured key or fallback key.
 fn message<E: Send + 'static, R: Send + Sync + 'static>(
@@ -146,35 +201,22 @@ fn message<E: Send + 'static, R: Send + Sync + 'static>(
         options.translate_key.clone(),
     )
 }
-#[must_use]
 /// Adapt the asset runtime into shared media flow capabilities and canonical request-bound presenters.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::InvalidPageSize`] if any configured library, picker, or
+/// shortcode page size is non-positive.
 pub fn new_media_asset_flow_factory<E: Send + 'static, R: Send + Sync + 'static>(
     options: &MediaAssetManagementOptions<E, R>,
-) -> MediaAssetFlowFactory<E, R> {
+) -> Result<MediaAssetFlowFactory<E, R>, crate::media::MediaError> {
+    let (library_page_size, picker_page_size, shortcode_page_size) =
+        validate_management_page_sizes(options)?;
     let runtime = options.runtime.clone();
     let surface = asset_surface_resolver(&runtime);
-    let rt = runtime.clone();
-    let default_role = Arc::new(
-        move |_request: &Request, surface: &crate::media::surface::MediaSurfaceRequest| {
-            rt.default_role(surface).into()
-        },
-    ) as MediaDefaultRoleResolver;
-    let rt = runtime.clone();
-    let current = Arc::new(
-        move |request: &Request,
-              surface: crate::media::surface::MediaSurfaceRequest,
-              form: Arc<effect_server::ByteFormData>| {
-            rt.current_attachment_inputs(request, &surface, Some(form))
-        },
-    ) as MediaAttachmentInputsLoader<E, R>;
-    let rt = runtime.clone();
-    let preview = Arc::new(move |request: &Request, inputs| {
-        rt.preview_attachment_items_from_inputs(request, inputs)
-    }) as MediaAttachmentItemsPreviewer<E, R>;
-    let rt = runtime.clone();
-    let shortcodes =
-        Arc::new(move |request: &Request, query| rt.load_shortcode_items(request, query))
-            as MediaShortcodeItemsLoader<E, R>;
+    let default_role = asset_default_role_resolver(&runtime);
+    let current = asset_current_inputs_loader(&runtime);
+    let preview = asset_preview_items_loader(&runtime);
+    let shortcodes = asset_shortcode_items_loader(&runtime);
     let create = form_asset_creator(&runtime);
     let build_picker = picker_page_builder(&runtime, options);
     let render_picker = options
@@ -188,9 +230,9 @@ pub fn new_media_asset_flow_factory<E: Send + 'static, R: Send + Sync + 'static>
     let io = asset_flow_io(options);
     let base = MediaFlowFactory {
         io,
-        library_page_size: page_size(options.library_page_size, 24),
-        picker_page_size: page_size(options.picker_page_size, 8),
-        shortcode_page_size: page_size(options.shortcode_page_size, 4),
+        library_page_size,
+        picker_page_size,
+        shortcode_page_size,
         default_fragment_root_id: crate::media::surface::DEFAULT_MEDIA_FRAGMENT_ROOT_ID.into(),
         default_picker_root_id: crate::media::surface::DEFAULT_MEDIA_PICKER_ROOT_ID.into(),
         default_create_root_id: crate::media::surface::DEFAULT_MEDIA_CREATE_ROOT_ID.into(),
@@ -250,7 +292,51 @@ pub fn new_media_asset_flow_factory<E: Send + 'static, R: Send + Sync + 'static>
         builder.build_attachment_manager(request, form, surface, items)
     }));
     factory.base.io.write_patch = Some(factory.base.patch_writer());
-    factory
+    Ok(factory)
+}
+
+/// Resolve the default attachment role for a media surface through the runtime.
+fn asset_default_role_resolver<E: Send + 'static, R: Send + Sync + 'static>(
+    runtime: &MediaAssetStoreRuntime<E, R>,
+) -> MediaDefaultRoleResolver {
+    let rt = runtime.clone();
+    Arc::new(
+        move |_request: &Request, surface: &crate::media::surface::MediaSurfaceRequest| {
+            rt.default_role(surface).into()
+        },
+    )
+}
+
+/// Load current attachment inputs for a surface through the runtime.
+fn asset_current_inputs_loader<E: Send + 'static, R: Send + Sync + 'static>(
+    runtime: &MediaAssetStoreRuntime<E, R>,
+) -> MediaAttachmentInputsLoader<E, R> {
+    let rt = runtime.clone();
+    Arc::new(
+        move |request: &Request,
+              surface: crate::media::surface::MediaSurfaceRequest,
+              form: Arc<effect_server::ByteFormData>| {
+            rt.current_attachment_inputs(request, &surface, Some(form))
+        },
+    )
+}
+
+/// Preview attachment items from collected inputs through the runtime.
+fn asset_preview_items_loader<E: Send + 'static, R: Send + Sync + 'static>(
+    runtime: &MediaAssetStoreRuntime<E, R>,
+) -> MediaAttachmentItemsPreviewer<E, R> {
+    let rt = runtime.clone();
+    Arc::new(move |request: &Request, inputs| {
+        rt.preview_attachment_items_from_inputs(request, inputs)
+    })
+}
+
+/// Load shortcode items for a media query through the runtime.
+fn asset_shortcode_items_loader<E: Send + 'static, R: Send + Sync + 'static>(
+    runtime: &MediaAssetStoreRuntime<E, R>,
+) -> MediaShortcodeItemsLoader<E, R> {
+    let rt = runtime.clone();
+    Arc::new(move |request: &Request, query| rt.load_shortcode_items(request, query))
 }
 
 fn asset_surface_resolver<E: Send + 'static, R: Send + Sync + 'static>(
@@ -407,15 +493,17 @@ fn asset_flow_io<E: Send + 'static, R: Send + Sync + 'static>(
     io
 }
 
-#[must_use]
 /// Compose asset flow factories with page, access, and mutation dependencies into a controller.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::InvalidPageSize`] if any configured management page size is non-positive.
 pub fn new_media_asset_management_controller<
     E: std::error::Error + Send + 'static,
     R: Send + Sync + 'static,
 >(
     options: MediaAssetManagementOptions<E, R>,
-) -> MediaManagementController<MediaAssetFormInput, E, R> {
-    let factory = new_media_asset_flow_factory(&options);
+) -> Result<MediaManagementController<MediaAssetFormInput, E, R>, crate::media::MediaError> {
+    let factory = new_media_asset_flow_factory(&options)?;
     let rt = options.runtime.clone();
     let picker = factory.clone();
     let attach = factory.clone();
@@ -426,7 +514,7 @@ pub fn new_media_asset_management_controller<
     new_media_management_controller(MediaManagementControllerOptions {
         resource_kind: options.resource_kind.clone(),
         inline_surface: rt.resolved_inline_surface(),
-        list_page_size: page_size(options.library_page_size, 24),
+        list_page_size: options.library_page_size,
         io: options.io.clone(),
         require_access: options.require_access.clone(),
         library_path: rt.library_url.clone(),
@@ -497,15 +585,22 @@ pub struct MediaAssetManagementControllerBindingOptions<
     pub invalid_request_error: MediaInvalidRequest<E>,
 }
 
-#[must_use]
 /// Construct definition-backed library/form builders, then compose the management controller.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::InvalidPageSize`] if any configured management page size is non-positive.
 pub fn new_media_asset_management_controller_from_bindings<
     C: Send + Sync + 'static,
-    E: std::error::Error + Send + 'static,
+    E: std::error::Error
+        + From<crate::rendering::PaginationError>
+        + From<crate::queries::QueryError>
+        + Send
+        + 'static,
     R: Send + Sync + 'static,
 >(
     mut options: MediaAssetManagementControllerBindingOptions<C, E, R>,
-) -> MediaManagementController<MediaAssetFormInput, E, R> {
+) -> Result<MediaManagementController<MediaAssetFormInput, E, R>, crate::media::MediaError> {
+    let _ = validate_management_page_sizes(&options.management)?;
     let definition = find_resource_definition(
         Some(options.resources.as_ref()),
         &options.management.resource_kind,
@@ -539,7 +634,7 @@ pub fn new_media_asset_management_controller_from_bindings<
             resources: options.resources.clone(),
             kind: options.management.resource_kind.clone(),
             manage: true,
-            default_page_size: 24,
+            default_page_size: options.management.library_page_size,
             detail_href: target(false),
             delete_href: target(true),
             image_kind: "image".into(),
@@ -549,7 +644,7 @@ pub fn new_media_asset_management_controller_from_bindings<
             page_options: options.page_options,
             render_page: options.render_page,
         },
-    ));
+    )?);
     options.management.form_page = Some(new_media_asset_form_page_builder(
         MediaAssetFormPageBuilderOptions {
             forms: options.forms,
@@ -586,10 +681,15 @@ pub struct MediaAssetServiceOptions<C, E: Send + 'static, R: Send + Sync + 'stat
 }
 /// Required native owners retained by the service after composition.
 pub struct MediaAssetServiceBindings<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Retained canonical media asset runtime.
     runtime: MediaAssetStoreRuntime<E, R>,
+    /// Retained media management controller.
     controller: MediaManagementController<MediaAssetFormInput, E, R>,
+    /// Retained managed media route service.
     routes: crate::routing::Service<E, R>,
+    /// Retained resource command binding configuration.
     commands: MediaAssetCommandBindingOptions<E, R>,
+    /// Retained resource validation binding configuration.
     validation: MediaAssetValidationBindingOptions<E>,
 }
 impl<E: std::error::Error + Send + 'static, R: Send + Sync + 'static>
@@ -672,19 +772,26 @@ impl<E: std::error::Error + Send + 'static, R: Send + Sync + 'static>
         self.bind_resource_validation(bindings);
     }
 }
+/// Construct the retained media service bindings from caller options.
+///
 /// # Errors
-/// Currently returns `Ok`: assembling the declared handlers does not produce a managed-route error.
+/// Returns [`MediaServiceError::Media`] when runtime or management page-size validation fails,
+/// or [`MediaServiceError::Route`] when managed route assembly fails.
 pub fn new_media_asset_service_bindings<
     C: Send + Sync + 'static,
-    E: std::error::Error + Send + 'static,
+    E: std::error::Error
+        + From<crate::rendering::PaginationError>
+        + From<crate::queries::QueryError>
+        + Send
+        + 'static,
     R: Send + Sync + 'static,
 >(
     mut options: MediaAssetServiceOptions<C, E, R>,
-) -> Result<MediaAssetServiceBindings<E, R>, crate::routing::ManagedRouteError> {
+) -> Result<MediaAssetServiceBindings<E, R>, MediaServiceError> {
     let runtime = crate::media::runtime::resolve_media_asset_service_runtime(
         options.bindings.management.runtime.clone(),
         options.runtime_bindings,
-    );
+    )?;
     let kind = crate::media::runtime::resolve_media_asset_service_kind(
         &options.bindings.management.resource_kind,
     );
@@ -698,7 +805,7 @@ pub fn new_media_asset_service_bindings<
     options.commands.runtime = runtime.clone();
     options.commands.kind = kind.clone();
     options.validation.kind = kind;
-    let controller = new_media_asset_management_controller_from_bindings(options.bindings);
+    let controller = new_media_asset_management_controller_from_bindings(options.bindings)?;
     let routes = media_management_route_service(
         &names,
         &controller.handlers(),
@@ -714,14 +821,19 @@ pub fn new_media_asset_service_bindings<
     })
 }
 /// Construct the complete media experience without owning its application host.
+///
 /// # Errors
-/// Currently returns `Ok`: assembling the declared handlers does not produce a managed-route error.
+/// Returns [`MediaServiceError`] when runtime, page-size, or managed-route validation fails.
 pub fn new_media_asset_service<
     C: Send + Sync + 'static,
-    E: std::error::Error + Send + 'static,
+    E: std::error::Error
+        + From<crate::rendering::PaginationError>
+        + From<crate::queries::QueryError>
+        + Send
+        + 'static,
     R: Send + Sync + 'static,
 >(
     options: MediaAssetServiceOptions<C, E, R>,
-) -> Result<MediaAssetServiceBindings<E, R>, crate::routing::ManagedRouteError> {
+) -> Result<MediaAssetServiceBindings<E, R>, MediaServiceError> {
     new_media_asset_service_bindings(options)
 }

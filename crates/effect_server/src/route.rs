@@ -1057,6 +1057,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
     fn captures_keep_native_patterns_and_registration_order() -> Result<(), ServerError> {
         use crate::route;
 

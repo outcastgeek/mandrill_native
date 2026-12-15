@@ -21,8 +21,12 @@ pub type MediaComponent = Arc<dyn Fn() -> Markup + Send + Sync + 'static>;
 /// Builds one picker item card.
 pub type MediaItemCardRenderer<'a> = Arc<dyn Fn(MediaPickerItemVM) -> Markup + Send + Sync + 'a>;
 /// Builds one picker pagination component.
-pub type MediaPaginationRenderer<'a> =
-    Arc<dyn Fn(MediaPickerPaginationProps) -> Markup + Send + Sync + 'a>;
+pub type MediaPaginationRenderer<'a> = Arc<
+    dyn Fn(MediaPickerPaginationProps) -> Result<Markup, crate::media::MediaError>
+        + Send
+        + Sync
+        + 'a,
+>;
 /// Builds the attachment payload input fields.
 pub type MediaAttachmentPayloadInputs =
     Arc<dyn Fn(&[MediaAttachmentFormItem]) -> Markup + Send + Sync + 'static>;

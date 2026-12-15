@@ -128,10 +128,7 @@ pub(crate) fn restore_sql_result<A>(
     failure: Option<SqlError>,
     result: Result<A, IdentityError>,
 ) -> Result<A, IdentityError> {
-    match failure {
-        Some(error) => Err(IdentityError::Sql(Box::new(error))),
-        None => result,
-    }
+    failure.map_or(result, |error| Err(IdentityError::Sql(Box::new(error))))
 }
 impl IdentityError {
     /// Restore native defects/interruption/finalization at the outer Effect boundary.
@@ -152,7 +149,20 @@ impl IdentityError {
             Self::Record(error) => (*error)
                 .into_exit()
                 .map_error(|error| Self::Record(Box::new(error))),
-            error => effect::Exit::Fail(error),
+            error @ (Self::Configuration(_)
+            | Self::Admission(_)
+            | Self::MissingCapability(_)
+            | Self::MissingPolicy(_)
+            | Self::WrongConfiguration
+            | Self::Unauthorized
+            | Self::StaleGrant
+            | Self::Native(_)
+            | Self::Store(_)
+            | Self::Policy(_)
+            | Self::Input(_)
+            | Self::Bearer(_)
+            | Self::Ticket(_)
+            | Self::Token(_)) => effect::Exit::Fail(error),
         }
     }
 }

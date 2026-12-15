@@ -52,7 +52,7 @@ def verify_plan_from_process_region() raises:
     var nested = MemoryPlan(4096, backing=active.value())
     assert_equal(nested.report().committed, 4096)
     assert_equal(nested.report().native_blocks, 0)
-    var work = nested.partition(Partition[Work](1))
+    var work = nested.partition(Partition[Work](1, 512))
     var sealed = nested^.seal()
     ref memory = work.select(RegionKey[Work]())
     assert_true(memory._shares_allocation(backing))
@@ -135,7 +135,7 @@ def main() raises:
     assert_equal(plan.assigned(), before)
     var alignment_refused = False
     try:
-        _ = plan.partition(Partition[Control](1, alignment=1024))
+        _ = plan.partition(Partition[Control](1, 512, alignment=1024))
     except error:
         assert_equal(error.code, MemoryError.UnsupportedAlignment)
         alignment_refused = True
@@ -174,7 +174,7 @@ def main() raises:
     var original = limited_plan.assigned()
     var rejected_invalid = False
     try:
-        _ = limited_plan.partition(Partition[Work](1, owner_limit=0))
+        _ = limited_plan.partition(Partition[Work](1, 512, owner_limit=0))
     except error:
         assert_equal(error.code, MemoryError.InvalidLayout)
         rejected_invalid = True
@@ -185,7 +185,7 @@ def main() raises:
     assert_equal(rejected.refusals, 1)
     assert_equal(rejected.rejected(MemoryError.InvalidLayout), 1)
     # A refused child did not leak the root's one available retaining owner.
-    var recovered_region = limited_plan.partition(Partition[Work](1))
+    var recovered_region = limited_plan.partition(Partition[Work](1, 512))
     var recovered = (
         recovered_region.select(RegionKey[Work]()).reserve[Int]().initialize(31)
     )

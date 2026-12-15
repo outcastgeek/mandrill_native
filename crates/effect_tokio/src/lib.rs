@@ -12,17 +12,21 @@
 mod prepared_clock;
 pub use prepared_clock::{
     PreparedTokioClock, PreparedTokioClockError, PreparedTokioDeadline, PreparedTokioSleep,
+    PreparedTokioSleepWithContext,
 };
 
-use effect::memory::{FramePool, MemoryError};
+use effect::memory::{FramePool, MemoryError, SharedFrameValue, WeakFrameValue};
 use effect::{
     AdmissionCapacity, BlockingExecutor, Cancellation, Clock, ClockError, ClockFuture, ClockTick,
-    Defect, Diagnostics, LibraryDefect, ProviderAdmission, ProviderDrain, ScheduledJob,
-    ScheduledTask, TaskSpawner,
+    Defect, Diagnostics, LibraryDefect, OwnedCancellationWait, ProviderAdmission, ProviderDrain,
+    ScheduledJob, ScheduledTask, TaskSpawner,
 };
-use futures_util::future::{Either, select};
+use std::alloc::Layout;
+use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::runtime::{Runtime, RuntimeFlavor};
 
@@ -67,6 +71,43 @@ impl RuntimeOwner {
             Self::Regional(runtime) => runtime.try_clone().map(Self::Regional),
         }
     }
+    /// Create a non-owning weak handle to this runtime owner.
+    pub(crate) fn downgrade(&self) -> Result<WeakRuntimeOwner, MemoryError> {
+        match self {
+            Self::Ordinary(runtime) => Ok(WeakRuntimeOwner::Ordinary(Arc::downgrade(runtime))),
+            Self::Regional(runtime) => runtime.downgrade().map(WeakRuntimeOwner::Regional),
+        }
+    }
+}
+
+/// Non-owning identity handle for a caller-selected ordinary or regional Tokio runtime.
+pub(crate) enum WeakRuntimeOwner {
+    /// Weak pointer to an ordinary `Arc<Runtime>`.
+    Ordinary(Weak<Runtime>),
+    /// Generation-aware weak handle to a regional `SharedFrameValue<Runtime>`.
+    Regional(WeakFrameValue<Runtime>),
+}
+
+impl WeakRuntimeOwner {
+    /// Retain a strong runtime handle if the originating runtime is still alive.
+    pub(crate) fn upgrade(&self) -> Option<RuntimeOwner> {
+        match self {
+            Self::Ordinary(runtime) => runtime.upgrade().map(RuntimeOwner::Ordinary),
+            Self::Regional(runtime) => runtime.upgrade().map(RuntimeOwner::Regional),
+        }
+    }
+
+    /// Compare whether this weak handle refers to the same runtime instance as `owner`.
+    pub(crate) fn matches_owner(&self, owner: &RuntimeOwner) -> bool {
+        match (self, owner) {
+            (Self::Ordinary(weak), RuntimeOwner::Ordinary(strong)) => {
+                std::ptr::eq(weak.as_ptr(), Arc::as_ptr(strong))
+            }
+            (Self::Regional(weak), RuntimeOwner::Regional(strong)) => weak.matches_owner(strong),
+            (Self::Ordinary(_), RuntimeOwner::Regional(_))
+            | (Self::Regional(_), RuntimeOwner::Ordinary(_)) => false,
+        }
+    }
 }
 
 impl From<Arc<Runtime>> for RuntimeOwner {
@@ -74,6 +115,14 @@ impl From<Arc<Runtime>> for RuntimeOwner {
     #[inline]
     fn from(runtime: Arc<Runtime>) -> Self {
         Self::Ordinary(runtime)
+    }
+}
+
+impl From<SharedFrameValue<Runtime>> for RuntimeOwner {
+    /// Wrap a caller-provisioned regional runtime frame in `RuntimeOwner`.
+    #[inline]
+    fn from(runtime: SharedFrameValue<Runtime>) -> Self {
+        Self::Regional(runtime)
     }
 }
 
@@ -138,10 +187,9 @@ impl TokioProviders {
     }
 }
 
-#[derive(Clone)]
 /// Retains and enters the supplied Tokio runtime on prepared provider workers.
 struct TokioPreparedContext(
-    #[doc = "Caller-selected runtime owner retained for native worker context entry."] Arc<Runtime>,
+    #[doc = "Caller-selected runtime owner retained for native worker context entry."] RuntimeOwner,
 );
 impl effect::prepared_provider::ProviderWorkerContext for TokioPreparedContext {
     /// Scoped native runtime entry restored when the worker finishes the current operation.
@@ -150,6 +198,11 @@ impl effect::prepared_provider::ProviderWorkerContext for TokioPreparedContext {
     #[inline]
     fn enter(&self) -> Self::Guard<'_> {
         self.0.enter()
+    }
+    /// Retain another handle to the selected runtime owner with checked regional ownership.
+    #[inline]
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        self.0.try_clone().map(Self)
     }
 }
 
@@ -185,7 +238,7 @@ impl TokioTasks {
     /// or working-set contract cannot support the fixed-worker provider. Also
     /// rejects runtimes that are not multithreaded with at least two workers.
     pub fn prepare<F, T, D>(
-        runtime: Arc<Runtime>,
+        runtime: impl Into<RuntimeOwner>,
         memory: &effect::memory::PreparedMemory<'static>,
         region: effect::memory::RegionId,
         capacity: usize,
@@ -199,6 +252,7 @@ impl TokioTasks {
         T: Send + 'static,
         D: effect::prepared_provider::ProviderWorkingSet,
     {
+        let runtime = runtime.into();
         if runtime.handle().runtime_flavor() != RuntimeFlavor::MultiThread
             || runtime.metrics().num_workers() <= NonZeroUsize::MIN.get()
         {
@@ -334,7 +388,7 @@ impl TokioBlocking {
     /// Returns a startup error if the selected region, capacity, native envelope,
     /// or working-set contract cannot support the fixed-worker provider.
     pub fn prepare<C, T, D>(
-        runtime: Arc<Runtime>,
+        runtime: impl Into<RuntimeOwner>,
         memory: &effect::memory::PreparedMemory<'static>,
         region: effect::memory::RegionId,
         capacity: usize,
@@ -357,7 +411,7 @@ impl TokioBlocking {
             region,
             capacity,
             native,
-            TokioPreparedContext(runtime),
+            TokioPreparedContext(runtime.into()),
         )
     }
     #[must_use]
@@ -445,18 +499,24 @@ impl TokioClock {
         })
     }
 
+    /// Exact frame layout of the sleep future reserved in caller frames by `TokioClock::sleep`.
+    #[must_use]
+    pub const fn sleep_frame_layout() -> Layout {
+        Layout::new::<TokioSleepFuture>()
+    }
+
     /// Prepare fixed native timer frames on a caller-owned runtime.
     ///
     /// # Errors
     /// Returns a memory error if timer layout arithmetic overflows or the selected
     /// region cannot reserve the timer frames and their control storage.
     pub fn prepare(
-        runtime: Arc<Runtime>,
+        runtime: impl Into<RuntimeOwner>,
         memory: &effect::memory::PreparedMemory<'static>,
         region: effect::memory::RegionId,
         timers: NonZeroUsize,
     ) -> Result<PreparedTokioClock, effect::memory::MemoryError> {
-        PreparedTokioClock::prepare(runtime, memory, region, timers)
+        PreparedTokioClock::prepare(runtime.into(), memory, region, timers)
     }
 
     #[must_use]
@@ -474,6 +534,101 @@ impl TokioClock {
         }
     }
 }
+/// State machine for a `TokioClock::sleep` wait stored directly in caller frames.
+enum TokioSleepState {
+    /// Unstarted wait before the first poll registers the Tokio timer.
+    Init {
+        runtime: RuntimeOwner,
+        duration: Duration,
+        cancellation: Cancellation,
+        cancelled: OwnedCancellationWait,
+    },
+    /// Active pinned Tokio sleep; `timer` is declared before `runtime` so it drops first.
+    Waiting {
+        timer: tokio::time::Sleep,
+        _runtime: RuntimeOwner,
+        cancellation: Cancellation,
+        cancelled: OwnedCancellationWait,
+    },
+    /// Terminal state after completion, cancellation, or deadline overflow.
+    Done,
+}
+
+/// Named future stored in caller frames by `TokioClock::sleep` with an exact `Layout`.
+struct TokioSleepFuture(TokioSleepState);
+
+impl Future for TokioSleepFuture {
+    type Output = Result<ClockTick, ClockError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: only `Waiting::timer` is structurally pinned; `Init` and `Done`
+        // contain no self-references and `Waiting` transitions to `Done` via `Pin::set`.
+        let this = unsafe { self.get_unchecked_mut() };
+        if matches!(this.0, TokioSleepState::Init { .. }) {
+            let TokioSleepState::Init {
+                runtime,
+                duration,
+                cancellation,
+                cancelled,
+            } = std::mem::replace(&mut this.0, TokioSleepState::Done)
+            else {
+                return Poll::Ready(Err(ClockError::Defect(Defect::static_message(
+                    "clock wait already completed",
+                ))));
+            };
+            if cancellation.is_requested() {
+                return Poll::Ready(Err(ClockError::Interrupted));
+            }
+            let timer = {
+                let _entered = runtime.enter();
+                let Some(deadline) = tokio::time::Instant::now().checked_add(duration) else {
+                    return Poll::Ready(Err(ClockError::Overflow));
+                };
+                tokio::time::sleep_until(deadline)
+            };
+            // SAFETY: `this.0` is `Done` (no pinned timer live) and is pinned in place.
+            unsafe { Pin::new_unchecked(&mut this.0) }.set(TokioSleepState::Waiting {
+                timer,
+                _runtime: runtime,
+                cancellation,
+                cancelled,
+            });
+        }
+        let outcome = match &mut this.0 {
+            TokioSleepState::Waiting {
+                timer,
+                cancellation,
+                cancelled,
+                ..
+            } => {
+                if cancellation.is_requested() {
+                    Err(ClockError::Interrupted)
+                } else {
+                    // SAFETY: `timer` remains at this stable address until `Pin::set(Done)`.
+                    let timer_ready = unsafe { Pin::new_unchecked(timer) }.poll(cx).is_ready();
+                    if timer_ready {
+                        if cancellation.is_requested() {
+                            Err(ClockError::Interrupted)
+                        } else {
+                            Ok(ClockTick::elapsed())
+                        }
+                    } else if cancelled.poll_wait(cx).is_ready() {
+                        Err(ClockError::Interrupted)
+                    } else {
+                        return Poll::Pending;
+                    }
+                }
+            }
+            TokioSleepState::Init { .. } | TokioSleepState::Done => Err(ClockError::Defect(
+                Defect::static_message("clock wait already completed"),
+            )),
+        };
+        // SAFETY: `Pin::set` drops `Waiting::timer` in place before releasing `_runtime`.
+        unsafe { Pin::new_unchecked(&mut this.0) }.set(TokioSleepState::Done);
+        Poll::Ready(outcome)
+    }
+}
+
 impl Clock for TokioClock {
     ///
     /// # Returns
@@ -503,27 +658,14 @@ impl Clock for TokioClock {
         let frames = frames.ok_or(MemoryError::MissingRuntimeStorage)?;
         let cancelled = cancellation.reserve_prepared_wait_owned()?;
         let runtime = self.runtime.try_clone()?;
-        ClockFuture::in_frames(frames, async move {
-            if cancellation.is_requested() {
-                return Err(ClockError::Interrupted);
-            }
-            let timer = {
-                let _entered = runtime.enter();
-                let deadline = tokio::time::Instant::now()
-                    .checked_add(duration)
-                    .ok_or(ClockError::Overflow)?;
-                tokio::time::sleep_until(deadline)
-            };
-            let timer = std::pin::pin!(timer);
-            let cancelled = std::pin::pin!(cancelled.wait());
-            let elapsed = select(timer, cancelled).await;
-            match elapsed {
-                Either::Left(((), _)) if cancellation.is_requested() => {
-                    Err(ClockError::Interrupted)
-                }
-                Either::Left(((), _)) => Ok(ClockTick::elapsed()),
-                Either::Right(((), _)) => Err(ClockError::Interrupted),
-            }
-        })
+        ClockFuture::in_frames(
+            frames,
+            TokioSleepFuture(TokioSleepState::Init {
+                runtime,
+                duration,
+                cancellation,
+                cancelled,
+            }),
+        )
     }
 }

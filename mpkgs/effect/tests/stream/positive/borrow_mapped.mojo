@@ -9,12 +9,12 @@ def borrow(ref value: Mapped) -> ref[value] Int:
 
 
 def main() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
     var env = Env(
         PreparedMemory(16, 1024),
-        PreparedMemory(1),
-        PreparedMemory(1),
+        PreparedMemory(1, 512),
+        PreparedMemory(1, 512),
         seen.try_clone(),
     )
     var construction = PreparedMemory(2, 1024)

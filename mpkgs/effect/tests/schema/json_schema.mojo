@@ -144,7 +144,7 @@ def main() raises:
     except issue:
         code = issue.kind
     assert_equal(code, RepresentationError.DepthLimit)
-    var absent = PreparedMemory(0)
+    var absent = PreparedMemory(0, 512)
     try:
         _ = json_schema(
             root, limits, absent, definitions, writers, parser, context

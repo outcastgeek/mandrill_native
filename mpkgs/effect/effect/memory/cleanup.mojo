@@ -20,6 +20,7 @@ from ..core.cleanup import _overflow
 from ..core.outcome import _Success, _CleanupAdmissionState
 from std.utils import Variant
 from .storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     Region,
@@ -68,7 +69,7 @@ struct PreparedCleanupDemand(Copyable, ImplicitlyCopyable, Movable):
         count: Int,
         retained_entries: Int,
         listeners: Int = 0,
-        alignment: Int = 64,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
         var bytes = PreparedCleanupPool[E].storage_bytes_with_return_listeners(
             count, retained_entries, listeners, alignment
@@ -95,7 +96,7 @@ struct PreparedCleanupPool[E: Movable & Deinitable](
 
     @staticmethod
     def outcome_bytes(
-        retained_entries: Int, alignment: Int = 64
+        retained_entries: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         if retained_entries < 0:
             raise MemoryError(MemoryError.InvalidRange)
@@ -107,7 +108,7 @@ struct PreparedCleanupPool[E: Movable & Deinitable](
 
     @staticmethod
     def storage_bytes(
-        count: Int, retained_entries: Int, alignment: Int = 64
+        count: Int, retained_entries: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         var width = Self.outcome_bytes(retained_entries, alignment)
         return _checked_add(
@@ -119,7 +120,10 @@ struct PreparedCleanupPool[E: Movable & Deinitable](
 
     @staticmethod
     def storage_bytes_with_return_listeners(
-        count: Int, retained_entries: Int, listeners: Int, alignment: Int = 64
+        count: Int,
+        retained_entries: Int,
+        listeners: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Int:
         var base = Self.storage_bytes(count, retained_entries, alignment)
         if listeners < 0:
@@ -132,7 +136,10 @@ struct PreparedCleanupPool[E: Movable & Deinitable](
 
     @staticmethod
     def prepare(
-        plan: MemoryPlan, count: Int, retained_entries: Int, alignment: Int = 64
+        plan: MemoryPlan,
+        count: Int,
+        retained_entries: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
         _ = Self.storage_bytes(count, retained_entries, alignment)
         var bytes = plan.partition(
@@ -153,7 +160,7 @@ struct PreparedCleanupPool[E: Movable & Deinitable](
         count: Int,
         retained_entries: Int,
         listeners: Int,
-        alignment: Int = 64,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
         _ = Self.storage_bytes_with_return_listeners(
             count, retained_entries, listeners, alignment

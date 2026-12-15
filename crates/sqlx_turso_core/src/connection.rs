@@ -183,22 +183,13 @@ impl TursoConnection {
     /// Incremental cursor backed by prepared retained rows. Native SDK and VM allocations remain separate.
     ///
     /// # Errors
-    /// Returns a native cursor setup or pending rollback error. Prepared row failures are yielded by the stream.
+    /// Returns a native cursor setup or pending rollback error. Prepared row failures are yielded by the cursor.
     pub async fn owned_incremental_cursor_prepared(
         &mut self,
         sql: sqlx_core::sql_str::SqlStr,
         arguments: Option<crate::TursoArguments>,
         pool: std::sync::Arc<crate::PreparedTursoRowsPool>,
-    ) -> Result<
-        futures_core::stream::BoxStream<
-            'static,
-            Result<
-                either::Either<crate::TursoQueryResult, crate::TursoRow>,
-                crate::PreparedTursoCursorError,
-            >,
-        >,
-        Error,
-    > {
+    ) -> Result<crate::PreparedTursoCursorStream, Error> {
         self.fetch_many_incremental_prepared(sql, arguments, pool)
             .await
     }
@@ -206,22 +197,13 @@ impl TursoConnection {
     /// Incremental cursor with its first prepared row already reserved.
     ///
     /// # Errors
-    /// Returns a native cursor setup or pending rollback error. Prepared row failures are yielded by the stream.
+    /// Returns a native cursor setup or pending rollback error. Prepared row failures are yielded by the cursor.
     pub async fn owned_incremental_cursor_reserved(
         &mut self,
         sql: sqlx_core::sql_str::SqlStr,
         arguments: Option<crate::TursoArguments>,
         reservation: crate::PreparedTursoCursorReservation,
-    ) -> Result<
-        futures_core::stream::BoxStream<
-            'static,
-            Result<
-                either::Either<crate::TursoQueryResult, crate::TursoRow>,
-                crate::PreparedTursoCursorError,
-            >,
-        >,
-        Error,
-    > {
+    ) -> Result<crate::PreparedTursoCursorStream, Error> {
         self.fetch_many_incremental_reserved(sql, arguments, reservation)
             .await
     }
@@ -670,9 +652,9 @@ fn migration_lock_path(options: &TursoConnectOptions) -> Result<PathBuf, Error> 
             lock_path.push(".sqlx-migrate.lock");
             Ok(PathBuf::from(lock_path))
         }
-        TursoDatabaseTarget::Memory { name } => {
+        TursoDatabaseTarget::Memory { id } => {
             let mut hasher = DefaultHasher::new();
-            name.hash(&mut hasher);
+            id.hash(&mut hasher);
             Ok(std::env::temp_dir().join(format!(
                 "sqlx-turso-memory-{:016x}.migrate.lock",
                 hasher.finish()

@@ -1,7 +1,8 @@
 //! Independent startup-backed streaming channels. Native pull is not transport settlement.
 use bytes::Bytes;
 use effect::memory::{
-    Bytes as MemoryBytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
+    Bytes as MemoryBytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId,
+    RegionalOwner, SharedSlot, SlotPool,
 };
 use effect::{
     Exit, PreparedCleanupAccumulator, PreparedCleanupConfig, PreparedLatch, PreparedLatchWait,
@@ -10,11 +11,14 @@ use effect::{
     PreparedSender, QueueCapacity, QueueError, QueueShutdown,
 };
 use http_body::Frame;
+use std::alloc::{Allocator, Layout};
 use std::future::Future;
+use std::mem::ManuallyDrop;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 /// Explicit physical streaming-channel and per-channel operation capacities.
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +71,20 @@ impl PreparedBodyChannelCapacity {
     ) -> Result<PreparedBodyChannelDemand, MemoryError> {
         BodyChannelPool::demand(policy, self)
     }
+
+    /// Compute exact fresh-partition bytes, alignment, and allocation count (including
+    /// region allocator headers and rounding) for preparing this body-channel pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns layout, arithmetic, or body-policy validation failures when the
+    /// selected partition demand cannot be represented.
+    pub fn partition_demand(
+        self,
+        policy: crate::BodyPolicy,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        BodyChannelPool::partition_demand(policy, self)
+    }
 }
 /// Queue payload pairing one native frame with its pull acknowledgment.
 struct Delivery {
@@ -110,19 +128,79 @@ struct State {
     /// Next failure sequence used to restore observation order across phases.
     next_failure: u8,
 }
-/// Preallocated wake handle used while a blocking codec is polling a frame write.
-struct BlockingWake {
+/// Regional wake cell backing a `RawWakerVTable` without global-heap `Arc` allocation.
+struct BlockingWakeCell {
+    /// Counted owners retaining this wake cell (pool slot + active blocking sink + live wakers).
+    references: AtomicUsize,
+    /// Original regional allocator retained for final deallocation.
+    allocator: RegionAllocator<'static>,
     /// Current waiting thread, retained only while a blocking sink has bound it.
-    thread: SharedSlot<'static, Mutex<Option<std::thread::Thread>>>,
+    thread: Mutex<Option<std::thread::Thread>>,
 }
-impl std::task::Wake for BlockingWake {
-    /// Notify the bound thread when the waker is consumed.
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
+
+/// Counted regional owner of one `BlockingWakeCell` with `RawWakerVTable` support.
+struct BlockingWakeOwner(NonNull<BlockingWakeCell>);
+
+// SAFETY: `BlockingWakeCell` synchronizes reference counts atomically and guards `thread`
+// with a `Mutex`; `RegionAllocator<'static>` is `Send + Sync`.
+unsafe impl Send for BlockingWakeOwner {}
+unsafe impl Sync for BlockingWakeOwner {}
+
+impl BlockingWakeOwner {
+    /// Exact layout of one regional blocking-wake cell.
+    const LAYOUT: Layout = Layout::new::<BlockingWakeCell>();
+
+    /// Allocate and initialize a new blocking-wake cell in the caller's region.
+    fn try_new_in(allocator: RegionAllocator<'static>) -> Result<Self, MemoryError> {
+        let block = allocator
+            .allocate(Self::LAYOUT)
+            .map_err(|_| MemoryError::CollectionReservationFailed)?;
+        let ptr = block.cast::<BlockingWakeCell>();
+        // SAFETY: `block` is a unique live allocation of `Self::LAYOUT` from `allocator`.
+        unsafe {
+            ptr.as_ptr().write(BlockingWakeCell {
+                references: AtomicUsize::new(1),
+                allocator,
+                thread: Mutex::new(None),
+            });
+        }
+        Ok(Self(ptr))
     }
-    /// Unpark the bound thread without holding the thread-binding lock.
-    fn wake_by_ref(self: &Arc<Self>) {
+
+    /// Borrow the initialized wake cell while this strong handle keeps it live.
+    const fn cell(&self) -> &BlockingWakeCell {
+        // SAFETY: this strong handle retains one live reference to the cell.
+        unsafe { self.0.as_ref() }
+    }
+
+    /// Check whether this registry entry is the sole owner (no live sink or waker aliases).
+    fn is_unique(&self) -> bool {
+        self.cell().references.load(Ordering::Acquire) == 1
+    }
+
+    /// Increment the strong count up to `isize::MAX`, refusing overflow without wrapping.
+    fn try_retain(&self) -> Result<(), MemoryError> {
+        self.cell()
+            .references
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                count
+                    .checked_add(1)
+                    .filter(|next| *next <= isize::MAX.unsigned_abs())
+            })
+            .map(|_| ())
+            .map_err(|_| MemoryError::OwnerLimit)
+    }
+
+    /// Fallibly retain another strong handle to the same regional wake cell.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        self.try_retain()?;
+        Ok(Self(self.0))
+    }
+
+    /// Unpark the currently bound blocking thread without holding the thread lock.
+    fn notify(&self) {
         let thread = self
+            .cell()
             .thread
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -131,9 +209,93 @@ impl std::task::Wake for BlockingWake {
             thread.unpark();
         }
     }
+
+    /// No-op vtable fallback if `RawWaker::clone` ever encounters `isize::MAX` saturation.
+    const NOOP_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        Self::noop_clone,
+        Self::noop_action,
+        Self::noop_action,
+        Self::noop_action,
+    );
+
+    const fn noop_clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &Self::NOOP_VTABLE)
+    }
+
+    const fn noop_action(_: *const ()) {}
+
+    /// Regional `RawWakerVTable` backed directly by `BlockingWakeCell`.
+    const VTABLE: RawWakerVTable = RawWakerVTable::new(
+        Self::clone_raw,
+        Self::wake_raw,
+        Self::wake_by_ref_raw,
+        Self::drop_raw,
+    );
+
+    /// Fallibly retain a reference and wrap it into a native `Waker` with zero heap allocation.
+    fn try_waker(&self) -> Result<Waker, MemoryError> {
+        let owner = ManuallyDrop::new(self.try_clone()?);
+        // SAFETY: transfers the freshly retained strong reference to `Self::VTABLE`.
+        Ok(unsafe { Waker::from_raw(Self::raw(owner.0)) })
+    }
+
+    const fn raw(ptr: NonNull<BlockingWakeCell>) -> RawWaker {
+        RawWaker::new(ptr.as_ptr().cast(), &Self::VTABLE)
+    }
+
+    const unsafe fn from_raw(data: *const ()) -> Self {
+        // SAFETY: `Self::VTABLE` is paired exclusively with pointers created by `Self::raw`.
+        Self(unsafe { NonNull::new_unchecked(data.cast_mut().cast()) })
+    }
+
+    unsafe fn clone_raw(data: *const ()) -> RawWaker {
+        let original = ManuallyDrop::new(unsafe { Self::from_raw(data) });
+        if original.try_retain().is_ok() {
+            Self::raw(original.0)
+        } else {
+            Self::noop_clone(std::ptr::null())
+        }
+    }
+
+    unsafe fn wake_raw(data: *const ()) {
+        let owner = unsafe { Self::from_raw(data) };
+        owner.notify();
+    }
+
+    unsafe fn wake_by_ref_raw(data: *const ()) {
+        let owner = ManuallyDrop::new(unsafe { Self::from_raw(data) });
+        owner.notify();
+    }
+
+    unsafe fn drop_raw(data: *const ()) {
+        drop(unsafe { Self::from_raw(data) });
+    }
 }
-/// Fixed registry of reusable blocking wake handles.
-type BlockingRegistry = Mutex<FixedVector<'static, Arc<BlockingWake>>>;
+
+impl Drop for BlockingWakeOwner {
+    fn drop(&mut self) {
+        if self.cell().references.fetch_sub(1, Ordering::Release) != 1 {
+            return;
+        }
+        fence(Ordering::Acquire);
+        let ptr = self.0.as_ptr();
+        // SAFETY: last strong owner moves `allocator` out before dropping `thread`
+        // and deallocating the exact `Self::LAYOUT` block.
+        let allocator = unsafe { std::ptr::addr_of!((*ptr).allocator).read() };
+        let mut failures = effect::__private::CleanupUnwinds::new();
+        failures.capture(|| unsafe {
+            std::ptr::addr_of_mut!((*ptr).thread).drop_in_place();
+        });
+        failures.capture(|| unsafe {
+            allocator.deallocate(self.0.cast(), Self::LAYOUT);
+        });
+        failures.capture(|| drop(allocator));
+        failures.finish();
+    }
+}
+
+/// Fixed registry of reusable regional blocking wake handles.
+type BlockingRegistry = Mutex<FixedVector<'static, BlockingWakeOwner>>;
 /// Physical channel storage that survives individual writer and receiver lifetimes.
 struct Record {
     /// Queue owner temporarily taken by admission or shutdown.
@@ -162,8 +324,12 @@ struct Control {
     /// Checked-out physical slot containing the channel record.
     record: SharedSlot<'static, Record>,
 }
+/// Regional strong owner of one prepared channel control.
+type ControlOwner = RegionalOwner<Control, RegionAllocator<'static>>;
+/// Regional strong owner of the startup streaming channel pool.
+pub type BodyChannelPoolOwner = RegionalOwner<BodyChannelPool, RegionAllocator<'static>>;
 /// Shared registry of available controls with vacant entries during reservation.
-type Registry = Mutex<FixedVector<'static, Option<Arc<Control>>>>;
+type Registry = Mutex<FixedVector<'static, Option<ControlOwner>>>;
 /// Startup-owned registry; no channel handle owns this registry.
 pub struct BodyChannelPool {
     /// Physical registry used during channel admission and failure collection.
@@ -189,7 +355,7 @@ pub struct SettlementWait {
     /// Reserved waiter for the channel's settlement latch.
     wait: PreparedLatchWait,
     /// Control retained until the settlement observer retires.
-    _control: Arc<Control>,
+    _control: ControlOwner,
 }
 impl Future for SettlementWait {
     /// Completion of channel retirement.
@@ -202,7 +368,7 @@ impl Future for SettlementWait {
 /// Cloneable writer access; admitted writes have separate physical guards.
 pub struct Writer {
     /// Shared physical channel control retained through writes and shutdown.
-    control: Arc<Control>,
+    control: ControlOwner,
     /// Optional prepared JSON writer pool supplied at startup.
     json_writers: Option<Arc<effect::PreparedJsonWriterPool>>,
 }
@@ -211,7 +377,7 @@ pub struct NativeReceiver {
     /// Native receiver and diagnostic reservations still owned by this consumer.
     live: Option<ReceiverLive>,
     /// Channel retained through pulls and receiver retirement.
-    control: Arc<Control>,
+    control: ControlOwner,
     /// Whether the native consumer has reported an end or terminal failure.
     ended: bool,
 }
@@ -277,8 +443,8 @@ pub enum RawBlockingFailure {
 pub struct BlockingSink {
     /// Shared writer used for the blocking sink's admitted frame writes.
     writer: Writer,
-    /// Preallocated wake slot used to park until native progress is possible.
-    wake: Arc<BlockingWake>,
+    /// Preallocated regional wake slot used to park until native progress is possible.
+    wake: BlockingWakeOwner,
     /// One-shot sender for the first typed blocking write failure.
     failure: Option<PreparedSender<RawBlockingFailure>>,
 }
@@ -328,47 +494,31 @@ impl BodyChannelPool {
                 takers: 1,
             },
         )?;
-        let blocking = SlotPool::<Mutex<Option<std::thread::Thread>>>::storage_bytes(
-            capacity.blocking_sinks_per_channel,
-        )?
-        .checked_add(array::<Arc<BlockingWake>>(
-            capacity.blocking_sinks_per_channel,
-        )?)?
-        .checked_add(PreparedOneshotPool::<RawBlockingFailure>::storage_bytes(
-            capacity.blocking_sinks_per_channel,
-        )?)?;
+        let blocking = MemoryBytes::new(BlockingWakeOwner::LAYOUT.size())
+            .checked_mul(capacity.blocking_sinks_per_channel)?
+            .checked_add(array::<BlockingWakeOwner>(
+                capacity.blocking_sinks_per_channel,
+            )?)?
+            .checked_add(PreparedOneshotPool::<RawBlockingFailure>::storage_bytes(
+                capacity.blocking_sinks_per_channel,
+            )?)?;
         let per_channel = q
             .region_bytes
             .checked_add(PreparedOneshotPool::<()>::storage_bytes(
                 capacity.writers_per_channel,
             )?)?
-            .checked_add(blocking)?;
+            .checked_add(blocking)?
+            .checked_add(PreparedLatch::storage_bytes(1)?)?
+            .checked_add(ControlOwner::storage_bytes())?;
         let region_bytes = SlotPool::<Record>::storage_bytes(capacity.channels)?
             .checked_add(SlotPool::<Registry>::storage_bytes(1)?)?
-            .checked_add(array::<Option<Arc<Control>>>(capacity.channels)?)?
-            .checked_add(
-                per_channel
-                    .checked_add(PreparedLatch::storage_bytes(1)?)?
-                    .checked_mul(capacity.channels)?,
-            )?;
-        let wake_count = capacity
-            .channels
-            .checked_mul(capacity.blocking_sinks_per_channel)
-            .ok_or(MemoryError::ArithmeticOverflow)?;
-        let system = MemoryBytes::new(std::mem::size_of::<BlockingWake>())
-            .checked_mul(wake_count)?
-            .checked_add(
-                MemoryBytes::new(std::mem::size_of::<Control>()).checked_mul(capacity.channels)?,
-            )?
-            .checked_add(MemoryBytes::new(std::mem::size_of::<Self>()))?;
+            .checked_add(array::<Option<ControlOwner>>(capacity.channels)?)?
+            .checked_add(per_channel.checked_mul(capacity.channels)?)?
+            .checked_add(BodyChannelPoolOwner::storage_bytes())?;
         Ok(PreparedBodyChannelDemand {
             region_bytes,
-            startup_system_arc_controls: capacity
-                .channels
-                .checked_add(wake_count)
-                .and_then(|count| count.checked_add(1))
-                .ok_or(MemoryError::ArithmeticOverflow)?,
-            startup_system_arc_payload_bytes: system,
+            startup_system_arc_controls: 0,
+            startup_system_arc_payload_bytes: MemoryBytes::new(0),
             shutdown_cleanup_buffers_per_channel: q.shutdown_cleanup_buffers,
             shutdown_diagnostics_per_channel: q.shutdown_panic_slots,
             receiver_diagnostics_per_channel: q
@@ -382,6 +532,66 @@ impl BodyChannelPool {
             application_cleanup_buffers_per_blocking_sink: 2,
         })
     }
+
+    /// Compute exact fresh-partition bytes, alignment, and allocation count for preparing
+    /// a `BodyChannelPoolOwner` (including every sub-allocation header and rounding).
+    pub(crate) fn partition_demand(
+        policy: crate::BodyPolicy,
+        capacity: PreparedBodyChannelCapacity,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        use crate::partition_demand::{
+            fixed_vector_demand, prepared_latch_demand, prepared_oneshot_demand,
+            prepared_queue_demand, regional_owner_demand, slot_pool_demand,
+        };
+        let _ = Self::demand(policy, capacity)?;
+        let queue_demand = prepared_queue_demand::<Delivery>(
+            QueueCapacity::Bounded(policy.frames),
+            PreparedQueueCapacity {
+                payloads: capacity.payloads_per_channel,
+                producers: capacity.writers_per_channel,
+                takers: 1,
+            },
+        )?;
+        let acks_demand = prepared_oneshot_demand::<()>(capacity.writers_per_channel)?;
+        let wake_cells = crate::PartitionDemand::for_repeated_layout(
+            BlockingWakeOwner::LAYOUT,
+            capacity.blocking_sinks_per_channel,
+        )?;
+        let wake_vec =
+            fixed_vector_demand::<BlockingWakeOwner>(capacity.blocking_sinks_per_channel)?;
+        let blocking_failures =
+            prepared_oneshot_demand::<RawBlockingFailure>(capacity.blocking_sinks_per_channel)?;
+        let latch = prepared_latch_demand(1)?;
+        let control = regional_owner_demand::<Control>()?;
+        let per_channel = queue_demand
+            .checked_add(acks_demand)?
+            .checked_add(wake_cells)?
+            .checked_add(wake_vec)?
+            .checked_add(blocking_failures)?
+            .checked_add(latch)?
+            .checked_add(control)?;
+        slot_pool_demand::<Record>(capacity.channels)?
+            .checked_add(fixed_vector_demand::<Option<ControlOwner>>(
+                capacity.channels,
+            )?)?
+            .checked_add(slot_pool_demand::<Registry>(1)?)?
+            .checked_add(per_channel.checked_mul(capacity.channels)?)?
+            .checked_add(regional_owner_demand::<Self>()?)
+    }
+
+    /// Prepare fixed channel slots and their regional owner in the selected region.
+    pub(crate) fn prepare_owner(
+        memory: &PreparedMemory<'static>,
+        region: RegionId,
+        policy: crate::BodyPolicy,
+        capacity: PreparedBodyChannelCapacity,
+        cleanup: &PreparedCleanupConfig<QueueError>,
+        panics: &PreparedPanicPool,
+    ) -> Result<BodyChannelPoolOwner, MemoryError> {
+        let pool = Self::prepare(memory, region, policy, capacity, cleanup, panics)?;
+        RegionalOwner::try_new_in(pool, memory.allocator(region)?)
+    }
+
     /// Prepare fixed channel slots and their physical queue resources in the selected region.
     pub(crate) fn prepare(
         memory: &PreparedMemory<'static>,
@@ -406,18 +616,13 @@ impl BodyChannelPool {
                 panics,
             )?;
             let acks = PreparedOneshotPool::prepare(memory, region, capacity.writers_per_channel)?;
-            let wake_slots = memory.slots(region, capacity.blocking_sinks_per_channel, |_| {
-                Ok(Mutex::new(None))
-            })?;
             let mut wakes = FixedVector::prepare(
                 memory.allocator(region)?,
                 capacity.blocking_sinks_per_channel,
             )?;
             for _ in 0..capacity.blocking_sinks_per_channel {
                 wakes
-                    .push(Arc::new(BlockingWake {
-                        thread: wake_slots.checkout()?.share(),
-                    }))
+                    .push(BlockingWakeOwner::try_new_in(memory.allocator(region)?)?)
                     .map_err(|_| MemoryError::NoSlot)?;
             }
             let blocking_failures =
@@ -451,12 +656,16 @@ impl BodyChannelPool {
         })?;
         let mut controls = FixedVector::prepare(memory.allocator(region)?, capacity.channels)?;
         for _ in 0..capacity.channels {
-            controls
-                .push(Some(Arc::new(Control {
+            let control = RegionalOwner::try_new_in(
+                Control {
                     bytes_pool: None,
                     settlement: PreparedLatch::prepare(memory, region, 1)?,
                     record: slots.checkout()?.share(),
-                })))
+                },
+                memory.allocator(region)?,
+            )?;
+            controls
+                .push(Some(control))
                 .map_err(|_| MemoryError::NoSlot)?;
         }
         let mut controls = Some(controls);
@@ -478,10 +687,9 @@ struct RegistryClaim<'a> {
     /// Position to which the control is returned.
     index: usize,
     /// Control still held by this claim until explicit transfer.
-    control: Option<Arc<Control>>,
+    control: Option<ControlOwner>,
 }
 impl Drop for RegistryClaim<'_> {
-    #[allow(clippy::expect_used)]
     /// Restore the control when admission has not consumed this claim.
     fn drop(&mut self) {
         if let Some(control) = self.control.take() {
@@ -489,12 +697,10 @@ impl Drop for RegistryClaim<'_> {
                 .registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = registry
-                .as_mut_slice()
-                .get_mut(self.index)
-                .expect("reserved channel index");
-            debug_assert!(entry.is_none());
-            *entry = Some(control);
+            if let Some(entry) = registry.as_mut_slice().get_mut(self.index) {
+                debug_assert!(entry.is_none());
+                *entry = Some(control);
+            }
             drop(registry);
         }
     }
@@ -564,7 +770,7 @@ impl Drop for ReopenRollback<'_> {
 }
 impl BodyChannelPool {
     /// Reserve an unshared control only after its previous channel has retired.
-    fn reserve_control(&self) -> Result<(usize, Arc<Control>), MemoryError> {
+    fn reserve_control(&self) -> Result<(usize, ControlOwner), MemoryError> {
         {
             let mut registry = self
                 .registry
@@ -583,7 +789,7 @@ impl BodyChannelPool {
                         .chain(head.iter_mut().enumerate());
                     for (index, entry) in entries {
                         if let Some(control) = entry.as_mut()
-                            && Arc::get_mut(control).is_some()
+                            && RegionalOwner::get_mut(control).is_some()
                         {
                             let state = control
                                 .record
@@ -625,17 +831,19 @@ impl BodyChannelPool {
             .control
             .as_mut()
             .ok_or(MemoryError::ConstructionUnbound)?;
-        let unique = Arc::get_mut(control).ok_or(MemoryError::Busy)?;
-        if unique.bytes_pool.is_none() {
-            unique.bytes_pool = self
-                .bytes_pool
-                .as_ref()
-                .map(crate::PreparedNativeBytesPool::try_clone)
-                .transpose()?;
-        }
-        unique.settlement.reset()?;
-        let settlement = unique.settlement.wait()?;
-        let record = &unique.record;
+        let settlement = {
+            let unique = RegionalOwner::get_mut(control).ok_or(MemoryError::Busy)?;
+            if unique.bytes_pool.is_none() {
+                unique.bytes_pool = self
+                    .bytes_pool
+                    .as_ref()
+                    .map(crate::PreparedNativeBytesPool::try_clone)
+                    .transpose()?;
+            }
+            unique.settlement.reset()?;
+            unique.settlement.wait()?
+        };
+        let record = &control.record;
         let queue = record
             .queue
             .lock()
@@ -650,6 +858,9 @@ impl BodyChannelPool {
         let second_diagnostic = record.panics.try_reserve()?;
         let third_diagnostic = record.panics.try_reserve()?;
         let cleanup = record.cleanup.reserve_failures()?;
+        let receiver_control = control.try_clone()?;
+        let writer_control = control.try_clone()?;
+        let settlement_control = control.try_clone()?;
         let first = record
             .state
             .lock()
@@ -694,16 +905,16 @@ impl BodyChannelPool {
                     third: third_diagnostic,
                     cleanup,
                 }),
-                control: Arc::clone(control),
+                control: receiver_control,
                 ended: false,
             },
             writer: Writer {
-                control: Arc::clone(control),
+                control: writer_control,
                 json_writers: self.json_writers.clone(),
             },
             settlement: SettlementWait {
                 wait: settlement,
-                _control: Arc::clone(control),
+                _control: settlement_control,
             },
         };
         drop(claim);
@@ -730,7 +941,7 @@ impl BodyChannelPool {
                         && !state.receiver.failure_in_flight
                         && state.failures.iter().any(Option::is_some)
                 })
-                .map(Arc::clone)
+                .and_then(|control| control.try_clone().ok())
         }?;
         take_failure(&control)
     }
@@ -765,17 +976,14 @@ impl BodyChannelVacancy {
         (self.receiver, self.writer, self.settlement)
     }
 }
-impl Clone for Writer {
-    /// Retain the same channel and optional writer backing.
-    fn clone(&self) -> Self {
-        Self {
-            control: Arc::clone(&self.control),
-            json_writers: self.json_writers.clone(),
-        }
-    }
-}
-
 impl Writer {
+    /// Retain the same channel and optional writer backing with checked regional ownership.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            control: self.control.try_clone()?,
+            json_writers: self.json_writers.clone(),
+        })
+    }
     /// Borrow the optional startup backing for JSON writers.
     pub(crate) const fn json_writers(&self) -> Option<&Arc<effect::PreparedJsonWriterPool>> {
         self.json_writers.as_ref()
@@ -797,22 +1005,21 @@ impl Writer {
                 .blocking_wakes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            wakes
-                .as_mut_slice()
-                .iter_mut()
-                .find_map(|wake| {
-                    if Arc::get_mut(wake).is_some() {
-                        Some(Arc::clone(wake))
-                    } else {
-                        None
-                    }
-                })
-                .ok_or(MemoryError::NoSlot)?
+            let mut selected = None;
+            for wake in wakes.as_mut_slice() {
+                if wake.is_unique() {
+                    selected = Some(wake.try_clone()?);
+                    break;
+                }
+            }
+            drop(wakes);
+            selected.ok_or(MemoryError::NoSlot)?
         };
+        let writer = self.try_clone()?;
         let (failure, receiver) = self.control.record.blocking_failures.try_channel()?;
         Ok((
             BlockingSink {
-                writer: self.clone(),
+                writer,
                 wake,
                 failure: Some(failure),
             },
@@ -824,6 +1031,7 @@ impl Writer {
         if !self.control.record.open.load(Ordering::Acquire) {
             return Err(MemoryError::Closed);
         }
+        let guard_control = self.control.try_clone()?;
         let (accepted, wait) = self.control.record.acks.try_channel()?;
         let queue = {
             let queue = self
@@ -856,7 +1064,7 @@ impl Writer {
             accepted,
             wait,
             guard: WriteGuard {
-                control: Arc::clone(&self.control),
+                control: guard_control,
             },
         })
     }
@@ -891,7 +1099,10 @@ impl BlockingSink {
         };
         let frame = Frame::data(bytes);
         let future = permit.send(frame);
-        let result = self.wait(future);
+        let result = match self.wait(future) {
+            Ok(result) => result,
+            Err(error) => return self.fail(RawBlockingFailure::Memory(error)),
+        };
         match result {
             WriteStatus::Accepted => Ok(()),
             WriteStatus::Disconnected => self.fail(RawBlockingFailure::Disconnected),
@@ -906,17 +1117,18 @@ impl BlockingSink {
         Err(())
     }
     /// Poll a frame write while binding wake notifications to the calling thread.
-    fn wait<F: Future<Output = WriteStatus>>(&self, future: F) -> WriteStatus {
+    fn wait<F: Future<Output = WriteStatus>>(&self, future: F) -> Result<WriteStatus, MemoryError> {
         /// Clears the current thread binding when the blocking wait ends.
         struct Binding<'a>(
             /// Wake handle whose temporary thread binding is cleared on drop.
-            &'a BlockingWake,
+            &'a BlockingWakeOwner,
         );
         impl Drop for Binding<'_> {
             /// Remove the bound thread and drop its handle outside the lock.
             fn drop(&mut self) {
                 let old = self
                     .0
+                    .cell()
                     .thread
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -924,14 +1136,15 @@ impl BlockingSink {
                 drop(old);
             }
         }
+        let waker = self.wake.try_waker()?;
         *self
             .wake
+            .cell()
             .thread
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::thread::current());
         let binding = Binding(&self.wake);
         let outcome = {
-            let waker = std::task::Waker::from(Arc::clone(&self.wake));
             let mut context = Context::from_waker(&waker);
             let mut future = std::pin::pin!(future);
             loop {
@@ -942,7 +1155,7 @@ impl BlockingSink {
             }
         };
         drop(binding);
-        outcome
+        Ok(outcome)
     }
 }
 /// Field order retires both physical offer and ack endpoints before the write count.
@@ -959,7 +1172,7 @@ pub struct WritePermit {
 /// Counts one admitted write until both its offer and acknowledgment resources retire.
 struct WriteGuard {
     /// Channel control whose active-write count this guard holds.
-    control: Arc<Control>,
+    control: ControlOwner,
 }
 impl Drop for WriteGuard {
     /// Retire the write and continue any shutdown enabled by the new count.
@@ -1191,7 +1404,7 @@ impl Drop for NativeReceiver {
         /// Requests discard after the receiver's native queue authority has retired.
         struct Disconnect<'a>(
             /// Retained channel used to request discard after receiver cleanup.
-            &'a Arc<Control>,
+            &'a ControlOwner,
         );
         impl Drop for Disconnect<'_> {
             /// Close writer admission and request discard on receiver departure.
@@ -1429,7 +1642,7 @@ const fn claim_close_locked(state: &mut State) -> Option<QueueShutdown> {
     Some(mode)
 }
 /// Close new write admission and merge the requested queue shutdown stage.
-fn request_close(control: &Arc<Control>, mode: QueueShutdown) {
+fn request_close(control: &ControlOwner, mode: QueueShutdown) {
     let claimed = {
         let mut state = control
             .record
@@ -1462,7 +1675,7 @@ fn request_close(control: &Arc<Control>, mode: QueueShutdown) {
 /// Resumes an unfinished queue shutdown if its worker unwinds.
 struct CloseContinuation<'a> {
     /// Counted channel on which the interrupted shutdown must be retried.
-    control: &'a Arc<Control>,
+    control: &'a ControlOwner,
     /// Queue shutdown mode claimed by this worker.
     mode: QueueShutdown,
     /// Whether this worker must restore its claimed step on drop.
@@ -1510,7 +1723,7 @@ impl Drop for CloseContinuation<'_> {
 }
 /// Drive an already claimed queue shutdown stage and any follow-up work
 /// without holding the state lock during cleanup or settlement notification.
-fn drive_close_claimed(control: &Arc<Control>, mut mode: QueueShutdown) {
+fn drive_close_claimed(control: &ControlOwner, mut mode: QueueShutdown) {
     loop {
         let mut continuation = CloseContinuation {
             control,

@@ -171,10 +171,9 @@ fn linked_child_registration_propagation_unlink_and_reuse_allocate_nothing()
     let memory = memory()?;
     let bank = PreparedCancellationBank::prepare(&memory, RegionId(0), 1, 1)?;
     let parent = Cancellation::try_new()?;
-    // The explicitly native startup anchor and ordinary parent registration
-    // belong to provisioning, before this child-operation measurement.
-    let loader = bank.bind(&parent)?;
+    // Binding and child operations must stay strictly inside prepared storage with zero heap allocations.
     let (result, allocations) = counted_test_allocations(|| {
+        let loader = bank.bind(&parent)?;
         let child = loader.child()?;
         assert!(!child.is_requested());
         assert!(loader.request());
@@ -275,14 +274,26 @@ fn concurrent_unlink_and_request_keep_metadata_and_recycled_generations_consiste
 }
 
 #[test]
-/// Race compatibility registration against a request and verify an existing wake is retained.
-fn compatibility_waiter_registration_racing_request_never_loses_an_existing_wake()
+/// Prepared tokens refuse `cancelled()` without falling back to global-heap event listeners when exhausted.
+fn prepared_cancelled_refuses_without_heap_fallback_and_races_cleanly_when_admitted()
 -> Result<(), MemoryError> {
-    /// Number of registration/request interleavings attempted.
+    let memory = memory()?;
+    let zero_pool = PreparedCancellationPool::prepare(&memory, RegionId(0), 1, 0)?;
+    let exhausted = zero_pool.reserve()?;
+    let wake = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let waker = Waker::from(wake.clone());
+    let (poll, allocations) = counted_test_allocations(|| {
+        let mut wait = std::pin::pin!(exhausted.cancelled());
+        let mut cx = Context::from_waker(&waker);
+        wait.as_mut().poll(&mut cx)
+    });
+    assert_eq!(poll, Poll::Ready(Err(MemoryError::NoSlot)));
+    assert_eq!(allocations, 0);
+
+    /// Number of registration/request interleavings attempted with an admitted prepared observer.
     const ATTEMPTS: usize = 64;
     for _ in 0..ATTEMPTS {
-        let memory = memory()?;
-        let pool = PreparedCancellationPool::prepare(&memory, RegionId(0), 1, 0)?;
+        let pool = PreparedCancellationPool::prepare(&memory, RegionId(0), 1, 1)?;
         let child = pool.reserve()?;
         let wake = Arc::new(WakeCount(AtomicUsize::new(0)));
         let waker = Waker::from(wake.clone());
@@ -291,15 +302,15 @@ fn compatibility_waiter_registration_racing_request_never_loses_an_existing_wake
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
                 start.wait();
-                // Explicitly exercises the compatibility fallback on the
-                // prepared token whose observer bank has zero capacity.
                 let mut wait = std::pin::pin!(child.cancelled());
                 let mut cx = Context::from_waker(&waker);
                 let first = wait.as_mut().poll(&mut cx);
                 requested.wait();
                 if first.is_pending() {
                     assert_eq!(wake.0.load(Ordering::Relaxed), 1);
-                    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(()));
+                    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+                } else {
+                    assert_eq!(first, Poll::Ready(Ok(())));
                 }
             });
             start.wait();
@@ -308,6 +319,44 @@ fn compatibility_waiter_registration_racing_request_never_loses_an_existing_wake
             assert!(waiter.join().is_ok());
         });
     }
+    Ok(())
+}
+
+#[test]
+/// Exact partition demand for detached and grouped banks funds preparation with zero slack.
+fn exact_partition_bytes_fund_prepared_cancellation_bank_without_slack() -> Result<(), MemoryError>
+{
+    let region = RegionId::named("cancel-exact");
+    let control = MemoryPlan::new(
+        Bytes::new(0),
+        &[Partition {
+            id: region,
+            capacity: Bytes::new(0),
+        }],
+    )?
+    .control_layout_in::<std::alloc::System>()?;
+    let alignment = std::mem::align_of::<usize>().max(control.align());
+    let header_bytes = Layout::from_size_align(control.size(), alignment)
+        .map_err(|_| MemoryError::InvalidLayout)?
+        .pad_to_align()
+        .size();
+    let detached_bytes = PreparedCancellationBank::detached_partition_bytes(3, 2)?;
+    let grouped_bytes = PreparedCancellationBank::group_partition_bytes(4, 2, 2, 3)?;
+    let total = Bytes::new(header_bytes)
+        .checked_add(detached_bytes)?
+        .checked_add(grouped_bytes)?;
+    let memory = MemoryPlan::new(
+        total,
+        &[Partition {
+            id: region,
+            capacity: total,
+        }],
+    )?
+    .metadata(region)?
+    .alignment(alignment)?
+    .prepare()?;
+    let _detached = PreparedCancellationBank::prepare_detached(&memory, region, 3, 2)?;
+    let _grouped = PreparedCancellationBank::prepare_groups(&memory, region, 4, 2, 2, 3)?;
     Ok(())
 }
 

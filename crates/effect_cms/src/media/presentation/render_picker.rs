@@ -9,14 +9,36 @@ use web_components::components::shared;
 use web_components::components::unstyled::{badge, emptystate, heading};
 use web_components::components::unstyled::{dialog, icons, input, select};
 
-#[must_use]
 /// Renders the modal picker with filters, selection controls and attachment submission.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::Overflow`] if `p.items.len()` exceeds `i64::MAX`,
+/// or propagates any pagination rendering error.
 pub fn media_picker(
     c: MediaRenderContext<'_>,
     p: &MediaPickerPageVM,
     o: &MediaPickerRenderOptions,
-) -> Markup {
+) -> Result<Markup, crate::media::MediaError> {
     let id = format!("{}-dialog", p.root_id);
+    let item_count = i64::try_from(p.items.len())
+        .map_err(|_| crate::media::MediaError::Overflow("picker item count"))?;
+    let pagination_markup = o
+        .pagination
+        .as_ref()
+        .map(|pagination| {
+            pagination(MediaPickerPaginationProps {
+                form_id: p.filter_form_id.clone(),
+                page: p.page,
+                page_size: p.page_size,
+                total: p.total,
+                pages: p.pages,
+                item_count,
+                previous_label: c.t("common.pagination.previous"),
+                next_label: c.t("common.pagination.next"),
+                class: "flex-1 flex flex-wrap items-center justify-between gap-4 min-w-0".into(),
+            })
+        })
+        .transpose()?;
     let dismiss = format!(
         "{}; {}",
         media_picker_dismiss_action("mediaPickerOpen", &p.root_id),
@@ -58,7 +80,7 @@ pub fn media_picker(
                 @else {div class="media-ui-picker-grid" {@for item in &p.items {(media_picker_grid_card(p,item,o))}}}
             }
             div class="shrink-0 border-t border-border bg-card px-5 py-4" {div class="flex flex-wrap items-center justify-between gap-4" {
-                @if let Some(pagination)=&o.pagination {(pagination(MediaPickerPaginationProps{form_id:p.filter_form_id.clone(),page:p.page,page_size:p.page_size,total:p.total,pages:p.pages,item_count:i64::try_from(p.items.len()).unwrap_or(i64::MAX),previous_label:c.t("common.pagination.previous"),next_label:c.t("common.pagination.next"),class:"flex-1 flex flex-wrap items-center justify-between gap-4 min-w-0".into()}))}
+                @if let Some(pagination)=pagination_markup {(pagination)}
                 div class="flex flex-wrap items-center gap-2" {
                     (media_button(html!{(c.t("common.cancel"))},"button",shared::VARIANT_GHOST,"text-muted-foreground hover:bg-muted hover:text-foreground",attrs(&[("data-on:click",&dismiss)]),false))
                     (media_button(html!{(c.t("media.picker.attach_selected"))},"submit",shared::VARIANT_PRIMARY,"shadow-none",attrs(&[("form",&p.attach_form_id)]),false))
@@ -66,12 +88,14 @@ pub fn media_picker(
             }}
         }))
     };
-    html! {div data-signals=(&p.signals) data-on:load=(media_scroll_lock_action()) {
-        (dialog::Dialog(&dialog::DialogProps{id:id.clone(),open:true,signal:"mediaPickerOpen".into(),class:"media-ui-overlay z-[1000001]".into(),role:"dialog".into(),aria_label:c.t("media.picker.title"),..Default::default()},html!{
-            (dialog::DialogOverlay(&dialog::DialogOverlayProps{dialog_id:id.clone(),class:"z-[1000002] bg-background/70 backdrop-blur-sm".into(),attributes:attrs(&[("style","z-index:1000002;"),("data-on:click",&dismiss)])}))
-            (dialog::DialogContent(&dialog::DialogContentProps{dialog_id:id,size:shared::SIZE_LG,disable_full_width:true,class:"media-ui-picker-dialog z-[1000003] flex flex-col overflow-hidden rounded-[0.95rem] border border-border bg-card p-0 shadow-xl".into(),attributes:attrs(&[("style","z-index:1000003;")]),..Default::default()},content))
-        }))
-    }}
+    Ok(
+        html! {div data-signals=(&p.signals) data-on:load=(media_scroll_lock_action()) {
+            (dialog::Dialog(&dialog::DialogProps{id:id.clone(),open:true,signal:"mediaPickerOpen".into(),class:"media-ui-overlay z-[1000001]".into(),role:"dialog".into(),aria_label:c.t("media.picker.title"),..Default::default()},html!{
+                (dialog::DialogOverlay(&dialog::DialogOverlayProps{dialog_id:id.clone(),class:"z-[1000002] bg-background/70 backdrop-blur-sm".into(),attributes:attrs(&[("style","z-index:1000002;"),("data-on:click",&dismiss)])}))
+                (dialog::DialogContent(&dialog::DialogContentProps{dialog_id:id,size:shared::SIZE_LG,disable_full_width:true,class:"media-ui-picker-dialog z-[1000003] flex flex-col overflow-hidden rounded-[0.95rem] border border-border bg-card p-0 shadow-xl".into(),attributes:attrs(&[("style","z-index:1000003;")]),..Default::default()},content))
+            }))
+        }},
+    )
 }
 #[must_use]
 /// Carries the picker mount, target, owner and role through a form submission.

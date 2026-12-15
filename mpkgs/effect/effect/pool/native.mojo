@@ -1,4 +1,5 @@
 """Service-owned MAX children for background pool work; observers own no scope."""
+from ..core.defect import LibraryDefect
 from std.memory import ImmPointer
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from std.runtime._asyncrt import (
@@ -669,11 +670,11 @@ struct _QueuedState[
                 _ = task^.wait()
             except:
                 self.cancelled.store(1)
-                # The failed native task has joined. Keep accepted ownership
-                # through a nonraising cooperative drain and its synchronous
-                # native join; this explicitly blocks the calling thread.
-                var draining = create_task(_settle_queued_child(self))
-                _ = draining.wait()
+                # The failed native task has joined. Try synchronous settlement
+                # first; only fall back to a cooperative drain when pending.
+                if not self.step():
+                    var draining = create_task(_settle_queued_child(self))
+                    _ = draining.wait()
 
     def take_result(
         mut self,
@@ -745,9 +746,7 @@ struct _QueuedChild[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if self.state:
@@ -789,9 +788,7 @@ struct _QueuedChild[
                     return Self.E.finalization_failed(
                         Finalization(
                             primary=PrimaryOutcome[Self.ErrorType].defected(
-                                Defect.library(
-                                    LibraryDefect.RunDriverDropped, code=1
-                                )
+                                Defect.library(LibraryDefect.RunDriverDropped)
                             ),
                             transferred_cleanups=cleanup^,
                         )

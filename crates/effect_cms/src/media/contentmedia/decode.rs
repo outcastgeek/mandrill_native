@@ -11,7 +11,12 @@ fn field_key<'a>(key: &str, storage: &'a mut [u8; 16]) -> &'a str {
         let byte = match character {
             '\u{212a}' => b'k',
             '\u{017f}' => b's',
-            ascii if ascii.is_ascii() => (ascii as u8).to_ascii_lowercase(),
+            ascii if ascii.is_ascii() => {
+                let Ok(byte) = u8::try_from(u32::from(ascii)) else {
+                    return "";
+                };
+                byte.to_ascii_lowercase()
+            }
             _ => return "",
         };
         let Some(destination) = storage.get_mut(length) else {
@@ -23,7 +28,7 @@ fn field_key<'a>(key: &str, storage: &'a mut [u8; 16]) -> &'a str {
     storage
         .get(..length)
         .and_then(|key| std::str::from_utf8(key).ok())
-        .unwrap_or("")
+        .map_or("", |value| value)
 }
 
 /// A destination that accepts ordered updates from a stored JSON object.

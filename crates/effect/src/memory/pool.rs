@@ -1023,6 +1023,13 @@ impl<'a, T> WeakSlot<'a, T> {
     pub(crate) fn matches_shared(&self, other: &SharedSlot<'_, T>) -> bool {
         self.owner.matches_shared(&other.owner)
     }
+    /// Retain another counted weak owner, returning `OwnerLimit` if the pool reference count is exhausted.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            _shared: PhantomData,
+        })
+    }
     /// Retain a strong owner only if the exact slot generation is still live and shared.
     pub(crate) fn upgrade(&self) -> Option<SharedSlot<'a, T>> {
         self.owner.upgrade().map(|owner| SharedSlot {
@@ -1342,6 +1349,15 @@ pub mod prepared_notification {
         pub(crate) fn storage_bytes(capacity: usize) -> Result<Bytes, MemoryError> {
             SlotPool::<State>::storage_bytes(1)?
                 .checked_add(SlotPool::<Listener>::storage_bytes(capacity)?)
+        }
+        /// Calculate exact partition bytes (including region allocator headers/padding) for this event.
+        pub(crate) fn partition_bytes(capacity: usize) -> Result<Bytes, MemoryError> {
+            crate::memory::RegionAllocator::fresh_partition_capacity(
+                SlotPool::<State>::storage_layout(1)?,
+            )?
+            .checked_add(crate::memory::RegionAllocator::fresh_partition_capacity(
+                SlotPool::<Listener>::storage_layout(capacity)?,
+            )?)
         }
         /// Retain another counted owner, returning `OwnerLimit` before publishing an alias if the reference count is exhausted.
         pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {

@@ -82,6 +82,15 @@ pub trait NativeBackend:
     fn try_scoped(&self) -> Result<Self, IdentityError> {
         Ok(self.scoped())
     }
+    /// Reuse this handle's already-admitted invocation diagnostic scope, or reserve a fresh one
+    /// when called outside an active invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected backend failure when an invocation diagnostic scope cannot be retained or reserved.
+    fn try_scoped_or_reuse(&self) -> Result<Self, IdentityError> {
+        self.try_scoped()
+    }
     /// Restore a completed native result after its narrower store calls have settled.
     ///
     /// # Errors
@@ -96,7 +105,7 @@ pub trait NativeBackend:
 }
 #[cfg(feature = "sqlx-turso")]
 impl NativeBackend for crate::SqlxIdentityStore {
-    /// Retain the actual local SQLx store generation.
+    /// Retain the actual local `SQLx` store generation.
     fn configuration(&self) -> StorageConfiguration {
         self.configuration()
     }
@@ -111,6 +120,17 @@ impl NativeBackend for crate::SqlxIdentityStore {
             .map_err(|error| {
                 IdentityError::Admission(effect::PreparedAdmissionError::Memory(error))
             })
+    }
+    /// Reuse the active prepared invocation scope when already inside an admitted invocation,
+    /// avoiding extra slot checkouts and ordinary fallback allocations.
+    fn try_scoped_or_reuse(&self) -> Result<Self, IdentityError> {
+        let reused = self.try_reuse_invocation().map_err(|error| {
+            IdentityError::Admission(effect::PreparedAdmissionError::Memory(error))
+        })?;
+        if let Some(reused) = reused {
+            return Ok(reused);
+        }
+        self.try_scoped()
     }
 
     /// Preserve native defects/interruption/ordered SQL cleanup before narrowing returns.
@@ -211,7 +231,7 @@ impl<T: Send + Sync + 'static> StorageBound for SelectedHook<T> {
 }
 #[cfg(feature = "sqlx-turso")]
 impl StorageBound for crate::SqlxIdentityStore {
-    /// Check native store/backend identity retained by every granular SQLx method.
+    /// Check native store/backend identity retained by every granular `SQLx` method.
     fn belongs_to(&self, configuration: &StorageConfiguration) -> bool {
         Arc::ptr_eq(&self.identity, &configuration.identity)
     }

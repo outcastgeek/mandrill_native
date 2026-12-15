@@ -13,11 +13,11 @@ use std::{
 fn factory_constructs_reusable_real_services_and_full_runtime() -> Result<(), String> {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut options = DefinitionRuntimeFactoryOptions::<io::Error, ()>::new(
-        policy(),
+        action_policy(),
+        nz(9),
         Arc::new(|_| effect_sync! {body:||None}),
     );
     options.definitions = vec![definition()];
-    options.default_page_size = 9;
     options.request_language = Some(Arc::new(|_| "fr".into()));
     options.translate = Some(Arc::new(|_, key| format!("translated:{key}")));
     options.management_prefix = "/manage".into();
@@ -41,7 +41,7 @@ fn factory_constructs_reusable_real_services_and_full_runtime() -> Result<(), St
         page.subtitle = "validated dashboard".into();
         Ok(())
     }));
-    let factory = new_definition_runtime_factory(options);
+    let factory = new_definition_runtime_factory(options).map_err(|error| error.to_string())?;
     let request = request("/manage/articles?search=words&page=2")?;
     let kind = ResourceKind::new("article");
     assert_eq!(
@@ -53,10 +53,12 @@ fn factory_constructs_reusable_real_services_and_full_runtime() -> Result<(), St
         (factory.translate_key)(&request, "articles.title"),
         "translated:articles.title"
     );
-    let services = factory.new_service_set(None, Default::default(), Default::default());
-    let query = run(services
-        .queries
-        .list_query::<io::Error, ()>(&request, &kind))?;
+    let services = factory.new_service_set(
+        None,
+        effect_cms::validation::Bindings::default(),
+        effect_cms::commands::ResourceCommandBindings::default(),
+    );
+    let query = run(services.queries.list_query::<()>(&request, &kind))?;
     assert_eq!(query.search, "words");
     let runtime = factory.new_runtime(services.clone());
     let callbacks = runtime
@@ -122,8 +124,8 @@ impl commands::ResourceCommandBinder<io::Error, ()> for CommandBinder {
     }
 }
 #[test]
-fn existing_service_resolution_does_not_collect_binders() -> Result<(), String> {
-    let mut options = DefinitionServiceSetOptions::<io::Error, ()>::new(policy());
+fn existing_service_resolution_does_not_collect_binders() {
+    let mut options = DefinitionServiceSetOptions::<io::Error, ()>::new(action_policy(), nz(20));
     options.definitions = vec![definition()];
     let services = new_definition_service_set(options.clone());
     let count = Arc::new(AtomicUsize::new(0));
@@ -146,7 +148,6 @@ fn existing_service_resolution_does_not_collect_binders() -> Result<(), String> 
         resolved.slug_param,
         routing::default_canonical_route_params().slug_param
     );
-    Ok(())
 }
 
 #[test]
@@ -197,7 +198,11 @@ fn validators_publish_mutations_and_preserve_original_failure() -> Result<(), St
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(error.to_string(), "sentinel");
         }
-        _ => return Err("validator failure was replaced".into()),
-    };
+        Exit::Success(_)
+        | Exit::Fail(_)
+        | Exit::Die(_)
+        | Exit::Interrupted
+        | Exit::FinalizationFailed(_) => return Err("validator failure was replaced".into()),
+    }
     Ok(())
 }

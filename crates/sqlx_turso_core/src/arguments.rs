@@ -223,11 +223,8 @@ mod tests {
         let mut arguments = TursoArguments::default();
         arguments.add(7_i64)?;
 
-        let error = match arguments.add(PartialFailure) {
-            Err(error) => error,
-            Ok(()) => {
-                return Err(std::io::Error::other("test encoder unexpectedly succeeded").into());
-            }
+        let Err(error) = arguments.add(PartialFailure) else {
+            return Err(std::io::Error::other("test encoder unexpectedly succeeded").into());
         };
         assert_eq!(error.to_string(), "intentional encoder failure");
         assert_eq!(arguments.len(), 1);

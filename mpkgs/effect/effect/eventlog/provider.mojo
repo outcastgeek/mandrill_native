@@ -204,9 +204,7 @@ struct _JournalCall[J: EventJournal](PendingOperation, UnsafeAuditedCapture):
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=5120)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if case .some(ref operation) = self.operation:

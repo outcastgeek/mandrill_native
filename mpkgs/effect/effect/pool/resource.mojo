@@ -2227,7 +2227,7 @@ def _release[
     var status = claim.lease.release()
     if not status.is_clean():
         raise FailureReason[E].defected(
-            Defect.library(LibraryDefect.PoolReleaseDriverDropped, code=4107)
+            Defect.library(LibraryDefect.PoolReleaseDriverDropped)
         )
 
 

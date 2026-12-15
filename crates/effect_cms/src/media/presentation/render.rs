@@ -48,7 +48,7 @@ pub(super) fn first<'a>(values: &[&'a str]) -> &'a str {
         .iter()
         .map(|v| v.trim())
         .find(|v| !v.is_empty())
-        .unwrap_or("")
+        .map_or("", |value| value)
 }
 /// Convert byte-preserving input into display text with malformed-byte replacement.
 pub(super) fn text(value: impl AsRef<[u8]>) -> String {

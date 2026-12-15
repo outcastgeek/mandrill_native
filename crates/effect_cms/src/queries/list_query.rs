@@ -8,16 +8,17 @@
 //!
 //! - An unknown kind returns the default page (`1`), the configured
 //!   page size and empty filter maps.
-//! - A page-size option below `1` resolves to `1`, exactly as the
-//!   `pageSize` helper does; the page itself is whatever the caller's named-page
-//!   parser returns and is not clamped.
+//! - The configured page size is a strictly positive [`NonZeroUsize`] (never silently
+//!   clamped); the page itself is whatever the caller's named-page parser returns and
+//!   is not clamped.
 //! - Search and sort are read once from the request query parameters named by the
 //!   constants; each declared filter then assigns its own value,
 //!   defaulting to the declared default when the request carries none.
-//! - A multi-value filter normalizes (trim, dedupe, sort, cap at
-//!   [`DEFAULT_MAX_FILTER_VALUES`]) and falls back to the declared default only when
-//!   the normalized request values are empty; a single-value filter keeps the value
-//!   untrimmed beyond the request reader's trim.
+//! - A multi-value filter normalizes (trim, dedupe, sort, validating against the
+//!   caller's explicit `max_filter_values` limit rather than silently truncating) and
+//!   falls back to the declared default only when the normalized request values are
+//!   empty; a single-value filter keeps the value untrimmed beyond the request
+//!   reader's trim.
 //! - Every definition lookup is observed at call time through the shared
 //!   collections of the definition model, so an in-place mutation the caller makes
 //!   through the registry is what this admission reads. The filter declarations
@@ -29,9 +30,11 @@
 //! is skipped; a segment containing `;` is skipped; the key and value split at the
 //! first `=`; `+` decodes to a space and `%XX` sequences decode as bytes; a
 //! malformed escape skips that segment while decoded non-UTF-8 bytes remain intact.
-//! The native partial byte decoder supplies this shared rule; exceeding the source
-//! 10,000 encoded-segment limit yields an empty query. Keys and admitted search, sort
-//! and filter values use `InputBytes`, including URL re-encoding and callback paths.
+//! The native partial byte decoder supplies this shared rule; callers that require a
+//! segment limit configure `max_query_segments` (or use [`try_request_query_map`]) and
+//! receive [`QueryError::QuerySegmentLimitExceeded`] instead of silently dropping data.
+//! Keys and admitted search, sort and filter values use `InputBytes`, including URL
+//! re-encoding and callback paths.
 //!
 //! # Effects
 //!
@@ -41,13 +44,14 @@
 //! or database is held here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::commands::InputBytes;
 use effect::memory::{Bytes, MemoryError};
-use effect::{Effect, effect_sync, effect_try_sync};
+use effect::{Effect, effect_from_result, effect_try_sync};
 use effect_server::{Request, ServerError};
-use std::num::NonZeroUsize;
 
 use crate::forms::{PreparedMergedForm, PreparedMergedForms};
 
@@ -66,10 +70,53 @@ pub const SEARCH_QUERY_PARAM: &str = "search";
 /// The sort query parameter name.
 pub const SORT_QUERY_PARAM: &str = "sort";
 
-/// Caps repeated filter values.
-pub const DEFAULT_MAX_FILTER_VALUES: i64 = DEFAULT_MAX_FILTER_VALUES_COUNT as i64;
+/// Typed refusal returned when query configuration or admission violates an explicit bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueryError {
+    /// A configured page size could not be represented as a signed `i64`.
+    PageSizeOverflow,
+    /// Normalized multi-value filter count exceeded the caller-configured limit.
+    FilterValueLimitExceeded {
+        /// Observed distinct filter value count.
+        observed: usize,
+        /// Caller-configured maximum value count.
+        limit: NonZeroUsize,
+    },
+    /// Encoded query segment count exceeded the caller-configured limit.
+    QuerySegmentLimitExceeded {
+        /// Observed encoded query segment count.
+        observed: usize,
+        /// Caller-configured maximum segment count.
+        limit: NonZeroUsize,
+    },
+    /// Prepared memory or request ownership admission failed.
+    Memory(
+        /// Underlying prepared memory error.
+        MemoryError,
+    ),
+}
 
-const DEFAULT_MAX_FILTER_VALUES_COUNT: u8 = 12;
+impl fmt::Display for QueryError {
+    /// Render a concise diagnostic describing the query refusal.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PageSizeOverflow => {
+                formatter.write_str("query: configured page size exceeds i64 representation")
+            }
+            Self::FilterValueLimitExceeded { observed, limit } => write!(
+                formatter,
+                "query: filter value count {observed} exceeds configured limit {limit}"
+            ),
+            Self::QuerySegmentLimitExceeded { observed, limit } => write!(
+                formatter,
+                "query: segment count {observed} exceeds configured limit {limit}"
+            ),
+            Self::Memory(error) => write!(formatter, "query memory admission failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
 
 /// Repeated query values keyed by parameter name.
 pub type QueryValues = BTreeMap<InputBytes, Vec<InputBytes>>;
@@ -107,8 +154,7 @@ impl ResourceListQuery {
         self.filter_values
             .get(key)
             .and_then(|values| values.first())
-            .cloned()
-            .unwrap_or_default()
+            .map_or_else(InputBytes::default, Clone::clone)
     }
 
     /// A detached copy of the filter values for a key.
@@ -119,7 +165,7 @@ impl ResourceListQuery {
     pub fn values_for_filter(&self, key: &ResourceFilterKey) -> Vec<InputBytes> {
         match self.filter_values.get(key) {
             Some(values) if !values.is_empty() => values.clone(),
-            _ => self.filters.get(key).map_or_else(Vec::new, |value| {
+            Some(_) | None => self.filters.get(key).map_or_else(Vec::new, |value| {
                 let trimmed = crate::validation::trim_unicode_whitespace(value.as_bytes());
                 if trimmed.is_empty() {
                     Vec::new()
@@ -168,8 +214,8 @@ pub struct FilterValueOptions {
     pub sort: bool,
     /// Lowercase each value before deduplicating.
     pub lowercase: bool,
-    /// Cap the number of values; a non-positive value means no cap.
-    pub max_values: i64,
+    /// Optional caller-configured maximum number of unique normalized values; `None` imposes no cap.
+    pub max_values: Option<NonZeroUsize>,
 }
 
 /// Parses a named page parameter for one request.
@@ -192,10 +238,14 @@ pub struct CanonicalRouteParams {
 }
 
 /// Configures list-query admission.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ListOptions {
-    /// Configured default page size.
-    pub default_page_size: i64,
+    /// Configured default page size (strictly positive; never silently clamped).
+    pub default_page_size: NonZeroUsize,
+    /// Optional maximum number of distinct values admitted per multi-value filter.
+    pub max_filter_values: Option<NonZeroUsize>,
+    /// Optional maximum number of encoded query segments examined per request.
+    pub max_query_segments: Option<NonZeroUsize>,
     /// Optional named-page parser.
     pub parse_named_page: Option<ParseNamedPageFunc>,
     /// Optional request-language resolver.
@@ -213,6 +263,8 @@ pub struct PreparedListLimits {
     pub page_size: NonZeroUsize,
     /// Maximum declared filters examined per list request.
     pub filters: NonZeroUsize,
+    /// Maximum distinct values admitted per multi-value filter.
+    pub max_filter_values: NonZeroUsize,
     /// Maximum bytes in the request path and encoded query.
     pub request: Bytes,
     /// Maximum bytes of filter key and default metadata examined per request.
@@ -222,7 +274,9 @@ pub struct PreparedListLimits {
 /// Admits list queries against the registered definitions.
 #[derive(Clone)]
 pub struct ListService {
+    /// Registered resource definitions queried at admission time.
     resources: Arc<dyn Registry + Send + Sync>,
+    /// Pagination, segment, filter, and language options for admission.
     options: ListOptions,
 }
 
@@ -238,26 +292,28 @@ impl ListService {
 
     /// Admit the list query for a request and kind.
     ///
-    /// The operation is lifted as a lazy effect under the caller's error family and
-    /// environment. It performs no I/O, so it cannot fail or interrupt; the
-    /// environment is carried unchanged for the surrounding workflow.
-    pub fn list_query<E, R>(
+    /// The operation is lifted as a lazy effect under the caller's environment and
+    /// surfaces explicit limit or memory refusals via [`QueryError`].
+    pub fn list_query<R>(
         &self,
         request: &Request,
         kind: &ResourceKind,
-    ) -> Effect<ResourceListQuery, E, R>
+    ) -> Effect<ResourceListQuery, QueryError, R>
     where
-        E: Send + 'static,
         R: Send + Sync + 'static,
     {
         let resources = Arc::clone(&self.resources);
         let options = self.options.clone();
         let request = match request.try_clone() {
             Ok(request) => request,
-            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+            Err(error) => {
+                return effect_from_result! { once; result: Err(QueryError::Memory(error)), };
+            }
         };
         let kind = kind.clone();
-        effect_sync! { body: move || admit_list_query(resources.as_ref(), &options, &request, &kind), }
+        effect_try_sync! {
+            body: move || admit_list_query(resources.as_ref(), &options, &request, &kind),
+        }
     }
 
     /// Decode and admit the query using an existing prepared form workspace.
@@ -273,7 +329,9 @@ impl ListService {
         let service = self.clone();
         let request = match request.try_clone() {
             Ok(request) => request,
-            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+            Err(error) => {
+                return effect_from_result! { once; result: Err(ServerError::Memory(error)), };
+            }
         };
         let kind = kind.clone();
         effect_try_sync! {
@@ -285,6 +343,7 @@ impl ListService {
         }
     }
 
+    /// Admit a list query directly from already prepared merged form fields.
     pub(super) fn admit_prepared(
         &self,
         request: &Request,
@@ -293,13 +352,9 @@ impl ListService {
         limits: PreparedListLimits,
     ) -> Result<ResourceListQuery, ServerError> {
         check_request_bytes(request, limits.request)?;
-        check_count(
-            usize::try_from(page_size(&self.options))
-                .map_err(|_| MemoryError::ArithmeticOverflow)
-                .map_err(ServerError::Memory)?,
-            limits.page_size.get(),
-        )?;
-        let mut query = empty_query(&self.options);
+        check_count(self.options.default_page_size.get(), limits.page_size.get())?;
+        let mut query = empty_query(&self.options)
+            .map_err(|_| ServerError::Memory(MemoryError::ArithmeticOverflow))?;
         let mut result = Ok(());
         let _ = self.resources.visit_definition(kind, &mut |definition| {
             result = (|| {
@@ -314,8 +369,12 @@ impl ListService {
                     .filters
                     .try_with(|filters| {
                         check_filters(filters, limits)?;
-                        apply_list_values(&mut query, QueryValuesRef::Prepared(fields), filters);
-                        Ok(())
+                        apply_list_values_prepared(
+                            &mut query,
+                            fields,
+                            filters,
+                            limits.max_filter_values,
+                        )
                     })
                     .map_err(ServerError::Memory)?
             })();
@@ -338,6 +397,7 @@ pub fn check_request_bytes(request: &Request, maximum: Bytes) -> Result<(), Serv
     )
 }
 
+/// Check that a byte demand fits within an explicit byte capacity.
 pub(super) const fn check_capacity(requested: usize, capacity: usize) -> Result<(), ServerError> {
     if requested > capacity {
         return Err(ServerError::Memory(MemoryError::ValueTooLarge {
@@ -348,6 +408,7 @@ pub(super) const fn check_capacity(requested: usize, capacity: usize) -> Result<
     Ok(())
 }
 
+/// Check that a slot or item count fits within an explicit capacity bound.
 const fn check_count(requested: usize, capacity: usize) -> Result<(), ServerError> {
     if requested > capacity {
         return Err(ServerError::Memory(MemoryError::NoSlot));
@@ -355,6 +416,7 @@ const fn check_count(requested: usize, capacity: usize) -> Result<(), ServerErro
     Ok(())
 }
 
+/// Verify filter declaration count and combined metadata bytes against prepared limits.
 fn check_filters(
     filters: &[ResourceFilterDefinition],
     limits: PreparedListLimits,
@@ -384,53 +446,60 @@ pub fn new_list_service(
     ListService::new(resources, options)
 }
 
-/// The effective page size for the configured options.
-const fn page_size(options: &ListOptions) -> i64 {
-    if options.default_page_size < 1 {
-        1
-    } else {
-        options.default_page_size
-    }
-}
-
 /// List admission over one request.
 fn admit_list_query(
     resources: &(dyn Registry + Send + Sync),
     options: &ListOptions,
     request: &Request,
     kind: &ResourceKind,
-) -> ResourceListQuery {
-    let mut query = empty_query(options);
+) -> Result<ResourceListQuery, QueryError> {
+    let mut query = empty_query(options)?;
+    let mut result = Ok(());
     let _ = resources.visit_definition(kind, &mut |definition| {
-        if let Some(parse) = &options.parse_named_page {
-            query.page = parse(request, PAGE_QUERY_PARAM);
-        }
-        let values = request_query_map(request);
-        definition.filters.with(|filters| {
-            apply_list_values(&mut query, QueryValuesRef::Ordinary(&values), filters);
-        });
+        result = (|| {
+            if let Some(parse) = &options.parse_named_page {
+                query.page = parse(request, PAGE_QUERY_PARAM);
+            }
+            let values = parse_query_bounded(request.uri().query(), options.max_query_segments)?;
+            definition.filters.with(|filters| {
+                apply_list_values(&mut query, &values, filters, options.max_filter_values)
+            })
+        })();
     });
-    query
+    result.map(|()| query)
 }
 
-fn empty_query(options: &ListOptions) -> ResourceListQuery {
-    ResourceListQuery {
+/// Build an unfiltered first-page list query from the configured page size.
+fn empty_query(options: &ListOptions) -> Result<ResourceListQuery, QueryError> {
+    let page_size =
+        i64::try_from(options.default_page_size.get()).map_err(|_| QueryError::PageSizeOverflow)?;
+    Ok(ResourceListQuery {
         page: 1,
-        page_size: page_size(options),
+        page_size,
         search: InputBytes::default(),
         sort: InputBytes::default(),
         filters: BTreeMap::new(),
         filter_values: BTreeMap::new(),
-    }
+    })
 }
 
+/// Borrowed view over either ordinary decoded query values or a prepared merged form.
 #[derive(Clone, Copy)]
 pub(super) enum QueryValuesRef<'a> {
-    Ordinary(&'a QueryValues),
-    Prepared(&'a PreparedMergedForm),
+    /// Decoded query parameter map on the ordinary admission path.
+    Ordinary(
+        /// Borrowed query map keyed by decoded parameter bytes.
+        &'a QueryValues,
+    ),
+    /// Region-backed merged form snapshot on the prepared admission path.
+    Prepared(
+        /// Borrowed prepared form snapshot.
+        &'a PreparedMergedForm,
+    ),
 }
 
 impl QueryValuesRef<'_> {
+    /// Read the first trimmed value for a query parameter key.
     pub(super) fn trimmed(self, key: &str) -> InputBytes {
         let value = match self {
             Self::Ordinary(values) => values
@@ -445,66 +514,97 @@ impl QueryValuesRef<'_> {
     }
 }
 
+/// Apply search, sort, and declared filter definitions from ordinary decoded query values.
 fn apply_list_values(
     query: &mut ResourceListQuery,
-    values: QueryValuesRef<'_>,
+    values: &QueryValues,
     filters: &[ResourceFilterDefinition],
-) {
-    query.search = values.trimmed(SEARCH_QUERY_PARAM);
-    query.sort = values.trimmed(SORT_QUERY_PARAM);
+    max_filter_values: Option<NonZeroUsize>,
+) -> Result<(), QueryError> {
+    let request = QueryValuesRef::Ordinary(values);
+    query.search = request.trimmed(SEARCH_QUERY_PARAM);
+    query.sort = request.trimmed(SORT_QUERY_PARAM);
     for filter in filters {
-        apply_list_filter(query, values, filter);
-    }
-}
-
-/// Apply one declared filter to the admitted query.
-fn apply_list_filter(
-    query: &mut ResourceListQuery,
-    request: QueryValuesRef<'_>,
-    filter: &ResourceFilterDefinition,
-) {
-    let param = borrowed_filter_query_param(filter);
-    if filter.key.as_str() == RESOURCE_FILTER_SEARCH {
-        query.search = query_value_or_default(request, param, &filter.default_value);
-        return;
-    }
-    if filter.key.as_str() == RESOURCE_FILTER_SORT {
-        query.sort = query_value_or_default(request, param, &filter.default_value);
-        return;
-    }
-    if filter.mode.as_str() == RESOURCE_FILTER_MODE_MULTI_ALL {
-        let options = FilterValueOptions {
-            sort: true,
-            lowercase: false,
-            max_values: DEFAULT_MAX_FILTER_VALUES,
-        };
-        let mut values = match request {
-            QueryValuesRef::Ordinary(request) => {
-                let requested = request.get(param.as_bytes()).map_or(&[][..], Vec::as_slice);
-                normalize_filter_values(requested, &options)
+        let param = borrowed_filter_query_param(filter);
+        if filter.key.as_str() == RESOURCE_FILTER_SEARCH {
+            query.search = query_value_or_default(request, param, &filter.default_value);
+        } else if filter.key.as_str() == RESOURCE_FILTER_SORT {
+            query.sort = query_value_or_default(request, param, &filter.default_value);
+        } else if filter.mode.as_str() == RESOURCE_FILTER_MODE_MULTI_ALL {
+            let options = FilterValueOptions {
+                sort: true,
+                lowercase: false,
+                max_values: max_filter_values,
+            };
+            let requested = values.get(param.as_bytes()).map_or(&[][..], Vec::as_slice);
+            let mut normalized = normalize_filter_values(requested, &options)?;
+            if normalized.is_empty() && !filter.default_value.as_str().trim().is_empty() {
+                normalized = normalize_filter_values(&[filter.default_value.as_str()], &options)?;
             }
-            QueryValuesRef::Prepared(request) => prepared_filter_values(request, param),
-        };
-        if values.is_empty() && !filter.default_value.as_str().trim().is_empty() {
-            values = normalize_filter_values(&[filter.default_value.as_str()], &options);
+            if let Some(first) = normalized.first() {
+                query.filters.insert(filter.key.clone(), first.clone());
+                query.filter_values.insert(filter.key.clone(), normalized);
+            }
+        } else {
+            let value = query_value_or_default(request, param, &filter.default_value);
+            if !value.is_empty() {
+                query.filters.insert(filter.key.clone(), value.clone());
+                query.filter_values.insert(filter.key.clone(), vec![value]);
+            }
         }
-        if let Some(first) = values.first() {
-            query.filters.insert(filter.key.clone(), first.clone());
-            query.filter_values.insert(filter.key.clone(), values);
-        }
-        return;
     }
-    let value = query_value_or_default(request, param, &filter.default_value);
-    if !value.is_empty() {
-        query.filters.insert(filter.key.clone(), value.clone());
-        query.filter_values.insert(filter.key.clone(), vec![value]);
-    }
+    Ok(())
 }
 
-fn prepared_filter_values(request: &PreparedMergedForm, param: &str) -> Vec<InputBytes> {
-    const MAXIMUM: usize = DEFAULT_MAX_FILTER_VALUES_COUNT as usize;
-    let mut smallest: [&[u8]; MAXIMUM] = [&[]; MAXIMUM];
-    let mut len = 0;
+/// Apply search, sort, and declared filter definitions from prepared form fields.
+fn apply_list_values_prepared(
+    query: &mut ResourceListQuery,
+    fields: &PreparedMergedForm,
+    filters: &[ResourceFilterDefinition],
+    max_filter_values: NonZeroUsize,
+) -> Result<(), ServerError> {
+    let request = QueryValuesRef::Prepared(fields);
+    query.search = request.trimmed(SEARCH_QUERY_PARAM);
+    query.sort = request.trimmed(SORT_QUERY_PARAM);
+    for filter in filters {
+        let param = borrowed_filter_query_param(filter);
+        if filter.key.as_str() == RESOURCE_FILTER_SEARCH {
+            query.search = query_value_or_default(request, param, &filter.default_value);
+        } else if filter.key.as_str() == RESOURCE_FILTER_SORT {
+            query.sort = query_value_or_default(request, param, &filter.default_value);
+        } else if filter.mode.as_str() == RESOURCE_FILTER_MODE_MULTI_ALL {
+            let mut values = prepared_filter_values(fields, param, max_filter_values)?;
+            if values.is_empty() && !filter.default_value.as_str().trim().is_empty() {
+                let options = FilterValueOptions {
+                    sort: true,
+                    lowercase: false,
+                    max_values: Some(max_filter_values),
+                };
+                values = normalize_filter_values(&[filter.default_value.as_str()], &options)
+                    .map_err(|error| ServerError::Limit(error.to_string()))?;
+            }
+            if let Some(first) = values.first() {
+                query.filters.insert(filter.key.clone(), first.clone());
+                query.filter_values.insert(filter.key.clone(), values);
+            }
+        } else {
+            let value = query_value_or_default(request, param, &filter.default_value);
+            if !value.is_empty() {
+                query.filters.insert(filter.key.clone(), value.clone());
+                query.filter_values.insert(filter.key.clone(), vec![value]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect sorted, deduplicated multi-value filter entries from prepared form fields.
+fn prepared_filter_values(
+    request: &PreparedMergedForm,
+    param: &str,
+    max_values: NonZeroUsize,
+) -> Result<Vec<InputBytes>, ServerError> {
+    let mut unique: Vec<&[u8]> = Vec::new();
     for value in request
         .query_values(param.as_bytes())
         .map(crate::validation::trim_unicode_whitespace)
@@ -512,28 +612,14 @@ fn prepared_filter_values(request: &PreparedMergedForm, param: &str) -> Vec<Inpu
         if value.is_empty() {
             continue;
         }
-        let (active, _) = smallest.split_at(len);
-        let Err(index) = active.binary_search(&value) else {
-            continue;
-        };
-        if index == MAXIMUM {
-            continue;
-        }
-        if len < MAXIMUM {
-            len += 1;
-        }
-        let (active, _) = smallest.split_at_mut(len);
-        let (_, tail) = active.split_at_mut(index);
-        tail.rotate_right(1);
-        if let Some(first) = tail.first_mut() {
-            *first = value;
+        if let Err(index) = unique.binary_search(&value) {
+            if unique.len() >= max_values.get() {
+                return Err(ServerError::Limit("filter values".into()));
+            }
+            unique.insert(index, value);
         }
     }
-    let (active, _) = smallest.split_at(len);
-    active
-        .iter()
-        .map(|value| InputBytes::from(*value))
-        .collect()
+    Ok(unique.into_iter().map(InputBytes::from).collect())
 }
 
 /// A trimmed request query value, or the declared default when the request has none.
@@ -556,6 +642,7 @@ pub fn filter_query_param(definition: &ResourceFilterDefinition) -> String {
     borrowed_filter_query_param(definition).to_owned()
 }
 
+/// Borrow the configured query parameter name for a filter, falling back to its key.
 fn borrowed_filter_query_param(definition: &ResourceFilterDefinition) -> &str {
     let param = definition.param.trim();
     if param.is_empty() {
@@ -585,27 +672,45 @@ pub fn request_query_value(request: &Request, key: &str) -> InputBytes {
 ///
 /// Read the first request query value for a key, which the relation
 /// admission uses before parsing a page number.
-pub(super) fn request_query_value_untrimmed(request: &Request, key: &str) -> InputBytes {
-    parse_query(request.uri().query().unwrap_or_default())
+pub(super) fn request_query_value_untrimmed(
+    request: &Request,
+    key: &str,
+    max_segments: Option<NonZeroUsize>,
+) -> Result<InputBytes, QueryError> {
+    Ok(parse_query_bounded(request.uri().query(), max_segments)?
         .get(key.as_bytes())
         .and_then(|values| values.first())
-        .cloned()
-        .unwrap_or_default()
+        .map_or_else(InputBytes::default, Clone::clone))
 }
 
 /// Read all query values for a key.
 #[must_use]
 pub fn request_query_values(request: &Request, key: &str) -> Vec<InputBytes> {
-    parse_query(request.uri().query().unwrap_or_default())
-        .get(key.as_bytes())
-        .cloned()
-        .unwrap_or_default()
+    let mut query = request_query_map(request);
+    let Some(values) = query.remove(key.as_bytes()) else {
+        return Vec::new();
+    };
+    values
 }
 
 /// Read the request's complete query map, preserving repeated values.
 #[must_use]
 pub fn request_query_map(request: &Request) -> QueryValues {
-    parse_query(request.uri().query().unwrap_or_default())
+    request
+        .uri()
+        .query()
+        .map_or_else(QueryValues::new, parse_query_unbounded)
+}
+
+/// Read the request's query map under an explicit encoded-segment limit.
+///
+/// # Errors
+/// Returns [`QueryError::QuerySegmentLimitExceeded`] if the query exceeds `max_segments`.
+pub fn try_request_query_map(
+    request: &Request,
+    max_segments: NonZeroUsize,
+) -> Result<QueryValues, QueryError> {
+    parse_query_bounded(request.uri().query(), Some(max_segments))
 }
 
 /// Read one trimmed path value.
@@ -614,9 +719,7 @@ pub fn request_query_map(request: &Request) -> QueryValues {
 #[must_use]
 pub fn path_value(request: &Request, key: &str) -> String {
     effect_server::path_capture(request, key)
-        .unwrap_or_default()
-        .trim()
-        .to_owned()
+        .map_or_else(|_| String::new(), |value| value.trim().to_owned())
 }
 
 /// The first trimmed non-empty value.
@@ -632,14 +735,17 @@ pub fn first_non_blank(values: &[String]) -> String {
 }
 
 /// Normalize filter values: trim, optionally lowercase, deduplicate, optionally
-/// sort and cap.
-#[must_use]
+/// sort, and validate against `options.max_values` without silent truncation.
+///
+/// # Errors
+/// Returns [`QueryError::FilterValueLimitExceeded`] when `options.max_values` is set and
+/// more unique values are present than allowed.
 pub fn normalize_filter_values<T: AsRef<[u8]>>(
     values: &[T],
     options: &FilterValueOptions,
-) -> Vec<InputBytes> {
+) -> Result<Vec<InputBytes>, QueryError> {
     if values.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut normalized: Vec<InputBytes> = Vec::with_capacity(values.len());
     if options.sort {
@@ -679,11 +785,15 @@ pub fn normalize_filter_values<T: AsRef<[u8]>>(
             normalized.push(InputBytes::from(trimmed));
         }
     }
-    if options.max_values > 0 {
-        let cap = usize::try_from(options.max_values).unwrap_or(usize::MAX);
-        normalized.truncate(cap);
+    if let Some(limit) = options.max_values
+        && normalized.len() > limit.get()
+    {
+        return Err(QueryError::FilterValueLimitExceeded {
+            observed: normalized.len(),
+            limit,
+        });
     }
-    normalized
+    Ok(normalized)
 }
 
 /// Append encoded query values to a base URL.
@@ -734,21 +844,25 @@ pub fn resource_filter_url(base_url: &str, key: &str, value: impl AsRef<[u8]>) -
     encoded
 }
 
-/// Parse a URL query with the owner's observable query rules.
-///
-/// The filter owner reuses this reader for the request query it toggles, so one
-/// implementation covers both reads.
-pub(super) fn parse_request_query(query: &str) -> QueryValues {
-    parse_query(query)
+/// Parse a URL query under an optional caller-configured encoded-segment limit.
+pub(super) fn parse_query_bounded(
+    query: Option<&str>,
+    max_segments: Option<NonZeroUsize>,
+) -> Result<QueryValues, QueryError> {
+    let Some(query) = query.filter(|query| !query.is_empty()) else {
+        return Ok(QueryValues::new());
+    };
+    if let Some(limit) = max_segments {
+        let observed = query.as_bytes().split(|byte| *byte == b'&').count();
+        if observed > limit.get() {
+            return Err(QueryError::QuerySegmentLimitExceeded { observed, limit });
+        }
+    }
+    Ok(parse_query_unbounded(query))
 }
 
-/// Parse a URL query with the owner's observable query rules.
-fn parse_query(query: &str) -> QueryValues {
-    // The source ParseQuery rejects the full query at its segment bound; ordinary
-    // malformed segments are diagnosed individually and valid pairs survive.
-    if query.as_bytes().split(|byte| *byte == b'&').count() > 10_000 {
-        return QueryValues::new();
-    }
+/// Parse a URL query with the owner's observable query rules and no synthetic segment cap.
+fn parse_query_unbounded(query: &str) -> QueryValues {
     effect_server::decode_url_encoded_pairs_partial(query.as_bytes())
         .values
         .into_iter()
@@ -786,6 +900,7 @@ pub fn append_url_component_into(
     Ok(())
 }
 
+/// Encode one byte according to `application/x-www-form-urlencoded` rules.
 const fn encode_byte(byte: u8) -> ([u8; 3], usize) {
     match byte {
         b' ' => ([b'+', 0, 0], 1),

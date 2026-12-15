@@ -24,15 +24,16 @@
 use crate::commands::InputBytes;
 use crate::forms::{PreparedMergedForm, PreparedMergedForms};
 use effect::memory::Bytes;
-use effect::{Effect, effect_sync, effect_try_sync};
+use effect::{Effect, effect_from_result, effect_try_sync};
 use effect_server::{Request, ServerError};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::definitions::{RESOURCE_ID_PATH_PARAM, RESOURCE_SLUG_PATH_PARAM, ResourceKind};
 
 use super::list_query::{
-    CanonicalRouteParams, QueryValuesRef, RequestLanguageFunc, check_capacity, check_request_bytes,
-    path_value, request_query_map,
+    CanonicalRouteParams, QueryError, QueryValuesRef, RequestLanguageFunc, check_capacity,
+    check_request_bytes, parse_query_bounded, path_value,
 };
 
 /// One admitted detail query.
@@ -51,6 +52,8 @@ pub struct ResourceDetailQuery {
 /// Configures detail-query admission.
 #[derive(Clone, Default)]
 pub struct DetailOptions {
+    /// Optional maximum number of encoded query segments examined per request.
+    pub max_query_segments: Option<NonZeroUsize>,
     /// Optional request-language resolver.
     pub request_language: Option<RequestLanguageFunc>,
     /// Canonical detail route parameter names.
@@ -69,6 +72,7 @@ pub struct PreparedDetailLimits {
 /// Admits detail queries.
 #[derive(Clone, Default)]
 pub struct DetailService {
+    /// Detail-query route parameters, segment limit, and language resolver.
     options: DetailOptions,
 }
 
@@ -81,28 +85,29 @@ impl DetailService {
 
     /// Admit the detail query for a request.
     ///
-    /// The operation is lifted as a lazy effect under the caller's error family and
-    /// environment. It performs no I/O, so it cannot fail or interrupt.
-    pub fn detail_query<E, R>(
+    /// The operation is lifted as a lazy effect under the caller's environment and
+    /// surfaces explicit limit or memory refusals via [`QueryError`].
+    pub fn detail_query<R>(
         &self,
         request: &Request,
         _kind: &ResourceKind,
-    ) -> Effect<ResourceDetailQuery, E, R>
+    ) -> Effect<ResourceDetailQuery, QueryError, R>
     where
-        E: Send + 'static,
         R: Send + Sync + 'static,
     {
         let options = self.options.clone();
         let request = match request.try_clone() {
             Ok(request) => request,
-            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+            Err(error) => {
+                return effect_from_result! { once; result: Err(QueryError::Memory(error)), };
+            }
         };
-        effect_sync! {
+        effect_try_sync! {
             body: move || {
-                let fields = request_query_map(&request);
+                let fields = parse_query_bounded(request.uri().query(), options.max_query_segments)?;
                 let (mut admitted, locale) = admit_detail_query(&options, &request, QueryValuesRef::Ordinary(&fields));
                 admitted.locale = locale.trim();
-                admitted
+                Ok(admitted)
             },
         }
     }
@@ -118,7 +123,9 @@ impl DetailService {
         let service = self.clone();
         let request = match request.try_clone() {
             Ok(request) => request,
-            Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
+            Err(error) => {
+                return effect_from_result! { once; result: Err(ServerError::Memory(error)), };
+            }
         };
         effect_try_sync! {
             body: move || {
@@ -129,6 +136,7 @@ impl DetailService {
         }
     }
 
+    /// Admit a detail query directly from already prepared merged form fields.
     pub(super) fn admit_prepared(
         &self,
         request: &Request,
@@ -168,12 +176,17 @@ fn admit_detail_query(
         fields,
         parameter_or(&params.slug_param, RESOURCE_SLUG_PATH_PARAM),
     );
-    let parent = [params.parent_param.trim(), params.parent_name_param.trim()]
-        .into_iter()
-        .filter(|param| !param.is_empty())
-        .map(|param| detail_param_value(request, fields, param))
-        .find(|value| !value.is_empty())
-        .unwrap_or_default();
+    let mut parent = InputBytes::default();
+    for param in [params.parent_param.trim(), params.parent_name_param.trim()] {
+        if param.is_empty() {
+            continue;
+        }
+        let value = detail_param_value(request, fields, param);
+        if !value.is_empty() {
+            parent = value;
+            break;
+        }
+    }
     let locale = options
         .request_language
         .as_ref()
@@ -187,6 +200,7 @@ fn admit_detail_query(
     (query, locale)
 }
 
+/// Select a trimmed caller parameter name, or fall back to the canonical default when blank.
 fn parameter_or<'a>(parameter: &'a str, default: &'a str) -> &'a str {
     let parameter = parameter.trim();
     if parameter.is_empty() {
@@ -196,6 +210,7 @@ fn parameter_or<'a>(parameter: &'a str, default: &'a str) -> &'a str {
     }
 }
 
+/// Read a detail parameter from path captures first, then trimmed query values.
 fn detail_param_value(request: &Request, fields: QueryValuesRef<'_>, param: &str) -> InputBytes {
     let path = path_value(request, param);
     if path.is_empty() {

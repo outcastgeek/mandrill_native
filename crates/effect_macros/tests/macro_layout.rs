@@ -214,7 +214,7 @@ fn rejects_multiline_opening_line_code() -> Result<(), Box<dyn std::error::Error
 /// Comments, doc comments and fake macro/bracing text inside raw strings are not code tokens.
 #[test]
 fn accepts_comments_literals_and_one_line_groups() -> syn::Result<()> {
-    let source = r####"fn visit() {
+    let source = r##"fn visit() {
     recipe! { value }
     recipe! { /* comment with { and } across
                  two lines */
@@ -234,8 +234,8 @@ fn accepts_comments_literals_and_one_line_groups() -> syn::Result<()> {
     }
     recipe! { /* comment only
     */ }
-}"####;
-    assert!(audit(source)?.is_empty());
+}"##;
+    assert_eq!(audit(source)?, [] as [Violation; 0]);
     Ok(())
 }
 
@@ -243,6 +243,6 @@ fn accepts_comments_literals_and_one_line_groups() -> syn::Result<()> {
 #[test]
 fn accepts_nested_macro_input_groups() -> syn::Result<()> {
     let source = "fn visit() { qualified::recipe!(\n    {\n        run |shop| {\n            nested! { shop.name() }\n        }\n    }\n); }";
-    assert!(audit(source)?.is_empty());
+    assert_eq!(audit(source)?, [] as [Violation; 0]);
     Ok(())
 }

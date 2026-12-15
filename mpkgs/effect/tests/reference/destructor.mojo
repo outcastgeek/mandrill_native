@@ -163,7 +163,7 @@ def main() raises:
     var rp = Pointer[Atomic[Int64], MutUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=released))
     )
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var admitted = AtomicRef[State].prepare(memory, State(1, ep, rp, True))
     var reference: AtomicRef[State]
     try:

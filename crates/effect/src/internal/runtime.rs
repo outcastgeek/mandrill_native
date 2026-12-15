@@ -922,33 +922,6 @@ where
     evaluate_context(program, env, &context).await
 }
 
-/// Select explicit prepared frame storage for this run. Context, output and
-/// legacy operation ownership still use their existing domains; this entry does
-/// not claim that an opaque Effect has a complete prepared allocation contract.
-/// Ordinary frame-backed root over the same evaluator. Admission failure can
-/// return directly from this future, before creating a context or running code.
-pub async fn evaluate_region_frames<A, E, R>(
-    program: Effect<A, E, R>,
-    env: Arc<R>,
-    frames: RunFrames,
-    external_cancellation: Option<Cancellation>,
-    on_capacity: fn(MemoryError) -> E,
-) -> Exit<A, E>
-where
-    A: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    evaluate_frames(
-        program,
-        env,
-        frames,
-        external_cancellation,
-        Some(on_capacity),
-    )
-    .await
-}
-
 /// Construct the capacity-failure transition for a refused runtime frame reservation.
 pub fn frame_capacity_failure<A, E>(
     on_capacity: Option<fn(MemoryError) -> E>,
@@ -1295,6 +1268,200 @@ impl<A: Send + 'static, E: Send + 'static, F: FnOnce(Finish<A, E>) -> Step> Futu
             }
         };
         this.0 = EvaluateReservedState::Done;
+        Poll::Ready(outcome)
+    }
+}
+
+/// State machine for a frame-backed owned run without an opaque coroutine wrapper.
+#[allow(clippy::large_enum_variant)]
+enum OwnedRunFramesState<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> {
+    /// Deferred startup state before the first poll selects cancellation and reserves root frames.
+    Init {
+        /// Cloned recipe whose construction error and body are checked on the first poll.
+        program: Effect<A, E, R>,
+        /// Environment shared with the root execution.
+        env: Arc<R>,
+        /// Caller-owned run frames transferring into the root execution context.
+        frames: RunFrames,
+        /// Capacity refusal mapper selected by the recipe or caller.
+        mapper: fn(MemoryError) -> E,
+        /// Deferred cancellation selector invoked on the first poll.
+        select_cancellation: fn(&R) -> Result<Option<Cancellation>, MemoryError>,
+    },
+    /// Active trampoline state driving the root frame-backed execution to completion.
+    Driving {
+        /// Current trampoline step dropped before the retained context/frames.
+        step: Step,
+        /// Retained output slot read once the trampoline reaches `Step::Done`.
+        output: SharedRuntimeFrame,
+        /// Native poll context captured on the first poll.
+        poll_context: PollContext,
+        /// Owned root execution context keeping `RunFrames` alive until after `step` drops.
+        context: Context,
+    },
+    /// Terminal state after completion or panic unwinding.
+    Done,
+}
+
+/// Direct `Future` for `Effect::try_owned_run_with_frames` and
+/// `Effect::try_owned_run_cancellable_with_frames` with an exact nameable layout.
+pub struct OwnedRunFramesFuture<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    OwnedRunFramesState<A, E, R>,
+);
+
+// `OwnedRunFramesFuture` holds no self-references and never structurally pins any field.
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Unpin
+    for OwnedRunFramesFuture<A, E, R>
+{
+}
+
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> OwnedRunFramesFuture<A, E, R> {
+    /// Exact frame layout of this driver future.
+    #[must_use]
+    pub const fn layout() -> std::alloc::Layout {
+        std::alloc::Layout::new::<Self>()
+    }
+
+    /// Construct a lazy frame-backed owned-run future.
+    pub const fn new(
+        program: Effect<A, E, R>,
+        env: Arc<R>,
+        frames: RunFrames,
+        mapper: fn(MemoryError) -> E,
+        select_cancellation: fn(&R) -> Result<Option<Cancellation>, MemoryError>,
+    ) -> Self {
+        Self(OwnedRunFramesState::Init {
+            program,
+            env,
+            frames,
+            mapper,
+            select_cancellation,
+        })
+    }
+    /// Transition from `Init` to `Driving`, returning an immediate `Exit` on construction or admission refusal.
+    fn start_init(&mut self) -> Option<Exit<A, E>> {
+        let OwnedRunFramesState::Init {
+            program,
+            env,
+            frames,
+            mapper,
+            select_cancellation,
+        } = std::mem::replace(&mut self.0, OwnedRunFramesState::Done)
+        else {
+            return Some(Exit::Die(Defect::from(
+                LibraryDefect::MissingInterpreterOutcome,
+            )));
+        };
+        if let Some(error) = program.construction_error() {
+            return Some(capacity_failure(mapper, error));
+        }
+        let external_cancellation =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                select_cancellation(&env)
+            })) {
+                Ok(Ok(cancellation)) => cancellation,
+                Ok(Err(error)) => return Some(capacity_failure(mapper, error)),
+                Err(panic) => return Some(Exit::Die(Defect::from_panic(panic))),
+            };
+        let admitted = (|| {
+            let origin = ParallelContextReservation::reserve(&frames.work)?;
+            let terminal = PreparedNestedReservation::reserve(&frames.work)?;
+            let cancellation = match external_cancellation {
+                Some(cancellation) => cancellation,
+                None => frames.reserve_cancellation()?,
+            };
+            Ok::<_, MemoryError>((origin, terminal, cancellation))
+        })();
+        let (origin, terminal, cancellation) = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => return Some(capacity_failure(mapper, error)),
+        };
+        let context = Context {
+            cancellation,
+            trace: crate::TraceContext::default(),
+            instrumentation: None,
+            origin: FailureOriginOwner::Prepared(origin.0.share(FailureOrigin {
+                storage: Some(RunStorage::Frames(frames)),
+                ..FailureOrigin::root()
+            })),
+            storage_override: None,
+            clock_frontier: ClockFrontier::Own,
+            cleanup: false,
+        };
+        let execution_context = match context.try_capture() {
+            Ok(context) => context,
+            Err(error) => return Some(capacity_failure(mapper, error)),
+        };
+        let PreparedNestedReservation {
+            output,
+            callback,
+            store,
+        } = terminal;
+        let step = program.execute(
+            env,
+            execution_context,
+            Once::prepared(
+                store,
+                NestedStore {
+                    output: callback,
+                    marker: std::marker::PhantomData,
+                },
+            ),
+        );
+        let poll_context = context.poll_context();
+        self.0 = OwnedRunFramesState::Driving {
+            step,
+            output,
+            poll_context,
+            context,
+        };
+        None
+    }
+}
+
+impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Future
+    for OwnedRunFramesFuture<A, E, R>
+{
+    type Output = Exit<A, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if matches!(this.0, OwnedRunFramesState::Init { .. })
+            && let Some(outcome) = this.start_init()
+        {
+            return Poll::Ready(outcome);
+        }
+        let outcome = match &mut this.0 {
+            OwnedRunFramesState::Driving {
+                step,
+                output,
+                poll_context,
+                context,
+            } => {
+                let mut finish = || {
+                    let outcome = nested_output::<A, E>(output).take().unwrap_or_else(|| {
+                        Exit::Die(Defect::from(LibraryDefect::MissingInterpreterOutcome))
+                    });
+                    publish(outcome, context)
+                };
+                match poll_drive(
+                    step,
+                    context,
+                    poll_context,
+                    Publication::Publish,
+                    &mut finish,
+                    cx,
+                ) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(outcome)) => outcome,
+                    Poll::Ready(Err(defect)) => publish(Exit::Die(defect), context),
+                }
+            }
+            OwnedRunFramesState::Init { .. } | OwnedRunFramesState::Done => {
+                Exit::Die(Defect::from(LibraryDefect::MissingInterpreterOutcome))
+            }
+        };
+        this.0 = OwnedRunFramesState::Done;
         Poll::Ready(outcome)
     }
 }

@@ -27,9 +27,8 @@ use std::sync::Arc;
 type MediaFormStateResolver =
     Arc<dyn Fn(&ResourceMediaFormFrame) -> ResourceFormState + Send + Sync>;
 
-use effect::{Effect, effect, effect_sync};
+use effect::{Effect, effect, effect_sync, effect_try_sync};
 use effect_server::{ByteFormData, Request, ServerError};
-use uuid::Uuid;
 
 use crate::attachments::MediaAttachmentFormItem;
 use crate::definitions::{RESOURCE_VIEW_MODE_EDIT, Registry, ResourceKind, ResourceViewMode};
@@ -224,11 +223,15 @@ where
     crate::media::assets::media_asset_form_input_from_request(request, form, policy, on_error)
 }
 
-/// Resolve the requested content identity, generating one when absent.
-pub fn requested_resource_content_id<E: Send + 'static, R: Send + Sync + 'static>(
+/// Resolve the requested content identity, generating one with `new_id` when absent.
+///
+/// Fails with [`crate::media::MediaError::MissingIdGenerator`] if no content identity is present
+/// and `new_id` produces a blank identity.
+pub fn requested_resource_content_id<R: Send + Sync + 'static>(
     request: Option<&ByteFormData>,
     fallback: Option<&InputBytes>,
-) -> Effect<InputBytes, E, R> {
+    new_id: &crate::media::assets::MediaAssetIdGenerator,
+) -> Effect<InputBytes, crate::media::MediaError, R> {
     let requested = request
         .and_then(|form| form.values.get(b"content_id".as_slice()))
         .and_then(|values| values.first())
@@ -236,26 +239,61 @@ pub fn requested_resource_content_id<E: Send + 'static, R: Send + Sync + 'static
             InputBytes::from(crate::validation::trim_unicode_whitespace(value))
         });
     if requested.is_empty() {
-        ensure_resource_content_id(fallback)
+        ensure_resource_content_id(fallback, new_id)
     } else {
-        ensure_resource_content_id(Some(&requested))
+        ensure_resource_content_id(Some(&requested), new_id)
     }
 }
 
-/// Preserve a trimmed content identity, generating one when absent.
-pub fn ensure_resource_content_id<E: Send + 'static, R: Send + Sync + 'static>(
+/// Preserve a trimmed content identity, generating one with `new_id` when absent.
+///
+/// Fails with [`crate::media::MediaError::MissingIdGenerator`] if `raw` is absent or blank
+/// and `new_id` produces a blank identity.
+pub fn ensure_resource_content_id<R: Send + Sync + 'static>(
     raw: Option<&InputBytes>,
-) -> Effect<InputBytes, E, R> {
+    new_id: &crate::media::assets::MediaAssetIdGenerator,
+) -> Effect<InputBytes, crate::media::MediaError, R> {
     let raw = raw.cloned();
-    effect_sync! { body: move || {
-        if let Some(value) = raw.as_ref() {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return trimmed;
-            }
+    let new_id = new_id.clone();
+    effect_try_sync! { body: move || ensure_resource_content_id_sync(raw.as_ref(), &new_id) }
+}
+
+/// Synchronously preserve a trimmed content identity or generate one with `new_id`.
+fn ensure_resource_content_id_sync(
+    raw: Option<&InputBytes>,
+    new_id: &crate::media::assets::MediaAssetIdGenerator,
+) -> Result<InputBytes, crate::media::MediaError> {
+    if let Some(value) = raw {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
         }
-        Uuid::new_v4().to_string().into()
-    }}
+    }
+    let generated = new_id().trim().to_owned();
+    if generated.is_empty() {
+        Err(crate::media::MediaError::MissingIdGenerator)
+    } else {
+        Ok(generated.into())
+    }
+}
+
+/// Synchronously resolve the requested content identity or generate one with `new_id`.
+fn requested_resource_content_id_sync(
+    request: Option<&ByteFormData>,
+    fallback: Option<&InputBytes>,
+    new_id: &crate::media::assets::MediaAssetIdGenerator,
+) -> Result<InputBytes, crate::media::MediaError> {
+    let requested = request
+        .and_then(|form| form.values.get(b"content_id".as_slice()))
+        .and_then(|values| values.first())
+        .map_or_default(|value| {
+            InputBytes::from(crate::validation::trim_unicode_whitespace(value))
+        });
+    if requested.is_empty() {
+        ensure_resource_content_id_sync(fallback, new_id)
+    } else {
+        ensure_resource_content_id_sync(Some(&requested), new_id)
+    }
 }
 
 /// Build the media form frame.
@@ -295,7 +333,14 @@ where
             options.form_policy,
             options.on_form_error.clone(),
         )?;
-        let content_id = requested_resource_content_id(Some(&form), options.fallback_content_id.as_ref())?;
+        let content_id = match requested_resource_content_id_sync(
+            Some(&form),
+            options.fallback_content_id.as_ref(),
+            &options.runtime.new_id,
+        ) {
+            Ok(content_id) => content_id,
+            Err(error) => effect::effect_die! { defect: effect::Defect::new(error.to_string()), }?,
+        };
         let mut frame = ResourceMediaFormFrame {
             page_vm: frame.page_vm,
             content_id,

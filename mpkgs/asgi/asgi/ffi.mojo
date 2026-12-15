@@ -32,7 +32,20 @@ comptime ASGI_DONE_QUICK_REPLY = Int32(14)
 comptime ASGI_QUICK_BODY_NONE = UInt8(0)
 comptime ASGI_QUICK_BODY_STATIC = UInt8(1)
 comptime ASGI_QUICK_BODY_MOJO_OWNED = UInt8(2)
+# Authoritative C-ABI array lengths from `mpkgs/asgi/include/asgi_bridge.h`
 comptime ASGI_QUICK_MAX_HEADERS = 16
+comptime ASGI_BOUND_ADDR_IP_BYTES = 64
+
+# Optional executable-root AWS-LC allocator status codes (`asgi_rust_program_allocator`)
+comptime ASGI_AWS_LC_OK = Int32(0)
+comptime ASGI_AWS_LC_ERR_INVALID = Int32(2)
+comptime ASGI_AWS_LC_ERR_UNSUPPORTED_TARGET = Int32(3)
+comptime ASGI_AWS_LC_ERR_INSUFFICIENT_ALIGNMENT = Int32(4)
+comptime ASGI_AWS_LC_ERR_MEMORY_BUDGET = Int32(5)
+comptime ASGI_AWS_LC_ERR_ALREADY_ATTEMPTED = Int32(6)
+comptime ASGI_AWS_LC_ERR_NATIVE_REFUSED = Int32(7)
+comptime ASGI_AWS_LC_ERR_NOT_ACTIVATED = Int32(8)
+comptime ASGI_AWS_LC_ERR_DEFECT = Int32(12)
 
 # Scope kinds
 comptime ASGI_SCOPE_HTTP = UInt8(1)
@@ -132,6 +145,10 @@ struct CAsgiTokioConfig(Copyable, ImplicitlyCopyable, Movable):
     var pad0: UInt8
     var pad1: UInt8
     var pad2: UInt8
+    var diag_entries: UInt32
+    var diag_messages: UInt32
+    var diag_bytes_per_message: UInt32
+    var diag_snapshots: UInt32
 
     @staticmethod
     def from_config(cfg: AsgiTokioConfig) -> Self:
@@ -145,6 +162,10 @@ struct CAsgiTokioConfig(Copyable, ImplicitlyCopyable, Movable):
             UInt8(0),
             UInt8(0),
             UInt8(0),
+            cfg.diag_entries,
+            cfg.diag_messages,
+            cfg.diag_bytes_per_message,
+            cfg.diag_snapshots,
         )
 
 
@@ -348,7 +369,7 @@ struct CAsgiQuickReply(Copyable, Movable):
     var body_kind: UInt8
     var header_count: UInt8
     var pad: UInt32
-    var headers: Array[CAsgiHeaderPair, 16]
+    var headers: Array[CAsgiHeaderPair, ASGI_QUICK_MAX_HEADERS]
     var static_body: CAsgiSlice
     var owned_body: CAsgiMojoOwnedBytes
 
@@ -359,7 +380,9 @@ struct CAsgiQuickReply(Copyable, Movable):
             ASGI_QUICK_BODY_NONE,
             UInt8(0),
             UInt32(0),
-            Array[CAsgiHeaderPair, 16](fill=CAsgiHeaderPair.empty()),
+            Array[CAsgiHeaderPair, ASGI_QUICK_MAX_HEADERS](
+                fill=CAsgiHeaderPair.empty()
+            ),
             CAsgiSlice.empty(),
             CAsgiMojoOwnedBytes(
                 c_size_t(0), c_size_t(0), c_size_t(0), _noop_drop_ctx
@@ -386,7 +409,7 @@ struct CAsgiAppVTable(Copyable, ImplicitlyCopyable, Movable):
 
 @fieldwise_init
 struct CAsgiBoundAddr(Copyable, Movable):
-    var ip_bytes: Array[UInt8, 64]
+    var ip_bytes: Array[UInt8, ASGI_BOUND_ADDR_IP_BYTES]
     var ip_len: c_size_t
     var port: UInt16
     var pad0: UInt16
@@ -396,7 +419,7 @@ struct CAsgiBoundAddr(Copyable, Movable):
     @staticmethod
     def zeroed() -> Self:
         return Self(
-            Array[UInt8, 64](fill=UInt8(0)),
+            Array[UInt8, ASGI_BOUND_ADDR_IP_BYTES](fill=UInt8(0)),
             c_size_t(0),
             UInt16(0),
             UInt16(0),
@@ -465,6 +488,60 @@ struct CAsgiReceiveEvent(Copyable, ImplicitlyCopyable, Movable):
         )
 
 
+@fieldwise_init
+struct CAsgiProgramAllocatorUsage(Copyable, ImplicitlyCopyable, Movable):
+    """Exact C-ABI mirror of `AsgiProgramAllocatorUsage` (`asgi_bridge.h` §11).
+    """
+
+    var allocation_calls: c_size_t
+    var refused_calls: c_size_t
+    var deallocation_calls: c_size_t
+    var live_payload_bytes: c_size_t
+    var high_water_payload_bytes: c_size_t
+    var bootstrap_reserved_bytes: c_size_t
+    var process_reserved_bytes: c_size_t
+
+    @staticmethod
+    def zeroed() -> Self:
+        return Self(
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+        )
+
+
+@fieldwise_init
+struct CSqlAwsLcAllocatorUsage(Copyable, ImplicitlyCopyable, Movable):
+    """Exact C-ABI mirror of `SqlAwsLcAllocatorUsage` (`rust_program_allocator`).
+    """
+
+    var allocation_calls: c_size_t
+    var refused_calls: c_size_t
+    var deallocation_calls: c_size_t
+    var live_payload_bytes: c_size_t
+    var high_water_payload_bytes: c_size_t
+    var bootstrap_reserved_bytes: c_size_t
+    var process_reserved_bytes: c_size_t
+    var native_aws_lc_allocation_calls: c_size_t
+
+    @staticmethod
+    def zeroed() -> Self:
+        return Self(
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+        )
+
+
 def assert_c_abi_layouts():
     """Compile-time C-ABI layout lock paired verbatim with `mpkgs/asgi/rust/src/abi.rs`.
     """
@@ -477,7 +554,7 @@ def assert_c_abi_layouts():
         size_of[CAsgiAllocatorVTable]() == 4 * PTR
     ), "CAsgiAllocatorVTable size drift"
     comptime assert (
-        size_of[CAsgiTokioConfig]() == 24
+        size_of[CAsgiTokioConfig]() == 40
     ), "CAsgiTokioConfig size drift"
     comptime assert (
         align_of[CAsgiTokioConfig]() == 4
@@ -513,7 +590,7 @@ def assert_c_abi_layouts():
         size_of[CAsgiExtensionEntry]() == size_of[UInt64]() + 3 * PTR
     ), "CAsgiExtensionEntry size drift"
     comptime assert (
-        size_of[CAsgiQuickReply]() == 8 + 70 * PTR
+        size_of[CAsgiQuickReply]() == 8 + (6 + 4 * ASGI_QUICK_MAX_HEADERS) * PTR
     ), "CAsgiQuickReply size drift"
     comptime assert (
         align_of[CAsgiQuickReply]() == align_of[c_size_t]()
@@ -522,7 +599,7 @@ def assert_c_abi_layouts():
         size_of[CAsgiAppVTable]() == 6 * PTR
     ), "CAsgiAppVTable size drift"
     comptime assert (
-        size_of[CAsgiBoundAddr]() == 64 + PTR + 8
+        size_of[CAsgiBoundAddr]() == ASGI_BOUND_ADDR_IP_BYTES + PTR + 8
     ), "CAsgiBoundAddr size drift"
     comptime assert (
         size_of[CAsgiScopeHeaderView]() == 8 + 18 * PTR
@@ -530,6 +607,18 @@ def assert_c_abi_layouts():
     comptime assert (
         size_of[CAsgiReceiveEvent]() == 8 + 3 * PTR
     ), "CAsgiReceiveEvent size drift"
+    comptime assert (
+        size_of[CAsgiProgramAllocatorUsage]() == 7 * PTR
+    ), "CAsgiProgramAllocatorUsage size drift"
+    comptime assert (
+        align_of[CAsgiProgramAllocatorUsage]() == align_of[c_size_t]()
+    ), "CAsgiProgramAllocatorUsage align drift"
+    comptime assert (
+        size_of[CSqlAwsLcAllocatorUsage]() == 8 * PTR
+    ), "CSqlAwsLcAllocatorUsage size drift"
+    comptime assert (
+        align_of[CSqlAwsLcAllocatorUsage]() == align_of[c_size_t]()
+    ), "CSqlAwsLcAllocatorUsage align drift"
 
 
 # ---------------------------------------------------------------------------
@@ -693,6 +782,34 @@ def ffi_extensions_add_demo_tag(
 
 def ffi_extensions_destroy(ext_list: c_size_t):
     external_call["asgi_extensions_destroy", NoneType](ext_list)
+
+
+def ffi_tokio_runtime_shared_handle(rt: c_size_t) -> c_size_t:
+    return external_call["asgi_tokio_runtime_shared_handle", c_size_t](rt)
+
+
+def ffi_extensions_enable_endpoint_byte_pools(
+    ext_list: c_size_t,
+    encoded_buffers: c_size_t,
+    encoded_bytes: c_size_t,
+    decoded_buffers: c_size_t,
+    decoded_bytes: c_size_t,
+    output_buffers: c_size_t,
+    output_bytes: c_size_t,
+    response_header_buffers: c_size_t,
+    response_header_bytes: c_size_t,
+):
+    external_call["asgi_extensions_enable_endpoint_byte_pools", NoneType](
+        ext_list,
+        encoded_buffers,
+        encoded_bytes,
+        decoded_buffers,
+        decoded_bytes,
+        output_buffers,
+        output_bytes,
+        response_header_buffers,
+        response_header_bytes,
+    )
 
 
 def ffi_host_start(
@@ -942,3 +1059,45 @@ def ffi_bridge_send_lifespan(
 @inline(.always)
 def ffi_foreign_bytes_release(lease_handle: c_size_t):
     external_call["asgi_foreign_bytes_release", NoneType](lease_handle)
+
+
+# ---------------------------------------------------------------------------
+# Section 11: Optional executable-root ProgramAllocator + AWS-LC FFI bindings
+# NEVER invoked by library code; only final consumer executables that link
+# `libasgi_rust_program_allocator.a` call these entrypoints.
+# ---------------------------------------------------------------------------
+
+
+def ffi_activate_rust_global_allocator(
+    vtable: CAsgiAllocatorVTable,
+    total_bytes: c_size_t,
+    alignment: c_size_t,
+) -> Int32:
+    assert_c_abi_layouts()
+    var vt = vtable
+    return external_call["asgi_activate_rust_global_allocator", Int32](
+        Pointer(to=vt), total_bytes, alignment
+    )
+
+
+def ffi_rust_global_allocator_usage(
+    mut out_usage: CAsgiProgramAllocatorUsage,
+) -> Int32:
+    assert_c_abi_layouts()
+    return external_call["asgi_rust_global_allocator_usage", Int32](
+        Pointer(to=out_usage)
+    )
+
+
+def ffi_install_aws_lc_on_active_allocator() -> Int32:
+    assert_c_abi_layouts()
+    return external_call["asgi_install_aws_lc_on_active_allocator", Int32]()
+
+
+def ffi_sql_aws_lc_allocator_usage(
+    mut out_usage: CSqlAwsLcAllocatorUsage,
+) -> Int32:
+    assert_c_abi_layouts()
+    return external_call["effect_sql_aws_lc_allocator_usage", Int32](
+        Pointer(to=out_usage)
+    )

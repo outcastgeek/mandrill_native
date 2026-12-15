@@ -214,6 +214,25 @@ pub type AuthoringAccessCheck<A, T, R> = Arc<
         + 'static,
 >;
 
+/// Configuration validation failure for authoring translation handlers and services.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthoringConfigError {
+    /// The consumer-supplied per-target translation timeout must be strictly positive.
+    InvalidTimeout,
+}
+
+impl fmt::Display for AuthoringConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTimeout => {
+                formatter.write_str("authoring translation timeout must be positive")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AuthoringConfigError {}
+
 /// A translation failure.
 ///
 /// The consumer's translator error keeps its own identity in [`Self::Translator`];
@@ -227,6 +246,8 @@ pub enum AuthoringTranslationError<T> {
     ),
     /// The per-target deadline elapsed and its work was cancelled.
     Timeout,
+    /// The consumer-supplied per-target timeout was zero.
+    InvalidTimeout,
     /// Translation scope or interpreter storage refused admission.
     Memory(
         /// Memory admission error from the translation runtime.
@@ -239,6 +260,9 @@ impl<T: fmt::Display> fmt::Display for AuthoringTranslationError<T> {
         match self {
             Self::Translator(error) => fmt::Display::fmt(error, formatter),
             Self::Timeout => formatter.write_str("context deadline exceeded"),
+            Self::InvalidTimeout => {
+                formatter.write_str("authoring translation timeout must be positive")
+            }
             Self::Memory(error) => fmt::Display::fmt(error, formatter),
         }
     }
@@ -250,7 +274,7 @@ impl<T: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Err
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Translator(error) => Some(error),
-            Self::Timeout => None,
+            Self::Timeout | Self::InvalidTimeout => None,
             Self::Memory(error) => Some(error),
         }
     }

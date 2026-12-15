@@ -12,6 +12,7 @@ from ..memory.admission import BoundedFailureReason
 from ..core.capture import UnsafeAuditedCapture
 from ..core.computation import Effect, HasMemory
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     PreparedMemory,
     SharedSlot,
@@ -341,7 +342,7 @@ struct PreparedSemaphore(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def preparation_bytes(
-        waiters: Int, alignment: Int = 64
+        waiters: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         return _checked_add(
             PreparedMemory.storage_bytes(0, 0, alignment),
@@ -359,7 +360,7 @@ struct PreparedSemaphore(Movable, UnsafeAuditedCapture):
         capacity: PositiveWeight,
         initially_available: Int,
         waiters: Int,
-        alignment: Int = 64,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises SemaphoreError -> Self:
         """Provision the complete fixed waiter inventory from actual R backing.
         """
@@ -768,7 +769,7 @@ def _acquire_failure(var error: SemaphoreError) -> _AcquireFailure:
         return _AcquireFailure.interrupted()
     if error.code == SemaphoreError.driver_lost:
         return _AcquireFailure.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
     return _AcquireFailure.expected(error^)
 
@@ -819,7 +820,7 @@ struct _AcquireEffect(PendingOperation, UnsafeAuditedCapture):
 
     def driver_lost(self) -> Self.E:
         return _AcquireFailure.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 
@@ -1122,7 +1123,7 @@ struct SemaphoreMemory(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def queue_storage_bytes(
-        waiters: Int, alignment: Int = 64
+        waiters: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         return _checked_add(
             PreparedMemory.storage_bytes(0, 0, alignment),
@@ -1150,7 +1151,7 @@ struct SemaphoreMemory(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def storage_bytes(
-        instances: Int, waiters: Int, alignment: Int = 64
+        instances: Int, waiters: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         var queue = Self.queue_storage_bytes(waiters, alignment)
         return _checked_add(
@@ -1169,7 +1170,7 @@ struct SemaphoreMemory(Movable, UnsafeAuditedCapture):
         capacity: PositiveWeight,
         waiters: Int,
         recipes: PreparedMemory,
-        alignment: Int = 64,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises SemaphoreError -> Self:
         try:
             var retained = recipes.try_clone()

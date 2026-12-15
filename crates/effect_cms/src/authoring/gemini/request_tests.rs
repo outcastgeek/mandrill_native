@@ -4,10 +4,18 @@ use super::*;
 use effect::memory::{MemoryPlan, Partition};
 use serde_json::Value;
 
-#[test]
-fn streamed_envelope_keeps_duplicate_keys_shapes_and_whole_document_validation()
--> Result<(), Box<dyn std::error::Error>> {
-    let region = RegionId::named("gemini-envelope-test");
+/// Prepare one sealed regional text buffer for Gemini decode tests.
+fn prepare_decode_buffer(
+    name: &'static str,
+    capacity_bytes: usize,
+) -> Result<
+    (
+        effect::memory::Buffer<'static>,
+        effect::memory::Memory<'static>,
+    ),
+    MemoryError,
+> {
+    let region = RegionId::named(name);
     let bytes = Bytes::new(64 * 1024);
     let memory = MemoryPlan::new(
         bytes,
@@ -19,8 +27,14 @@ fn streamed_envelope_keeps_duplicate_keys_shapes_and_whole_document_validation()
     .metadata(region)?
     .alignment(64)?
     .prepare()?;
-    let mut text = memory.buffer(region, Bytes::new(256))?;
-    let _sealed = memory.seal();
+    let buffer = memory.buffer(region, Bytes::new(capacity_bytes))?;
+    Ok((buffer, memory.seal()))
+}
+
+#[test]
+fn streamed_envelope_keeps_duplicate_keys_shapes_and_whole_document_validation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut text, _sealed) = prepare_decode_buffer("gemini-envelope-test", 256)?;
     for (input, expected) in [
         (
             r#"{"candidates":[{"content":{"parts":[{"text":"left"},{"text":"right"}]}}]}"#,
@@ -228,8 +242,8 @@ fn provider_errors_keep_structured_fields_and_original_fallback_body()
     let projected = provider_error(500, large_number, &mut scratch);
     if serde_json::from_str::<Value>(large_number).is_ok() {
         assert_eq!(projected.code, 429);
-        assert!(projected.status.is_empty());
-        assert!(projected.message.is_empty());
+        assert_eq!(projected.status, "");
+        assert_eq!(projected.message, "");
     } else {
         assert_eq!(projected.code, 500);
         assert_eq!(projected.status, "500 Internal Server Error");
@@ -241,18 +255,100 @@ fn provider_errors_keep_structured_fields_and_original_fallback_body()
         &mut scratch,
     );
     assert_eq!(wrong_types.code, 0);
-    assert!(wrong_types.status.is_empty());
-    assert!(wrong_types.message.is_empty());
+    assert_eq!(wrong_types.status, "");
+    assert_eq!(wrong_types.message, "");
     let duplicate = provider_error(
         500,
         r#"{"error":{"code":1,"code":2,"status":"old","status":true,"message":"first","message":"last"}}"#,
         &mut scratch,
     );
     assert_eq!(duplicate.code, 2);
-    assert!(duplicate.status.is_empty());
+    assert_eq!(duplicate.status, "");
     assert_eq!(duplicate.message, "last");
     let floating_code = provider_error(500, r#"{"error":{"code":1.0}}"#, &mut scratch);
     assert_eq!(floating_code.code, 0);
+    Ok(())
+}
+
+#[test]
+fn gemini_translator_rejects_missing_or_invalid_config() -> Result<(), Box<dyn std::error::Error>> {
+    let region = RegionId::named("gemini-config-test");
+    let bytes = Bytes::new(256 * 1024);
+    let memory = MemoryPlan::new(
+        bytes,
+        &[Partition {
+            id: region,
+            capacity: bytes,
+        }],
+    )?
+    .metadata(region)?
+    .alignment(64)?
+    .prepare()?;
+    let limit = NonZeroUsize::new(1024).ok_or("invalid fixture limit")?;
+    let workspace = Arc::new(PreparedGeminiWorkspace::prepare(
+        &memory,
+        region,
+        NonZeroUsize::MIN,
+        GeminiWorkingLimits {
+            fields: NonZeroUsize::MIN,
+            input_bytes: limit,
+            field_json_bytes: limit,
+            prompt_bytes: limit,
+            request_bytes: limit,
+            response_bytes: limit,
+        },
+    )?);
+    let _sealed = memory.seal();
+    let base_url = "https://generativelanguage.googleapis.com/";
+    let model = "gemini-3.1-flash-lite";
+    assert!(matches!(
+        new_gemini_translator(
+            GeminiTranslatorConfig {
+                api_key: String::new(),
+                model: model.to_owned(),
+                endpoint_base_url: base_url.to_owned(),
+                temperature: 0.2,
+            },
+            workspace.clone(),
+        ),
+        Err(GeminiTranslatorError::MissingApiKey)
+    ));
+    assert!(matches!(
+        new_gemini_translator(
+            GeminiTranslatorConfig {
+                api_key: "secret".to_owned(),
+                model: String::new(),
+                endpoint_base_url: base_url.to_owned(),
+                temperature: 0.2,
+            },
+            workspace.clone(),
+        ),
+        Err(GeminiTranslatorError::MissingModel)
+    ));
+    assert!(matches!(
+        new_gemini_translator(
+            GeminiTranslatorConfig {
+                api_key: "secret".to_owned(),
+                model: model.to_owned(),
+                endpoint_base_url: " / ".to_owned(),
+                temperature: 0.2,
+            },
+            workspace.clone(),
+        ),
+        Err(GeminiTranslatorError::MissingEndpointUrl)
+    ));
+    assert!(matches!(
+        new_gemini_translator(
+            GeminiTranslatorConfig {
+                api_key: "secret".to_owned(),
+                model: model.to_owned(),
+                endpoint_base_url: base_url.to_owned(),
+                temperature: -0.1,
+            },
+            workspace,
+        ),
+        Err(GeminiTranslatorError::InvalidTemperature)
+    ));
     Ok(())
 }
 
@@ -285,7 +381,17 @@ fn staged_request_preserves_timeout_rounding_and_model_url()
             response_bytes: limit,
         },
     )?);
-    let translator = new_gemini_translator("secret", workspace)?;
+    let base_url = "https://generativelanguage.googleapis.com/";
+    let model = "gemini-3.1-flash-lite";
+    let translator = new_gemini_translator(
+        GeminiTranslatorConfig {
+            api_key: "secret".to_owned(),
+            model: model.to_owned(),
+            endpoint_base_url: base_url.to_owned(),
+            temperature: 0.2,
+        },
+        workspace,
+    )?;
     let headers = effect::HttpHeadersMemory::prepare(
         &memory,
         region,
@@ -308,9 +414,7 @@ fn staged_request_preserves_timeout_rounding_and_model_url()
             body_bytes: 2,
         },
     )?;
-    let expected_url = format!(
-        "{GEMINI_API_BASE_URL}v1beta/models/{DEFAULT_GEMINI_AUTHORING_TRANSLATION_MODEL}:generateContent"
-    );
+    let expected_url = format!("{base_url}v1beta/models/{model}:generateContent");
     let maximum = format!("{:.0}", Duration::MAX.as_secs_f64().ceil());
     let _sealed = memory.seal();
     let occupied = ResponseScratch::reserve(&translator.workspace)?;
@@ -337,10 +441,7 @@ fn staged_request_preserves_timeout_rounding_and_model_url()
             request.options.headers.get("content-type"),
             Some("application/json")
         );
-        assert_eq!(
-            request.options.body.as_ref().map(|body| &**body),
-            Some(b"{}".as_slice())
-        );
+        assert_eq!(request.options.body.as_deref(), Some(b"{}".as_slice()));
         assert!(matches!(request.options.method, HttpMethod::Post));
     }
     Ok(())

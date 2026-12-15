@@ -213,7 +213,7 @@ fn stored_cache_recipes_admit_without_allocating_and_refund_on_refusal() -> Resu
     let load = |_: &usize| effect_sync! { body: || 5usize, };
     let (prepared, allocations) = counted(|| {
         cache! { storage: &cache_storage,
-        scope: scope.clone(), config: config.clone(), options: options.clone(), load: load, }
+        scope: scope.try_clone().expect("test clone"), config: config.clone(), options: options.clone(), load: load, }
     });
     assert_eq!(allocations, 0);
     assert_eq!(cache_recipes.active(), 2);

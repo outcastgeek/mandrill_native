@@ -5,8 +5,9 @@ non-aliasing of dedicated segment tags, Rust sub-partition sum containment, and
 Mojo driver slot-layout sufficiency at compile time before a single byte is allocated.
 """
 
+from std.builtin.tuple import __TupleLike
 from std.sys import align_of, size_of
-from effect import HasMemory, RawEffectOperation
+from effect import CACHE_LINE_ALIGNMENT, HasMemory, RawEffectOperation
 from effect.core.capture import UnsafeAuditedCapture
 
 
@@ -42,8 +43,8 @@ struct MemoryBudgetBlueprint[
             Self.RootAlignment
         ), "Root alignment must be a power of two"
         comptime assert (
-            Self.RootAlignment >= 64
-        ), "Root alignment must be at least 64 bytes"
+            Self.RootAlignment >= CACHE_LINE_ALIGNMENT
+        ), "Root alignment must be at least CACHE_LINE_ALIGNMENT"
         comptime assert (
             Self.RustBytes > 0
             and Self.DriverBytes > 0
@@ -114,7 +115,7 @@ struct MemoryBudgetBlueprint[
         bodies_bytes: Int,
         websocket_bytes: Int,
         bridge_bytes: Int,
-        optional_process_bytes: Int = 0,
+        optional_process_bytes: Int,
     ]():
         """Prove at compile time that the 7 disjoint Rust sub-partitions fit inside RustBytes.
         """
@@ -138,3 +139,85 @@ struct MemoryBudgetBlueprint[
             + optional_process_bytes
             <= Self.RustBytes
         ), "Rust sub-partition sum exceeds dedicated RustServerSegment cap"
+
+
+trait SegmentSpec:
+    """Compile-time dedicated memory segment declaration (`TagType`, `ByteCap`).
+    """
+
+    comptime TagType: AnyType
+    comptime ByteCap: Int
+
+
+struct SegmentDecl[Tag: AnyType, Bytes: Int](
+    Copyable, ImplicitlyCopyable, Movable, SegmentSpec, UnsafeAuditedCapture
+):
+    """Binds a compile-time `Region[Tag]` type to its consumer-assigned byte cap.
+    """
+
+    comptime TagType = Self.Tag
+    comptime ByteCap = Self.Bytes
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+
+def _sum_segment_specs[Segments: __TupleLike]() -> Int:
+    comptime entries = TypeList[Trait=AnyType, Segments.__element_types]()
+    var total = 0
+    comptime for i in range(len(entries)):
+        comptime if conforms_to(entries[i], SegmentSpec):
+            total += entries[i].ByteCap
+    return total
+
+
+struct ProgramBudgetProof[
+    TotalRootBytes: Int,
+    RootAlignment: Int,
+    Segments: __TupleLike,
+](Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
+    """Composable N-segment compile-time proof across arbitrary sibling packages.
+
+    Proves power-of-two root alignment (>= 64), non-negative segment caps, pairwise
+    distinct `Region[Tag]` types (making region aliasing impossible to compile), and
+    exact total containment (`sum(ByteCap) <= TotalRootBytes`).
+    """
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(out self):
+        comptime assert _is_pow2(
+            Self.RootAlignment
+        ), "Root alignment must be a power of two"
+        comptime assert (
+            Self.RootAlignment >= CACHE_LINE_ALIGNMENT
+        ), "Root alignment must be at least CACHE_LINE_ALIGNMENT"
+        comptime entries = TypeList[
+            Trait=AnyType, Self.Segments.__element_types
+        ]()
+        comptime n = len(entries)
+        comptime assert (
+            n > 0
+        ), "ProgramBudgetProof requires at least one SegmentDecl"
+        comptime for i in range(n):
+            comptime assert conforms_to(entries[i], SegmentSpec), (
+                "Every ProgramBudgetProof element must be a SegmentDecl[Tag,"
+                " Bytes]"
+            )
+            comptime if conforms_to(entries[i], SegmentSpec):
+                comptime cap_i = entries[i].ByteCap
+                comptime assert cap_i >= 0, "Segment cap must be non-negative"
+                comptime for j in range(i + 1, n):
+                    comptime if conforms_to(entries[j], SegmentSpec):
+                        comptime assert (
+                            entries[i].TagType != entries[j].TagType
+                        ), (
+                            "Dedicated memory segment tags must be pairwise"
+                            " distinct"
+                        )
+        comptime assert (
+            _sum_segment_specs[Self.Segments]() <= Self.TotalRootBytes
+        ), "Dedicated segment sum exceeds whole-program root budget"

@@ -125,6 +125,9 @@ pub use effect_macros::security;
 /// shared request byte backing admitted before routing and middleware work.
 pub use effect_macros::web;
 
+/// Exact fresh-partition byte budget, alignment, and allocation count accounting.
+pub use effect_server::PartitionDemand;
+
 /// Expansion support for renamed downstream dependencies. This module is not an
 /// application service locator; macros use the same Effect interpreter.
 #[doc(hidden)]
@@ -195,11 +198,111 @@ impl std::fmt::Display for WebError {
 }
 impl std::error::Error for WebError {}
 
-/// Re-enter the existing interpreter with one materialized outcome. Single-use
-/// ownership keeps non-Clone values/errors intact when serialized publication must
-/// record status before returning the original failure/defect/interruption.
-pub(crate) fn restore_exit<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+/// Re-enter the existing interpreter with one materialized outcome framed in
+/// caller-selected recipe storage. Single-use ownership keeps non-Clone values
+/// and errors intact when serialized publication must record status before
+/// returning the original failure/defect/interruption.
+#[allow(dead_code)]
+pub(crate) fn restore_exit_in<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>(
+    storage: &effect::EffectConstruction<R, E>,
     exit: effect::Exit<A, E>,
 ) -> effect::Effect<A, E, R> {
-    effect::effect! { from_exit_once; exit: exit, }
+    effect::effect! { from_exit_once; storage: storage, exit: exit, }
+}
+
+/// Exact per-allocation `RegionAllocator` header overhead for a word-aligned allocation.
+pub(crate) fn word_allocation_overhead()
+-> Result<effect::memory::Bytes, effect::memory::MemoryError> {
+    let word_charge = effect::memory::RegionAllocator::fresh_partition_capacity(
+        std::alloc::Layout::new::<usize>(),
+    )?
+    .get();
+    word_charge
+        .checked_sub(std::mem::size_of::<usize>())
+        .map(effect::memory::Bytes::new)
+        .ok_or(effect::memory::MemoryError::InvalidLayout)
+}
+
+/// Smallest padded `Layout` accommodating every layout in `layouts`.
+pub(crate) fn layout_envelope(
+    layouts: &[std::alloc::Layout],
+) -> Result<std::alloc::Layout, effect::memory::MemoryError> {
+    let mut size = 0_usize;
+    let mut align = 1_usize;
+    for layout in layouts {
+        size = size.max(layout.size());
+        align = align.max(layout.align());
+    }
+    std::alloc::Layout::from_size_align(size, align)
+        .map(|layout| layout.pad_to_align())
+        .map_err(|_| effect::memory::MemoryError::InvalidLayout)
+}
+
+/// Exact fresh-partition demand for one `SlotPool<'static, T>` of `count` slots.
+pub(crate) fn slot_pool_partition_demand<T>(
+    count: usize,
+) -> Result<PartitionDemand, effect::memory::MemoryError> {
+    let size = effect::memory::SlotPool::<T>::storage_bytes(count)?.get();
+    let align = std::mem::align_of::<T>().max(std::mem::align_of::<usize>());
+    let layout = std::alloc::Layout::from_size_align(size, align)
+        .map_err(|_| effect::memory::MemoryError::InvalidLayout)?;
+    PartitionDemand::for_layout(layout)
+}
+
+/// Exact fresh-partition demand for `PreparedMemory::buffers(region, count, bytes)`.
+pub(crate) fn buffer_pool_partition_demand(
+    count: usize,
+    bytes: effect::memory::Bytes,
+) -> Result<PartitionDemand, effect::memory::MemoryError> {
+    let buffer_layout = std::alloc::Layout::array::<u8>(bytes.get())
+        .map_err(|_| effect::memory::MemoryError::InvalidLayout)?;
+    slot_pool_partition_demand::<effect::memory::Buffer<'static>>(count)?
+        .checked_add(PartitionDemand::for_repeated_layout(buffer_layout, count)?)
+}
+
+/// Exact fresh-partition demand for `PreparedMemory::frames(region, count, layout)`.
+pub(crate) fn frame_pool_partition_demand(
+    count: usize,
+    layout: std::alloc::Layout,
+) -> Result<PartitionDemand, effect::memory::MemoryError> {
+    let cells_size =
+        effect::memory::FramePool::storage_bytes(count, std::alloc::Layout::new::<()>())?.get();
+    let cells_layout =
+        std::alloc::Layout::from_size_align(cells_size, std::mem::align_of::<usize>())
+            .map_err(|_| effect::memory::MemoryError::InvalidLayout)?;
+    PartitionDemand::for_layout(cells_layout)?
+        .checked_add(PartitionDemand::for_repeated_layout(layout, count)?)
+}
+
+/// Exact fresh-partition demand for `FixedVector<'static, T>` of `capacity` elements.
+pub(crate) fn fixed_vector_partition_demand<T>(
+    capacity: usize,
+) -> Result<PartitionDemand, effect::memory::MemoryError> {
+    let layout = std::alloc::Layout::array::<T>(capacity)
+        .map_err(|_| effect::memory::MemoryError::InvalidLayout)?;
+    PartitionDemand::for_layout(layout)
+}
+
+/// Exact fresh-partition demand for one `RegionalOwner<T, RegionAllocator<'static>>`.
+pub(crate) fn regional_owner_partition_demand<T>()
+-> Result<PartitionDemand, effect::memory::MemoryError> {
+    PartitionDemand::for_layout(effect::memory::RegionalOwner::<
+        T,
+        effect::memory::RegionAllocator<'static>,
+    >::layout())
+}
+
+/// Exact fresh-partition demand for `PreparedProviderAdmission::prepare` with `listeners`
+/// concurrent drain observers (`Event::listeners`, `Event::State`, `Admission::State`).
+pub(crate) fn prepared_provider_admission_partition_demand(
+    listeners: usize,
+) -> Result<PartitionDemand, effect::memory::MemoryError> {
+    let payload = effect::PreparedProviderAdmission::storage_bytes(listeners)?;
+    let word = word_allocation_overhead()?;
+    let bytes = payload.checked_add(word.checked_mul(3)?)?;
+    Ok(PartitionDemand {
+        bytes,
+        alignment: std::mem::align_of::<usize>(),
+        allocations: 3,
+    })
 }

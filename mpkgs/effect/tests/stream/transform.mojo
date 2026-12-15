@@ -91,12 +91,12 @@ def multiple_four(input: MappedValue[Mapped]) -> Exit[Bool, Int]:
 
 
 def filter_then_map() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
     var env = Env(
         PreparedMemory(16, 1024),
-        PreparedMemory(1),
-        PreparedMemory(2),
+        PreparedMemory(1, 512),
+        PreparedMemory(2, 512),
         seen.try_clone(),
     )
     var construction = PreparedMemory(2, 1024)
@@ -128,12 +128,12 @@ def filter_then_map() raises:
 
 
 def map_then_filter() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
     var env = Env(
         PreparedMemory(16, 1024),
-        PreparedMemory(1),
-        PreparedMemory(1),
+        PreparedMemory(1, 512),
+        PreparedMemory(1, 512),
         seen.try_clone(),
     )
     var construction = PreparedMemory(2, 1024)
@@ -154,12 +154,12 @@ def map_then_filter() raises:
 
 
 def refusal() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
     var env = Env(
         PreparedMemory(16, 1024),
-        PreparedMemory(1),
-        PreparedMemory(1),
+        PreparedMemory(1, 512),
+        PreparedMemory(1, 512),
         seen.try_clone(),
     )
     var construction = PreparedMemory(2, 1024)
@@ -203,12 +203,12 @@ def sum_mapped(
 
 
 def fold_reuse() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
     var env = Env(
         PreparedMemory(16, 1024),
-        PreparedMemory(1),
-        PreparedMemory(1),
+        PreparedMemory(1, 512),
+        PreparedMemory(1, 512),
         seen.try_clone(),
     )
     var construction = PreparedMemory(2, 1024)
@@ -230,12 +230,12 @@ def fold_reuse() raises:
 
 
 def direct_refusal() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
     var env = Env(
         PreparedMemory(8, 1024),
-        PreparedMemory(1),
-        PreparedMemory(1),
+        PreparedMemory(1, 512),
+        PreparedMemory(1, 512),
         seen.try_clone(),
     )
     comptime Pull = MapPull[Source, Mapped, double]
@@ -271,12 +271,12 @@ def never(input: Item) -> Exit[Bool, Int]:
 
 
 def finite_collection() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
     var env = Env(
         PreparedMemory(16, 1024),
-        PreparedMemory(1),
-        PreparedMemory(4),
+        PreparedMemory(1, 512),
+        PreparedMemory(4, 512),
         seen.try_clone(),
     )
     var construction = PreparedMemory(4, 1024)

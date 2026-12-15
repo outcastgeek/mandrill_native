@@ -37,7 +37,8 @@ fn formats_select_storage_and_contract_body_without_losing_source() {
 }
 
 #[test]
-fn payload_mapper_normalizes_languages_and_completeness_requires_every_language() {
+fn payload_mapper_normalizes_languages_and_completeness_requires_every_language()
+-> Result<(), String> {
     let mapper = new_contract_payload_mapper(ContractPayloadMapperOptions {
         required_language_keys: vec!["en".into(), "fr".into()],
         language_key: Some(Arc::new(|lang| {
@@ -62,15 +63,28 @@ fn payload_mapper_normalizes_languages_and_completeness_requires_every_language(
     ];
     let mut content = mapper.content_map(&drafts);
     let descriptions = mapper.content_description_map(&drafts);
-    assert_eq!(content["en"].markdown, "English body");
-    assert_eq!(content["fr"].org, "* Corps");
-    assert_eq!(descriptions["fr"], "Résumé");
+    assert_eq!(
+        content.get("en").ok_or("missing en content")?.markdown,
+        "English body"
+    );
+    assert_eq!(
+        content.get("fr").ok_or("missing fr content")?.org,
+        "* Corps"
+    );
+    assert_eq!(
+        descriptions
+            .get("fr")
+            .map(effect_cms::commands::InputBytes::as_bytes),
+        Some("Résumé".as_bytes())
+    );
     assert!(mapper.content_complete(&content) && mapper.strings_complete(&descriptions));
     content.remove("fr");
     assert!(!mapper.content_complete(&content));
     let mut keys = mapper.required_language_keys();
     keys.clear();
+    assert_eq!(keys, Vec::<String>::new());
     assert_eq!(mapper.required_language_keys(), ["en", "fr"]);
+    Ok(())
 }
 
 #[test]
@@ -156,7 +170,8 @@ fn delimited_json_and_filename_helpers_keep_source_order_and_fallbacks() {
 }
 
 #[test]
-fn localized_collection_distinguishes_absent_values_and_preserves_raw_content_bytes() {
+fn localized_collection_distinguishes_absent_values_and_preserves_raw_content_bytes()
+-> Result<(), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = AtomicUsize::new(0);
     let normalize = |s: &str| {
@@ -165,7 +180,8 @@ fn localized_collection_distinguishes_absent_values_and_preserves_raw_content_by
     };
     let langs = vec!["en".to_owned()];
     let absent = collect_localized_content_drafts_from_values(None, &langs, Some(&normalize), None);
-    assert!(absent[0].required && absent[0].content.is_empty());
+    let first_absent = absent.first().ok_or("missing absent draft")?;
+    assert!(first_absent.required && first_absent.content.is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let empty = LocalizedFieldValues::default();
     let _ =
@@ -178,11 +194,19 @@ fn localized_collection_distinguishes_absent_values_and_preserves_raw_content_by
     };
     let bytes: &[u8] = b" \xff body ";
     let drafts = localized_content_drafts_from_rows(&langs, &[("en", bytes)], &options);
-    assert_eq!(drafts[0].content.as_bytes(), bytes);
+    assert_eq!(
+        drafts
+            .first()
+            .ok_or("missing row draft")?
+            .content
+            .as_bytes(),
+        bytes
+    );
+    Ok(())
 }
 
 #[test]
-fn link_shortcode_catalog_delegates_inputs_and_uses_generic_cache_key() {
+fn link_shortcode_catalog_delegates_inputs_and_uses_generic_cache_key() -> Result<(), String> {
     use std::{
         collections::BTreeMap,
         sync::atomic::{AtomicUsize, Ordering},
@@ -205,7 +229,8 @@ fn link_shortcode_catalog_delegates_inputs_and_uses_generic_cache_key() {
     );
     let resolvers = catalog.resolvers();
     assert_eq!(resolvers.len(), 3);
-    let program = resolvers[0].resolve(
+    let first_resolver = resolvers.first().ok_or("missing link resolver")?;
+    let program = first_resolver.resolve(
         ShortcodeToken {
             name: "document-link".into(),
             args: BTreeMap::from([
@@ -220,20 +245,21 @@ fn link_shortcode_catalog_delegates_inputs_and_uses_generic_cache_key() {
         },
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let fragment = super::run(program).unwrap();
+    let fragment = super::run_ok(program)?;
     let html = fragment.html.into_string();
     assert!(html.contains("href=\"/fr/documents/platform-refactor\"") && html.contains("Read it"));
     assert_eq!(fragment.cache_key, "document-link|platform-refactor|fr");
-    let empty = super::run(
-        resolvers[0].resolve(ShortcodeToken::default(), ContentRenderOptions::default()),
-    )
-    .unwrap();
-    assert!(empty.html.into_string().is_empty());
+    let empty = super::run_ok(
+        first_resolver.resolve(ShortcodeToken::default(), ContentRenderOptions::default()),
+    )?;
+    assert_eq!(empty.html.into_string(), "");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[test]
-fn localized_content_link_selects_requested_row_and_falls_back_to_first_row() {
+fn localized_content_link_selects_requested_row_and_falls_back_to_first_row() -> Result<(), String>
+{
     #[derive(Clone)]
     struct Row {
         lang: &'static str,
@@ -263,12 +289,12 @@ fn localized_content_link_selects_requested_row_and_falls_back_to_first_row() {
             block: None,
         },
     );
-    let resolve = resolver.resolve.unwrap();
+    let resolve = resolver.resolve.ok_or("missing localized link resolver")?;
     for (lang, slug, title) in [
         ("fr", "plateforme", "Plateforme"),
         ("es", "platform", "Platform"),
     ] {
-        let target = super::run(resolve(
+        let target = super::run_ok(resolve(
             ContentLinkShortcodeRequest {
                 value: "platform".into(),
                 ..Default::default()
@@ -277,16 +303,16 @@ fn localized_content_link_selects_requested_row_and_falls_back_to_first_row() {
                 lang: lang.into(),
                 ..Default::default()
             },
-        ))
-        .unwrap();
+        ))?;
         assert_eq!(target.href, format!("/{lang}/documents/{slug}"));
         assert_eq!(target.default_label, title);
         assert_eq!(target.cache_key, format!("document-link|{slug}|{lang}"));
     }
+    Ok(())
 }
 
 #[test]
-fn content_link_target_maps_lookup_and_retains_absence() {
+fn content_link_target_maps_lookup_and_retains_absence() -> Result<(), String> {
     let resolver = new_content_link_target_resolver::<String, std::fmt::Error, ()>(
         ContentLinkTargetResolverOptions {
             name: "collection-link".into(),
@@ -303,8 +329,8 @@ fn content_link_target_maps_lookup_and_retains_absence() {
             block: None,
         },
     );
-    let resolve = resolver.resolve.unwrap();
-    let target = super::run(resolve(
+    let resolve = resolver.resolve.ok_or("missing target link resolver")?;
+    let target = super::run_ok(resolve(
         ContentLinkShortcodeRequest {
             value: "montreal".into(),
             ..Default::default()
@@ -313,17 +339,16 @@ fn content_link_target_maps_lookup_and_retains_absence() {
             lang: "en".into(),
             ..Default::default()
         },
-    ))
-    .unwrap();
+    ))?;
     assert_eq!(target.href, "/en/collections/montreal");
     assert_eq!(target.default_label, "montreal");
-    assert!(
-        super::run(resolve(
+    assert_eq!(
+        super::run_ok(resolve(
             ContentLinkShortcodeRequest::default(),
             ContentRenderOptions::default()
-        ))
-        .unwrap()
-        .href
-        .is_empty()
+        ))?
+        .href,
+        ""
     );
+    Ok(())
 }

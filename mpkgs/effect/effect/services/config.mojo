@@ -6,7 +6,7 @@ from ..core.text_validation import validated_nonblank
 from ..memory.buffer import PreparedValues
 from .text import PreparedText
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
-from ..core.outcome import Outcome
+from ..core.outcome import Outcome, LibraryDefect
 from ..core.computation import (
     Effect,
     Exit,
@@ -22,6 +22,7 @@ from ..encoding.bytes import (
 )
 from ..encoding.owned import EncodingBytes
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     SharedSlot,
@@ -385,7 +386,7 @@ struct PreparedMemoryConfigCapacity(ImplicitlyCopyable, Movable, Writable):
     def demand[
         entry_bound: Int, segment_bound: Int
     ](
-        self, alignment: Int = 64
+        self, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> PreparedMemoryConfigDemand:
         self.validate()
         if (
@@ -1292,7 +1293,8 @@ struct MemoryConfigSource(
             try:
                 key = path.try_clone()
                 if empty < 0 and len(state.entries) == state.entries.capacity():
-                    if state.entries.capacity() == Int.max:
+                    var current = state.entries.capacity()
+                    if current == Int.max:
                         return Outcome[
                             Optional[JsonValue], ConfigSetRefusal
                         ].failure(
@@ -1301,11 +1303,20 @@ struct MemoryConfigSource(
                                 value^,
                             )
                         )
-                    var capacity = max(2, state.entries.capacity())
-                    capacity = (
-                        capacity * 2 if capacity <= Int.max // 2 else Int.max
+                    var required = current + 1
+                    var capacity = (
+                        max(required, current * 2) if current
+                        <= Int.max // 2 else required
                     )
-                    state.entries.reserve_capacity(self._entries, capacity)
+                    try:
+                        state.entries.reserve_capacity(self._entries, capacity)
+                    except error:
+                        if capacity > required:
+                            state.entries.reserve_capacity(
+                                self._entries, required
+                            )
+                        else:
+                            raise error^
             except error:
                 return Outcome[Optional[JsonValue], ConfigSetRefusal].failure(
                     ConfigSetRefusal(error^, value^)
@@ -1476,7 +1487,7 @@ struct _ConfigOperation[D: _ConfigDecoder, R: HasSchema & HasConfigSource](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(5301, "configuration source driver lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if self._cursor:

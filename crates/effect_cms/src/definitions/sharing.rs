@@ -59,16 +59,19 @@
 //!
 //! # Locking
 //!
-//! The handles are `Send + Sync` whenever their contents are, so the plain shared-data
-//! contract stays usable across threads without `unsafe`. Each accessor
-//! takes the lock for the duration of its callback, and the callback borrows the
-//! contents: a retained borrow cannot escape the callback, and a callback must not
-//! re-enter the same handle. Lock poisoning is not surfaced as an error by these
-//! handles; the current contents are used. There is no recovery of a required
-//! capability here — a handle carries plain collection data only.
+//! The handles are `Send + Sync` whenever their contents are `Send`, so the plain
+//! shared-data contract stays usable across threads without `unsafe` in this module.
+//! Each accessor takes [`effect::memory::MetadataLock`] for the duration of its
+//! callback, and the callback borrows the contents: a retained borrow cannot escape
+//! the callback, and a callback must not re-enter the same handle. Because
+//! [`effect::memory::MetadataLock`] does not poison on panic, no lock-poison
+//! recovery or `PoisonError::into_inner` exists here.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::fmt;
+use std::sync::Arc;
+
+use effect::memory::MetadataLock;
 
 /// A shared ordered collection with a per-handle collection header.
 ///
@@ -77,22 +80,57 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 /// writes into the shared store, and an append that exhausts it allocates a fresh store
 /// for this handle only. See the module documentation for the exact model and for what
 /// is deliberately not claimed.
-#[derive(Debug)]
 pub struct SharedList<T> {
-    values: Option<Arc<RwLock<Vec<T>>>>,
+    /// Shared backing vector synchronized by a non-poisoning metadata lock.
+    values: Option<Arc<MetadataLock<Vec<T>>>>,
+    /// Starting element offset within `values`.
     start: usize,
+    /// Visible element count from `start`.
     length: usize,
+    /// Maximum visible length before an append detaches into a fresh backing store.
     capacity: usize,
+    /// Whether this header represents the nil empty collection.
     nil: bool,
+}
+
+impl<T: fmt::Debug> fmt::Debug for SharedList<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("SharedList");
+        if let Some(backing) = &self.values {
+            backing.with(|values| {
+                debug.field("values", &self.visible(values));
+            });
+        } else {
+            let empty: &[T] = &[];
+            debug.field("values", &empty);
+        }
+        debug
+            .field("start", &self.start)
+            .field("length", &self.length)
+            .field("capacity", &self.capacity)
+            .field("nil", &self.nil)
+            .finish()
+    }
 }
 
 /// A shared keyed collection.
 ///
 /// Copying the handle shares the map contents. Iteration order is deterministic
 /// because the representation is ordered; map iteration order is not a contract.
-#[derive(Debug)]
 pub struct SharedMap<K, V> {
-    value: Arc<RwLock<BTreeMap<K, V>>>,
+    /// Shared map synchronized by a non-poisoning metadata lock.
+    value: Arc<MetadataLock<BTreeMap<K, V>>>,
+}
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for SharedMap<K, V> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value.with(|values| {
+            formatter
+                .debug_struct("SharedMap")
+                .field("value", values)
+                .finish()
+        })
+    }
 }
 
 impl<T> SharedList<T> {
@@ -121,7 +159,7 @@ impl<T> SharedList<T> {
         };
         let capacity = detached.capacity();
         Self {
-            values: Some(Arc::new(RwLock::new(detached))),
+            values: Some(Arc::new(MetadataLock::new(detached))),
             start: 0,
             length,
             capacity,
@@ -144,7 +182,7 @@ impl<T> SharedList<T> {
             };
         }
         Self {
-            values: Some(Arc::new(RwLock::new(values))),
+            values: Some(Arc::new(MetadataLock::new(values))),
             start: 0,
             length,
             capacity,
@@ -168,7 +206,7 @@ impl<T> SharedList<T> {
         let backing_len = self
             .values
             .as_ref()
-            .map_or(0, |backing| read(backing).len());
+            .map_or(0, |backing| backing.with(|values| values.len()));
         if absolute_end > backing_len {
             return None;
         }
@@ -214,10 +252,7 @@ impl<T> SharedList<T> {
         let Some(backing) = &self.values else {
             return reader(&[]);
         };
-        let values = read(backing);
-        let result = reader(self.visible(&values));
-        drop(values);
-        result
+        backing.with(|values| reader(self.visible(values)))
     }
 
     // Constructors and views publish initialized ranges; append only grows backing
@@ -227,7 +262,7 @@ impl<T> SharedList<T> {
         self.start
             .checked_add(self.length)
             .and_then(|end| values.get(self.start..end))
-            .unwrap_or(&[])
+            .map_or(&[], |slice| slice)
     }
 
     /// Compare two handles' visible slices without allocating detached copies.
@@ -246,18 +281,22 @@ impl<T> SharedList<T> {
                 if self.start == other.start {
                     return true;
                 }
-                let values = read(left);
-                let equal = self.visible(&values) == other.visible(&values);
-                drop(values);
-                equal
+                left.with(|values| self.visible(values) == other.visible(values))
             }
             (Some(left), Some(right)) => {
-                let left_values = read(left);
-                let right_values = read(right);
-                let equal = self.visible(&left_values) == other.visible(&right_values);
-                drop(right_values);
-                drop(left_values);
-                equal
+                if Arc::as_ptr(left).addr() <= Arc::as_ptr(right).addr() {
+                    left.with(|left_values| {
+                        right.with(|right_values| {
+                            self.visible(left_values) == other.visible(right_values)
+                        })
+                    })
+                } else {
+                    right.with(|right_values| {
+                        left.with(|left_values| {
+                            self.visible(left_values) == other.visible(right_values)
+                        })
+                    })
+                }
             }
             (None | Some(_), None) | (None, Some(_)) => false,
         }
@@ -272,21 +311,18 @@ impl<T> SharedList<T> {
         let Some(backing) = &self.values else {
             return Ok(reader(&[]));
         };
-        let values = match backing.try_read() {
-            Ok(values) => values,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Err(MemoryError::Busy),
-        };
-        let end = self
-            .start
-            .checked_add(self.length)
-            .ok_or(MemoryError::InvalidRange)?;
-        let view = values
-            .get(self.start..end)
-            .ok_or(MemoryError::InvalidRange)?;
-        let result = reader(view);
-        drop(values);
-        Ok(result)
+        backing
+            .try_with(|values| {
+                let end = self
+                    .start
+                    .checked_add(self.length)
+                    .ok_or(MemoryError::InvalidRange)?;
+                let view = values
+                    .get(self.start..end)
+                    .ok_or(MemoryError::InvalidRange)?;
+                Ok(reader(view))
+            })
+            .ok_or(MemoryError::Busy)?
     }
 
     /// Mutate one element of this handle in place.
@@ -305,13 +341,13 @@ impl<T> SharedList<T> {
         let Some(index) = self.start.checked_add(index) else {
             return false;
         };
-        let mut values = write(backing);
-        let Some(value) = values.get_mut(index) else {
-            return false;
-        };
-        writer(value);
-        drop(values);
-        true
+        backing.with(|values| {
+            let Some(value) = values.get_mut(index) else {
+                return false;
+            };
+            writer(value);
+            true
+        })
     }
 }
 
@@ -328,20 +364,20 @@ impl<T: Clone> SharedList<T> {
         if self.length < self.capacity
             && let Some(backing) = &self.values
         {
-            let mut values = write(backing);
             // The initialized header range ends at or before the backing length.
             let index = self.start + self.length;
-            let replaced = if let Some(slot) = values.get_mut(index) {
-                Some(std::mem::replace(slot, value))
-            } else {
-                // With index <= values.len(), absence means the exact append slot.
-                values.push(value);
-                None
-            };
+            let replaced = backing.with(|values| {
+                if let Some(slot) = values.get_mut(index) {
+                    Some(std::mem::replace(slot, value))
+                } else {
+                    // With index <= values.len(), absence means the exact append slot.
+                    values.push(value);
+                    None
+                }
+            });
             // Commit the shared write and this header before user destruction.
             // Drop may re-enter another handle or unwind; neither may retain
-            // the write lock or leave this completed append uncommitted.
-            drop(values);
+            // the lock or leave this completed append uncommitted.
             self.length += 1;
             self.nil = false;
             drop(replaced);
@@ -349,19 +385,17 @@ impl<T: Clone> SharedList<T> {
         }
 
         let mut values = match &self.values {
-            Some(backing) if self.length > 0 => {
-                let guard = read(backing);
-                let visible = self.visible(&guard);
+            Some(backing) if self.length > 0 => backing.with(|guard| {
+                let visible = self.visible(guard);
                 let mut next = Vec::with_capacity(visible.len() + 1);
                 next.extend_from_slice(visible);
-                drop(guard);
                 next
-            }
+            }),
             Some(_) | None => Vec::with_capacity(1),
         };
         values.push(value);
         let capacity = values.capacity();
-        self.values = Some(Arc::new(RwLock::new(values)));
+        self.values = Some(Arc::new(MetadataLock::new(values)));
         self.start = 0;
         self.length += 1;
         self.capacity = capacity;
@@ -404,20 +438,20 @@ impl<K, V> SharedMap<K, V> {
     #[must_use]
     pub fn new(values: BTreeMap<K, V>) -> Self {
         Self {
-            value: Arc::new(RwLock::new(values)),
+            value: Arc::new(MetadataLock::new(values)),
         }
     }
 
     /// Borrow the shared map for one read without copying it.
     pub fn with<R>(&self, reader: impl FnOnce(&BTreeMap<K, V>) -> R) -> R {
-        reader(&read(&self.value))
+        self.value.with(|values| reader(values))
     }
 
     /// Borrow the shared map for one mutation.
     ///
     /// Mutating through this borrow is observed by every handle to the same map.
     pub fn with_mut<R>(&self, writer: impl FnOnce(&mut BTreeMap<K, V>) -> R) -> R {
-        writer(&mut write(&self.value))
+        self.value.with(writer)
     }
 
     /// Compare two shared maps without cloning or recursively locking the same backing store.
@@ -429,19 +463,21 @@ impl<K, V> SharedMap<K, V> {
         if Arc::ptr_eq(&self.value, &other.value) {
             return true;
         }
-        let left = read(&self.value);
-        let right = read(&other.value);
-        let equal = *left == *right;
-        drop(right);
-        drop(left);
-        equal
+        if Arc::as_ptr(&self.value).addr() <= Arc::as_ptr(&other.value).addr() {
+            self.value
+                .with(|left| other.value.with(|right| *left == *right))
+        } else {
+            other
+                .value
+                .with(|right| self.value.with(|left| *left == *right))
+        }
     }
 }
 
 impl<K: Ord, V> SharedMap<K, V> {
     /// Replace the value stored for `key`, returning the previous value.
     pub fn insert(&self, key: K, value: V) -> Option<V> {
-        write(&self.value).insert(key, value)
+        self.value.with(|values| values.insert(key, value))
     }
 }
 
@@ -449,7 +485,7 @@ impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
     /// Detached copy of the value currently stored for `key`.
     #[must_use]
     pub fn get(&self, key: &K) -> Option<V> {
-        read(&self.value).get(key).cloned()
+        self.value.with(|values| values.get(key).cloned())
     }
 }
 
@@ -464,30 +500,23 @@ impl<K, V> Clone for SharedMap<K, V> {
 impl<K, V> Default for SharedMap<K, V> {
     fn default() -> Self {
         Self {
-            value: Arc::new(RwLock::new(BTreeMap::new())),
+            value: Arc::new(MetadataLock::new(BTreeMap::new())),
         }
     }
-}
-
-fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod replacement_drop_tests {
     use super::SharedList;
+    use effect::memory::MetadataLock;
     use std::sync::{
-        Arc, RwLock, Weak,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     };
 
     #[derive(Clone)]
     struct Probe {
-        backing: Weak<RwLock<Vec<Probe>>>,
+        backing: Weak<MetadataLock<Vec<Self>>>,
         observed: Arc<AtomicUsize>,
         generation: usize,
     }
@@ -495,11 +524,9 @@ mod replacement_drop_tests {
         fn drop(&mut self) {
             if let Some(backing) = self.backing.upgrade() {
                 let observed = backing
-                    .try_read()
-                    .ok()
-                    .and_then(|values| values.first().map(|value| value.generation));
-                self.observed
-                    .store(observed.unwrap_or_default(), Ordering::SeqCst);
+                    .try_with(|values| values.first().map(|value| value.generation))
+                    .flatten();
+                self.observed.store(observed.unwrap_or(0), Ordering::SeqCst);
             }
         }
     }

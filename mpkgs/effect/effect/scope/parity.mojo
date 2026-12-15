@@ -3,6 +3,7 @@ from std.sys import size_of, align_of
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.computation import Effect, EffectConstruction, Exit, HasMemory
 from ..core.outcome import (
+    CleanupRecord,
     FailureReason,
     Outcome,
     PrimaryOutcome,
@@ -14,13 +15,21 @@ from ..core.outcome import (
 from ..memory.cleanup import PreparedCleanupConfig
 from ..memory.layout import MemoryLayout
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     PreparedMemory,
     SharedSlot,
     Reservation,
+    _checked_add,
 )
 from ..runtime.poll import PendingOperation, RunContext
-from .owner import OwnedFiber, ResourceValue, ScopeOwner
+from .owner import (
+    OwnedFiber,
+    ResourceValue,
+    ScopeOwner,
+    _Registration,
+    _ScopeWaitRecord,
+)
 from .prepared import (
     PreparedScopeDemand,
     PreparedScopeLimits,
@@ -62,15 +71,27 @@ struct PreparedScopeCloseDemand(Copyable, ImplicitlyCopyable, Movable):
     def for_scope[
         E: Movable & Deinitable
     ](waiters: Int, cleanup_records: Int) raises MemoryError -> Self:
+        if waiters < 0 or cleanup_records < 0:
+            raise MemoryError(MemoryError.InvalidRange)
+        var wait_layout = MemoryLayout.of[_ScopeWaitRecord]()
+        var cleanup_layout = MemoryLayout.of[CleanupRecord[E]]()
         var wait_bytes = 0
         if waiters > 0:
-            wait_bytes = PreparedMemory.storage_bytes(waiters, 128, 64)
+            wait_bytes = PreparedMemory.storage_bytes(
+                waiters,
+                wait_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, wait_layout.alignment()),
+            )
         var cleanup_bytes = 0
         if cleanup_records > 0:
             cleanup_bytes = PreparedMemory.storage_bytes(
-                cleanup_records, 128, 64
+                cleanup_records,
+                cleanup_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, cleanup_layout.alignment()),
             )
-        return Self(waiters, cleanup_records, wait_bytes + cleanup_bytes)
+        return Self(
+            waiters, cleanup_records, _checked_add(wait_bytes, cleanup_bytes)
+        )
 
 
 @fieldwise_init
@@ -196,8 +217,28 @@ struct PreparedReleasePlan[E: Movable & Deinitable](
         require_owned_capture[Self.E]()
 
     @staticmethod
-    def default_plan() -> Self:
-        return Self(MemoryLayout(128, 64), 1)
+    def for_registration(cleanup_records: Int = 1) raises MemoryError -> Self:
+        if cleanup_records < 0:
+            raise MemoryError(MemoryError.InvalidRange, cleanup_records, 0)
+        return Self(MemoryLayout.of[_Registration[Self.E]](), cleanup_records)
+
+    @staticmethod
+    def for_layout(
+        release_layout: MemoryLayout, cleanup_records: Int = 1
+    ) raises MemoryError -> Self:
+        if cleanup_records < 0:
+            raise MemoryError(MemoryError.InvalidRange, cleanup_records, 0)
+        if (
+            release_layout.size() < 0
+            or release_layout.alignment() <= 0
+            or release_layout.alignment() & (release_layout.alignment() - 1)
+            != 0
+        ):
+            raise MemoryError(MemoryError.InvalidLayout)
+        return Self(
+            MemoryLayout.of[_Registration[Self.E]]().maximum(release_layout),
+            cleanup_records,
+        )
 
 
 @fieldwise_init
@@ -228,8 +269,17 @@ struct PreparedResourceDemand(Copyable, ImplicitlyCopyable, Movable):
     var scope_entries: Int
 
     @staticmethod
-    def for_type[T: Movable & Deinitable](release_bytes: Int = 128) -> Self:
-        return Self(size_of[T](), release_bytes, 1)
+    def for_type[
+        T: Movable & Deinitable
+    ](release_layout: MemoryLayout) raises MemoryError -> Self:
+        if (
+            release_layout.size() < 0
+            or release_layout.alignment() <= 0
+            or release_layout.alignment() & (release_layout.alignment() - 1)
+            != 0
+        ):
+            raise MemoryError(MemoryError.InvalidLayout)
+        return Self(size_of[T](), release_layout.size(), 1)
 
 
 @fieldwise_init
@@ -247,10 +297,14 @@ struct PreparedResourcePlan[T: Movable & Deinitable, E: Movable & Deinitable](
         require_owned_capture[Self.E]()
 
     @staticmethod
-    def for_type(release_bytes: Int = 128) -> Self:
+    def for_type(
+        release_layout: MemoryLayout, cleanup_records: Int = 1
+    ) raises MemoryError -> Self:
         return Self(
-            PreparedResourceDemand.for_type[Self.T](release_bytes),
-            PreparedReleasePlan[Self.E].default_plan(),
+            PreparedResourceDemand.for_type[Self.T](release_layout),
+            PreparedReleasePlan[Self.E].for_layout(
+                release_layout, cleanup_records
+            ),
         )
 
 
@@ -269,10 +323,14 @@ struct PreparedFutureResourcePlan[
         require_owned_capture[Self.E]()
 
     @staticmethod
-    def for_type(release_bytes: Int = 128) -> Self:
+    def for_type(
+        release_layout: MemoryLayout, cleanup_records: Int = 1
+    ) raises MemoryError -> Self:
         return Self(
-            PreparedResourceDemand.for_type[Self.T](release_bytes),
-            PreparedReleasePlan[Self.E].default_plan(),
+            PreparedResourceDemand.for_type[Self.T](release_layout),
+            PreparedReleasePlan[Self.E].for_layout(
+                release_layout, cleanup_records
+            ),
         )
 
 

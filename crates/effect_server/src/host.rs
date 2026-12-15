@@ -7,7 +7,7 @@ use crate::{
 };
 use crate::{
     effect_die, effect_from_result, effect_future, effect_recover, effect_resource, effect_scope,
-    effect_try_sync, effect_uninterruptible, endpoint, pipeline, registered,
+    effect_uninterruptible, endpoint, pipeline, registered,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::FromRequestParts;
@@ -201,9 +201,10 @@ impl PreparedRequestQueue {
                 PreparedSemaphoreError::Memory(error) => error,
                 PreparedSemaphoreError::Semaphore(_) => MemoryError::NoSlot,
             })?;
+        let stopped = stop.try_cancelled()?;
         select! {
             biased;
-            () = stop.cancelled() => Err(MemoryError::NoSlot),
+            () = stopped => Err(MemoryError::NoSlot),
             result = tokio::time::timeout_at(deadline, acquire) => {
                 let permit = result.map_err(|_| MemoryError::NoSlot)?
                     .map_err(|_| MemoryError::NoSlot)?;
@@ -375,15 +376,15 @@ pub struct Server<E: Send + 'static, R: Send + Sync + 'static> {
     overload_reply: Option<StaticOverloadReply>,
     /// Prepared pool retaining connections through child and request retirement.
     endpoint_hosting:
-        Option<Arc<crate::prepared_connection_retention::ConnectionRetentionPool<E, R>>>,
+        Option<crate::prepared_connection_retention::ConnectionRetentionPoolOwner<E, R>>,
     /// Registry containing reusable native request slots.
     native_slots: Option<crate::prepared_native_slot::NativeSlotRegistryOwner<E, R>>,
     /// Pool of prepared request channels and their owning controls.
-    request_controls: Option<Arc<crate::prepared_request_control::RequestControlPool<E, R>>>,
+    request_controls: Option<crate::prepared_request_control::RequestControlPoolOwner<E, R>>,
     /// Prepared completion and channel backing selected at startup.
     body_pool: Option<crate::prepared_body_completion::BodyPoolOwner>,
     /// Pool of prepared endpoint observation batches.
-    observer_batches: Option<Arc<crate::prepared_observers::ObserverBatchPool<E, R>>>,
+    observer_batches: Option<crate::prepared_observers::ObserverBatchPoolOwner<E, R>>,
     /// Prepared request and snapshot storage owner.
     request_storage: Option<crate::PreparedRequestStorageOwner>,
     /// Prepared byte leases used by endpoint execution.
@@ -420,6 +421,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Server<E, R> {
     }
     pub(crate) const fn has_prepared_request_storage(&self) -> bool {
         self.request_storage.is_some()
+    }
+    pub(crate) const fn has_prepared_response_headers(&self) -> bool {
+        self.response_headers.is_some()
     }
     /// Construct an inert server with all runtime/listener/policy selections explicit.
     #[must_use]
@@ -493,14 +497,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Server<E, R> {
             )?,
             memory.allocator(region)?,
         )?;
-        let request_controls = Arc::new(
-            crate::prepared_request_control::RequestControlPool::prepare(
-                memory,
-                region,
-                request_slots,
-                controls,
-            )?,
-        );
+        let request_controls = crate::prepared_request_control::RequestControlPool::prepare_owner(
+            memory,
+            region,
+            request_slots,
+            controls,
+        )?;
         let body_pool = controls
             .map(|controls| {
                 crate::prepared_body_completion::BodyPool::prepare(
@@ -514,21 +516,21 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Server<E, R> {
                 })
             })
             .transpose()?;
-        let observer_batches = Arc::new(crate::prepared_observers::ObserverBatchPool::prepare(
+        let observer_batches = crate::prepared_observers::ObserverBatchPool::prepare_owner(
             memory,
             region,
             request_slots,
             self.policy.observers.len(),
-        )?);
-        self.endpoint_hosting = Some(Arc::new(
-            crate::prepared_connection_retention::ConnectionRetentionPool::prepare(
+        )?;
+        self.endpoint_hosting = Some(
+            crate::prepared_connection_retention::ConnectionRetentionPool::prepare_owner(
                 memory,
                 region,
                 connections,
                 requests_per_connection,
                 children_per_connection,
             )?,
-        ));
+        );
         self.native_slots = Some(native_slots);
         self.request_controls = Some(request_controls);
         self.body_pool = body_pool;
@@ -558,7 +560,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Server<E, R> {
             .request_controls
             .as_mut()
             .ok_or(effect::memory::MemoryError::UnsupportedRunContract)?;
-        Arc::get_mut(pool)
+        effect::memory::RegionalOwner::get_mut(pool)
             .ok_or(effect::memory::MemoryError::Busy)?
             .install_admission(admission)
     }
@@ -642,7 +644,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Server<E, R> {
         if pool.channels_configured() {
             return Err(effect::memory::MemoryError::Busy);
         }
-        let channels = crate::prepared_streaming_channel::BodyChannelPool::prepare(
+        let channels = crate::prepared_streaming_channel::BodyChannelPool::prepare_owner(
             memory,
             region,
             self.policy.body,
@@ -696,7 +698,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Server<E, R> {
             .endpoint_hosting
             .as_mut()
             .ok_or(effect::memory::MemoryError::UnsupportedRunContract)?;
-        Arc::get_mut(pool)
+        effect::memory::RegionalOwner::get_mut(pool)
             .ok_or(effect::memory::MemoryError::Busy)?
             .install_admission(admission)
     }
@@ -708,7 +710,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Server<E, R> {
             .observer_batches
             .as_mut()
             .ok_or(effect::memory::MemoryError::UnsupportedRunContract)?;
-        Arc::get_mut(pool)
+        effect::memory::RegionalOwner::get_mut(pool)
             .ok_or(effect::memory::MemoryError::Busy)?
             .install_admission(admission)
     }
@@ -845,19 +847,31 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Server<E, R> {
             request_queue: self.request_queue.clone(),
             response_limits: self.response_limits,
             overload_reply: self.overload_reply,
-            endpoint_hosting: self.endpoint_hosting.clone(),
+            endpoint_hosting: self
+                .endpoint_hosting
+                .as_ref()
+                .map(effect::memory::RegionalOwner::try_clone)
+                .transpose()?,
             native_slots: self
                 .native_slots
                 .as_ref()
                 .map(effect::memory::RegionalOwner::try_clone)
                 .transpose()?,
-            request_controls: self.request_controls.clone(),
+            request_controls: self
+                .request_controls
+                .as_ref()
+                .map(effect::memory::RegionalOwner::try_clone)
+                .transpose()?,
             body_pool: self
                 .body_pool
                 .as_ref()
                 .map(effect::memory::RegionalOwner::try_clone)
                 .transpose()?,
-            observer_batches: self.observer_batches.clone(),
+            observer_batches: self
+                .observer_batches
+                .as_ref()
+                .map(effect::memory::RegionalOwner::try_clone)
+                .transpose()?,
             request_storage: self
                 .request_storage
                 .as_ref()
@@ -948,11 +962,11 @@ struct Boundary<E: Send + 'static, R: Send + Sync + 'static> {
     /// Registry from which native request slots are retained.
     native_slots: Option<crate::prepared_native_slot::NativeSlotRegistryOwner<E, R>>,
     /// Pool for prepared native response and selection channels.
-    request_controls: Option<Arc<crate::prepared_request_control::RequestControlPool<E, R>>>,
+    request_controls: Option<crate::prepared_request_control::RequestControlPoolOwner<E, R>>,
     /// Prepared backing used to track body completion.
     body_pool: Option<crate::prepared_body_completion::BodyPoolOwner>,
     /// Pool admitting terminal observer batches.
-    observer_batches: Option<Arc<crate::prepared_observers::ObserverBatchPool<E, R>>>,
+    observer_batches: Option<crate::prepared_observers::ObserverBatchPoolOwner<E, R>>,
     /// Prepared storage for request owners and snapshots.
     request_storage: Option<crate::PreparedRequestStorageOwner>,
     /// Prepared byte pools retained for endpoint execution.
@@ -962,11 +976,11 @@ struct Boundary<E: Send + 'static, R: Send + Sync + 'static> {
     /// Prepared terminal handler retained across request execution.
     terminal: Option<crate::prepared_terminal::TerminalHandle<E, R>>,
     /// Cleanup configuration selected for native request work.
-    cleanup: Option<Arc<effect::PreparedCleanupConfig<E>>>,
+    cleanup: Option<effect::PreparedCleanupConfig<E>>,
     /// Optional prepared dispatcher for native child work.
     native_tasks: Option<Arc<dyn crate::prepared_native_task::NativeTaskDispatch<E, R>>>,
     /// Optional prepared selector for connection tasks.
-    connection_tasks: Option<Arc<PreparedConnectionSelection<E, R>>>,
+    connection_tasks: Option<PreparedConnectionSelectionOwner<E, R>>,
     /// One-shot pair of cleanup accumulators taken by connection serving.
     serving_cleanup: Mutex<Option<[effect::CleanupFailures<E>; 2]>>,
     /// One-shot waiter for the return of cleanup capacity.
@@ -1062,11 +1076,11 @@ enum ClassificationSender<E: Send + 'static, R: Send + Sync + 'static> {
     Ordinary(watch::Sender<Option<Request>>),
     Prepared(crate::prepared_request_control::ClassificationProducer<E, R>),
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ClassificationSender<E, R> {
-    fn clone(&self) -> Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> ClassificationSender<E, R> {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(sender) => Self::Ordinary(sender.clone()),
-            Self::Prepared(sender) => Self::Prepared(sender.clone()),
+            Self::Ordinary(sender) => Ok(Self::Ordinary(sender.clone())),
+            Self::Prepared(sender) => Ok(Self::Prepared(sender.try_clone()?)),
         }
     }
 }
@@ -1096,11 +1110,11 @@ enum SelectionSender<E: Send + 'static, R: Send + Sync + 'static> {
     Ordinary(watch::Sender<Option<Arc<NativeSelection<R>>>>),
     Prepared(crate::prepared_request_control::SelectionProducer<E, R>),
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for SelectionSender<E, R> {
-    fn clone(&self) -> Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> SelectionSender<E, R> {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(sender) => Self::Ordinary(sender.clone()),
-            Self::Prepared(sender) => Self::Prepared(sender.clone()),
+            Self::Ordinary(sender) => Ok(Self::Ordinary(sender.clone())),
+            Self::Prepared(sender) => Ok(Self::Prepared(sender.try_clone()?)),
         }
     }
 }
@@ -1239,6 +1253,11 @@ struct FastRequestAdmission<E: Send + 'static, R: Send + Sync + 'static> {
     request_storage: Option<crate::prepared_request_storage::PreparedRequestStorageReservation>,
     /// Optional request-scoped endpoint byte leases.
     endpoint_bytes: Option<crate::prepared_endpoint::EndpointByteLeases>,
+    /// Regional handoff slot for moving `FastDispatchPayload` into `dispatch_fast`.
+    fast_dispatch:
+        Option<effect::memory::SlotLease<'static, MetadataLock<Option<FastDispatchPayload>>>>,
+    /// Regional origin slot for non-end-stream fast-dispatch response bodies.
+    fast_origin: Option<crate::prepared_request_control::FastOriginLease<E, R>>,
     /// Connection request retention released once response transmission ends.
     retention: crate::prepared_connection_retention::RequestRetention<E, R>,
     /// Optional slot quota from `request_controls` released before the queue permit.
@@ -1267,6 +1286,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FastRequestAdmission<E, R> {
             .as_deref()
             .map(|pools| pools.reserve(None))
             .transpose()?;
+        let (fast_dispatch, fast_origin) = match boundary.request_controls.as_deref() {
+            Some(controls) => (
+                Some(controls.reserve_fast_dispatch()?),
+                Some(controls.reserve_fast_origin()?),
+            ),
+            None => (None, None),
+        };
         let retention = tracking.try_handle()?.reserve_request()?;
         let quota = boundary
             .request_controls
@@ -1277,6 +1303,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FastRequestAdmission<E, R> {
             response_headers,
             request_storage,
             endpoint_bytes,
+            fast_dispatch,
+            fast_origin,
             retention,
             quota,
             queue_permit,
@@ -1285,7 +1313,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FastRequestAdmission<E, R> {
 }
 
 /// Owned per-request handoff state moved once into `Boundary::dispatch_fast`.
-struct FastDispatchPayload {
+pub struct FastDispatchPayload {
     /// Request cancellation token linked to the host cancellation tree.
     cancellation: Cancellation,
     /// Optional pre-reserved prepared request storage.
@@ -1296,16 +1324,77 @@ struct FastDispatchPayload {
     endpoint_bytes: Option<crate::prepared_endpoint::EndpointByteLeases>,
 }
 
+/// Regional fast-dispatch slot that clears any unconsumed payload before returning to its pool.
+struct RetiringFastDispatchSlot(
+    std::mem::ManuallyDrop<
+        effect::memory::SharedSlot<'static, MetadataLock<Option<FastDispatchPayload>>>,
+    >,
+);
+impl RetiringFastDispatchSlot {
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self(std::mem::ManuallyDrop::new(self.0.try_clone()?)))
+    }
+}
+impl Drop for RetiringFastDispatchSlot {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is taken once during drop.
+        let slot = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
+        if let Some(last) = slot.into_last() {
+            let payload = last.with(Option::take);
+            let mut failures = effect::__private::CleanupUnwinds::new();
+            failures.capture(|| drop(payload));
+            failures.capture(|| drop(last));
+            failures.finish();
+        }
+    }
+}
+
+/// Backing selected for one fast-dispatch request handoff extension.
+enum FastDispatchSlotInner {
+    Ordinary(Arc<MetadataLock<Option<FastDispatchPayload>>>),
+    Prepared(Result<RetiringFastDispatchSlot, MemoryError>),
+}
+
 /// Request-local handoff installed on `http::Request` extensions during hookless fast dispatch.
-#[derive(Clone)]
-struct FastDispatchSlot(Arc<MetadataLock<Option<FastDispatchPayload>>>);
+struct FastDispatchSlot(FastDispatchSlotInner);
+
+impl Clone for FastDispatchSlot {
+    fn clone(&self) -> Self {
+        Self(match &self.0 {
+            FastDispatchSlotInner::Ordinary(slot) => {
+                FastDispatchSlotInner::Ordinary(Arc::clone(slot))
+            }
+            FastDispatchSlotInner::Prepared(slot) => FastDispatchSlotInner::Prepared(
+                slot.as_ref()
+                    .map_err(|error| *error)
+                    .and_then(RetiringFastDispatchSlot::try_clone),
+            ),
+        })
+    }
+}
 
 impl FastDispatchSlot {
-    fn new(payload: FastDispatchPayload) -> Self {
-        Self(Arc::new(MetadataLock::new(Some(payload))))
+    fn ordinary(payload: FastDispatchPayload) -> Self {
+        Self(FastDispatchSlotInner::Ordinary(Arc::new(
+            MetadataLock::new(Some(payload)),
+        )))
     }
-    fn take(&self) -> Option<FastDispatchPayload> {
-        self.0.with(Option::take)
+    fn prepared(
+        slot: effect::memory::SlotLease<'static, MetadataLock<Option<FastDispatchPayload>>>,
+        payload: FastDispatchPayload,
+    ) -> Self {
+        let old = slot.with(|cell| cell.replace(payload));
+        drop(old);
+        Self(FastDispatchSlotInner::Prepared(Ok(
+            RetiringFastDispatchSlot(std::mem::ManuallyDrop::new(slot.share())),
+        )))
+    }
+    fn take(&self) -> Result<Option<FastDispatchPayload>, MemoryError> {
+        match &self.0 {
+            FastDispatchSlotInner::Ordinary(slot) => Ok(slot.with(Option::take)),
+            FastDispatchSlotInner::Prepared(Ok(slot)) => Ok(slot.0.with(Option::take)),
+            FastDispatchSlotInner::Prepared(Err(error)) => Err(*error),
+        }
     }
 }
 
@@ -1562,16 +1651,14 @@ enum BodySignalState<E: Send + 'static, R: Send + Sync + 'static> {
     PreparedOuter(crate::prepared_request_control::OuterBodyState<E, R>),
     PreparedInner(crate::prepared_request_control::InnerBodyState<E, R>),
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for BodySignalState<E, R> {
-    fn clone(&self) -> Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> BodySignalState<E, R> {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(value) => Self::Ordinary(value.clone()),
-            Self::PreparedOuter(value) => Self::PreparedOuter(value.clone()),
-            Self::PreparedInner(value) => Self::PreparedInner(value.clone()),
+            Self::Ordinary(value) => Ok(Self::Ordinary(value.clone())),
+            Self::PreparedOuter(value) => Ok(Self::PreparedOuter(value.try_clone()?)),
+            Self::PreparedInner(value) => Ok(Self::PreparedInner(value.try_clone()?)),
         }
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> BodySignalState<E, R> {
     fn is_none(&self) -> bool {
         match self {
             Self::Ordinary(value) => value
@@ -1611,15 +1698,13 @@ enum NativeRoutingOwner<E: Send + 'static, R: Send + Sync + 'static> {
     Ordinary(Arc<Mutex<Option<crate::RoutingRequest>>>),
     Prepared(crate::prepared_request_control::RequestControlRef<E, R>),
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for NativeRoutingOwner<E, R> {
-    fn clone(&self) -> Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> NativeRoutingOwner<E, R> {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(owner) => Self::Ordinary(owner.clone()),
-            Self::Prepared(owner) => Self::Prepared(owner.clone()),
+            Self::Ordinary(owner) => Ok(Self::Ordinary(owner.clone())),
+            Self::Prepared(owner) => Ok(Self::Prepared(owner.try_clone()?)),
         }
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> NativeRoutingOwner<E, R> {
     fn take(&self) -> Option<crate::RoutingRequest> {
         match self {
             Self::Ordinary(owner) => owner
@@ -1648,21 +1733,32 @@ enum NativeEndpointBody<E: Send + 'static, R: Send + Sync + 'static> {
     Registered(Arc<crate::endpoint::EndpointBody<E, R>>),
     Prepared(NativeOutput<E, R>),
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for NativeEndpointBody<E, R> {
-    fn clone(&self) -> Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> NativeEndpointBody<E, R> {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Registered(body) => Self::Registered(body.clone()),
-            Self::Prepared(output) => Self::Prepared(output.clone()),
+            Self::Registered(body) => Ok(Self::Registered(body.clone())),
+            Self::Prepared(output) => Ok(Self::Prepared(output.try_clone()?)),
         }
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> NativeEndpointBody<E, R> {
-    fn program(&self, scope: Scope<E>) -> Effect<Reply<E, R>, E, R> {
+    fn program(
+        &self,
+        scope: Scope<E>,
+        storage: Option<&effect::EffectConstruction<R, E>>,
+        on_memory: &Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    ) -> Effect<Reply<E, R>, E, R> {
         match self {
             Self::Registered(body) => body(scope),
             Self::Prepared(output) => {
-                let output = output.clone();
-                crate::endpoint::native_once(move |environment, _| async move {
+                let output = match output.try_clone() {
+                    Ok(output) => output,
+                    Err(error) => {
+                        return crate::endpoint::from_result_in(
+                            storage,
+                            Err(on_memory(ServerError::Memory(error))),
+                        );
+                    }
+                };
+                crate::endpoint::native_once_in(storage, move |environment, _| async move {
                     let parts = {
                         let mut state = output
                             .lock()
@@ -1704,15 +1800,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> NativeOutput<E, R> {
             Self::Prepared(control) => control.lock(),
         }
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for NativeOutput<E, R> {
-    fn clone(&self) -> Self {
+    pub(crate) fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(output) => Self::Ordinary(output.clone()),
+            Self::Ordinary(output) => Ok(Self::Ordinary(output.clone())),
             Self::Prepared(control) => {
-                let control = control.clone();
+                let control = control.try_clone()?;
                 control.add_producer();
-                Self::Prepared(control)
+                Ok(Self::Prepared(control))
             }
         }
     }
@@ -1761,6 +1855,8 @@ pub struct ReplyDelivery<E: Send + 'static, R: Send + Sync + 'static> {
     output: InnerOutput<E, R>,
     /// Body completion state shared with terminal observation.
     state: BodySignalState<E, R>,
+    /// Optional prepared effect construction storage for framing delivery steps.
+    storage: Option<effect::EffectConstruction<R, E>>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> ReplyDelivery<E, R> {
     pub(crate) fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
@@ -1768,8 +1864,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ReplyDelivery<E, R> {
             request: self.request.try_clone()?,
             scope: self.scope.try_clone()?,
             policy: self.policy.clone(),
-            output: self.output.clone(),
-            state: self.state.clone(),
+            output: self.output.try_clone()?,
+            state: self.state.try_clone()?,
+            storage: self
+                .storage
+                .as_ref()
+                .map(effect::EffectConstruction::try_clone)
+                .transpose()?,
         })
     }
 }
@@ -1782,6 +1883,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ReplyDelivery<E, R> {
             self.policy,
             self.output,
             self.state,
+            self.storage.as_ref(),
         )
     }
 }
@@ -1790,7 +1892,7 @@ fn reply_continuation<E: Send + 'static, R: Send + Sync + 'static>(
 ) -> Result<crate::endpoint::ReplyContinuation<E, R>, effect::memory::MemoryError> {
     match &delivery.output {
         InnerOutput::Prepared(producer) => {
-            let producer = producer.clone();
+            let producer = producer.try_clone()?;
             producer
                 .try_continuation(delivery)
                 .map(crate::endpoint::ReplyContinuation::Prepared)
@@ -1805,15 +1907,13 @@ fn reply_continuation<E: Send + 'static, R: Send + Sync + 'static>(
         ))),
     }
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for InnerOutput<E, R> {
-    fn clone(&self) -> Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> InnerOutput<E, R> {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(output) => Self::Ordinary(output.clone()),
-            Self::Prepared(output) => Self::Prepared(output.clone()),
+            Self::Ordinary(output) => Ok(Self::Ordinary(output.clone())),
+            Self::Prepared(output) => Ok(Self::Prepared(output.try_clone()?)),
         }
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> InnerOutput<E, R> {
     fn install_body_vacancies(
         &self,
         vacancies: [Option<crate::prepared_body_completion::ReplyBodyVacancy<E>>; 2],
@@ -1839,16 +1939,16 @@ impl<E: Send + 'static, R: Send + Sync + 'static> InnerOutput<E, R> {
             Self::Prepared(output) => output.take_outer_wait(),
         }
     }
-    fn take(&self) -> Option<InnerResponseSender<E, R>> {
+    fn take(&self) -> Result<Option<InnerResponseSender<E, R>>, MemoryError> {
         match self {
-            Self::Ordinary(output) => output
+            Self::Ordinary(output) => Ok(output
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
-                .map(InnerResponseSender::Ordinary),
-            Self::Prepared(output) => output
-                .take()
-                .map(|(sender, owner)| InnerResponseSender::Prepared(sender, owner)),
+                .map(InnerResponseSender::Ordinary)),
+            Self::Prepared(output) => output.take().map(|taken| {
+                taken.map(|(sender, owner)| InnerResponseSender::Prepared(sender, owner))
+            }),
         }
     }
     fn is_none(&self) -> bool {
@@ -1969,30 +2069,27 @@ enum NativeContextGate<E: Send + 'static, R: Send + Sync + 'static> {
         bool,
     ),
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for NativeContextGate<E, R> {
-    fn clone(&self) -> Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> NativeContextGate<E, R> {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(gate) => Self::Ordinary(gate.clone()),
-            Self::Prepared(owner, selection) => Self::Prepared(owner.clone(), *selection),
+            Self::Ordinary(gate) => Ok(Self::Ordinary(gate.clone())),
+            Self::Prepared(owner, selection) => Ok(Self::Prepared(owner.try_clone()?, *selection)),
         }
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> NativeContextGate<E, R> {
-    fn take(&self) -> Option<NativeContextReceiver<E, R>> {
+    fn take(&self) -> Result<Option<NativeContextReceiver<E, R>>, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(gate) => gate
+            Self::Ordinary(gate) => Ok(gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
-                .map(NativeContextReceiver::Ordinary),
-            Self::Prepared(owner, selection) => {
-                owner
-                    .take_gate(*selection)
-                    .map(|receiver| NativeContextReceiver::Prepared {
-                        receiver,
-                        _owner: owner.clone(),
-                    })
-            }
+                .map(NativeContextReceiver::Ordinary)),
+            Self::Prepared(owner, selection) => match owner.take_gate(*selection) {
+                Some(receiver) => Ok(Some(NativeContextReceiver::Prepared {
+                    receiver,
+                    _owner: owner.try_clone()?,
+                })),
+                None => Ok(None),
+            },
         }
     }
 }
@@ -2000,15 +2097,13 @@ enum NativeRequestShadow<E: Send + 'static, R: Send + Sync + 'static> {
     Ordinary(Arc<Mutex<Request>>),
     Prepared(crate::prepared_request_control::RequestShadow<E, R>),
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for NativeRequestShadow<E, R> {
-    fn clone(&self) -> Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> NativeRequestShadow<E, R> {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(value) => Self::Ordinary(value.clone()),
-            Self::Prepared(value) => Self::Prepared(value.clone()),
+            Self::Ordinary(value) => Ok(Self::Ordinary(value.clone())),
+            Self::Prepared(value) => Ok(Self::Prepared(value.try_clone()?)),
         }
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> NativeRequestShadow<E, R> {
     fn with<T>(&self, access: impl FnOnce(&Request) -> T) -> Option<T> {
         match self {
             Self::Ordinary(value) => Some(access(
@@ -2060,15 +2155,13 @@ enum NativeInnerDriver<E: Send + 'static, R: Send + Sync + 'static> {
     Ordinary(Arc<Mutex<Option<effect::Fiber<(), E>>>>),
     Prepared(crate::prepared_request_control::RequestControlRef<E, R>),
 }
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for NativeInnerDriver<E, R> {
-    fn clone(&self) -> Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> NativeInnerDriver<E, R> {
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
         match self {
-            Self::Ordinary(cell) => Self::Ordinary(Arc::clone(cell)),
-            Self::Prepared(control) => Self::Prepared(control.clone()),
+            Self::Ordinary(cell) => Ok(Self::Ordinary(Arc::clone(cell))),
+            Self::Prepared(control) => Ok(Self::Prepared(control.try_clone()?)),
         }
     }
-}
-impl<E: Send + 'static, R: Send + Sync + 'static> NativeInnerDriver<E, R> {
     fn replace(&self, fiber: effect::Fiber<(), E>) {
         let old = match self {
             Self::Ordinary(cell) => cell
@@ -2095,13 +2188,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> NativeSlot<E, R> {
         Ok(Self {
             scope: self.scope.try_clone()?,
             context: self.context.try_clone()?,
-            selection: self.selection.clone(),
-            classified: self.classified.clone(),
-            selection_start: self.selection_start.clone(),
-            start: self.start.clone(),
-            request: self.request.clone(),
-            inner: self.inner.clone(),
-            output: self.output.clone(),
+            selection: self.selection.try_clone()?,
+            classified: self.classified.try_clone()?,
+            selection_start: self.selection_start.try_clone()?,
+            start: self.start.try_clone()?,
+            request: self.request.try_clone()?,
+            inner: self.inner.try_clone()?,
+            output: self.output.try_clone()?,
         })
     }
 }
@@ -2143,13 +2236,45 @@ impl<E: Send + 'static, R: Send + Sync + 'static> std::ops::Deref for NativeSlot
         }
     }
 }
+/// Paired outer response output handle and receiver produced during native dispatch preparation.
+type NativeDispatchPair<E, R> = (NativeOutput<E, R>, NativeResponseReceiver<E, R>);
+
+/// Deferred-clone owner guard passed to `Scope::fork_unit_with_task_guard` for prepared controls.
+struct ForkControlGuard<E: Send + 'static, R: Send + Sync + 'static>(
+    Result<crate::prepared_request_control::RequestControlRef<E, R>, MemoryError>,
+);
+impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ForkControlGuard<E, R> {
+    fn clone(&self) -> Self {
+        Self(
+            self.0
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(crate::prepared_request_control::RequestControlRef::try_clone),
+        )
+    }
+}
+
+/// Deferred-clone queue guard passed to `Scope::fork_unit_with_task_guard` for prepared requests.
+struct ForkQueueGuard<E: Send + 'static, R: Send + Sync + 'static>(
+    Result<Option<NativeOutput<E, R>>, MemoryError>,
+);
+impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ForkQueueGuard<E, R> {
+    fn clone(&self) -> Self {
+        Self(match &self.0 {
+            Ok(Some(output)) => output.try_clone().map(Some),
+            Ok(None) => Ok(None),
+            Err(error) => Err(*error),
+        })
+    }
+}
+
 fn native_dispatch_output<E: Send + 'static, R: Send + Sync + 'static>(
     channels: Option<(
         crate::prepared_request_control::RequestChannels<E, R>,
         Option<PreparedSemaphorePermit>,
     )>,
     mut state: NativeOutputState<E, R>,
-) -> (NativeOutput<E, R>, NativeResponseReceiver<E, R>) {
+) -> Result<NativeDispatchPair<E, R>, MemoryError> {
     if let Some((channels, queue_permit)) = channels {
         let control = channels.control;
         if let Some(permit) = queue_permit {
@@ -2157,21 +2282,21 @@ fn native_dispatch_output<E: Send + 'static, R: Send + Sync + 'static>(
         }
         let receive = NativeResponseReceiver::Prepared {
             receiver: channels.response_receiver,
-            _owner: control.clone(),
+            _owner: control.try_clone()?,
         };
         state.sender = Some(NativeResponseSender::Prepared(channels.response_sender));
         *control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
         control.add_producer();
-        (NativeOutput::Prepared(control), receive)
+        Ok((NativeOutput::Prepared(control), receive))
     } else {
         let (send, receive) = oneshot::channel();
         state.sender = Some(NativeResponseSender::Ordinary(send));
-        (
+        Ok((
             NativeOutput::Ordinary(Arc::new(Mutex::new(state))),
             NativeResponseReceiver::Ordinary(receive),
-        )
+        ))
     }
 }
 
@@ -2189,6 +2314,10 @@ where
             },
             effect::PreparedCancellationTree::child,
         )
+    }
+
+    const fn is_prepared(&self) -> bool {
+        self.terminal.is_some() || self.request_controls.is_some()
     }
 
     fn native_routing_request(
@@ -2215,6 +2344,12 @@ where
                     return Break((terminal_response(StatusCode::SERVICE_UNAVAILABLE), None));
                 };
                 (routing, request)
+            }
+            (None, None) if self.is_prepared() => {
+                return Break((
+                    admission_refusal(MemoryError::MissingRuntimeStorage, self.overload_reply),
+                    None,
+                ));
             }
             (None, None) => {
                 let routing = match crate::RoutingRequest::from_native(native, cancellation) {
@@ -2246,7 +2381,17 @@ where
         {
             return Break((admission_refusal(error, self.overload_reply), None));
         }
-        request.insert_extension(response_headers.unwrap_or_default());
+        let response_headers = match response_headers {
+            Some(headers) => headers,
+            None if self.is_prepared() => {
+                return Break((
+                    admission_refusal(MemoryError::MissingRuntimeStorage, self.overload_reply),
+                    None,
+                ));
+            }
+            None => ResponseHeaders::default(),
+        };
+        request.insert_extension(response_headers);
         Continue(RequestDisconnect {
             request: match request.try_clone() {
                 Ok(request) => request,
@@ -2335,12 +2480,15 @@ where
             cleanup,
         };
         let ((output, receive), queue_permit) = match channels {
-            Some(channels) => (
-                native_dispatch_output(Some((channels, queue_permit)), state),
-                None,
-            ),
+            Some(channels) => match native_dispatch_output(Some((channels, queue_permit)), state) {
+                Ok(dispatched) => (dispatched, None),
+                Err(error) => return Break((admission_refusal(error, self.overload_reply), None)),
+            },
             // Keep an unused ordinary permit alive in the dispatch caller.
-            None => (native_dispatch_output(None, state), queue_permit),
+            None => match native_dispatch_output(None, state) {
+                Ok(dispatched) => (dispatched, queue_permit),
+                Err(error) => return Break((admission_refusal(error, self.overload_reply), None)),
+            },
         };
         Continue(NativeDispatchPreparation {
             _queue_permit: queue_permit,
@@ -2439,23 +2587,39 @@ where
             Ok(child) => child,
             Err(error) => return (admission_refusal(error, self.overload_reply), None),
         };
-        let (request_storage, response_headers, endpoint_bytes, origin_parts) = match admission {
-            Some(admission) => (
-                admission.request_storage,
-                admission.response_headers,
-                admission.endpoint_bytes,
-                Some((admission.retention, admission.quota, admission.queue_permit)),
-            ),
-            None => (None, None, None, None),
+        let (request_storage, response_headers, endpoint_bytes, fast_dispatch, origin_parts) =
+            match admission {
+                Some(admission) => (
+                    admission.request_storage,
+                    admission.response_headers,
+                    admission.endpoint_bytes,
+                    admission.fast_dispatch,
+                    Some((
+                        admission.retention,
+                        admission.quota,
+                        admission.queue_permit,
+                        admission.fast_origin,
+                    )),
+                ),
+                None => (None, None, None, None, None),
+            };
+        let payload = FastDispatchPayload {
+            cancellation,
+            request_storage,
+            response_headers,
+            endpoint_bytes,
         };
-        native
-            .extensions_mut()
-            .insert(FastDispatchSlot::new(FastDispatchPayload {
-                cancellation,
-                request_storage,
-                response_headers,
-                endpoint_bytes,
-            }));
+        let slot = match fast_dispatch {
+            Some(slot) => FastDispatchSlot::prepared(slot, payload),
+            None if self.is_prepared() => {
+                return (
+                    admission_refusal(MemoryError::MissingRuntimeStorage, self.overload_reply),
+                    None,
+                );
+            }
+            None => FastDispatchSlot::ordinary(payload),
+        };
+        native.extensions_mut().insert(slot);
         let mut response = match tower::ServiceExt::oneshot(router, native).await {
             Ok(response) => response,
             Err(never) => match never {},
@@ -2472,13 +2636,24 @@ where
             response = terminal_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
         let origin = match origin_parts {
-            Some((retention, quota, queue_permit)) if !response.body().is_end_stream() => {
+            Some((retention, quota, queue_permit, fast_origin))
+                if !response.body().is_end_stream() =>
+            {
+                let Some(fast_origin) = fast_origin else {
+                    return (
+                        admission_refusal(MemoryError::MissingRuntimeStorage, self.overload_reply),
+                        None,
+                    );
+                };
                 Some(crate::prepared_transport_body::TransportOrigin::Fast(
-                    Arc::new(crate::prepared_transport_body::FastTransportOrigin {
-                        _retention: retention,
-                        _quota: quota,
-                        _queue_permit: queue_permit,
-                    }),
+                    crate::prepared_transport_body::FastOriginOwner::publish(
+                        fast_origin,
+                        crate::prepared_transport_body::FastTransportOrigin {
+                            _retention: retention,
+                            _quota: quota,
+                            _queue_permit: queue_permit,
+                        },
+                    ),
                 ))
             }
             Some(_) | None => None,
@@ -2487,6 +2662,7 @@ where
     }
 
     /// Retain one outer owner before native route selection and across every response body.
+    #[allow(clippy::too_many_lines)]
     async fn dispatch_native(
         self: Arc<Self>,
         native: http::Request<Body>,
@@ -2517,45 +2693,63 @@ where
                     drop(routing);
                     return (terminal_response(StatusCode::SERVICE_UNAVAILABLE), None);
                 }
-                NativeRoutingOwner::Prepared(control.clone())
+                match control.try_clone() {
+                    Ok(control) => NativeRoutingOwner::Prepared(control),
+                    Err(error) => return (admission_refusal(error, self.overload_reply), None),
+                }
             }
         };
         let fork_owner = match &output {
-            NativeOutput::Prepared(control) => Some((
-                control.clone(),
-                control.retains_queue_permit().then(|| output.clone()),
-            )),
+            NativeOutput::Prepared(control) => {
+                let control_owner = match control.try_clone() {
+                    Ok(control) => control,
+                    Err(error) => return (admission_refusal(error, self.overload_reply), None),
+                };
+                let queue_guard = if control.retains_queue_permit() {
+                    match output.try_clone() {
+                        Ok(guard) => Some(guard),
+                        Err(error) => return (admission_refusal(error, self.overload_reply), None),
+                    }
+                } else {
+                    None
+                };
+                Some((control_owner, queue_guard))
+            }
             NativeOutput::Ordinary(_) => None,
         };
         let task = effect_scope! {
         storage: &self.scopes.value().storage, execution: &self.scopes.value().execution,
         body: move |scope| {
                     let owner = owner.clone();
-                    let output = output.clone();
-                    let routing = routing.clone();
+                    let output = match output.try_clone() {
+                        Ok(output) => output,
+                        Err(error) => return effect_from_result! { once; storage: &owner.scopes.value().storage, result: Err((owner.policy.native_error)(ServerError::Memory(error))), },
+                    };
+                    let routing = match routing.try_clone() {
+                        Ok(routing) => routing,
+                        Err(error) => return effect_from_result! { once; storage: &owner.scopes.value().storage, result: Err((owner.policy.native_error)(ServerError::Memory(error))), },
+                    };
                     let router = router.clone();
-                    crate::endpoint::native_once(move |env: Arc<R>, context| async move {
-                        let routing = routing.take();
-                        let Some(routing) = routing else {
-                            return Exit::Die(Defect::new("native routing owner already consumed"));
-                        };
-                        let cancellation = match routing.cancellation().try_clone() { Ok(token) => token, Err(error) => return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error))) };
-                        let interrupted = match context.cancellation().and_then(Cancellation::try_clone) { Ok(token) => token, Err(error) => return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error))) };
-                        let running =
-                            owner.execute_native(routing, router, scope, output, context, env.clone());
-                        pin!(running);
-                        native_io(env.tokio().clone(),async {select! {exit=&mut running=>exit,()=cancellation.cancelled()=>{let _=interrupted.request();running.await}}}).await
-                    })
+                    let storage = owner.scopes.value().storage.try_clone();
+                    let storage = match storage {
+                        Ok(storage) => storage,
+                        Err(error) => return effect_from_result! { once; storage: &owner.scopes.value().storage, result: Err((owner.policy.native_error)(ServerError::Memory(error))), },
+                    };
+                    crate::endpoint::native_once_in_args(
+                        Some(&storage),
+                        (owner, routing, router, scope, output),
+                        execute_native_witness::<E, R>,
+                    )
                 },
         };
         let fork = match fork_owner {
             Some((control, queue_guard)) => {
-                effect::effect_scope! { fork_unit_with_task_guard; scope: self.scope, program: effect_uninterruptible! { program: task, }, owner: control, guard: queue_guard, }
+                effect::effect_scope! { fork_unit_with_task_guard; scope: self.scope, program: effect_uninterruptible! { storage: &self.scopes.value().storage, program: task, }, owner: ForkControlGuard(Ok(control)), guard: ForkQueueGuard(Ok(queue_guard)), }
             }
             // Successful unit work has no outcome value to retain until shutdown.
             // Keep failures registered for host closure, and cancel active work normally.
             None => {
-                effect::effect_scope! { fork_unit_with_task_guard; scope: self.scope, program: effect_uninterruptible! { program: task, }, owner: (), guard: (), }
+                effect::effect_scope! { fork_unit_with_task_guard; scope: self.scope, program: effect_uninterruptible! { storage: &self.scopes.value().storage, program: task, }, owner: (), guard: (), }
             }
         };
         match effect::effect! {
@@ -2712,6 +2906,12 @@ where
                 let Some(cleanup) = &self.cleanup else {
                     return Exit::Die(effect::LibraryDefect::PreparedConstructionUnbound.into());
                 };
+                let cleanup = match cleanup.try_clone() {
+                    Ok(cleanup) => cleanup,
+                    Err(error) => {
+                        return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                    }
+                };
                 request.insert_extension(crate::body::BodyPoolAccess::<E>(
                     Ok(match pool.try_clone() {
                         Ok(pool) => pool,
@@ -2721,7 +2921,7 @@ where
                             )));
                         }
                     }),
-                    cleanup.clone(),
+                    Ok(cleanup),
                 ));
                 BodySignal::Prepared(signal)
             }
@@ -2805,23 +3005,43 @@ where
         true
     }
 
-    fn native_route_watches(output: &NativeOutput<E, R>) -> Exit<NativeRouteWatches<E, R>, E> {
+    fn native_route_watches(
+        &self,
+        output: &NativeOutput<E, R>,
+    ) -> Exit<NativeRouteWatches<E, R>, E> {
         let (selection, selected, classified, classification) = match output {
             NativeOutput::Prepared(owner) if owner.watches_configured() => {
                 let Some(watches) = owner.take_watches() else {
                     return Exit::Die(effect::LibraryDefect::PreparedConstructionUnbound.into());
                 };
-                let (classification, selection) = owner.watch_producers();
+                let (classification, selection) = match owner.watch_producers() {
+                    Ok(producers) => producers,
+                    Err(error) => {
+                        return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                    }
+                };
+                let selection_owner = match owner.try_clone() {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                    }
+                };
+                let classification_owner = match owner.try_clone() {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                    }
+                };
                 (
                     SelectionSender::Prepared(selection),
                     SelectionReceiver::Prepared {
                         receiver: watches.selection,
-                        _owner: owner.clone(),
+                        _owner: selection_owner,
                     },
                     ClassificationSender::Prepared(classification),
                     ClassificationReceiver::Prepared {
                         receiver: watches.classification,
-                        _owner: owner.clone(),
+                        _owner: classification_owner,
                     },
                 )
             }
@@ -2844,7 +3064,7 @@ where
         })
     }
 
-    fn native_route_gates(output: &NativeOutput<E, R>) -> Exit<NativeRouteGates<E, R>, E> {
+    fn native_route_gates(&self, output: &NativeOutput<E, R>) -> Exit<NativeRouteGates<E, R>, E> {
         let (start, gate, selection_start, selection_gate) = match output {
             NativeOutput::Ordinary(_) => {
                 let (start, gate) = oneshot::channel();
@@ -2860,11 +3080,35 @@ where
                 let Some(gates) = owner.take_gates() else {
                     return Exit::Die(Defect::new("prepared context gates missing"));
                 };
+                let start_owner = match owner.try_clone() {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                    }
+                };
+                let gate_owner = match owner.try_clone() {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                    }
+                };
+                let selection_start_owner = match owner.try_clone() {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                    }
+                };
+                let selection_gate_owner = match owner.try_clone() {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                    }
+                };
                 (
-                    NativeContextSender::Prepared(gates.start, owner.clone()),
-                    NativeContextGate::Prepared(owner.clone(), false),
-                    NativeContextSender::Prepared(gates.selection, owner.clone()),
-                    NativeContextGate::Prepared(owner.clone(), true),
+                    NativeContextSender::Prepared(gates.start, start_owner),
+                    NativeContextGate::Prepared(gate_owner, false),
+                    NativeContextSender::Prepared(gates.selection, selection_start_owner),
+                    NativeContextGate::Prepared(selection_gate_owner, true),
                 )
             }
         };
@@ -3018,12 +3262,15 @@ where
                         "native router owner missing",
                     )));
                 };
-                let program = crate::endpoint::native_once(move |_, _| async move {
-                    match tower::ServiceExt::oneshot(native_router, native).await {
-                        Ok(response) => Exit::Success(response),
-                        Err(error) => match error {},
-                    }
-                });
+                let program = crate::endpoint::native_once_in(
+                    Some(&self.scopes.value().storage),
+                    move |_, _| async move {
+                        match tower::ServiceExt::oneshot(native_router, native).await {
+                            Ok(response) => Exit::Success(response),
+                            Err(error) => match error {},
+                        }
+                    },
+                );
                 match effect::effect! {
                     run_in_context;
                     context: context,
@@ -3066,7 +3313,7 @@ where
             selected,
             classified,
             classification,
-        } = match Self::native_route_watches(output).into_failure() {
+        } = match self.native_route_watches(output).into_failure() {
             Ok(watches) => watches,
             Err(failure) => return failure,
         };
@@ -3075,7 +3322,7 @@ where
             gate,
             selection_start,
             selection_gate,
-        } = match Self::native_route_gates(output).into_failure() {
+        } = match self.native_route_gates(output).into_failure() {
             Ok(gates) => gates,
             Err(failure) => return failure,
         };
@@ -3100,9 +3347,19 @@ where
                 NativeOutput::Ordinary(_) => {
                     NativeInnerDriver::Ordinary(Arc::new(Mutex::new(None)))
                 }
-                NativeOutput::Prepared(control) => NativeInnerDriver::Prepared(control.clone()),
+                NativeOutput::Prepared(control) => match control.try_clone() {
+                    Ok(control) => NativeInnerDriver::Prepared(control),
+                    Err(error) => {
+                        return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                    }
+                },
             },
-            output: output.clone(),
+            output: match output.try_clone() {
+                Ok(output) => output,
+                Err(error) => {
+                    return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                }
+            },
         };
         let vacancy = output
             .lock()
@@ -3147,31 +3404,31 @@ where
             selection_start,
             matched,
         } = work;
-        let mut selection_program =
-            crate::endpoint::native_once(move |root: Arc<R>, decorated| async move {
-                owner
-                    .complete_native_selection(
-                        NativeResponseState {
-                            request,
-                            ready,
-                            routed,
-                            failure,
-                            capacity,
-                        },
-                        (scope, decorated, root),
-                        output,
-                        Some((
-                            slot,
-                            NativeSelectionGates {
-                                selected,
-                                start,
-                                selection_start,
-                            },
-                        )),
-                        matched,
-                    )
-                    .await
-            });
+        let mut selection_program = crate::endpoint::native_once_in_args(
+            Some(&self.scopes.value().storage),
+            (
+                owner,
+                NativeResponseState {
+                    request,
+                    ready,
+                    routed,
+                    failure,
+                    capacity,
+                },
+                scope,
+                output,
+                Some((
+                    slot,
+                    NativeSelectionGates {
+                        selected,
+                        start,
+                        selection_start,
+                    },
+                )),
+                matched,
+            ),
+            complete_selection_witness::<E, R>,
+        );
         if capacity.is_none()
             && let Some(decorated_request) = decorated_request
         {
@@ -3497,9 +3754,19 @@ where
     ) -> Exit<NativeCompletionCaptures<E, R>, E> {
         let body_state = match output {
             NativeOutput::Ordinary(_) => BodySignalState::Ordinary(Arc::new(Mutex::new(None))),
-            NativeOutput::Prepared(control) => BodySignalState::PreparedOuter(control.body_state()),
+            NativeOutput::Prepared(control) => match control.body_state() {
+                Ok(state) => BodySignalState::PreparedOuter(state),
+                Err(error) => {
+                    return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                }
+            },
         };
-        let final_state = body_state.clone();
+        let final_state = match body_state.try_clone() {
+            Ok(state) => state,
+            Err(error) => {
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         let response_request = match request.try_clone() {
             Ok(request) => request,
             Err(error) => {
@@ -3518,15 +3785,30 @@ where
         } else {
             Some(self.response_hooks.clone())
         };
-        let observation_output = output.clone();
-        let terminal_output = output.clone();
+        let observation_output = match output.try_clone() {
+            Ok(output) => output,
+            Err(error) => {
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
+        let terminal_output = match output.try_clone() {
+            Ok(output) => output,
+            Err(error) => {
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         let close_scope = match scope.try_clone() {
             Ok(scope) => scope,
             Err(error) => {
                 return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
             }
         };
-        let inner = slot.map(|slot| slot.inner.clone());
+        let inner = match slot.map(|slot| slot.inner.try_clone()).transpose() {
+            Ok(inner) => inner,
+            Err(error) => {
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         let response_limits = self.response_limits;
         Exit::Success(NativeCompletionCaptures {
             body_state,
@@ -3544,6 +3826,7 @@ where
     }
 
     fn native_completion_program(
+        &self,
         captures: NativeCompletionCaptures<E, R>,
         outcomes: NativeSelectionOutcomes<E>,
         scope: Scope<E>,
@@ -3569,71 +3852,30 @@ where
             failure,
             capacity,
         } = outcomes;
-        let complete = crate::endpoint::native_once(
-            move |environment: Arc<R>, decorated| async move {
-                if let Some(start) = start {
-                    start.send(decorated.clone());
-                }
-                let mut exit = finish_native_response(
-                    NativeResponseState {
-                        request: response_input,
-                        ready,
-                        routed,
-                        failure,
-                        capacity,
-                    },
-                    (scope, &decorated, environment.clone()),
-                    output,
-                    body_state,
-                    policy.clone(),
-                    hooks,
-                    response_limits,
-                )
-                .await;
-                record_native_delivery(&mut exit, &response_request, &final_state, &policy);
-                let NativeSelectionCleanup {
-                    mut prepared_completion,
-                    has_prepared_cleanup,
-                    has_prepared_observers,
-                } = match join_native_endpoint(
-                    &mut exit,
-                    inner.as_ref(),
-                    &observation_output,
+        let complete = crate::endpoint::native_once_in_args(
+            Some(&self.scopes.value().storage),
+            (
+                NativeResponseState {
+                    request: response_input,
+                    ready,
+                    routed,
+                    failure,
                     capacity,
-                    &policy,
-                    (&decorated, &environment),
-                )
-                .await
-                .into_failure()
-                {
-                    Ok(cleanup) => cleanup,
-                    Err(failure) => return failure,
-                };
-                let closed = effect::effect! {
-                    run_in_context;
-                    context: decorated,
-                    program: effect_uninterruptible! { program: effect::effect_scope! { close_owned; scope: close_scope, }, },
-                    environment: environment.clone(),
-                }
-                    .await;
-                if let Some(completion) = &mut prepared_completion {
-                    completion.append_cleanup(closed);
-                } else {
-                    exit = combine_completion(exit, closed);
-                }
-                observe_native_completion(
-                    exit,
-                    NativeSelectionCleanup {
-                        prepared_completion,
-                        has_prepared_cleanup,
-                        has_prepared_observers,
-                    },
-                    &final_state,
-                    (&observation_output, &policy, &response_request),
-                    (&decorated, &environment),
-                )
-                .await
-            },
+                },
+                scope,
+                output,
+                body_state,
+                final_state,
+                response_request,
+                policy,
+                hooks,
+                observation_output,
+                close_scope,
+                inner,
+                response_limits,
+                start,
+            ),
+            finish_native_witness::<E, R>,
         );
         (complete, terminal_output)
     }
@@ -3659,6 +3901,23 @@ where
                 return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
             }
         };
+        let request_cancelled = match request_cancel.try_cancelled() {
+            Ok(wait) => wait,
+            Err(error) => {
+                if selected_request {
+                    let _ = cancellation.request();
+                }
+                let terminal = terminal_output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .installed_terminal
+                    .take();
+                if let Some(terminal) = terminal {
+                    terminal.retain_terminal();
+                }
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         let reactor = environment.tokio().clone();
         let running = native_io(reactor, async {
             if selected_request {
@@ -3674,7 +3933,15 @@ where
             }
         });
         pin!(running);
-        let exit = select! {exit=&mut running=>exit,()=request_cancel.cancelled()=>{if selected_request{let _=cancellation.request();}running.await}};
+        let exit = select! {
+            exit = &mut running => exit,
+            () = request_cancelled => {
+                if selected_request {
+                    let _ = cancellation.request();
+                }
+                running.await
+            }
+        };
         let terminal = terminal_output
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3788,7 +4055,7 @@ where
             Ok(captures) => captures,
             Err(failure) => return failure,
         };
-        let (mut complete, terminal_output) = Self::native_completion_program(
+        let (mut complete, terminal_output) = self.native_completion_program(
             captures,
             NativeSelectionOutcomes {
                 ready,
@@ -3883,6 +4150,10 @@ where
                 Ok(pool) => pool,
                 Err(error) => return Break(refuse(*error)),
             };
+            let cleanup = match &pool.1 {
+                Ok(cleanup) => cleanup,
+                Err(error) => return Break(refuse(*error)),
+            };
             if !first_resources {
                 let outer_signal = match &outer.0 {
                     Ok(signal) => signal,
@@ -3892,11 +4163,11 @@ where
                     Ok(wait) => wait,
                     Err(error) => return Break(refuse(error)),
                 };
-                let first = match body_pool.reserve_reply(&pool.1) {
+                let first = match body_pool.reserve_reply(cleanup) {
                     Ok(vacancy) => vacancy,
                     Err(error) => return Break(refuse(error)),
                 };
-                let second = match body_pool.reserve_reply(&pool.1) {
+                let second = match body_pool.reserve_reply(cleanup) {
                     Ok(vacancy) => vacancy,
                     Err(error) => return Break(refuse(error)),
                 };
@@ -4053,9 +4324,14 @@ where
         resources: EndpointDispatchResources,
     ) -> http::Response<Body> {
         let refuse = |error| admission_refusal(error, resources.on_capacity);
+        let response_headers = match fast.response_headers {
+            Some(headers) => headers,
+            None if self.is_prepared() => return refuse(MemoryError::MissingRuntimeStorage),
+            None => ResponseHeaders::default(),
+        };
         {
             let extensions = native.extensions_mut();
-            extensions.insert(fast.response_headers.unwrap_or_default());
+            extensions.insert(response_headers);
             extensions.insert(RouteKind::Endpoint);
             extensions.insert(metadata);
         }
@@ -4064,6 +4340,7 @@ where
                 Request::from_reserved_native(native, fast.cancellation, reservation)
             }
             (Some(pool), None) => Request::try_from_native_in(native, fast.cancellation, pool),
+            (None, _) if self.is_prepared() => Err(MemoryError::MissingRuntimeStorage),
             (None, _) => Request::from_native(native, fast.cancellation),
         };
         let request = match request {
@@ -4370,6 +4647,15 @@ where
         if selected_request && request_cancel.is_requested() {
             let _ = environment.cancellation().request();
         }
+        let request_cancelled = match request_cancel.try_cancelled() {
+            Ok(wait) => wait,
+            Err(error) => {
+                if selected_request {
+                    let _ = environment.cancellation().request();
+                }
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         let reactor = environment.tokio().clone();
         let run_env = Arc::clone(environment);
         let run = native_io(reactor, async {
@@ -4395,7 +4681,7 @@ where
         select! {
             biased;
             exit = &mut run => exit,
-            () = request_cancel.cancelled() => {
+            () = request_cancelled => {
                 if selected_request {
                     let _ = environment.cancellation().request();
                 }
@@ -4415,9 +4701,39 @@ where
         on_error: Arc<ErrorRenderer<E, R>>,
         disconnected: &mut RequestDisconnect,
     ) -> http::Response<Body> {
-        let (send, receive) = oneshot::channel::<http::Response<Body>>();
-        let sender = Arc::new(Mutex::new(Some(send)));
-        let reply_slot = Arc::new(Mutex::new(Some(reply)));
+        enum FastDeferredReceive {
+            Ordinary(oneshot::Receiver<http::Response<Body>>),
+            Prepared(effect::PreparedReceiver<http::Response<Body>>),
+        }
+        impl FastDeferredReceive {
+            async fn recv(self) -> Result<http::Response<Body>, ()> {
+                match self {
+                    Self::Ordinary(rx) => rx.await.map_err(|_| ()),
+                    Self::Prepared(rx) => rx.await.map_err(|_| ()),
+                }
+            }
+        }
+        let (handoff, receive) = if self.is_prepared() {
+            let Some(controls) = self.request_controls.as_deref() else {
+                return admission_refusal(MemoryError::MissingRuntimeStorage, self.overload_reply);
+            };
+            match controls.reserve_fast_deferred(reply) {
+                Ok((owner, rx)) => (
+                    FastDeferredHandoff::Prepared(owner),
+                    FastDeferredReceive::Prepared(rx),
+                ),
+                Err((error, _)) => return admission_refusal(error, self.overload_reply),
+            }
+        } else {
+            let (send, receive) = oneshot::channel::<http::Response<Body>>();
+            (
+                FastDeferredHandoff::Ordinary {
+                    reply: Arc::new(Mutex::new(Some(reply))),
+                    sender: Arc::new(Mutex::new(Some(send))),
+                },
+                FastDeferredReceive::Ordinary(receive),
+            )
+        };
         let owner = self.clone();
         let response_hooks = self.response_hooks.clone();
         let policy = self.policy.clone();
@@ -4425,291 +4741,48 @@ where
             storage: &self.scopes.value().storage,
             execution: &self.scopes.value().execution,
             body: move |scope| {
-                let reply_slot = Arc::clone(&reply_slot);
-                let sender = Arc::clone(&sender);
+                let handoff = match handoff.try_clone() {
+                    Ok(handoff) => handoff,
+                    Err(error) => {
+                        return effect_from_result! {
+                            once; storage: &owner.scopes.value().storage,
+                            result: Err((policy.native_error)(ServerError::Memory(error))),
+                        };
+                    }
+                };
                 let request = request.try_clone();
                 let policy = policy.clone();
                 let response_hooks = response_hooks.clone();
                 let on_error = on_error.clone();
                 let owner = owner.clone();
-                crate::endpoint::native_once(move |env: Arc<R>, context| async move {
-                    let request = match request {
-                        Ok(request) => request,
-                        Err(error) => {
-                            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
-                        }
-                    };
-                    let Some(mut reply) = reply_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    else {
-                        return Exit::Die(Defect::static_message("fast deferred reply consumed"));
-                    };
-                    if let Err(limit) =
-                        apply_request_response_headers(&request, &mut reply.headers)
-                    {
-                        let err = (policy.native_error)(ServerError::OutputLimit(limit));
-                        let recovered = effect::effect! {
-                            run_in_context;
-                            context: context,
-                            program: on_error(err),
-                            environment: env.clone(),
-                        }
-                        .await;
-                        match recovered {
-                            Exit::Success(next) => reply = next,
-                            Exit::Fail(e) => return Exit::Fail(e),
-                            Exit::Die(d) => return Exit::Die(d),
-                            Exit::Interrupted => return Exit::Interrupted,
-                            Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
-                        }
-                    }
-                    let prepare_request = match request.try_clone() {
-                        Ok(request) => request,
-                        Err(error) => {
-                            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
-                        }
-                    };
-                    let prepare_scope = match scope.try_clone() {
-                        Ok(scope) => scope,
-                        Err(error) => {
-                            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
-                        }
-                    };
-                    let prepared = effect::effect! {
-                        run_in_context;
-                        context: context,
-                        program: reply.prepare(
-                            prepare_request,
-                            prepare_scope,
-                            policy.body,
-                            policy.native_error.clone(),
-                            None,
-                        ),
-                        environment: env.clone(),
-                    }
-                    .await;
-                    let mut prepared = match prepared {
-                        Exit::Success(prepared) => prepared,
-                        Exit::Fail(error) => {
-                            let recovered = effect::effect! {
-                                run_in_context;
-                                context: context,
-                                program: on_error(error),
-                                environment: env.clone(),
-                            }
-                            .await;
-                            let Exit::Success(fallback_reply) = recovered else {
-                                return Exit::Success(());
-                            };
-                            let req2 = match request.try_clone() {
-                                Ok(req) => req,
-                                Err(err) => {
-                                    return Exit::Fail((policy.native_error)(ServerError::Memory(
-                                        err,
-                                    )));
-                                }
-                            };
-                            let scope2 = match scope.try_clone() {
-                                Ok(s) => s,
-                                Err(err) => {
-                                    return Exit::Fail((policy.native_error)(ServerError::Memory(
-                                        err,
-                                    )));
-                                }
-                            };
-                            match effect::effect! {
-                                run_in_context;
-                                context: context,
-                                program: fallback_reply.prepare(
-                                    req2,
-                                    scope2,
-                                    policy.body,
-                                    policy.native_error.clone(),
-                                    None,
-                                ),
-                                environment: env.clone(),
-                            }
-                            .await
-                            {
-                                Exit::Success(prepared) => prepared,
-                                Exit::Fail(e) => return Exit::Fail(e),
-                                Exit::Die(d) => return Exit::Die(d),
-                                Exit::Interrupted => return Exit::Interrupted,
-                                Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
-                            }
-                        }
-                        Exit::Die(d) => return Exit::Die(d),
-                        Exit::Interrupted => return Exit::Interrupted,
-                        Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
-                    };
-                    let produces = request.with_extensions(|extensions| {
-                        extensions
-                            .get::<crate::Registration>()
-                            .map_or_default(|meta| meta.produces.clone())
-                    });
-                    if let Some(actual) = prepared.response.headers().get(http::header::CONTENT_TYPE)
-                        && !produces.is_empty()
-                        && !produces
-                            .iter()
-                            .any(|expected| media_matches(expected, actual))
-                    {
-                        return Exit::Fail((policy.native_error)(ServerError::Invalid(
-                            "response content type not registered in produces".into(),
-                        )));
-                    }
-                    #[cfg(feature = "websocket")]
-                    let pending_upgrade = match retain_pending_upgrade(&prepared.response) {
-                        Ok(pending) => pending,
-                        Err(error) => {
-                            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
-                        }
-                    };
-                    #[cfg(feature = "websocket")]
-                    let pending_upgrade =
-                        std::mem::DropGuard::new(pending_upgrade, cancel_unstarted_upgrade);
-                    let mut response = Some(prepared.response);
-                    let mut finish = Some(prepared.finish);
-                    let mut replaced_producer = false;
-                    for hook in response_hooks.iter() {
-                        let hook_request = match request.try_clone() {
-                            Ok(request) => request,
-                            Err(error) => {
-                                return Exit::Fail((policy.native_error)(ServerError::Memory(
-                                    error,
-                                )));
-                            }
+                let storage = match owner.scopes.value().storage.try_clone() {
+                    Ok(storage) => storage,
+                    Err(error) => {
+                        return effect_from_result! {
+                            once; storage: &owner.scopes.value().storage,
+                            result: Err((policy.native_error)(ServerError::Memory(error))),
                         };
-                        let Some(current) = response.take() else {
-                            return Exit::Die(Defect::static_message(
-                                "fast deferred response missing",
-                            ));
-                        };
-                        match effect::effect! {
-                            run_in_context;
-                            context: context,
-                            program: hook(hook_request, current),
-                            environment: env.clone(),
-                        }
-                        .await
-                        {
-                            Exit::Success(next) => response = Some(next),
-                            Exit::Fail(error) => {
-                                let recovered = effect::effect! {
-                                    run_in_context;
-                                    context: context,
-                                    program: on_error(error),
-                                    environment: env.clone(),
-                                }
-                                .await;
-                                let Exit::Success(fallback_reply) = recovered else {
-                                    return Exit::Success(());
-                                };
-                                let req2 = match request.try_clone() {
-                                    Ok(req) => req,
-                                    Err(err) => {
-                                        return Exit::Fail((policy.native_error)(
-                                            ServerError::Memory(err),
-                                        ));
-                                    }
-                                };
-                                let scope2 = match scope.try_clone() {
-                                    Ok(s) => s,
-                                    Err(err) => {
-                                        return Exit::Fail((policy.native_error)(
-                                            ServerError::Memory(err),
-                                        ));
-                                    }
-                                };
-                                match effect::effect! {
-                                    run_in_context;
-                                    context: context,
-                                    program: fallback_reply.prepare(
-                                        req2,
-                                        scope2,
-                                        policy.body,
-                                        policy.native_error.clone(),
-                                        None,
-                                    ),
-                                    environment: env.clone(),
-                                }
-                                .await
-                                {
-                                    Exit::Success(next_prepared) => {
-                                        response = Some(next_prepared.response);
-                                        finish = Some(next_prepared.finish);
-                                        prepared.completion = next_prepared.completion;
-                                        replaced_producer = true;
-                                    }
-                                    Exit::Fail(e) => return Exit::Fail(e),
-                                    Exit::Die(d) => return Exit::Die(d),
-                                    Exit::Interrupted => return Exit::Interrupted,
-                                    Exit::FinalizationFailed(f) => {
-                                        return Exit::FinalizationFailed(f);
-                                    }
-                                }
-                                break;
-                            }
-                            Exit::Die(d) => return Exit::Die(d),
-                            Exit::Interrupted => return Exit::Interrupted,
-                            Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
-                        }
                     }
-                    let _ = replaced_producer;
-                    let Some(mut response) = response.take() else {
-                        return Exit::Die(Defect::static_message("fast deferred response missing"));
-                    };
-                    #[cfg(feature = "websocket")]
-                    let publishes_upgrade = reconcile_pending_upgrade(
-                        pending_upgrade.as_ref(),
-                        &response,
-                        replaced_producer,
-                        &mut finish,
-                    );
-                    if owner.apply_fast_response_limits(&mut response, None).is_err() {
-                        #[cfg(feature = "websocket")]
-                        if publishes_upgrade && let Some(pending) = &*pending_upgrade {
-                            pending.cancel_unstarted();
-                        }
-                        drop(finish);
-                        drop(response);
-                        return Exit::Success(());
-                    }
-                    prepared.completion.arm();
-                    let tx = sender
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take();
-                    if let Some(tx) = tx
-                        && tx.send(response).is_err()
-                    {
-                        #[cfg(feature = "websocket")]
-                        if publishes_upgrade && let Some(pending) = &*pending_upgrade {
-                            pending.cancel_unstarted();
-                            finish = None;
-                        }
-                        let _ = request.cancellation().request();
-                    }
-                    match finish {
-                        Some(work) => {
-                            effect::effect! {
-                                run_in_context;
-                                context: context,
-                                program: work,
-                                environment: env,
-                            }
-                            .await
-                        }
-                        None => Exit::Success(()),
-                    }
-                })
+                };
+                crate::endpoint::native_once_in_args(
+                    Some(&storage),
+                    (
+                        owner,
+                        handoff,
+                        request,
+                        scope,
+                        policy,
+                        response_hooks,
+                        on_error,
+                    ),
+                    fast_deferred_reply_witness::<E, R>,
+                )
             },
         };
         let fork = effect::effect_scope! {
             fork_unit_with_task_guard;
             scope: self.scope,
-            program: effect_uninterruptible! { program: task, },
+            program: effect_uninterruptible! { storage: &self.scopes.value().storage, program: task, },
             owner: (),
             guard: (),
         };
@@ -4723,7 +4796,7 @@ where
         if !matches!(admitted, Exit::Success(_)) {
             return terminal_response(StatusCode::SERVICE_UNAVAILABLE);
         }
-        match receive.await {
+        match receive.recv().await {
             Ok(mut response) => {
                 #[cfg(feature = "websocket")]
                 if let Some(pending) = response
@@ -4742,7 +4815,7 @@ where
                 response.extensions_mut().insert(FastEndpointHandled);
                 response
             }
-            Err(_) => terminal_response(StatusCode::INTERNAL_SERVER_ERROR),
+            Err(()) => terminal_response(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
 
@@ -4756,14 +4829,16 @@ where
         captures: crate::Captures,
         mut resources: EndpointDispatchResources,
     ) -> http::Response<Body> {
-        if let Some(fast) = native
-            .extensions_mut()
-            .remove::<FastDispatchSlot>()
-            .and_then(|slot| slot.take())
-        {
-            return self
-                .dispatch_fast(native, fast, select, metadata, captures, resources)
-                .await;
+        if let Some(slot) = native.extensions_mut().remove::<FastDispatchSlot>() {
+            match slot.take() {
+                Ok(Some(fast)) => {
+                    return self
+                        .dispatch_fast(native, fast, select, metadata, captures, resources)
+                        .await;
+                }
+                Ok(None) => {}
+                Err(error) => return admission_refusal(error, resources.on_capacity),
+            }
         }
         let InnerDispatch {
             slot,
@@ -4793,7 +4868,11 @@ where
                 }
             }
         };
-        classify_endpoint_request(&request, metadata, captures);
+        if let Err(error) =
+            classify_endpoint_request(&request, metadata, captures, self.is_prepared())
+        {
+            return refuse(error);
+        }
         let owner = self.clone();
         let request_for_work = match request.try_clone() {
             Ok(request) => request,
@@ -4803,24 +4882,18 @@ where
             Ok(slot) => slot,
             Err(error) => return refuse(error),
         };
-        let program = crate::endpoint::native_once(move |env: Arc<R>, context| async move {
-            let disconnected = match request_for_work.cancellation().try_clone() {
-                Ok(token) => token,
-                Err(error) => {
-                    return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error)));
-                }
-            };
-            let interrupted = match context.cancellation().and_then(Cancellation::try_clone) {
-                Ok(token) => token,
-                Err(error) => {
-                    return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error)));
-                }
-            };
-            native_io(env.tokio().clone(), async move {
-                let executing = owner.execute(request_for_work, endpoint, output, context,work_slot,publications); pin!(executing);
-                select! { exit = &mut executing => exit, () = disconnected.cancelled() => { let _ = interrupted.request(); executing.await } }
-            }).await
-        });
+        let program = crate::endpoint::native_once_in_args(
+            Some(&self.scopes.value().storage),
+            (
+                owner,
+                request_for_work,
+                endpoint,
+                output,
+                work_slot,
+                publications,
+            ),
+            execute_endpoint_witness::<E, R>,
+        );
         let context = slot
             .as_ref()
             .map_or_else(|| self.context.clone(), |slot| slot.context.clone());
@@ -4857,9 +4930,12 @@ where
         }
     }
     /// Resolve selected R, await one request-owned scope, then invoke terminal observers once.
-    fn selection_failure_endpoint(failure: Exit<(), E>) -> Endpoint<E, R> {
+    fn selection_failure_endpoint(
+        failure: Exit<(), E>,
+        storage: &effect::EffectConstruction<R, E>,
+    ) -> Endpoint<E, R> {
         endpoint! {
-            effect: crate::endpoint::native_once(move |_, _| async move {
+            effect: crate::endpoint::native_once_in(Some(storage), move |_, _| async move {
             match failure {
                 Exit::Success(()) => Exit::Die(Defect::new("invalid selection failure")),
                 Exit::Fail(error) => Exit::Fail(error),
@@ -4887,7 +4963,12 @@ where
                 return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
             }
         });
-        let gate = slot.selection_start.take();
+        let gate = match slot.selection_start.take() {
+            Ok(gate) => gate,
+            Err(error) => {
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         Exit::Success(match gate {
             Some(gate) => match gate.await {
                 Ok(context) => context,
@@ -4924,7 +5005,12 @@ where
             environment: selected.clone(),
             selected: selected_request,
         });
-        let start = slot.start.take();
+        let start = match slot.start.take() {
+            Ok(start) => start,
+            Err(error) => {
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         Exit::Success(match start {
             Some(start) => match start.await {
                 Ok(context) => context,
@@ -4950,18 +5036,28 @@ where
             input_error,
             endpoint_body,
         } = captures;
+        let reply_scopes = match child_scopes.try_clone() {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                return effect_from_result! { once; storage: &child_scopes.value().storage, result: Err((policy.native_error)(ServerError::Memory(error))), };
+            }
+        };
         effect_scope! {
         storage: &child_scopes.value().storage, execution: &child_scopes.value().execution,
         body: move |endpoint_scope| {
-                        let delivery_scope = match endpoint_scope.try_clone() { Ok(scope) => scope, Err(error) => return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), } };
+                        let storage = &reply_scopes.value().storage;
+                        let delivery_scope = match endpoint_scope.try_clone() { Ok(scope) => scope, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
+                        let delivery_output = match output.try_clone() { Ok(output) => output, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
+                        let delivery_state = match state.try_clone() { Ok(state) => state, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
+                        let delivery_storage = match storage.try_clone() { Ok(storage) => Some(storage), Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
                         let continuation = match reply_continuation(ReplyDelivery {
-                            request: match endpoint_request.try_clone() { Ok(request) => request, Err(error) => return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), } }, scope: delivery_scope,
-                            policy: policy.clone(), output: output.clone(), state: state.clone(),
+                            request: match endpoint_request.try_clone() { Ok(request) => request, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } }, scope: delivery_scope,
+                            policy: policy.clone(), output: delivery_output, state: delivery_state, storage: delivery_storage,
                         }) {
                             Ok(continuation) => continuation,
                             Err(error) => {
                                 let error = (policy.native_error)(ServerError::Memory(error));
-                                return effect_from_result! { once; result: Err(error), };
+                                return effect_from_result! { once; storage: storage, result: Err(error), };
                             }
                         };
                         let accepts = endpoint_request.with_extensions(|extensions| {
@@ -4976,21 +5072,21 @@ where
                                     .iter()
                                     .any(|expected| media_matches(expected, actual)),
                                 Ok(None) => false,
-                                Err(error) => return effect_from_result! { once; result: Err(input_error(error)), },
+                                Err(error) => return effect_from_result! { once; storage: storage, result: Err(input_error(error)), },
                             };
                             if !checked {
                                 return effect_from_result! {
-                                    once; result: Err(input_error(ServerError::Invalid(
+                                    once; storage: storage, result: Err(input_error(ServerError::Invalid(
                                         "request content type not registered in accepts".into(),
                                     ))),
                                 };
                             }
                         }
                         effect! {
-         bind;
-         program: endpoint_body.program(endpoint_scope),
-         body: move |reply| continuation.invoke(reply),
-         }
+                            bind; storage: storage,
+                            program: endpoint_body.program(endpoint_scope, Some(storage), &policy.native_error),
+                            body: move |reply| continuation.invoke(reply),
+                        }
                     },
         }
     }
@@ -5010,31 +5106,33 @@ where
         effect_scope! {
         storage: &self.scopes.value().storage, execution: &self.scopes.value().execution,
         body: move |scope| {
-                    let request = match boundary_request.try_clone() { Ok(request) => request, Err(error) => return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), } };
-                    let output = native_output.clone();
+                    let storage = &child_scopes.value().storage;
+                    let request = match boundary_request.try_clone() { Ok(request) => request, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
+                    let output = match native_output.try_clone() { Ok(output) => output, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
                     let policy = policy.clone();
-                    let state = body_state.clone();
+                    let state = match body_state.try_clone() { Ok(state) => state, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
                     let response_scope = scope;
-                    let response_request = match request.try_clone() { Ok(request) => request, Err(error) => return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), } };
-                    let response_output = output.clone();
+                    let response_request = match request.try_clone() { Ok(request) => request, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
+                    let response_output = match output.try_clone() { Ok(output) => output, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
                     let response_policy = policy.clone();
-                    let response_state = state.clone();
+                    let response_state = match state.try_clone() { Ok(state) => state, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
+                    let response_storage = match storage.try_clone() { Ok(storage) => Some(storage), Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
                     let continuation = match reply_continuation(ReplyDelivery {
                         request: response_request, scope: response_scope, policy: response_policy,
-                        output: response_output, state: response_state,
+                        output: response_output, state: response_state, storage: response_storage,
                     }) {
                         Ok(continuation) => continuation,
                         Err(error) => {
                             let error = (policy.native_error)(ServerError::Memory(error));
-                            return effect_from_result! { once; result: Err(error), };
+                            return effect_from_result! { once; storage: storage, result: Err(error), };
                         }
                     };
                     request.insert_extension(continuation.downgrade());
                     // A downstream endpoint scope closes before outer after/on-exit stages.
                     // Its reply still awaits native delivery within this same scope.
-                    let endpoint_request = match request.try_clone() { Ok(request) => request, Err(error) => return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), } };
-                    let recovery_output = output.clone();
-                    let endpoint_body = endpoint_body.clone();
+                    let endpoint_request = match request.try_clone() { Ok(request) => request, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
+                    let recovery_output = match output.try_clone() { Ok(output) => output, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
+                    let endpoint_body = match endpoint_body.try_clone() { Ok(body) => body, Err(error) => return effect_from_result! { once; storage: storage, result: Err((policy.native_error)(ServerError::Memory(error))), } };
                     let input_error = policy.native_error.clone();
                     let pipeline_error = policy.native_error.clone();
                     let pipeline_run = match &output {
@@ -5047,7 +5145,7 @@ where
                         Ok(program) => program,
                         Err(error) => {
                             let error = pipeline_error(ServerError::Memory(error));
-                            effect_from_result! { once; result: Err(error), }
+                            effect_from_result! { once; storage: storage, result: Err(error), }
                         }
                     };
                     effect_recover! {
@@ -5058,16 +5156,19 @@ where
                         }
                         let continuation = continuation.clone();
                         effect! {
-         bind;
-         program: on_error(error),
-         body: move |reply| continuation.invoke(reply),
-         }
+                            bind;
+                            program: on_error(error),
+                            body: move |reply| continuation.invoke(reply),
+                        }
                     }, }
                 },
         }
     }
 
-    fn ordinary_completion_program(captures: OrdinaryCompletionWork<E, R>) -> Effect<(), E, R> {
+    fn ordinary_completion_program(
+        &self,
+        captures: OrdinaryCompletionWork<E, R>,
+    ) -> Effect<(), E, R> {
         let OrdinaryCompletionWork {
             work,
             policy,
@@ -5077,42 +5178,18 @@ where
             outer_owned,
         } = captures;
 
-        crate::endpoint::native_once(move |selected: Arc<R>, context| async move {
-            let exit = effect::effect! {
-                run_in_context;
-                context: context,
-                program: work,
-                environment: selected.clone(),
-            }
-            .await;
-            if outer_owned {
-                return exit;
-            }
-            let body = final_state.outcome();
-            let committed = completion_output.is_none();
-            let completion = RequestCompletion {
-                exit,
-                body,
-                committed,
-            };
-            let observations = policy
-                .observers
-                .iter()
-                .map(|observe| observe(&selected, &observation_request, &completion))
-                .collect::<Vec<_>>();
-            let mut exit = completion.exit;
-            for observation in observations {
-                let observed = effect::effect! {
-                    run_in_context;
-                    context: context,
-                    program: effect_uninterruptible! { program: observation, },
-                    environment: selected.clone(),
-                }
-                .await;
-                exit = combine_completion(exit, observed);
-            }
-            exit
-        })
+        crate::endpoint::native_once_in_args(
+            Some(&self.scopes.value().storage),
+            (
+                work,
+                policy,
+                final_state,
+                observation_request,
+                completion_output,
+                outer_owned,
+            ),
+            ordinary_completion_witness::<E, R>,
+        )
     }
 
     fn build_ordinary_completion(
@@ -5130,11 +5207,19 @@ where
         let policy = self.policy.clone();
         let body_state = match output {
             InnerOutput::Ordinary(_) => BodySignalState::Ordinary(Arc::new(Mutex::new(None))),
-            InnerOutput::Prepared(producer) => {
-                BodySignalState::PreparedInner(producer.body_state())
+            InnerOutput::Prepared(producer) => match producer.body_state() {
+                Ok(state) => BodySignalState::PreparedInner(state),
+                Err(error) => {
+                    return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                }
+            },
+        };
+        let final_state = match body_state.try_clone() {
+            Ok(state) => state,
+            Err(error) => {
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
             }
         };
-        let final_state = body_state.clone();
         let boundary_request = match request.try_clone() {
             Ok(request) => request,
             Err(error) => {
@@ -5143,7 +5228,12 @@ where
         };
         let middleware = self.middleware.clone();
         let endpoint_middleware = std::mem::replace(&mut endpoint.pipeline, pipeline! {});
-        let native_output = output.clone();
+        let native_output = match output.try_clone() {
+            Ok(output) => output,
+            Err(error) => {
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         let child_scopes = match self.scopes.try_clone() {
             Ok(scopes) => scopes,
             Err(error) => {
@@ -5168,8 +5258,13 @@ where
                 return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
             }
         };
-        let completion_output = output.clone();
-        let complete = Self::ordinary_completion_program(OrdinaryCompletionWork {
+        let completion_output = match output.try_clone() {
+            Ok(output) => output,
+            Err(error) => {
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
+        let complete = self.ordinary_completion_program(OrdinaryCompletionWork {
             work,
             policy,
             final_state,
@@ -5184,7 +5279,7 @@ where
         endpoint: &Endpoint<E, R>,
         slot: Option<&NativeSlotOwner<E, R>>,
         selected_request: bool,
-    ) -> NativeEndpointBody<E, R> {
+    ) -> Result<NativeEndpointBody<E, R>, MemoryError> {
         if selected_request
             && let Some(slot) = slot
             && slot
@@ -5194,9 +5289,9 @@ where
                 .admission
                 .is_some()
         {
-            NativeEndpointBody::Prepared(slot.output.clone())
+            Ok(NativeEndpointBody::Prepared(slot.output.try_clone()?))
         } else {
-            NativeEndpointBody::Registered(endpoint.body.clone())
+            Ok(NativeEndpointBody::Registered(endpoint.body.clone()))
         }
     }
 
@@ -5225,6 +5320,7 @@ where
     }
 
     async fn run_ordinary_completion(
+        &self,
         selected: Arc<R>,
         context: &NativeContext,
         complete: Effect<(), E, R>,
@@ -5232,6 +5328,15 @@ where
         request_cancellation: &Cancellation,
         selected_request: bool,
     ) -> Exit<(), E> {
+        let request_cancelled = match request_cancellation.try_cancelled() {
+            Ok(wait) => wait,
+            Err(error) => {
+                if selected_request {
+                    let _ = cancellation.request();
+                }
+                return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         let reactor = selected.tokio().clone();
         let run = native_io(reactor, async {
             if selected_request {
@@ -5247,7 +5352,15 @@ where
             }
         });
         pin!(run);
-        select! { exit = &mut run => exit, () = request_cancellation.cancelled() => { if selected_request { let _ = cancellation.request(); } run.await } }
+        select! {
+            exit = &mut run => exit,
+            () = request_cancelled => {
+                if selected_request {
+                    let _ = cancellation.request();
+                }
+                run.await
+            }
+        }
     }
 
     fn retain_execution_cancellation(
@@ -5307,10 +5420,15 @@ where
             let Some(failure) = selection_failure else {
                 break 'selected_endpoint endpoint;
             };
-            Self::selection_failure_endpoint(failure)
+            Self::selection_failure_endpoint(failure, &self.scopes.value().storage)
         };
         let endpoint_body =
-            Self::ordinary_endpoint_body(&endpoint, slot.as_ref(), selected_request);
+            match Self::ordinary_endpoint_body(&endpoint, slot.as_ref(), selected_request) {
+                Ok(body) => body,
+                Err(error) => {
+                    return Exit::Fail((self.policy.native_error)(ServerError::Memory(error)));
+                }
+            };
         let context = if let Some(slot) = &slot {
             match self
                 .ordinary_selected_context(
@@ -5353,7 +5471,7 @@ where
             Ok(complete) => complete,
             Err(failure) => return failure,
         };
-        Self::run_ordinary_completion(
+        self.run_ordinary_completion(
             selected,
             &context,
             complete,
@@ -5400,7 +5518,7 @@ async fn native_error_reply<E: Send + 'static, R: Send + Sync + 'static>(
                 context: context,
                 program: effect_uninterruptible! {
                     program: reply
-                    .prepare(request, scope, policy.body, policy.native_error.clone(), body_admission), },
+                    .prepare(request, scope, policy.body, policy.native_error.clone(), body_admission, None), },
                 environment: env,
             }
                 .await
@@ -6172,7 +6290,7 @@ type NativeResponseDelivery<E, R> = (
 
 fn native_response_delivery<E: Send + 'static, R: Send + Sync + 'static>(
     output: &NativeOutput<E, R>,
-) -> NativeResponseDelivery<E, R> {
+) -> Result<NativeResponseDelivery<E, R>, MemoryError> {
     let (sender, origin) = {
         let mut output = output
             .lock()
@@ -6183,18 +6301,18 @@ fn native_response_delivery<E: Send + 'static, R: Send + Sync + 'static>(
         (Some(origin), output) => {
             let queue = match output {
                 NativeOutput::Prepared(control) if control.retains_queue_permit() => {
-                    Some(output.clone())
+                    Some(output.try_clone()?)
                 }
                 NativeOutput::Prepared(_) | NativeOutput::Ordinary(_) => None,
             };
             Some(crate::prepared_transport_body::TransportOrigin::Graph { origin, queue })
         }
         (None, NativeOutput::Prepared(_)) => Some(
-            crate::prepared_transport_body::TransportOrigin::Native(output.clone()),
+            crate::prepared_transport_body::TransportOrigin::Native(output.try_clone()?),
         ),
         (None, NativeOutput::Ordinary(_)) => None,
     };
-    (sender, transport_origin)
+    Ok((sender, transport_origin))
 }
 
 /// Borrowed request, selected execution context, and policy for native decoration.
@@ -6316,7 +6434,12 @@ async fn deliver_native_response<E: Send + 'static, R: Send + Sync + 'static>(
     });
     body_state.replace(state_completion);
     completion.arm();
-    let (sender, transport_origin) = native_response_delivery(output);
+    let (sender, transport_origin) = match native_response_delivery(output) {
+        Ok(delivery) => delivery,
+        Err(error) => {
+            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+        }
+    };
     match sender {
         Some(sender) => {
             let Some(response) = response.take() else {
@@ -6525,6 +6648,7 @@ async fn finish_native_response<E: Send + 'static, R: Send + Sync + 'static>(
 }
 
 /// Deliver one consumed reply, then await producer/native completion before request scope closure.
+#[allow(clippy::too_many_lines)]
 fn deliver<E: Send + 'static, R: Send + Sync + 'static>(
     mut reply: Reply<E, R>,
     request: Request,
@@ -6532,97 +6656,178 @@ fn deliver<E: Send + 'static, R: Send + Sync + 'static>(
     policy: ServerPolicy<E, R>,
     output: InnerOutput<E, R>,
     state: BodySignalState<E, R>,
+    storage: Option<&effect::EffectConstruction<R, E>>,
 ) -> Effect<(), E, R> {
     let pool = request
         .with_extensions(|extensions| extensions.get::<crate::body::BodyPoolAccess<E>>().cloned());
     let pool = match pool {
-        Some(pool) => match pool.0 {
-            Ok(owner) => Some((owner, pool.1)),
-            Err(error) => {
-                return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), };
+        Some(pool) => match (pool.0, pool.1) {
+            (Ok(owner), Ok(cleanup)) => Some((owner, cleanup)),
+            (Err(error), _) | (_, Err(error)) => {
+                return crate::endpoint::from_result_in(
+                    storage,
+                    Err((policy.native_error)(ServerError::Memory(error))),
+                );
             }
         },
         None => None,
     };
     let body_admission = match (output.take_body_vacancy(), pool) {
-        (Some(vacancy), Some(_)) => Some(vacancy.publish(match request.cancellation().try_clone() { Ok(token) => token, Err(error) => return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), } })),
+        (Some(vacancy), Some(_)) => {
+            Some(vacancy.publish(match request.cancellation().try_clone() {
+                Ok(token) => token,
+                Err(error) => {
+                    return crate::endpoint::from_result_in(
+                        storage,
+                        Err((policy.native_error)(ServerError::Memory(error))),
+                    );
+                }
+            }))
+        }
         (None, Some(pool)) => match pool.0.reserve_reply(&pool.1) {
-            Ok(vacancy) => Some(vacancy.publish(match request.cancellation().try_clone() { Ok(token) => token, Err(error) => return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), } })),
+            Ok(vacancy) => Some(vacancy.publish(match request.cancellation().try_clone() {
+                Ok(token) => token,
+                Err(error) => {
+                    return crate::endpoint::from_result_in(
+                        storage,
+                        Err((policy.native_error)(ServerError::Memory(error))),
+                    );
+                }
+            })),
             Err(error) => {
-                let map = policy.native_error.clone();
-                return effect_try_sync! { once; body: move || Err(map(ServerError::Memory(error))), };
+                return crate::endpoint::from_result_in(
+                    storage,
+                    Err((policy.native_error)(ServerError::Memory(error))),
+                );
             }
         },
         (None, None) if matches!(&output, InnerOutput::Ordinary(_)) => None,
-        (Some(_) | None, None) => return effect_die! { defect: effect::LibraryDefect::PreparedConstructionUnbound.into(), },
+        (Some(_) | None, None) => {
+            return effect_die! { defect: effect::LibraryDefect::PreparedConstructionUnbound.into(), };
+        }
     };
     if let Err(limit) = apply_request_response_headers(&request, &mut reply.headers) {
-        return effect_from_result! { once; result: Err((policy.native_error)(ServerError::OutputLimit(limit))), };
+        return crate::endpoint::from_result_in(
+            storage,
+            Err((policy.native_error)(ServerError::OutputLimit(limit))),
+        );
     }
     let prepare_request = match request.try_clone() {
         Ok(request) => request,
         Err(error) => {
-            return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), };
+            return crate::endpoint::from_result_in(
+                storage,
+                Err((policy.native_error)(ServerError::Memory(error))),
+            );
         }
     };
-    effect! {
-    bind;
-    program: reply
-           .prepare(
-               prepare_request,
-               scope,
-               policy.body,
-               policy.native_error.clone(),
-               body_admission,
-           ),
-    body: move |prepared| {
-               let produces = request.with_extensions(|extensions| {
-                   extensions
-                       .get::<crate::Registration>()
-                       .map_or_default(|metadata| metadata.produces.clone())
-               });
-               if let Some(actual) = prepared.response.headers().get(http::header::CONTENT_TYPE)
-                   && !produces.is_empty()
-                   && !produces
-                       .iter()
-                       .any(|expected| media_matches(expected, actual))
-               {
-                   return effect_from_result! {
-                       once; result: Err((policy.native_error)(ServerError::Invalid(
-                           "response content type not registered in produces".into(),
-                       ))),
-                   };
-               }
-               let [state_completion, endpoint_completion] = prepared.delivery;
-               state.replace(state_completion);
-               request.insert_extension(EndpointDelivery(Ok(endpoint_completion)));
-               if !request.with_extensions(|extensions| extensions.get::<OuterDelivery>().is_some()) {
-                   prepared.completion.arm();
-               }
-               let sender = output.take();
-               if let Some(sender) = sender {
-                   if sender.send(prepared.response).is_err() {
-                       let _ = request.cancellation().request();
-                   }
-                   {
-                       let outer = request.with_extensions(|extensions| {
-                           extensions.get::<OuterDelivery>().cloned()
-                       });
-                       match outer {
-                           Some(outer) => {
-                               let outer = match outer.0 { Ok(outer) => outer, Err(error) => return effect_from_result! { once; result: Err((policy.native_error)(ServerError::Memory(error))), } };
-                               let wait = match (&outer, output.take_outer_wait()) {
-                                   (BodySignal::Ordinary(gate), None) => { let gate = gate.clone(); effect_future! { body: move |_| { let gate = gate.clone(); async move { let _ = gate.wait().await; } }, } },
-                                   (BodySignal::Prepared(_), Some(wait)) => effect_future! { once; body: move |_| async move { let _ = wait.wait().await; }, },
-                                   (BodySignal::Ordinary(_), Some(_)) | (BodySignal::Prepared(_), None) => effect_die! { defect: effect::LibraryDefect::PreparedConstructionUnbound.into(), },
-                               };
-                               effect_resource! { ensuring; program: prepared.finish, release: move |_| wait.clone(), }
-                           },
-                           None => match &output { InnerOutput::Ordinary(_) => prepared.finish, InnerOutput::Prepared(_) => effect_die! { defect: effect::LibraryDefect::PreparedConstructionUnbound.into(), } },
-                       }
-                   }
-               } else { effect_die! { defect: effect::Defect::new("response already committed"), } }
-           },
+    let body_storage = match storage
+        .map(effect::EffectConstruction::try_clone)
+        .transpose()
+    {
+        Ok(owned) => owned,
+        Err(error) => {
+            return crate::endpoint::from_result_in(
+                storage,
+                Err((policy.native_error)(ServerError::Memory(error))),
+            );
+        }
+    };
+    let prepared_program = reply.prepare(
+        prepare_request,
+        scope,
+        policy.body,
+        policy.native_error.clone(),
+        body_admission,
+        storage,
+    );
+    let deliver_prepared = move |prepared: crate::reply::PreparedReply<E, R>| {
+        let produces = request.with_extensions(|extensions| {
+            extensions
+                .get::<crate::Registration>()
+                .map_or_default(|metadata| metadata.produces.clone())
+        });
+        if let Some(actual) = prepared.response.headers().get(http::header::CONTENT_TYPE)
+            && !produces.is_empty()
+            && !produces
+                .iter()
+                .any(|expected| media_matches(expected, actual))
+        {
+            return crate::endpoint::from_result_in(
+                body_storage.as_ref(),
+                Err((policy.native_error)(ServerError::Invalid(
+                    "response content type not registered in produces".into(),
+                ))),
+            );
+        }
+        let [state_completion, endpoint_completion] = prepared.delivery;
+        state.replace(state_completion);
+        request.insert_extension(EndpointDelivery(Ok(endpoint_completion)));
+        if !request.with_extensions(|extensions| extensions.get::<OuterDelivery>().is_some()) {
+            prepared.completion.arm();
+        }
+        let sender = match output.take() {
+            Ok(sender) => sender,
+            Err(error) => {
+                return crate::endpoint::from_result_in(
+                    body_storage.as_ref(),
+                    Err((policy.native_error)(ServerError::Memory(error))),
+                );
+            }
+        };
+        if let Some(sender) = sender {
+            if sender.send(prepared.response).is_err() {
+                let _ = request.cancellation().request();
+            }
+            {
+                let outer = request
+                    .with_extensions(|extensions| extensions.get::<OuterDelivery>().cloned());
+                match outer {
+                    Some(outer) => {
+                        let outer = match outer.0 {
+                            Ok(outer) => outer,
+                            Err(error) => {
+                                return crate::endpoint::from_result_in(
+                                    body_storage.as_ref(),
+                                    Err((policy.native_error)(ServerError::Memory(error))),
+                                );
+                            }
+                        };
+                        let wait = match (&outer, output.take_outer_wait()) {
+                            (BodySignal::Ordinary(gate), None) => {
+                                let gate = gate.clone();
+                                effect_future! { body: move |_| { let gate = gate.clone(); async move { let _ = gate.wait().await; } }, }
+                            }
+                            (BodySignal::Prepared(_), Some(wait)) => {
+                                if let Some(storage) = body_storage.as_ref() {
+                                    effect_future! { once; storage: storage, body: move |_| async move { let _ = wait.wait().await; }, }
+                                } else {
+                                    effect_future! { once; body: move |_| async move { let _ = wait.wait().await; }, }
+                                }
+                            }
+                            (BodySignal::Ordinary(_), Some(_))
+                            | (BodySignal::Prepared(_), None) => {
+                                effect_die! { defect: effect::LibraryDefect::PreparedConstructionUnbound.into(), }
+                            }
+                        };
+                        effect_resource! { ensuring; program: prepared.finish, release: move |_| wait.clone(), }
+                    }
+                    None => match &output {
+                        InnerOutput::Ordinary(_) => prepared.finish,
+                        InnerOutput::Prepared(_) => {
+                            effect_die! { defect: effect::LibraryDefect::PreparedConstructionUnbound.into(), }
+                        }
+                    },
+                }
+            }
+        } else {
+            effect_die! { defect: effect::Defect::new("response already committed"), }
+        }
+    };
+    if let Some(storage) = storage {
+        effect! { bind; storage: storage, program: prepared_program, body: deliver_prepared, }
+    } else {
+        effect! { bind; program: prepared_program, body: deliver_prepared, }
     }
 }
 /// Preserve original primary plus observer failures using the existing ordered cleanup carrier.
@@ -6794,7 +6999,7 @@ where
             }
         };
         let description = Arc::new(self);
-        let use_host = Arc::new(use_host);
+        let use_host: Arc<HostUseFn<A, E, R>> = Arc::new(use_host);
         effect_scope! {
         storage: storage, execution: execution,
         body: move |scope| {
@@ -6807,12 +7012,43 @@ where
                         Err(error) => return effect_from_result! { once; storage: &scopes.value().storage, result: Err((description.policy.native_error)(ServerError::Memory(error))), },
                     };
                     let use_host = use_host.clone();
-                    let cleanup = cleanup.clone();
+                    let cleanup = match cleanup
+                        .as_ref()
+                        .map(effect::PreparedCleanupConfig::try_clone)
+                        .transpose()
+                    {
+                        Ok(cleanup) => cleanup,
+                        Err(error) => return effect_from_result! { once; storage: &scopes.value().storage, result: Err((description.policy.native_error)(ServerError::Memory(error))), },
+                    };
                     let native_tasks = native_tasks.clone();
-                    let connection_tasks = connection_tasks.clone();
-                    crate::endpoint::native_once(move |env: Arc<R>, context| async move {
-                        server.run_host_invocation(scope, scopes, use_host, HostInvocationAuthorities { terminal_selected, cleanup, native_tasks, connection_tasks }, (env, context)).await
-                    })
+                    let connection_tasks = match connection_tasks
+                        .as_ref()
+                        .map(effect::memory::RegionalOwner::try_clone)
+                        .transpose()
+                    {
+                        Ok(tasks) => tasks,
+                        Err(error) => return effect_from_result! { once; storage: &scopes.value().storage, result: Err((description.policy.native_error)(ServerError::Memory(error))), },
+                    };
+                    let invocation_storage = match scopes.value().storage.try_clone() {
+                        Ok(storage) => storage,
+                        Err(error) => return effect_from_result! { once; storage: &scopes.value().storage, result: Err((description.policy.native_error)(ServerError::Memory(error))), },
+                    };
+                    crate::endpoint::native_once_in_args(
+                        Some(&invocation_storage),
+                        (
+                            server,
+                            scope,
+                            scopes,
+                            use_host,
+                            HostInvocationAuthorities {
+                                terminal_selected,
+                                cleanup,
+                                native_tasks,
+                                connection_tasks,
+                            },
+                        ),
+                        run_host_invocation_witness::<A, E, R>,
+                    )
                 },
         }
     }
@@ -6888,7 +7124,7 @@ where
         host: ServerHost,
         final_stop: Cancellation,
         running: effect::Fiber<(), E>,
-        use_host: &(impl Fn(ServerHost) -> Effect<A, E, R> + Send + Sync),
+        use_host: &(impl Fn(ServerHost) -> Effect<A, E, R> + Send + Sync + ?Sized),
         drain: Duration,
         lifecycle: HostLifecycle<'_, E, R>,
     ) -> Exit<A, E> {
@@ -7021,6 +7257,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn start_host_serving(
         config: HostServingConfig<'_, E, R>,
         stop: &Cancellation,
@@ -7078,24 +7315,38 @@ where
         let stop_guard = HostStopGuard(guard_stop);
         let map = policy.native_error.clone();
         let endpoint_hosting = endpoint_hosting.take();
+        let serving_storage = match boundary.scopes.value().storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => {
+                return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+            }
+        };
         let serving = effect_uninterruptible! {
-            program: crate::endpoint::native_once(move |env: Arc<R>, context| async move {
-            let result = native_io(
-                selected,
-                serve_connections(
+            storage: &serving_storage,
+            program: crate::endpoint::native_once_in_args(
+                Some(&serving_storage),
+                (
                     listener,
                     router,
-                    (protocols, native_stop, drain, http1_header_timeout, prepared_http_limits, prepared_http2_reset_limits, prepared_http_timeouts),
-                    (connection_scope, context, env),
+                    (
+                        protocols,
+                        native_stop,
+                        drain,
+                        http1_header_timeout,
+                        prepared_http_limits,
+                        prepared_http2_reset_limits,
+                        prepared_http_timeouts,
+                    ),
+                    connection_scope,
                     map,
                     boundary,
                     endpoint_hosting,
+                    selected,
+                    stopped,
                 ),
-            )
-            .await;
-            let _ = stopped.send(true);
-            result
-        }), };
+                serve_connections_witness::<E, R>,
+            ),
+        };
         let running = match effect::effect! {
             run_in_context;
             context: context,
@@ -7193,7 +7444,7 @@ where
         self,
         scope: Scope<E>,
         scopes: effect::memory::SharedFrameValue<HostScopes<E, R>>,
-        use_host: Arc<impl Fn(ServerHost) -> Effect<A, E, R> + Send + Sync + 'static>,
+        use_host: Arc<impl Fn(ServerHost) -> Effect<A, E, R> + Send + Sync + 'static + ?Sized>,
         authorities: HostInvocationAuthorities<E, R>,
         execution: (Arc<R>, NativeContext),
     ) -> Exit<A, E> {
@@ -7217,9 +7468,9 @@ where
             overload_reply: server.overload_reply,
             request_queue: server.request_queue.clone(),
             native_slots: server.native_slots,
-            request_controls: server.request_controls.clone(),
+            request_controls: server.request_controls,
             body_pool: server.body_pool,
-            observer_batches: server.observer_batches.clone(),
+            observer_batches: server.observer_batches,
             request_storage: server.request_storage,
             request_byte_pools: server.request_byte_pools.clone(),
             response_headers: server.response_headers.clone(),
@@ -7307,14 +7558,26 @@ where
         storage: &effect::EffectConstruction<R, E>,
         execution: &effect::PreparedScopedExecution<E>,
     ) -> Effect<(), E, R> {
+        let map = self.policy.native_error.clone();
+        let wait_storage = match storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
         crate::server! {
             with_host;
             source: self,
             storage: storage, execution: execution,
-            body: |_| {
-                effect_future! {
-                    with_env;
-                    body: |env: Arc<R>, _| async move { env.cancellation().cancelled().await },
+            body: move |_| {
+                let map = map.clone();
+                crate::effect_try_future! {
+                    with_env; storage: &wait_storage,
+                    body: |env: Arc<R>, _| async move {
+                        env.cancellation()
+                            .cancelled()
+                            .await
+                            .map_err(ServerError::Memory)
+                    },
+                    on_error: move |error| map(error),
                 }
             },
         }
@@ -7325,11 +7588,11 @@ pub struct HostInvocation<E: Send + 'static, R: Send + Sync + 'static> {
     /// Startup owners consumed when serving is established.
     pub(crate) startup: HostStartup<E, R>,
     /// Optional prepared cleanup configuration retained through host shutdown.
-    pub(crate) cleanup: Option<Arc<effect::PreparedCleanupConfig<E>>>,
+    pub(crate) cleanup: Option<effect::PreparedCleanupConfig<E>>,
     /// Optional prepared dispatcher shared by native request work.
     pub(crate) native_tasks: Option<Arc<dyn crate::prepared_native_task::NativeTaskDispatch<E, R>>>,
     /// Optional prepared selector for connection tasks.
-    pub(crate) connection_tasks: Option<Arc<PreparedConnectionSelection<E, R>>>,
+    pub(crate) connection_tasks: Option<PreparedConnectionSelectionOwner<E, R>>,
 }
 
 // Field order matches retirement of the original separately declared readiness owners.
@@ -7381,7 +7644,7 @@ struct HostServingConfig<'a, E: Send + 'static, R: Send + Sync + 'static> {
     prepared_http_timeouts: Option<PreparedHttpTimeouts>,
     /// Prepared connection pool transferred into the running host, when configured.
     endpoint_hosting:
-        &'a mut Option<Arc<crate::prepared_connection_retention::ConnectionRetentionPool<E, R>>>,
+        &'a mut Option<crate::prepared_connection_retention::ConnectionRetentionPoolOwner<E, R>>,
 }
 
 /// Borrowed shutdown and scope authorities used while constructing the running host.
@@ -7403,11 +7666,11 @@ struct HostInvocationAuthorities<E: Send + 'static, R: Send + Sync + 'static> {
     /// Whether the invocation retained a prepared terminal handler.
     terminal_selected: bool,
     /// Optional prepared cleanup configuration.
-    cleanup: Option<Arc<effect::PreparedCleanupConfig<E>>>,
+    cleanup: Option<effect::PreparedCleanupConfig<E>>,
     /// Optional prepared authority to dispatch native child work.
     native_tasks: Option<Arc<dyn crate::prepared_native_task::NativeTaskDispatch<E, R>>>,
     /// Optional prepared connection-task selector.
-    connection_tasks: Option<Arc<PreparedConnectionSelection<E, R>>>,
+    connection_tasks: Option<PreparedConnectionSelectionOwner<E, R>>,
 }
 
 /// Synchronous signal guard makes unwinding/abandonment request native shutdown;
@@ -7557,9 +7820,14 @@ struct RouteCatalogue<E: Send + 'static, R: Send + Sync + 'static> {
     default_allow: Option<HeaderValue>,
     /// Host and port classes with precomputed Allow headers.
     allow_cases: Vec<AllowCase>,
+    /// Whether this mounted route pattern (or an enclosing group prefix) contains path captures.
+    has_captures: bool,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> RouteCatalogue<E, R> {
-    fn prepare(entries: Vec<Arc<crate::route::RouteEntry<E, R>>>) -> Result<Self, ServerError> {
+    fn prepare(
+        entries: Vec<Arc<crate::route::RouteEntry<E, R>>>,
+        has_captures: bool,
+    ) -> Result<Self, ServerError> {
         let mut classes: Vec<(String, Option<u16>)> = Vec::new();
         for entry in &entries {
             for value in &entry.metadata.hosts {
@@ -7623,6 +7891,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RouteCatalogue<E, R> {
             entries: entries.into_boxed_slice(),
             default_allow,
             allow_cases,
+            has_captures,
         })
     }
     fn allow(&self, request: &http::Request<Body>) -> Option<&HeaderValue> {
@@ -7649,13 +7918,18 @@ fn classify_endpoint_request(
     request: &Request,
     metadata: crate::Registration,
     captures: crate::Captures,
-) {
+    prepared: bool,
+) -> Result<(), MemoryError> {
     request.insert_extension(RouteKind::Endpoint);
     request.insert_extension(metadata);
     request.insert_extension(crate::route::NativeCaptures(captures));
     if !request.with_extensions(|extensions| extensions.get::<ResponseHeaders>().is_some()) {
+        if prepared {
+            return Err(MemoryError::MissingRuntimeStorage);
+        }
         request.insert_extension(ResponseHeaders::default());
     }
+    Ok(())
 }
 
 type NativeRegistrations<E, R> = BTreeMap<String, Vec<Arc<crate::route::RouteEntry<E, R>>>>;
@@ -7939,9 +8213,12 @@ where
             Break(response) => return Ok(response),
         };
         let (mut parts, body) = request.into_parts();
-        let extracted_path =
+        let extracted_path = if catalogue.has_captures {
             axum::extract::Path::<BTreeMap<String, String>>::from_request_parts(&mut parts, &())
-                .await;
+                .await
+        } else {
+            Ok(axum::extract::Path(BTreeMap::new()))
+        };
         #[cfg(feature = "websocket")]
         if entry
             .metadata
@@ -7951,11 +8228,20 @@ where
             && let Ok(upgrade) =
                 axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await
         {
-            parts
-                .extensions
-                .insert(crate::websocket::UpgradeSlot(Arc::new(Mutex::new(Some(
-                    upgrade,
-                )))));
+            let slot = match boundary.request_controls.as_deref() {
+                Some(controls) => match controls.reserve_upgrade_slot(upgrade) {
+                    Ok(slot) => slot,
+                    Err(error) => return Ok(admission_refusal(error, on_capacity)),
+                },
+                None if boundary.is_prepared() => {
+                    return Ok(admission_refusal(
+                        MemoryError::MissingRuntimeStorage,
+                        on_capacity,
+                    ));
+                }
+                None => crate::websocket::UpgradeSlot::ordinary(upgrade),
+            };
+            parts.extensions.insert(slot);
         }
         request = http::Request::from_parts(parts, body);
         match extracted_path {
@@ -7983,8 +8269,20 @@ where
 
 /// Mount native method/path registrations once, retaining typed metadata before requests arrive.
 fn mount<E, R>(
+    routes: Router<E, R>,
+    boundary: Arc<Boundary<E, R>>,
+) -> Result<axum::Router, ServerError>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    mount_with_prefix(routes, boundary, false)
+}
+
+fn mount_with_prefix<E, R>(
     mut routes: Router<E, R>,
     boundary: Arc<Boundary<E, R>>,
+    parent_has_captures: bool,
 ) -> Result<axum::Router, ServerError>
 where
     E: Send + 'static,
@@ -7993,7 +8291,8 @@ where
     let grouped = group_native_registrations(&mut routes)?;
     let mut native_router = axum::Router::new();
     for (pattern, entries) in grouped {
-        let catalogue = Arc::new(RouteCatalogue::prepare(entries)?);
+        let has_captures = parent_has_captures || pattern.contains('{');
+        let catalogue = Arc::new(RouteCatalogue::prepare(entries, has_captures)?);
         let boundary = boundary.clone();
         let service = service_fn(move |request| {
             let catalogue = catalogue.clone();
@@ -8011,7 +8310,8 @@ where
         if child.on_error.is_none() {
             child.on_error.clone_from(&routes.on_error);
         }
-        let child = mount(child, boundary.clone())?;
+        let child_has_captures = parent_has_captures || group.prefix.contains('{');
+        let child = mount_with_prefix(child, boundary.clone(), child_has_captures)?;
         native_router = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             native_router.nest(&group.prefix, child)
         }))
@@ -8379,7 +8679,7 @@ struct TrackedConnectionRuntime<E: Send + 'static, R: Send + Sync + 'static> {
     /// Prepared cleanup capacity for native connection retirement phases.
     cleanup: (effect::CleanupFailures<E>, effect::CleanupFailures<E>),
     /// Startup pool from which nested native guards are admitted.
-    retention: Arc<crate::prepared_connection_retention::ConnectionRetentionPool<E, R>>,
+    retention: crate::prepared_connection_retention::ConnectionRetentionPoolOwner<E, R>,
     /// Optional prepared execution context for the selected connection.
     prepared_context: Option<effect::__private::prepared_graph::FutureContext<E>>,
 }
@@ -8624,11 +8924,7 @@ fn poll_prepared_connection_cancellation<E: Send + 'static>(
     if context.is_requested() {
         return std::task::Poll::Ready(());
     }
-    let observed = {
-        let wait = context.cancelled();
-        pin!(wait);
-        wait.poll(cx).is_ready()
-    };
+    let observed = context.poll_cancelled(cx).is_ready();
     if observed || context.is_requested() {
         std::task::Poll::Ready(())
     } else {
@@ -8806,7 +9102,12 @@ where
             result = std::future::poll_fn(|cx| {
                 tracked_poll.poll_transport(connection.as_mut(), sleep.as_mut(), cx)
             }) => result,
-            () = stop.cancelled() => ConnectionAction::Stop,
+            stopped = stop.cancelled() => match stopped {
+                Ok(()) => ConnectionAction::Stop,
+                Err(error) => ConnectionAction::Refused(
+                    crate::prepared_connection_retention::ConnectionRefusal::Memory(error),
+                ),
+            },
             () = std::future::poll_fn(|cx| {
                 poll_prepared_connection_cancellation(prepared_context, cx)
             }) => ConnectionAction::Cancelled,
@@ -8875,7 +9176,7 @@ fn setup_tracked_connection<E, R>(
     handle: &crate::prepared_connection_retention::ConnectionHandle<E, R>,
     boundary: &Boundary<E, R>,
     reactor: tokio::runtime::Handle,
-    retention: Arc<crate::prepared_connection_retention::ConnectionRetentionPool<E, R>>,
+    retention: crate::prepared_connection_retention::ConnectionRetentionPoolOwner<E, R>,
     settings: &TrackedConnectionSettings<'_>,
     map: &dyn Fn(ServerError) -> E,
 ) -> Exit<TrackedConnectionSetup<E, R>, E>
@@ -9195,7 +9496,7 @@ struct ConnectionInput<E: Send + 'static, R: Send + Sync + 'static> {
     map: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     ticket: crate::prepared_connection_retention::ConnectionTicket<E, R>,
     cleanup: (effect::CleanupFailures<E>, effect::CleanupFailures<E>),
-    retention: Arc<crate::prepared_connection_retention::ConnectionRetentionPool<E, R>>,
+    retention: crate::prepared_connection_retention::ConnectionRetentionPoolOwner<E, R>,
     reactor: tokio::runtime::Handle,
 }
 impl<E: Send + 'static, R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static>
@@ -9273,15 +9574,6 @@ where
     }
 }
 
-trait PreparedConnectionDispatch<E: Send + 'static, R: Send + Sync + 'static>: Send + Sync {
-    fn admit(
-        &self,
-        environment: Arc<R>,
-    ) -> Result<
-        effect::__private::prepared_graph::PendingOwnedInputGraph<ConnectionInput<E, R>, (), E>,
-        effect::memory::MemoryError,
-    >;
-}
 #[allow(clippy::type_complexity)] // Retains the exact typed late-input graph.
 struct PreparedConnectionPlan<F, D: effect::__private::prepared_graph::Description> {
     graph: effect::__private::prepared_graph::PreparedGraph<
@@ -9289,13 +9581,19 @@ struct PreparedConnectionPlan<F, D: effect::__private::prepared_graph::Descripti
         D,
     >,
 }
-impl<F, D, E, R> PreparedConnectionDispatch<E, R> for PreparedConnectionPlan<F, D>
-where
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-    D: effect::__private::prepared_graph::Description<Value = (), Error = E, Env = R>,
-    F: Fn(ConnectionInput<E, R>) -> D + Send + Sync + 'static,
-{
+/// Regional dispatch handle for one prepared connection graph (zero System `Arc`).
+#[allow(clippy::type_complexity)]
+struct PreparedConnectionDispatch<E: Send + 'static, R: Send + Sync + 'static> {
+    plan: effect::memory::ErasedSharedFrame,
+    admit: fn(
+        &effect::memory::ErasedSharedFrame,
+        Arc<R>,
+    ) -> Result<
+        effect::__private::prepared_graph::PendingOwnedInputGraph<ConnectionInput<E, R>, (), E>,
+        effect::memory::MemoryError,
+    >,
+}
+impl<E: Send + 'static, R: Send + Sync + 'static> PreparedConnectionDispatch<E, R> {
     fn admit(
         &self,
         environment: Arc<R>,
@@ -9303,8 +9601,27 @@ where
         effect::__private::prepared_graph::PendingOwnedInputGraph<ConnectionInput<E, R>, (), E>,
         effect::memory::MemoryError,
     > {
-        self.graph.admit_owned_input(environment)
+        (self.admit)(&self.plan, environment)
     }
+}
+
+fn admit_prepared_connection_plan<F, D, E, R>(
+    plan: &effect::memory::ErasedSharedFrame,
+    environment: Arc<R>,
+) -> Result<
+    effect::__private::prepared_graph::PendingOwnedInputGraph<ConnectionInput<E, R>, (), E>,
+    effect::memory::MemoryError,
+>
+where
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    D: effect::__private::prepared_graph::Description<Value = (), Error = E, Env = R>,
+    F: Fn(ConnectionInput<E, R>) -> D + Send + Sync + 'static,
+{
+    plan.downcast_ref::<PreparedConnectionPlan<F, D>>()
+        .ok_or(effect::memory::MemoryError::UnsupportedRunContract)?
+        .graph
+        .admit_owned_input(environment)
 }
 
 fn prepare_connection_dispatch<E, R>(
@@ -9315,7 +9632,7 @@ fn prepare_connection_dispatch<E, R>(
     contract: effect::DynamicRunContract,
     cleanup: effect::PreparedCleanupConfig<E>,
     panics: effect::PreparedPanicPool,
-) -> Result<Arc<dyn PreparedConnectionDispatch<E, R>>, effect::memory::MemoryError>
+) -> Result<PreparedConnectionDispatch<E, R>, effect::memory::MemoryError>
 where
     E: Send + 'static,
     R: HasTokio
@@ -9329,6 +9646,35 @@ where
         + Sync
         + 'static,
 {
+    #[allow(clippy::type_complexity)]
+    fn store_plan<F, D, E, R>(
+        memory: &effect::memory::PreparedMemory<'static>,
+        region: effect::memory::RegionId,
+        graph: effect::__private::prepared_graph::PreparedGraph<
+            effect::__private::prepared_graph::InputRecipe<F, ConnectionInput<E, R>>,
+            D,
+        >,
+    ) -> Result<PreparedConnectionDispatch<E, R>, effect::memory::MemoryError>
+    where
+        E: Send + 'static,
+        R: Send + Sync + 'static,
+        D: effect::__private::prepared_graph::Description<Value = (), Error = E, Env = R>,
+        F: Fn(ConnectionInput<E, R>) -> D + Send + Sync + 'static,
+    {
+        let pool = memory.frames(
+            region,
+            1,
+            std::alloc::Layout::new::<PreparedConnectionPlan<F, D>>(),
+        )?;
+        let plan = pool
+            .reserve::<PreparedConnectionPlan<F, D>>()?
+            .initialize_shared(PreparedConnectionPlan { graph })
+            .into_erased();
+        Ok(PreparedConnectionDispatch {
+            plan,
+            admit: admit_prepared_connection_plan::<F, D, E, R>,
+        })
+    }
     let plan = effect::effect_prepare! {
         graph;
         input: prepared_connection_recipe::<E, R>,
@@ -9343,7 +9689,8 @@ where
             listeners,
             ..
         } = contract
-            && (contexts < 2 || listeners < 2)
+            && (contexts < crate::PreparedConnectionTaskDemand::MIN_CONTEXTS
+                || listeners < crate::PreparedConnectionTaskDemand::MIN_LISTENERS)
         {
             return Err(effect::memory::MemoryError::NoSlot);
         }
@@ -9365,7 +9712,7 @@ where
         }
     }
     let graph = effect::effect_prepare! { prepare; plan: plan, memory: *memory, region: region, capacity: capacity, frames: frames }?;
-    Ok(Arc::new(PreparedConnectionPlan { graph }))
+    store_plan(memory, region, graph)
 }
 
 // A driver and its pre-admitted terminal ticket move together until the
@@ -9463,34 +9810,86 @@ where
         + Sync
         + 'static,
 {
-    #[allow(clippy::type_complexity)] // Match the exact prepared recipe type for payload sizing.
-    const fn plan_payload<F, D: effect::__private::prepared_graph::Description>(
+    #[allow(clippy::type_complexity)] // Match the exact prepared recipe type for layout sizing.
+    const fn plan_layout<F, D: effect::__private::prepared_graph::Description>(
         _: &effect::__private::prepared_graph::PreparedGraphPlan<
             effect::__private::prepared_graph::InputRecipe<F, ConnectionInput<D::Error, D::Env>>,
             D,
         >,
-    ) -> usize {
-        std::mem::size_of::<PreparedConnectionPlan<F, D>>()
+    ) -> std::alloc::Layout {
+        std::alloc::Layout::new::<PreparedConnectionPlan<F, D>>()
     }
     let plan = effect::effect_prepare! { graph; input: prepared_connection_recipe::<E, R>, contract: contract };
-    let startup_payload = plan_payload(&plan)
-        .checked_add(std::mem::size_of::<PreparedConnectionSelection<E, R>>())
-        .ok_or(effect::memory::MemoryError::ArithmeticOverflow)?;
     let graph = plan.demand(capacity)?;
-    let bytes = std::alloc::Layout::array::<PreparedConnectionDriver<E, R>>(capacity)
+    let drivers_array_bytes = std::alloc::Layout::array::<PreparedConnectionDriver<E, R>>(capacity)
         .map_err(|_| effect::memory::MemoryError::ArithmeticOverflow)?
         .size();
+    let plan_bytes = effect::memory::FramePool::storage_bytes(1, plan_layout(&plan))?;
+    let owner_bytes = PreparedConnectionSelectionOwner::<E, R>::storage_bytes();
+    let driver_bytes = effect::memory::Bytes::new(drivers_array_bytes)
+        .checked_add(plan_bytes)?
+        .checked_add(owner_bytes)?;
     Ok(crate::PreparedConnectionTaskDemand {
         graph,
-        driver_bytes: effect::memory::Bytes::new(bytes),
-        startup_arc_controls: 2,
-        startup_arc_payload_bytes: effect::memory::Bytes::new(startup_payload),
+        driver_bytes,
+        startup_arc_controls: 0,
+        startup_arc_payload_bytes: effect::memory::Bytes::new(0),
     })
 }
 
+/// Exact fresh-partition demand for the driver vector, plan frame pool, and selection owner
+/// allocated by `PreparedServer::with_connection_tasks` (separate from `graph` demand).
+///
+/// # Errors
+///
+/// Returns arithmetic overflow or invalid layout if any driver or plan demand cannot be represented.
+pub fn connection_task_driver_partition_demand<E, R>(
+    capacity: usize,
+    contract: effect::DynamicRunContract,
+) -> Result<crate::PartitionDemand, effect::memory::MemoryError>
+where
+    E: Send + 'static,
+    R: HasTokio
+        + HasCancellation
+        + HasTaskSpawner
+        + effect::prepared_provider::HasPreparedProvider<
+            (),
+            E,
+            effect::prepared_provider::TaskProvider,
+        > + Send
+        + Sync
+        + 'static,
+{
+    #[allow(clippy::type_complexity)]
+    const fn plan_layout<F, D: effect::__private::prepared_graph::Description>(
+        _: &effect::__private::prepared_graph::PreparedGraphPlan<
+            effect::__private::prepared_graph::InputRecipe<F, ConnectionInput<D::Error, D::Env>>,
+            D,
+        >,
+    ) -> std::alloc::Layout {
+        std::alloc::Layout::new::<PreparedConnectionPlan<F, D>>()
+    }
+    let plan = effect::effect_prepare! { graph; input: prepared_connection_recipe::<E, R>, contract: contract };
+    let _ = plan.demand(capacity)?;
+    crate::partition_demand::fixed_vector_demand::<PreparedConnectionDriver<E, R>>(capacity)?
+        .checked_add(crate::partition_demand::frame_pool_demand(
+            1,
+            plan_layout(&plan),
+        )?)?
+        .checked_add(crate::partition_demand::regional_owner_demand::<
+            PreparedConnectionSelection<E, R>,
+        >()?)
+}
+
+/// Regional strong owner for [`PreparedConnectionSelection`].
+pub type PreparedConnectionSelectionOwner<E, R> = effect::memory::RegionalOwner<
+    PreparedConnectionSelection<E, R>,
+    effect::memory::RegionAllocator<'static>,
+>;
+
 /// Prepared connection admission paired with its exclusively acquired driver collection.
 pub struct PreparedConnectionSelection<E: Send + 'static, R: Send + Sync + 'static> {
-    dispatch: Arc<dyn PreparedConnectionDispatch<E, R>>,
+    dispatch: PreparedConnectionDispatch<E, R>,
     drivers: Mutex<Option<PreparedConnectionDrivers<E, R>>>,
 }
 impl<E, R> PreparedConnectionSelection<E, R>
@@ -9507,6 +9906,18 @@ where
         + Sync
         + 'static,
 {
+    pub(crate) fn prepare_owner(
+        memory: &effect::memory::PreparedMemory<'static>,
+        region: effect::memory::RegionId,
+        capacity: usize,
+        frames: effect::memory::FramePool<'static>,
+        contract: effect::DynamicRunContract,
+        cleanup: effect::PreparedCleanupConfig<E>,
+        panics: effect::PreparedPanicPool,
+    ) -> Result<PreparedConnectionSelectionOwner<E, R>, effect::memory::MemoryError> {
+        let selection = Self::prepare(memory, region, capacity, frames, contract, cleanup, panics)?;
+        effect::memory::RegionalOwner::try_new_in(selection, memory.allocator(region)?)
+    }
     pub(crate) fn prepare(
         memory: &effect::memory::PreparedMemory<'static>,
         region: effect::memory::RegionId,
@@ -9577,7 +9988,12 @@ where
         } = self;
         loop {
             let ticket = select! {
-                () = stop.cancelled() => break (None, None),
+                stopped = stop.cancelled() => {
+                    if let Err(error) = stopped {
+                        result.prepend(Exit::Fail(map(ServerError::Memory(error))), spare);
+                    }
+                    break (None, None);
+                }
                 Some(connection) = async { match connections.as_mut() { Some(connections) => connections.next().await, None => std::future::pending().await } }, if connections.as_ref().is_some_and(|connections| !connections.is_empty()) => {
                     let connection: effect::Fiber<(), E> = match connection {
                         Ok(connection) => connection,
@@ -9607,7 +10023,12 @@ where
                     // Do not hold the connection ticket or either partial buffer while waiting.
                     drop(ticket);
                     select! {
-                        () = stop.cancelled() => break (None, None),
+                        stopped = stop.cancelled() => {
+                            if let Err(error) = stopped {
+                                result.prepend(Exit::Fail(map(ServerError::Memory(error))), spare);
+                            }
+                            break (None, None);
+                        }
                         Some(connection) = async { match connections.as_mut() { Some(connections) => connections.next().await, None => std::future::pending().await } }, if connections.as_ref().is_some_and(|connections| !connections.is_empty()) => {
                             let connection: effect::Fiber<(), E> = match connection {
                                 Ok(connection) => connection,
@@ -9714,7 +10135,7 @@ struct OrdinaryConnectionAdmission<'a, E: Send + 'static, R: Send + Sync + 'stat
     context: &'a NativeContext,
     env: &'a Arc<R>,
     endpoint_hosting:
-        &'a Option<Arc<crate::prepared_connection_retention::ConnectionRetentionPool<E, R>>>,
+        &'a Option<crate::prepared_connection_retention::ConnectionRetentionPoolOwner<E, R>>,
     router: &'a axum::Router,
     map: &'a Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     boundary: &'a Arc<Boundary<E, R>>,
@@ -9725,6 +10146,7 @@ where
     E: Send + 'static,
     R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
 {
+    #[allow(clippy::too_many_lines)]
     async fn admit(self) -> Exit<effect::Fiber<(), E>, E> {
         let Self {
             socket,
@@ -9748,45 +10170,79 @@ where
             prepared_http2_reset_limits,
             prepared_http_timeouts,
         ) = serving;
-        let retention = endpoint_hosting.clone();
+        let retention = match endpoint_hosting
+            .as_ref()
+            .map(effect::memory::RegionalOwner::try_clone)
+            .transpose()
+        {
+            Ok(retention) => retention,
+            Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+        };
         let router = router.clone();
         let map = map.clone();
         let boundary = boundary.clone();
+        let conn_storage = match boundary.scopes.value().storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+        };
+        let connection_program = if let Some(ticket) = ticket {
+            let Some(cleanup) = connection_cleanup else {
+                return Exit::Die(Defect::new("prepared connection cleanup missing"));
+            };
+            let Some(retention) = retention else {
+                return Exit::Die(effect::LibraryDefect::PreparedConstructionUnbound.into());
+            };
+            let input = ConnectionInput {
+                socket,
+                peer,
+                router,
+                boundary,
+                serving: (
+                    protocols,
+                    stop,
+                    drain,
+                    http1_header_timeout,
+                    prepared_http_limits,
+                    prepared_http2_reset_limits,
+                    prepared_http_timeouts,
+                ),
+                map,
+                ticket,
+                cleanup,
+                retention,
+                reactor: env.tokio().clone(),
+            };
+            crate::endpoint::native_once_in_args(
+                Some(&conn_storage),
+                input,
+                connection_input_witness::<E, R>,
+            )
+        } else {
+            crate::endpoint::native_once_in_args(
+                Some(&conn_storage),
+                (
+                    socket,
+                    peer,
+                    router,
+                    boundary,
+                    (
+                        protocols,
+                        stop,
+                        drain,
+                        http1_header_timeout,
+                        prepared_http_limits,
+                        prepared_http2_reset_limits,
+                        prepared_http_timeouts,
+                    ),
+                    map,
+                ),
+                ordinary_connection_witness::<E, R>,
+            )
+        };
         let connection = effect_uninterruptible! {
-            program: crate::endpoint::native_once(move |env: Arc<R>, _| async move {
-            if let Some(ticket) = ticket {
-                let Some(cleanup) = connection_cleanup else { return Exit::Die(Defect::new("prepared connection cleanup missing")); };
-                let Some(retention) = retention else { return Exit::Die(effect::LibraryDefect::PreparedConstructionUnbound.into()); };
-                return ConnectionInput {
-                    socket, peer, router, boundary,
-                    serving: (protocols, stop, drain, http1_header_timeout, prepared_http_limits, prepared_http2_reset_limits, prepared_http_timeouts),
-                    map, ticket, cleanup, retention, reactor: env.tokio().clone(),
-                }.run(None).await;
-            }
-            native_io(env.tokio().clone(), async move {
-                let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-                configure_http1_header_timeout(&mut builder, http1_header_timeout);
-                let builder = match protocols {
-                    #[cfg(feature = "http1")]
-                    HttpProtocols::Http1 => builder.http1_only(),
-                    #[cfg(feature = "http2")]
-                    HttpProtocols::Http2 => builder.http2_only(),
-                    HttpProtocols::Http1And2 => builder,
-                    #[cfg(not(feature = "http1"))]
-                    HttpProtocols::Http1 => return Exit::Fail(map(ServerError::Configuration("HTTP/1 disabled".into()))),
-                    #[cfg(not(feature = "http2"))]
-                    HttpProtocols::Http2 => return Exit::Fail(map(ServerError::Configuration("HTTP/2 disabled".into()))),
-                };
-                let service=tower::service_fn(move |mut request: http::Request<hyper::body::Incoming>| {let router=router.clone();let boundary=boundary.clone();request.extensions_mut().insert(peer);let request=request.map(Body::new);async move {Ok::<_,Infallible>(boundary.dispatch_native(request,router,None).await.0)}});
-                let service = hyper_util::service::TowerToHyperService::new(service);
-                let connection = builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(socket), service); pin!(connection);
-                let result = select! {
-                    result = &mut connection => Some(result), () = stop.cancelled() => {
-                    connection.as_mut().graceful_shutdown(); tokio::time::timeout(drain, &mut connection).await.ok()
-                } };
-                match result { Some(Ok(())) => Exit::Success(()), None=>Exit::Fail(map(ServerError::Limit("HTTP connection drain deadline".into()))), Some(Err(error)) => Exit::Fail(map(ServerError::Transport(Defect::new(error.to_string())))) }
-            }).await
-        }), };
+            storage: &conn_storage,
+            program: connection_program,
+        };
         effect::effect! {
             run_in_context;
             context: context,
@@ -9958,7 +10414,7 @@ struct ConnectionServingSession<'a, E: Send + 'static, R: Send + Sync + 'static>
     map: &'a Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     boundary: &'a Arc<Boundary<E, R>>,
     endpoint_hosting:
-        &'a Option<Arc<crate::prepared_connection_retention::ConnectionRetentionPool<E, R>>>,
+        &'a Option<crate::prepared_connection_retention::ConnectionRetentionPoolOwner<E, R>>,
 }
 impl<E, R> OrdinaryConnectionAdmission<'_, E, R>
 where
@@ -9997,12 +10453,23 @@ where
             );
             return false;
         };
-        let Some(retention) = endpoint_hosting.clone() else {
-            result.prepend(
-                Exit::Die(effect::LibraryDefect::PreparedConstructionUnbound.into()),
-                spare,
-            );
-            return false;
+        let retention = match endpoint_hosting
+            .as_ref()
+            .map(effect::memory::RegionalOwner::try_clone)
+            .transpose()
+        {
+            Ok(Some(retention)) => retention,
+            Ok(None) => {
+                result.prepend(
+                    Exit::Die(effect::LibraryDefect::PreparedConstructionUnbound.into()),
+                    spare,
+                );
+                return false;
+            }
+            Err(error) => {
+                result.prepend(Exit::Fail(map(ServerError::Memory(error))), spare);
+                return false;
+            }
         };
         let input = ConnectionInput {
             socket,
@@ -10098,7 +10565,12 @@ where
             return ConnectionIteration::Stop;
         }
         let accepted = select! {
-            () = stop.cancelled() => return ConnectionIteration::Stop,
+            stopped = stop.cancelled() => {
+                if let Err(error) = stopped {
+                    result.prepend(Exit::Fail(map(ServerError::Memory(error))), spare);
+                }
+                return ConnectionIteration::Stop;
+            }
             Some(connection)=async { match connections.as_mut() { Some(connections) => connections.next().await, None => std::future::pending().await } },if connections.as_ref().is_some_and(|connections| !connections.is_empty())=>{
                 let connection: effect::Fiber<(), E> = match connection {
                     Ok(connection) => connection,
@@ -10283,7 +10755,12 @@ where
                 .as_ref()
                 .is_some_and(|drivers| drivers.records.capacity() == 0)
             {
-                self.serving.1.cancelled().await;
+                if let Err(error) = self.serving.1.cancelled().await {
+                    state.result.prepend(
+                        Exit::Fail((self.map)(ServerError::Memory(error))),
+                        &mut state.spare,
+                    );
+                }
                 break;
             }
             if state
@@ -10292,7 +10769,14 @@ where
                 .is_some_and(|drivers| drivers.records.len() == drivers.records.capacity())
             {
                 select! {
-                    () = self.serving.1.cancelled() => break,
+                    stopped = self.serving.1.cancelled() => {
+                        if let Err(error) = stopped {
+                            state
+                                .result
+                                .prepend(Exit::Fail((self.map)(ServerError::Memory(error))), &mut state.spare);
+                        }
+                        break;
+                    }
                     exit = next_prepared_connection(&mut state.selected_drivers) => state.result.append(exit),
                 }
                 continue;
@@ -10323,7 +10807,7 @@ async fn serve_connections<E, R>(
     map: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     boundary: Arc<Boundary<E, R>>,
     endpoint_hosting: Option<
-        Arc<crate::prepared_connection_retention::ConnectionRetentionPool<E, R>>,
+        crate::prepared_connection_retention::ConnectionRetentionPoolOwner<E, R>,
     >,
 ) -> Exit<(), E>
 where
@@ -10386,6 +10870,899 @@ where
     .drain()
     .await;
     state.result.finish()
+}
+
+type HostUseFn<A, E, R> = dyn Fn(ServerHost) -> Effect<A, E, R> + Send + Sync;
+type HostInvocationArgs<A, E, R> = (
+    Server<E, R>,
+    Scope<E>,
+    effect::memory::SharedFrameValue<HostScopes<E, R>>,
+    Arc<HostUseFn<A, E, R>>,
+    HostInvocationAuthorities<E, R>,
+);
+async fn run_host_invocation_witness<A, E, R>(
+    args: HostInvocationArgs<A, E, R>,
+    env: Arc<R>,
+    context: NativeContext,
+) -> Exit<A, E>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    let (server, scope, scopes, use_host, authorities) = args;
+    server
+        .run_host_invocation(scope, scopes, use_host, authorities, (env, context))
+        .await
+}
+
+type ServeConnectionsArgs<E, R> = (
+    tokio::net::TcpListener,
+    axum::Router,
+    ConnectionServing,
+    Scope<E>,
+    Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+    Arc<Boundary<E, R>>,
+    Option<crate::prepared_connection_retention::ConnectionRetentionPoolOwner<E, R>>,
+    tokio::runtime::Handle,
+    watch::Sender<bool>,
+);
+async fn serve_connections_witness<E, R>(
+    args: ServeConnectionsArgs<E, R>,
+    env: Arc<R>,
+    context: NativeContext,
+) -> Exit<(), E>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    let (listener, router, serving, scope, map, boundary, hosting, selected, stopped) = args;
+    let result = native_io(
+        selected,
+        serve_connections(
+            listener,
+            router,
+            serving,
+            (scope, context, env),
+            map,
+            boundary,
+            hosting,
+        ),
+    )
+    .await;
+    let _ = stopped.send(true);
+    result
+}
+
+async fn connection_input_witness<E, R>(
+    input: ConnectionInput<E, R>,
+    _env: Arc<R>,
+    _context: NativeContext,
+) -> Exit<(), E>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    input.run(None).await
+}
+
+type OrdinaryConnectionArgs<E, R> = (
+    tokio::net::TcpStream,
+    std::net::SocketAddr,
+    axum::Router,
+    Arc<Boundary<E, R>>,
+    ConnectionServing,
+    Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+);
+async fn ordinary_connection_witness<E, R>(
+    args: OrdinaryConnectionArgs<E, R>,
+    env: Arc<R>,
+    _context: NativeContext,
+) -> Exit<(), E>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    let (socket, peer, router, boundary, serving, map) = args;
+    let (protocols, stop, drain, http1_header_timeout, _, _, _) = serving;
+    native_io(env.tokio().clone(), async move {
+        let mut builder =
+            hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+        configure_http1_header_timeout(&mut builder, http1_header_timeout);
+        let builder = match protocols {
+            #[cfg(feature = "http1")]
+            HttpProtocols::Http1 => builder.http1_only(),
+            #[cfg(feature = "http2")]
+            HttpProtocols::Http2 => builder.http2_only(),
+            HttpProtocols::Http1And2 => builder,
+            #[cfg(not(feature = "http1"))]
+            HttpProtocols::Http1 => {
+                return Exit::Fail(map(ServerError::Configuration("HTTP/1 disabled".into())));
+            }
+            #[cfg(not(feature = "http2"))]
+            HttpProtocols::Http2 => {
+                return Exit::Fail(map(ServerError::Configuration("HTTP/2 disabled".into())));
+            }
+        };
+        let service =
+            tower::service_fn(move |mut request: http::Request<hyper::body::Incoming>| {
+                let router = router.clone();
+                let boundary = boundary.clone();
+                request.extensions_mut().insert(peer);
+                let request = request.map(Body::new);
+                async move {
+                    Ok::<_, Infallible>(boundary.dispatch_native(request, router, None).await.0)
+                }
+            });
+        let service = hyper_util::service::TowerToHyperService::new(service);
+        let connection =
+            builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(socket), service);
+        pin!(connection);
+        let stopped = match stop.try_cancelled() {
+            Ok(wait) => wait,
+            Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
+        };
+        let result = select! {
+            result = &mut connection => Some(result),
+            () = stopped => {
+                connection.as_mut().graceful_shutdown();
+                tokio::time::timeout(drain, &mut connection).await.ok()
+            }
+        };
+        match result {
+            Some(Ok(())) => Exit::Success(()),
+            None => Exit::Fail(map(ServerError::Limit(
+                "HTTP connection drain deadline".into(),
+            ))),
+            Some(Err(error)) => {
+                Exit::Fail(map(ServerError::Transport(Defect::new(error.to_string()))))
+            }
+        }
+    })
+    .await
+}
+
+enum FastDeferredHandoff<E: Send + 'static, R: Send + Sync + 'static> {
+    Ordinary {
+        reply: Arc<Mutex<Option<Reply<E, R>>>>,
+        sender: Arc<Mutex<Option<oneshot::Sender<http::Response<Body>>>>>,
+    },
+    Prepared(crate::prepared_request_control::FastDeferredOwner<E, R>),
+}
+impl<E: Send + 'static, R: Send + Sync + 'static> FastDeferredHandoff<E, R> {
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        match self {
+            Self::Ordinary { reply, sender } => Ok(Self::Ordinary {
+                reply: Arc::clone(reply),
+                sender: Arc::clone(sender),
+            }),
+            Self::Prepared(owner) => Ok(Self::Prepared(owner.try_clone()?)),
+        }
+    }
+    fn take_reply(&self) -> Option<Reply<E, R>> {
+        match self {
+            Self::Ordinary { reply, .. } => reply
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+            Self::Prepared(owner) => owner.take_reply(),
+        }
+    }
+    #[allow(clippy::result_large_err)]
+    fn send_response(&self, response: http::Response<Body>) -> Result<(), http::Response<Body>> {
+        match self {
+            Self::Ordinary { sender, .. } => {
+                let tx = sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                match tx {
+                    Some(tx) => tx.send(response),
+                    None => Err(response),
+                }
+            }
+            Self::Prepared(owner) => owner.send_response(response),
+        }
+    }
+}
+
+type ExecuteNativeArgs<E, R> = (
+    Arc<Boundary<E, R>>,
+    NativeRoutingOwner<E, R>,
+    axum::Router,
+    Scope<E>,
+    NativeOutput<E, R>,
+);
+async fn execute_native_witness<E, R>(
+    args: ExecuteNativeArgs<E, R>,
+    env: Arc<R>,
+    context: NativeContext,
+) -> Exit<(), E>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    let (owner, routing, router, scope, output) = args;
+    let Some(routing) = routing.take() else {
+        return Exit::Die(Defect::new("native routing owner already consumed"));
+    };
+    let cancellation = match routing.cancellation().try_clone() {
+        Ok(token) => token,
+        Err(error) => return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error))),
+    };
+    let interrupted = match context.cancellation().and_then(Cancellation::try_clone) {
+        Ok(token) => token,
+        Err(error) => return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error))),
+    };
+    let cancelled = match cancellation.try_cancelled() {
+        Ok(wait) => wait,
+        Err(error) => return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error))),
+    };
+    let running = owner.execute_native(routing, router, scope, output, context, env.clone());
+    pin!(running);
+    native_io(env.tokio().clone(), async {
+        select! {
+            exit = &mut running => exit,
+            () = cancelled => {
+                let _ = interrupted.request();
+                running.await
+            }
+        }
+    })
+    .await
+}
+
+type CompleteSelectionArgs<E, R> = (
+    Arc<Boundary<E, R>>,
+    NativeResponseState<E>,
+    Scope<E>,
+    NativeOutput<E, R>,
+    Option<(NativeSlotOwner<E, R>, NativeSelectionGates<E, R>)>,
+    bool,
+);
+async fn complete_selection_witness<E, R>(
+    args: CompleteSelectionArgs<E, R>,
+    root: Arc<R>,
+    decorated: NativeContext,
+) -> Exit<(), E>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    let (owner, state, scope, output, bundle, matched) = args;
+    owner
+        .complete_native_selection(state, (scope, decorated, root), output, bundle, matched)
+        .await
+}
+
+type FinishNativeArgs<E, R> = (
+    NativeResponseState<E>,
+    Scope<E>,
+    NativeOutput<E, R>,
+    BodySignalState<E, R>,
+    BodySignalState<E, R>,
+    Request,
+    ServerPolicy<E, R>,
+    Option<Arc<[ResponseHook<E, R>]>>,
+    NativeOutput<E, R>,
+    Scope<E>,
+    Option<NativeInnerDriver<E, R>>,
+    Option<crate::PreparedResponseLimits>,
+    Option<NativeContextSender<E, R>>,
+);
+async fn finish_native_witness<E, R>(
+    args: FinishNativeArgs<E, R>,
+    environment: Arc<R>,
+    decorated: NativeContext,
+) -> Exit<(), E>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    let (
+        state,
+        scope,
+        output,
+        body_state,
+        final_state,
+        response_request,
+        policy,
+        hooks,
+        observation_output,
+        close_scope,
+        inner,
+        response_limits,
+        start,
+    ) = args;
+    if let Some(start) = start {
+        start.send(decorated.clone());
+    }
+    let capacity = state.capacity;
+    let mut exit = finish_native_response(
+        state,
+        (scope, &decorated, environment.clone()),
+        output,
+        body_state,
+        policy.clone(),
+        hooks,
+        response_limits,
+    )
+    .await;
+    record_native_delivery(&mut exit, &response_request, &final_state, &policy);
+    let NativeSelectionCleanup {
+        mut prepared_completion,
+        has_prepared_cleanup,
+        has_prepared_observers,
+    } = match join_native_endpoint(
+        &mut exit,
+        inner.as_ref(),
+        &observation_output,
+        capacity,
+        &policy,
+        (&decorated, &environment),
+    )
+    .await
+    .into_failure()
+    {
+        Ok(cleanup) => cleanup,
+        Err(failure) => return failure,
+    };
+    let closed = effect::effect! {
+        run_in_context;
+        context: decorated,
+        program: effect_uninterruptible! { program: effect::effect_scope! { close_owned; scope: close_scope, }, },
+        environment: environment.clone(),
+    }
+    .await;
+    if let Some(completion) = &mut prepared_completion {
+        completion.append_cleanup(closed);
+    } else {
+        exit = combine_completion(exit, closed);
+    }
+    observe_native_completion(
+        exit,
+        NativeSelectionCleanup {
+            prepared_completion,
+            has_prepared_cleanup,
+            has_prepared_observers,
+        },
+        &final_state,
+        (&observation_output, &policy, &response_request),
+        (&decorated, &environment),
+    )
+    .await
+}
+
+type FastDeferredReplyArgs<E, R> = (
+    Arc<Boundary<E, R>>,
+    FastDeferredHandoff<E, R>,
+    Result<Request, MemoryError>,
+    Scope<E>,
+    ServerPolicy<E, R>,
+    Arc<[ResponseHook<E, R>]>,
+    Arc<ErrorRenderer<E, R>>,
+);
+#[allow(clippy::too_many_lines)]
+async fn fast_deferred_reply_witness<E, R>(
+    args: FastDeferredReplyArgs<E, R>,
+    env: Arc<R>,
+    context: NativeContext,
+) -> Exit<(), E>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    let (owner, handoff, request, scope, policy, response_hooks, on_error) = args;
+    let request = match request {
+        Ok(request) => request,
+        Err(error) => {
+            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+        }
+    };
+    let Some(mut reply) = handoff.take_reply() else {
+        return Exit::Die(Defect::static_message("fast deferred reply consumed"));
+    };
+    let reply_storage = Some(&owner.scopes.value().storage);
+    if let Err(limit) = apply_request_response_headers(&request, &mut reply.headers) {
+        let err = (policy.native_error)(ServerError::OutputLimit(limit));
+        let recovered = effect::effect! {
+            run_in_context;
+            context: context,
+            program: on_error(err),
+            environment: env.clone(),
+        }
+        .await;
+        match recovered {
+            Exit::Success(next) => reply = next,
+            Exit::Fail(e) => return Exit::Fail(e),
+            Exit::Die(d) => return Exit::Die(d),
+            Exit::Interrupted => return Exit::Interrupted,
+            Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
+        }
+    }
+    let prepare_request = match request.try_clone() {
+        Ok(request) => request,
+        Err(error) => {
+            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+        }
+    };
+    let prepare_scope = match scope.try_clone() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+        }
+    };
+    let prepared = effect::effect! {
+        run_in_context;
+        context: context,
+        program: reply.prepare(
+            prepare_request,
+            prepare_scope,
+            policy.body,
+            policy.native_error.clone(),
+            None,
+            reply_storage,
+        ),
+        environment: env.clone(),
+    }
+    .await;
+    let mut prepared = match prepared {
+        Exit::Success(prepared) => prepared,
+        Exit::Fail(error) => {
+            let recovered = effect::effect! {
+                run_in_context;
+                context: context,
+                program: on_error(error),
+                environment: env.clone(),
+            }
+            .await;
+            let Exit::Success(fallback_reply) = recovered else {
+                return Exit::Success(());
+            };
+            let req2 = match request.try_clone() {
+                Ok(req) => req,
+                Err(err) => {
+                    return Exit::Fail((policy.native_error)(ServerError::Memory(err)));
+                }
+            };
+            let scope2 = match scope.try_clone() {
+                Ok(s) => s,
+                Err(err) => {
+                    return Exit::Fail((policy.native_error)(ServerError::Memory(err)));
+                }
+            };
+            match effect::effect! {
+                run_in_context;
+                context: context,
+                program: fallback_reply.prepare(
+                    req2,
+                    scope2,
+                    policy.body,
+                    policy.native_error.clone(),
+                    None,
+                    reply_storage,
+                ),
+                environment: env.clone(),
+            }
+            .await
+            {
+                Exit::Success(prepared) => prepared,
+                Exit::Fail(e) => return Exit::Fail(e),
+                Exit::Die(d) => return Exit::Die(d),
+                Exit::Interrupted => return Exit::Interrupted,
+                Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
+            }
+        }
+        Exit::Die(d) => return Exit::Die(d),
+        Exit::Interrupted => return Exit::Interrupted,
+        Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
+    };
+    let produces = request.with_extensions(|extensions| {
+        extensions
+            .get::<crate::Registration>()
+            .map_or_default(|meta| meta.produces.clone())
+    });
+    if let Some(actual) = prepared.response.headers().get(http::header::CONTENT_TYPE)
+        && !produces.is_empty()
+        && !produces
+            .iter()
+            .any(|expected| media_matches(expected, actual))
+    {
+        return Exit::Fail((policy.native_error)(ServerError::Invalid(
+            "response content type not registered in produces".into(),
+        )));
+    }
+    #[cfg(feature = "websocket")]
+    let pending_upgrade = match retain_pending_upgrade(&prepared.response) {
+        Ok(pending) => pending,
+        Err(error) => {
+            return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+        }
+    };
+    #[cfg(feature = "websocket")]
+    let pending_upgrade = std::mem::DropGuard::new(pending_upgrade, cancel_unstarted_upgrade);
+    let mut response = Some(prepared.response);
+    let mut finish = Some(prepared.finish);
+    let mut replaced_producer = false;
+    for hook in response_hooks.iter() {
+        let hook_request = match request.try_clone() {
+            Ok(request) => request,
+            Err(error) => {
+                return Exit::Fail((policy.native_error)(ServerError::Memory(error)));
+            }
+        };
+        let Some(current) = response.take() else {
+            return Exit::Die(Defect::static_message("fast deferred response missing"));
+        };
+        match effect::effect! {
+            run_in_context;
+            context: context,
+            program: hook(hook_request, current),
+            environment: env.clone(),
+        }
+        .await
+        {
+            Exit::Success(next) => response = Some(next),
+            Exit::Fail(error) => {
+                let recovered = effect::effect! {
+                    run_in_context;
+                    context: context,
+                    program: on_error(error),
+                    environment: env.clone(),
+                }
+                .await;
+                let Exit::Success(fallback_reply) = recovered else {
+                    return Exit::Success(());
+                };
+                let req2 = match request.try_clone() {
+                    Ok(req) => req,
+                    Err(err) => {
+                        return Exit::Fail((policy.native_error)(ServerError::Memory(err)));
+                    }
+                };
+                let scope2 = match scope.try_clone() {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return Exit::Fail((policy.native_error)(ServerError::Memory(err)));
+                    }
+                };
+                match effect::effect! {
+                    run_in_context;
+                    context: context,
+                    program: fallback_reply.prepare(
+                        req2,
+                        scope2,
+                        policy.body,
+                        policy.native_error.clone(),
+                        None,
+                        reply_storage,
+                    ),
+                    environment: env.clone(),
+                }
+                .await
+                {
+                    Exit::Success(next_prepared) => {
+                        response = Some(next_prepared.response);
+                        finish = Some(next_prepared.finish);
+                        prepared.completion = next_prepared.completion;
+                        replaced_producer = true;
+                    }
+                    Exit::Fail(e) => return Exit::Fail(e),
+                    Exit::Die(d) => return Exit::Die(d),
+                    Exit::Interrupted => return Exit::Interrupted,
+                    Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
+                }
+                break;
+            }
+            Exit::Die(d) => return Exit::Die(d),
+            Exit::Interrupted => return Exit::Interrupted,
+            Exit::FinalizationFailed(f) => return Exit::FinalizationFailed(f),
+        }
+    }
+    let _ = replaced_producer;
+    let Some(mut response) = response.take() else {
+        return Exit::Die(Defect::static_message("fast deferred response missing"));
+    };
+    #[cfg(feature = "websocket")]
+    let publishes_upgrade = reconcile_pending_upgrade(
+        pending_upgrade.as_ref(),
+        &response,
+        replaced_producer,
+        &mut finish,
+    );
+    if owner
+        .apply_fast_response_limits(&mut response, None)
+        .is_err()
+    {
+        #[cfg(feature = "websocket")]
+        if publishes_upgrade && let Some(pending) = &*pending_upgrade {
+            pending.cancel_unstarted();
+        }
+        drop(finish);
+        drop(response);
+        return Exit::Success(());
+    }
+    prepared.completion.arm();
+    if handoff.send_response(response).is_err() {
+        #[cfg(feature = "websocket")]
+        if publishes_upgrade && let Some(pending) = &*pending_upgrade {
+            pending.cancel_unstarted();
+            finish = None;
+        }
+        let _ = request.cancellation().request();
+    }
+    match finish {
+        Some(work) => {
+            effect::effect! {
+                run_in_context;
+                context: context,
+                program: work,
+                environment: env,
+            }
+            .await
+        }
+        None => Exit::Success(()),
+    }
+}
+
+type ExecuteEndpointArgs<E, R> = (
+    Arc<Boundary<E, R>>,
+    Request,
+    Endpoint<E, R>,
+    InnerOutput<E, R>,
+    Option<NativeSlotOwner<E, R>>,
+    Option<DispatchPublications<E, R>>,
+);
+async fn execute_endpoint_witness<E, R>(
+    args: ExecuteEndpointArgs<E, R>,
+    env: Arc<R>,
+    context: NativeContext,
+) -> Exit<(), E>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    let (owner, request_for_work, endpoint, output, work_slot, publications) = args;
+    let disconnected = match request_for_work.cancellation().try_clone() {
+        Ok(token) => token,
+        Err(error) => {
+            return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error)));
+        }
+    };
+    let interrupted = match context.cancellation().and_then(Cancellation::try_clone) {
+        Ok(token) => token,
+        Err(error) => {
+            return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error)));
+        }
+    };
+    let disconnected_wait = match disconnected.try_cancelled() {
+        Ok(wait) => wait,
+        Err(error) => {
+            return Exit::Fail((owner.policy.native_error)(ServerError::Memory(error)));
+        }
+    };
+    native_io(env.tokio().clone(), async move {
+        let executing = owner.execute(
+            request_for_work,
+            endpoint,
+            output,
+            context,
+            work_slot,
+            publications,
+        );
+        pin!(executing);
+        select! {
+            exit = &mut executing => exit,
+            () = disconnected_wait => {
+                let _ = interrupted.request();
+                executing.await
+            }
+        }
+    })
+    .await
+}
+
+type OrdinaryCompletionArgs<E, R> = (
+    Effect<(), E, R>,
+    ServerPolicy<E, R>,
+    BodySignalState<E, R>,
+    Request,
+    InnerOutput<E, R>,
+    bool,
+);
+async fn ordinary_completion_witness<E, R>(
+    args: OrdinaryCompletionArgs<E, R>,
+    selected: Arc<R>,
+    context: NativeContext,
+) -> Exit<(), E>
+where
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    let (work, policy, final_state, observation_request, completion_output, outer_owned) = args;
+    let exit = effect::effect! {
+        run_in_context;
+        context: context,
+        program: work,
+        environment: selected.clone(),
+    }
+    .await;
+    if outer_owned {
+        return exit;
+    }
+    let body = final_state.outcome();
+    let committed = completion_output.is_none();
+    let completion = RequestCompletion {
+        exit,
+        body,
+        committed,
+    };
+    let observations = policy
+        .observers
+        .iter()
+        .map(|observe| observe(&selected, &observation_request, &completion))
+        .collect::<Vec<_>>();
+    let mut exit = completion.exit;
+    for observation in observations {
+        let observed = effect::effect! {
+            run_in_context;
+            context: context,
+            program: effect_uninterruptible! { program: observation, },
+            environment: selected.clone(),
+        }
+        .await;
+        exit = combine_completion(exit, observed);
+    }
+    exit
+}
+
+/// Exact compiler-derived frame layouts for internal host and request execution machinery.
+pub struct HostExecutionLayouts {
+    pub recipe: std::alloc::Layout,
+    pub work: std::alloc::Layout,
+    pub cleanup_run: std::alloc::Layout,
+    pub scope_callback: std::alloc::Layout,
+}
+
+/// Measure exact compiler-derived frame layouts for `PreparedServer::with_host` and its
+/// internal serving, connection, dispatch, selection, completion, and reply machinery.
+///
+/// # Errors
+///
+/// Returns arithmetic overflow or invalid layout if any measured frame layout cannot be represented.
+#[allow(clippy::too_many_lines)]
+pub fn host_execution_layouts<A, E, R>(
+    finalizers_per_scope: usize,
+) -> Result<HostExecutionLayouts, MemoryError>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+{
+    const fn recipe_capture_layout<C, Err>() -> std::alloc::Layout {
+        std::alloc::Layout::new::<(Mutex<Option<C>>, fn(MemoryError) -> Err)>()
+    }
+
+    let close_a = effect::PreparedScopeClose::<A, E, ()>::demand(finalizers_per_scope)?;
+    let close_unit = effect::PreparedScopeClose::<(), E, ()>::demand(finalizers_per_scope)?;
+    let [owned_value_work_pending, owned_value_work_complete] =
+        Effect::<A, E, R>::owned_run_work_layouts();
+    let [owned_unit_work_pending, owned_unit_work_complete] =
+        Effect::<(), E, R>::owned_run_work_layouts();
+    let sync_a = Effect::<A, E, R>::sync_execution_layout()?;
+    let sync_u = Effect::<(), E, R>::sync_execution_layout()?;
+    let (host_r, [host_w0, host_w1]) =
+        crate::endpoint::native_once_in_args_layouts(run_host_invocation_witness::<A, E, R>);
+    let (serve_r, [serve_w0, serve_w1]) =
+        crate::endpoint::native_once_in_args_layouts(serve_connections_witness::<E, R>);
+    let (conn_r, [conn_w0, conn_w1]) =
+        crate::endpoint::native_once_in_args_layouts(connection_input_witness::<E, R>);
+    let (ord_conn_r, [ord_conn_w0, ord_conn_w1]) =
+        crate::endpoint::native_once_in_args_layouts(ordinary_connection_witness::<E, R>);
+    let (exec_native_r, [exec_native_w0, exec_native_w1]) =
+        crate::endpoint::native_once_in_args_layouts(execute_native_witness::<E, R>);
+    let (sel_r, [sel_w0, sel_w1]) =
+        crate::endpoint::native_once_in_args_layouts(complete_selection_witness::<E, R>);
+    let (exec_ep_r, [exec_ep_w0, exec_ep_w1]) =
+        crate::endpoint::native_once_in_args_layouts(execute_endpoint_witness::<E, R>);
+    let (finish_r, [finish_w0, finish_w1]) =
+        crate::endpoint::native_once_in_args_layouts(finish_native_witness::<E, R>);
+    let (fast_def_r, [fast_def_w0, fast_def_w1]) =
+        crate::endpoint::native_once_in_args_layouts(fast_deferred_reply_witness::<E, R>);
+    let (ord_comp_r, [ord_comp_w0, ord_comp_w1]) =
+        crate::endpoint::native_once_in_args_layouts(ordinary_completion_witness::<E, R>);
+
+    let recipe = crate::partition_demand::layout_envelope(&[
+        std::alloc::Layout::new::<HostScopes<E, R>>(),
+        std::alloc::Layout::new::<(Effect<A, E, R>, fn(MemoryError) -> E, fn(MemoryError) -> E)>(),
+        std::alloc::Layout::new::<(Effect<(), E, R>, fn(MemoryError) -> E, fn(MemoryError) -> E)>(),
+        Effect::<A, E, R>::owned_run_frame_layout(),
+        Effect::<(), E, R>::owned_run_frame_layout(),
+        host_r,
+        serve_r,
+        conn_r,
+        ord_conn_r,
+        exec_native_r,
+        sel_r,
+        exec_ep_r,
+        finish_r,
+        fast_def_r,
+        ord_comp_r,
+        recipe_capture_layout::<
+            (
+                Reply<E, R>,
+                Request,
+                Scope<E>,
+                crate::BodyPolicy,
+                Arc<dyn Fn(ServerError) -> E + Send + Sync>,
+                Option<crate::BodyAdmission<E>>,
+                Option<effect::EffectConstruction<R, E>>,
+            ),
+            E,
+        >(),
+    ])?;
+
+    let work = crate::partition_demand::layout_envelope(&[
+        owned_value_work_pending,
+        owned_value_work_complete,
+        owned_unit_work_pending,
+        owned_unit_work_complete,
+        sync_a,
+        sync_u,
+        close_a.frame_layout,
+        close_unit.frame_layout,
+        host_w0,
+        host_w1,
+        serve_w0,
+        serve_w1,
+        conn_w0,
+        conn_w1,
+        ord_conn_w0,
+        ord_conn_w1,
+        exec_native_w0,
+        exec_native_w1,
+        sel_w0,
+        sel_w1,
+        exec_ep_w0,
+        exec_ep_w1,
+        finish_w0,
+        finish_w1,
+        fast_def_w0,
+        fast_def_w1,
+        ord_comp_w0,
+        ord_comp_w1,
+    ])?;
+
+    // `effect_uninterruptible!` sets `cleanup: true`, routing protected `serving`, `connection`,
+    // `execute_native`, `on_error`, `observation`, `join`, and `interrupt` work frames through
+    // `RunFrames::cleanup`, so `cleanup_run` envelopes `work` as well as scope-close frames.
+    let cleanup_run = crate::partition_demand::layout_envelope(&[
+        work,
+        close_a.cleanup_frame_layout,
+        close_unit.cleanup_frame_layout,
+        close_a.frame_layout,
+        close_unit.frame_layout,
+        effect::PreparedCleanupPool::<E>::frame_layout(),
+        Effect::<A, E, R>::owned_run_frame_layout(),
+        Effect::<(), E, R>::owned_run_frame_layout(),
+        sync_a,
+        sync_u,
+    ])?;
+
+    let scope_callback = crate::partition_demand::layout_envelope(&[
+        close_a.frame_layout,
+        close_unit.frame_layout,
+        std::alloc::Layout::new::<HostScopes<E, R>>(),
+        Effect::<A, E, R>::owned_run_frame_layout(),
+        Effect::<(), E, R>::owned_run_frame_layout(),
+    ])?;
+
+    Ok(HostExecutionLayouts {
+        recipe,
+        work,
+        cleanup_run,
+        scope_callback,
+    })
 }
 
 /// Typed host failure renderer.

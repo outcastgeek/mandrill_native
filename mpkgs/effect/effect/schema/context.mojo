@@ -544,7 +544,7 @@ struct ParseContext(Movable):
                 SchemaIssueKind.issue_limit,
                 0,
                 self.policy.limits.issues,
-                self._issues_used + 1,
+                min(Int.max - 1, self._issues_used) + 1,
             )
         try:
             var path = self._issues.value().checkout()

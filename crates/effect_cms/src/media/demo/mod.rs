@@ -387,8 +387,11 @@ pub fn demo_provider_base_url(provider: impl AsRef<[u8]>) -> &'static str {
 }
 #[must_use]
 /// Read an optional integer with zero as the absent value.
-pub fn int_value(value: Option<i64>) -> i64 {
-    value.unwrap_or(0)
+pub const fn int_value(value: Option<i64>) -> i64 {
+    match value {
+        Some(value) => value,
+        None => 0,
+    }
 }
 /// Return the first nonempty Unicode-trimmed byte value, otherwise empty bytes.
 fn first_non_blank(values: &[InputBytes]) -> InputBytes {
@@ -396,7 +399,7 @@ fn first_non_blank(values: &[InputBytes]) -> InputBytes {
         .iter()
         .map(InputBytes::trim)
         .find(|value| !value.is_empty())
-        .unwrap_or_default()
+        .unwrap_or_else(InputBytes::default)
 }
 
 /// Collect plan-local assets and every resolvable attachment, inline, and featured-video reference.

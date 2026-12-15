@@ -30,6 +30,7 @@ from .telemetry import (
     HasTracer,
     SpanOutcome,
     SpanStart,
+    PreparedSpanStart,
     SpanFinish,
 )
 from .telemetry_effect import (

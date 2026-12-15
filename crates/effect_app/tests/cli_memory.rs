@@ -31,7 +31,7 @@ impl Drop for Directory {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-/// Create a command targeting the built effect_app integration-test executable.
+/// Create a command targeting the built `effect_app` integration-test executable.
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_effect-app"))
 }

@@ -23,11 +23,15 @@ pub struct PreparedManagedRouteCapacity {
 
 /// Startup provisioned storage for selected route snapshots.
 pub struct PreparedManagedRouteStorage<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Pool of bounded route vectors checked out per snapshot.
     storage: SlotPool<'static, FixedVector<'static, ManagedRoute<E, R>>>,
+    /// Declared snapshot, route, permission, and metadata byte bounds.
     capacity: PreparedManagedRouteCapacity,
 }
 
+/// Checked-out route snapshot lease holding admitted route descriptions.
 pub(super) struct RouteTable<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Leased fixed-capacity vector storing the snapshot's routes.
     rows: SlotLease<'static, FixedVector<'static, ManagedRoute<E, R>>>,
 }
 
@@ -64,6 +68,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedManagedRouteStorage<E,
         })
     }
 
+    /// Validate route, permission, and metadata budgets and store a route snapshot into a pool slot.
     pub(super) fn store(
         &self,
         routes: Vec<ManagedRoute<E, R>>,
@@ -111,17 +116,20 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedManagedRouteStorage<E,
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> RouteTable<E, R> {
+    /// Borrow all admitted routes stored in this snapshot table.
     pub(super) fn as_slice(&self) -> &[ManagedRoute<E, R>] {
         self.rows.as_slice()
     }
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Drop for RouteTable<E, R> {
+    /// Clear retained routes before returning the vector slot to the pool.
     fn drop(&mut self) {
         self.rows.clear();
     }
 }
 
+/// Verify that a requested count does not exceed the declared resource capacity.
 const fn check_count(
     resource: usize,
     requested: usize,

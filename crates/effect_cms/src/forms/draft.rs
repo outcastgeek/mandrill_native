@@ -21,7 +21,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use effect::{Effect, effect, effect_map_error, effect_try_sync};
-use effect_server::{ByteFormPolicy, Request};
+use effect_server::Request;
 
 type SlugTargetListing<'a, Row, E> =
     dyn Fn(&Request, &[u8]) -> Result<Vec<Row>, E> + Send + Sync + 'a;
@@ -35,7 +35,7 @@ use crate::definitions::{
     RESOURCE_ACTION_CREATE, RESOURCE_ACTION_UPDATE, ResourceAction, ResourceKind,
 };
 use crate::queries::QueryService;
-use crate::validation::{ActionValidationError, build_command_input};
+use crate::validation::{ActionFormPolicy, ActionValidationError, build_command_input};
 
 /// The empty extra value.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -86,8 +86,8 @@ pub struct ResourceDraftRenderStateOptions<Row, Draft, Mutation, Extra, E> {
     pub is_edit: bool,
     /// The fallback row.
     pub fallback: Row,
-    /// The owner's byte-form transport policy.
-    pub form_policy: ByteFormPolicy,
+    /// The owner's byte-form transport and encoded-segment policy.
+    pub form_policy: ActionFormPolicy,
     /// Builds the mutation; an absent callback is the invalid request.
     pub build: Option<DraftBuildFunc<Row, Mutation, E>>,
     /// Projects the rendered row.

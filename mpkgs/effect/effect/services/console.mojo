@@ -17,6 +17,7 @@ from ..encoding.bytes import PreparedBytePool, SharedPreparedBytes
 from ..encoding.owned import EncodingBytes
 from ..encoding.text import RegionalText
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     PreparedMemory,
     Region,
@@ -123,7 +124,7 @@ struct ConsoleOutput(Movable):
         T: Writable
     ](mut self, channel: ConsoleChannel, value: T) raises Defect:
         if channel != .output and channel != .error:
-            raise Defect(5103, "invalid console channel")
+            raise Defect.library(LibraryDefect.InvalidConsoleChannel)
         var diagnostic: Reservation[EncodingBytes]
         var diagnostic_bytes: EncodingBytes
         try:
@@ -260,7 +261,9 @@ struct PreparedConsole(Movable):
 
     @staticmethod
     def storage_bytes(
-        slots: Int, bytes_per_message: Int, alignment: Int = 64
+        slots: Int,
+        bytes_per_message: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Int:
         if slots <= 0:
             raise MemoryError(MemoryError.InvalidLayout, slots, 1)

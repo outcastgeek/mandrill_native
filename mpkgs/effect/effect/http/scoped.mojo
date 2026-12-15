@@ -1,4 +1,5 @@
 """Scoped HTTP acquisition and lexical response use through canonical resources."""
+from ..core.defect import LibraryDefect
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from effect.core.computation import Effect, EffectConstruction, HasMemory
@@ -64,7 +65,7 @@ struct _ResponseRelease[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(5103, "HTTP retirement driver lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def poll(
         mut self, mut context: RunContext

@@ -445,6 +445,7 @@ fn read_through(
     let admission = fields.expression("admission")?;
     let prepared = match fields.optional("memory") {
         Some((memory, false)) => Some((
+            fields.expression("storage")?,
             fields.bind("memory", &quote!(#memory))?,
             fields.expression("refusals")?,
         )),
@@ -491,17 +492,18 @@ fn read_through(
             (None, None) => {
                 quote!(#path::cache::DependentReadThrough::scoped(#scope, #retain, #admission, #maximum, (#keys, #dependencies, #failures), #loader))
             }
-            (Some((memory, refusals)), None) => {
-                quote!(#path::cache::DependentReadThrough::scoped_prepared(#scope, #retain, #admission, #maximum, (#keys, #dependencies, #failures), (#memory, #refusals), #loader))
+            (Some((storage, memory, refusals)), None) => {
+                quote!(#path::cache::DependentReadThrough::scoped_prepared(#storage, #scope, #retain, #admission, #maximum, (#keys, #dependencies, #failures), (#memory, #refusals), #loader))
             }
-            (Some((memory, refusals)), Some((select, inline))) => {
+            (Some((storage, memory, refusals)), Some((select, inline))) => {
+                let loader_storage = fields.expression("loader_storage")?;
                 let select = pure_callback(&select, inline);
                 let select = fields.bind("select_dependencies", &select)?;
-                quote!(#path::cache::DependentReadThrough::scoped_prepared_by(#scope, #retain, #admission, #maximum, (#keys, #dependencies, #failures), (#memory, #refusals), (#loader, #select)))
+                quote!(#path::cache::DependentReadThrough::scoped_prepared_by((#storage, #loader_storage), #scope, #retain, #admission, #maximum, (#keys, #dependencies, #failures), (#memory, #refusals), (#loader, #select)))
             }
         }
-    } else if let Some((memory, refusals)) = prepared {
-        quote!(#path::cache::ReadThrough::scoped_prepared(#scope, #keys, #retain, #admission, (#memory, #refusals), #failures, #loader))
+    } else if let Some((storage, memory, refusals)) = prepared {
+        quote!(#path::cache::ReadThrough::scoped_prepared(#storage, #scope, #keys, #retain, #admission, (#memory, #refusals), #failures, #loader))
     } else {
         quote!(#path::cache::ReadThrough::scoped(#scope, #keys, #retain, #admission, #failures, #loader))
     };
@@ -849,6 +851,7 @@ fn web_operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStr
         let core = quote!(#path::__private::effect);
         let cache = quote!(#path::output_cache);
         let request = quote!(#path::__private::Request);
+        let construction = fields.take("construction")?;
         let scope = fields.take("scope")?;
         let policy = fields.take("policy")?;
         let source = fields.take("source")?;
@@ -860,7 +863,8 @@ fn web_operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStr
         let on_error = fields.role("on_error", 1, BodyCategory::Native)?;
         return fields.finish_inferred(
             quote!(E, R, G, A, P, M),
-            &[("scope", quote!(#core::Scope<#core::SharedValue<E>>)),
+            &[("construction", quote!(&#core::EffectConstruction<R, #core::SharedValue<E>>)),
+              ("scope", quote!(#core::Scope<#core::SharedValue<E>>)),
               ("policy", quote!(#cache::FiniteOutputPolicy)),
               ("source", quote!(#cache::PreparedFiniteSource<E, R>)),
               ("storage", quote!(#cache::PreparedOutputCacheStorage<E>)),
@@ -874,14 +878,15 @@ fn web_operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStr
                 A: Fn(&R) -> bool + Send + Sync + 'static,
                 P: Fn(&R, &#request) -> ::core::result::Result<#cache::OutputPartition, #path::WebError> + Send + Sync + 'static,
                 M: Fn(#path::WebError) -> E + Send + Sync + 'static),
-            quote!(#cache::OutputCache::scoped_prepared(#scope, #policy, #source, (#storage, #refusals), #gate, #authenticated, #partition, #on_error)),
+            quote!(#cache::OutputCache::scoped_prepared(#construction, #scope, #policy, #source, (#storage, #refusals), #gate, #authenticated, #partition, #on_error)),
         );
     }
     let source = fields.transform("source", |value, _| Ok(quote!(&(#value))))?;
     let output = match mode.as_str() {
         "prepare" => {
+            let storage = fields.take("storage")?;
             let scope = fields.take("scope")?;
-            quote!(#source.prepare(#scope))
+            quote!(#source.prepare(#storage, #scope))
         }
         "with_host" => {
             let body = fields.transform("body", |expression, inline| {
@@ -908,12 +913,16 @@ fn web_operation(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStr
         }
         "clear_output_cache" => quote!(#source.clear()),
         "output_reply" => quote!(#source.reply()),
-        "traffic_ready" => quote!(#source.traffic_ready()),
+        "traffic_ready" => {
+            let storage = fields.take("storage")?;
+            quote!(#source.traffic_ready(#storage))
+        }
         "admit" => {
+            let storage = fields.take("storage")?;
             let class = fields.take("class")?;
             let body = fields.role("body", 0, crate::domain_expand::BodyCategory::Native)?;
             let on_refusal = fields.take("on_refusal")?;
-            quote!(#source.admit(#class, #body, #on_refusal))
+            quote!(#source.admit(#storage, #class, #body, #on_refusal))
         }
         _ => return Err(syn::Error::new(Span::call_site(), "missing Web operation")),
     };

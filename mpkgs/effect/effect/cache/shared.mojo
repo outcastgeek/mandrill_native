@@ -1,6 +1,7 @@
 """Shared cache payload ownership backed by the selected R slot inventory."""
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     Reservation,
@@ -8,6 +9,7 @@ from ..memory.storage import (
     WeakSlot,
     HasMemory,
     _record,
+    _validate_alignment,
 )
 from ..memory.layout import MemoryLayout
 from std.sys import size_of
@@ -46,7 +48,9 @@ struct SharedValue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         return reservation^.publish(value^)
 
     @staticmethod
-    def prepared_storage_bytes(alignment: Int = 64) raises MemoryError -> Int:
+    def prepared_storage_bytes(
+        alignment: Int = CACHE_LINE_ALIGNMENT,
+    ) raises MemoryError -> Int:
         return PreparedSharedValuePool[Self.T].storage_bytes(1, alignment)
 
     @staticmethod
@@ -164,13 +168,13 @@ struct PreparedSharedValuePool[T: Movable & Deinitable](
 
     @staticmethod
     def storage_bytes(
-        capacity: Int, alignment: Int = 64
+        capacity: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
-        _ = PreparedMemory.storage_bytes(0, 0, alignment)
+        _validate_alignment(alignment, Self.layout().alignment())
         return PreparedMemory.storage_bytes(
             capacity,
             Self.layout().size(),
-            max(alignment, Self.layout().alignment()),
+            alignment,
         )
 
     def reserve(
@@ -264,13 +268,13 @@ struct CellPool[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def storage_bytes(
-        capacity: Int, alignment: Int = 64
+        capacity: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
-        _ = PreparedMemory.storage_bytes(0, 0, alignment)
+        _validate_alignment(alignment, Self.layout().alignment())
         return PreparedMemory.storage_bytes(
             capacity,
             size_of[Self.T](),
-            max(alignment, Self.layout().alignment()),
+            alignment,
         )
 
     def reserve(self) raises MemoryError -> CellLease[Self.T]:

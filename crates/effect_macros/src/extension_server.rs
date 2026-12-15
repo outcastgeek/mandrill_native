@@ -1143,8 +1143,9 @@ fn representations(Entries(entries): Entries, path: &TokenStream) -> syn::Result
         };
         operations.push(quote!(#representations_ident.push(#constructor);));
     }
+    let capacity = operations.len();
     Ok(
-        quote!((move || {let mut #representations_ident=::std::vec::Vec::new();#(#operations)* #path::Representations::new(#representations_ident)})()),
+        quote!((move || {let mut #representations_ident=::std::vec::Vec::with_capacity(#capacity);#(#operations)* #path::Representations::new(#representations_ident)})()),
     )
 }
 /// Construct inert host/configuration fields once in declaration order, keeping native hooks explicit.

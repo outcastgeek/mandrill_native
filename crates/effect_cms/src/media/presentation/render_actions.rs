@@ -105,7 +105,7 @@ fn media_query_escape(value: &[u8]) -> String {
     for &byte in value {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
+                encoded.push(char::from(byte));
             }
             b' ' => encoded.push('+'),
             other => {

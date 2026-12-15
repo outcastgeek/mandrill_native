@@ -1,5 +1,8 @@
-//! ASGI 3.0 WebSocket bridge: catch-all Tower upgrade extractor (installed via untouched
-//! `Server::configure_app`) + full-duplex `websocket.connect` / `accept` / `receive` / `send` / `close`.
+//! ASGI 3.0 WebSocket bridge backed by `REGION_WEBSOCKET`.
+//!
+//! Pairs a catch-all Tower upgrade extractor (installed via untouched `Server::configure_app`)
+//! with regional `WebSocketOptions`, `effect::PreparedSemaphore`, and `PinnedValue<'static, WebSocket>`
+//! for full-duplex `websocket.connect` / `accept` / `receive` / `send` / `close`.
 
 use crate::abi::{
     ASGI_EVENT_WS_CONNECT, ASGI_EVENT_WS_DISCONNECT, ASGI_EVENT_WS_RECEIVE_BYTES,
@@ -10,25 +13,107 @@ use crate::bytes_bridge::{
     BridgeAllocatorCache, mojo_owned_to_bytes, mojo_static_to_bytes, take_foreign_bytes,
 };
 use crate::http_bridge::parse_and_validate_headers;
+use crate::memory_bridge::REGION_WEBSOCKET;
 use crate::wake_bridge::WakeBridge;
-use axum::body::Body;
-use axum::extract::FromRequestParts;
-use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::response::IntoResponse;
-use bytes::Bytes;
-use effect::memory::PreparedMemory;
-use effect_server::OutputLimit;
+use effect::memory::{
+    FramePool, FrameReservation, MemoryError, PinnedValue, PreparedMemory, RegionAllocator,
+    RegionalOwner,
+};
+use effect::{
+    Cancellation, PreparedCancellationPool, PreparedSemaphore, PreparedSemaphoreError,
+    PreparedSemaphorePermit, WebSocketLimits, WebSocketMetadataCapacity, WebSocketMetadataMemory,
+};
+use effect_server::native::axum::Router;
+use effect_server::native::axum::body::Body;
+use effect_server::native::axum::extract::FromRequestParts;
+use effect_server::native::axum::extract::ws::{
+    CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code,
+};
+use effect_server::native::axum::response::IntoResponse;
+use effect_server::native::bytes::Bytes;
+use effect_server::native::http::{self, StatusCode};
+use effect_server::native::tower::{Layer, Service};
+use effect_server::{OutputLimit, WebSocketOptions};
 use futures_core::Stream;
 use futures_util::Sink;
-use http::StatusCode;
+use std::alloc::Layout;
 use std::convert::Infallible;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::sync::oneshot;
-use tower::{Layer, Service};
+
+/// Minimal `WebSocketMetadataCapacity` needed to build an empty `WebSocketProtocols` set
+/// inside `REGION_WEBSOCKET` for `effect_server::Server::websockets`.
+#[must_use]
+pub const fn ws_metadata_capacity() -> WebSocketMetadataCapacity {
+    WebSocketMetadataCapacity {
+        uris: 0,
+        uri_bytes: 0,
+        protocol_sets: 1,
+        protocols_per_set: 0,
+        protocol_bytes: 0,
+        close_descriptions: 0,
+        close_description_bytes: 0,
+    }
+}
+
+/// Exact frame layout of one live pinned `axum::extract::ws::WebSocket` stored in `REGION_WEBSOCKET`.
+#[must_use]
+pub const fn ws_socket_frame_layout() -> Layout {
+    Layout::new::<WebSocket>()
+}
+
+/// Construct `effect_server::WebSocketOptions` directly inside `REGION_WEBSOCKET` so
+/// `Server::websockets(&storage.construction, options)` publishes checked regional limits on every request.
+///
+/// # Errors
+/// Propagates `MemoryError` if `REGION_WEBSOCKET` lacks space for metadata or options ownership.
+pub fn prepare_websocket_options(
+    memory: &PreparedMemory<'static>,
+    capacities: &AsgiHostCapacities,
+) -> Result<RegionalOwner<WebSocketOptions, RegionAllocator<'static>>, MemoryError> {
+    let read_bytes = usize::try_from(capacities.ws_read_buffer_bytes)
+        .map_err(|_| MemoryError::ArithmeticOverflow)?;
+    let write_bytes = usize::try_from(capacities.ws_write_buffer_bytes)
+        .map_err(|_| MemoryError::ArithmeticOverflow)?;
+    let max_write_bytes = usize::try_from(capacities.ws_max_write_buffer_bytes)
+        .map_err(|_| MemoryError::ArithmeticOverflow)?;
+    let max_frame_bytes = usize::try_from(capacities.ws_max_frame_bytes)
+        .map_err(|_| MemoryError::ArithmeticOverflow)?;
+    let max_message_bytes = usize::try_from(capacities.ws_max_message_bytes)
+        .map_err(|_| MemoryError::ArithmeticOverflow)?;
+    if max_write_bytes <= write_bytes || capacities.drain_timeout_ms == 0 {
+        return Err(MemoryError::InvalidLayout);
+    }
+    let close_timeout = Duration::from_millis(u64::from(capacities.drain_timeout_ms));
+
+    let metadata =
+        WebSocketMetadataMemory::prepare(memory, REGION_WEBSOCKET, ws_metadata_capacity())?;
+    let protocols = metadata.protocols(core::iter::empty())?;
+
+    let options = WebSocketOptions {
+        read_buffer_bytes: NonZeroUsize::new(read_bytes).ok_or(MemoryError::InvalidLayout)?,
+        write_buffer_bytes: NonZeroUsize::new(write_bytes).ok_or(MemoryError::InvalidLayout)?,
+        max_write_buffer_bytes: NonZeroUsize::new(max_write_bytes)
+            .ok_or(MemoryError::InvalidLayout)?,
+        max_frame_bytes: NonZeroUsize::new(max_frame_bytes).ok_or(MemoryError::InvalidLayout)?,
+        limits: WebSocketLimits {
+            max_message_bytes: NonZeroUsize::new(max_message_bytes)
+                .ok_or(MemoryError::InvalidLayout)?,
+            receive_buffer_bytes: NonZeroUsize::new(read_bytes)
+                .ok_or(MemoryError::InvalidLayout)?,
+            close_timeout,
+        },
+        protocols,
+        accept_unmasked_frames: false,
+    };
+    RegionalOwner::try_new_in(options, memory.allocator(REGION_WEBSOCKET)?)
+}
 
 /// Request extension holding a lazily extracted `axum::extract::ws::WebSocketUpgrade`.
 #[derive(Clone)]
@@ -137,56 +222,125 @@ where
 
 /// Install the zero-boxing catch-all WebSocket upgrade extractor onto `axum::Router` via `Server::configure_app`.
 /// Any path carrying valid RFC 6455 upgrade headers gets an `AsgiUpgradeSlot` extension.
-pub fn install_catch_all_ws_extractor(router: axum::Router) -> axum::Router {
+pub fn install_catch_all_ws_extractor(router: Router) -> Router {
     router.layer(WsUpgradeLayer)
 }
 
-/// Bounded active WebSocket connection counter enforcing `AsgiHostCapacities::max_ws_connections`.
+struct WsRegionPools {
+    semaphore: PreparedSemaphore,
+    socket_frames: FramePool<'static>,
+    shutdown: Cancellation,
+}
+
+/// Bounded active WebSocket admission gate backed by `effect::PreparedSemaphore`, a
+/// `FramePool<'static>` for pinned `WebSocket` objects, and a host-shutdown `Cancellation`
+/// token directly inside `REGION_WEBSOCKET`.
 pub struct WsConnectionCounter {
-    active: AtomicUsize,
-    max: usize,
+    pools: Option<WsRegionPools>,
 }
 
 impl WsConnectionCounter {
+    /// Prepare the `PreparedSemaphore`, pinned `WebSocket` frame pool, and host-shutdown
+    /// `Cancellation` token inside `REGION_WEBSOCKET`.
+    ///
+    /// # Errors
+    /// Propagates `MemoryError` if `REGION_WEBSOCKET` lacks capacity for the semaphore, frames,
+    /// or cancellation listeners.
+    pub fn prepare(memory: &PreparedMemory<'static>, max: usize) -> Result<Self, MemoryError> {
+        let Some(permits) = NonZeroUsize::new(max) else {
+            return Ok(Self { pools: None });
+        };
+        let semaphore = PreparedSemaphore::prepare(memory, REGION_WEBSOCKET, permits, max, 0)
+            .map_err(|err| match err {
+                PreparedSemaphoreError::Memory(mem) => mem,
+                PreparedSemaphoreError::Semaphore(_) => MemoryError::InvalidLayout,
+            })?;
+        let socket_frames = memory.frames(REGION_WEBSOCKET, max, ws_socket_frame_layout())?;
+        // Exactly 1 shutdown listener per semaphore-admitted WebSocket connection (`max`).
+        let shutdown_pool = PreparedCancellationPool::prepare(memory, REGION_WEBSOCKET, 1, max)?;
+        let shutdown = shutdown_pool.reserve()?;
+        Ok(Self {
+            pools: Some(WsRegionPools {
+                semaphore,
+                socket_frames,
+                shutdown,
+            }),
+        })
+    }
+
     #[must_use]
-    pub const fn new(max: usize) -> Self {
-        Self {
-            active: AtomicUsize::new(0),
-            max,
+    pub const fn empty() -> Self {
+        Self { pools: None }
+    }
+
+    /// Retain the same regional semaphore, socket frame pool, and shutdown token without global
+    /// heap allocation.
+    ///
+    /// # Errors
+    /// Propagates `MemoryError` if regional owner limits are exceeded.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        let pools = match &self.pools {
+            Some(p) => Some(WsRegionPools {
+                semaphore: p.semaphore.try_clone()?,
+                socket_frames: p.socket_frames.try_clone()?,
+                shutdown: p.shutdown.try_clone()?,
+            }),
+            None => None,
+        };
+        Ok(Self { pools })
+    }
+
+    /// Signal all active upgraded WebSocket sessions that the host is shutting down.
+    pub fn request_shutdown(&self) {
+        if let Some(pools) = &self.pools {
+            let _ = pools.shutdown.request();
         }
     }
 
-    pub fn try_acquire(self: &Arc<Self>) -> Option<WsConnectionPermit> {
-        let mut current = self.active.load(Ordering::Acquire);
-        loop {
-            if current >= self.max {
-                return None;
-            }
-            match self.active.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(WsConnectionPermit {
-                        counter: Arc::clone(self),
-                    });
-                }
-                Err(actual) => current = actual,
-            }
+    /// Clone the host-shutdown `Cancellation` token for an active WebSocket driver.
+    ///
+    /// # Errors
+    /// Propagates `MemoryError` if regional owner limits are exceeded.
+    pub fn shutdown_cancellation(&self) -> Result<Option<Cancellation>, MemoryError> {
+        self.pools
+            .as_ref()
+            .map_or_else(|| Ok(None), |pools| pools.shutdown.try_clone().map(Some))
+    }
+
+    /// Acquire one `PreparedSemaphorePermit` and reserve its pinned `REGION_WEBSOCKET` frame.
+    #[must_use]
+    pub fn try_acquire(&self) -> Option<WsConnectionPermit> {
+        let pools = self.pools.as_ref()?;
+        if pools.shutdown.is_requested() {
+            return None;
         }
+        let permit = pools
+            .semaphore
+            .try_acquire_now(NonZeroUsize::MIN)
+            .ok()
+            .flatten()?;
+        let socket_frame = pools.socket_frames.reserve::<WebSocket>().ok()?;
+        Some(WsConnectionPermit {
+            socket_frame,
+            permit,
+        })
     }
 }
 
-/// RAII permit releasing one WebSocket connection slot on drop.
+/// RAII permit retaining one `PreparedSemaphorePermit` and one `REGION_WEBSOCKET` socket frame.
 pub struct WsConnectionPermit {
-    counter: Arc<WsConnectionCounter>,
+    socket_frame: FrameReservation<'static, WebSocket>,
+    permit: PreparedSemaphorePermit,
 }
 
-impl Drop for WsConnectionPermit {
-    fn drop(&mut self) {
-        self.counter.active.fetch_sub(1, Ordering::AcqRel);
+impl WsConnectionPermit {
+    fn into_parts(
+        self,
+    ) -> (
+        FrameReservation<'static, WebSocket>,
+        PreparedSemaphorePermit,
+    ) {
+        (self.socket_frame, self.permit)
     }
 }
 
@@ -199,9 +353,11 @@ enum WsInbound {
 #[allow(clippy::struct_excessive_bools)]
 struct WsState {
     upgrade: Option<WebSocketUpgrade>,
+    ws_options: Option<RegionalOwner<WebSocketOptions, RegionAllocator<'static>>>,
     head_tx: Option<oneshot::Sender<http::Response<Body>>>,
     socket_rx: Option<oneshot::Receiver<WebSocket>>,
-    socket: Option<Pin<Box<WebSocket>>>,
+    socket_frame: Option<FrameReservation<'static, WebSocket>>,
+    socket: Option<PinnedValue<'static, WebSocket>>,
     connect_delivered: bool,
     accepted: bool,
     closed: bool,
@@ -214,28 +370,69 @@ struct WsState {
     close_after_flush: bool,
 }
 
+struct StandaloneWsLimits {
+    max_message: usize,
+    max_frame: usize,
+    read_buf: usize,
+    write_buf: usize,
+    max_write_buf: usize,
+}
+
+fn validated_standalone_ws_limits(
+    capacities: &AsgiHostCapacities,
+) -> Result<StandaloneWsLimits, AsgiStatus> {
+    let max_message =
+        usize::try_from(capacities.ws_max_message_bytes).map_err(|_| AsgiStatus::Config)?;
+    let max_frame =
+        usize::try_from(capacities.ws_max_frame_bytes).map_err(|_| AsgiStatus::Config)?;
+    let read_buf =
+        usize::try_from(capacities.ws_read_buffer_bytes).map_err(|_| AsgiStatus::Config)?;
+    let write_buf =
+        usize::try_from(capacities.ws_write_buffer_bytes).map_err(|_| AsgiStatus::Config)?;
+    let max_write_buf =
+        usize::try_from(capacities.ws_max_write_buffer_bytes).map_err(|_| AsgiStatus::Config)?;
+    if max_message == 0
+        || max_frame == 0
+        || read_buf == 0
+        || write_buf == 0
+        || max_write_buf <= write_buf
+    {
+        return Err(AsgiStatus::Config);
+    }
+    Ok(StandaloneWsLimits {
+        max_message,
+        max_frame,
+        read_buf,
+        write_buf,
+        max_write_buf,
+    })
+}
+
 /// Live ASGI 3.0 WebSocket invocation state.
 pub struct WsInvocation {
-    memory: Arc<PreparedMemory<'static>>,
+    memory: RegionalOwner<PreparedMemory<'static>, RegionAllocator<'static>>,
     bridge_allocator: BridgeAllocatorCache,
     capacities: AsgiHostCapacities,
     wake_bridge: Arc<WakeBridge>,
     committed: AtomicBool,
     peer_disconnected: AtomicBool,
-    _permit: WsConnectionPermit,
     state: Mutex<WsState>,
+    /// Held after `state` so the pinned `WebSocket` frame drops before returning the semaphore permit.
+    _permit: PreparedSemaphorePermit,
 }
 
 impl WsInvocation {
     #[must_use]
-    pub const fn new(
-        memory: Arc<PreparedMemory<'static>>,
+    pub fn new(
+        memory: RegionalOwner<PreparedMemory<'static>, RegionAllocator<'static>>,
         capacities: AsgiHostCapacities,
         upgrade: WebSocketUpgrade,
+        ws_options: Option<RegionalOwner<WebSocketOptions, RegionAllocator<'static>>>,
         head_tx: oneshot::Sender<http::Response<Body>>,
         wake_bridge: Arc<WakeBridge>,
         permit: WsConnectionPermit,
     ) -> Self {
+        let (socket_frame, permit) = permit.into_parts();
         Self {
             memory,
             bridge_allocator: BridgeAllocatorCache::new(),
@@ -243,11 +440,12 @@ impl WsInvocation {
             wake_bridge,
             committed: AtomicBool::new(false),
             peer_disconnected: AtomicBool::new(false),
-            _permit: permit,
             state: Mutex::new(WsState {
                 upgrade: Some(upgrade),
+                ws_options,
                 head_tx: Some(head_tx),
                 socket_rx: None,
+                socket_frame: Some(socket_frame),
                 socket: None,
                 connect_delivered: false,
                 accepted: false,
@@ -260,6 +458,7 @@ impl WsInvocation {
                 outbound_flushing: false,
                 close_after_flush: false,
             }),
+            _permit: permit,
         }
     }
 
@@ -353,7 +552,7 @@ impl WsInvocation {
             *out_event = AsgiReceiveEvent {
                 kind: ASGI_EVENT_WS_DISCONNECT,
                 more_body: 0,
-                close_code: 1006,
+                close_code: close_code::ABNORMAL,
                 pad: 0,
                 payload: AsgiForeignBytes::empty(),
             };
@@ -389,9 +588,15 @@ impl WsInvocation {
             Some(s.to_owned())
         };
 
-        let max_fields = usize::try_from(self.capacities.max_response_header_fields).unwrap_or(64);
-        let max_bytes =
-            usize::try_from(self.capacities.max_response_header_bytes).unwrap_or(16_384);
+        let Ok(max_fields) = usize::try_from(self.capacities.max_response_header_fields) else {
+            return AsgiStatus::Config;
+        };
+        let Ok(max_bytes) = usize::try_from(self.capacities.max_response_header_bytes) else {
+            return AsgiStatus::Config;
+        };
+        if max_fields == 0 || max_bytes == 0 {
+            return AsgiStatus::Config;
+        }
         let extra_headers = match unsafe {
             parse_and_validate_headers(
                 headers_ptr,
@@ -413,6 +618,15 @@ impl WsInvocation {
         if guard.accepted || guard.closed {
             return AsgiStatus::Protocol;
         }
+        // Validate fallback WebSocket limits BEFORE consuming `upgrade` / `head_tx`.
+        let standalone_ws_limits = if guard.ws_options.is_none() {
+            match validated_standalone_ws_limits(&self.capacities) {
+                Ok(limits) => Some(limits),
+                Err(status) => return status,
+            }
+        } else {
+            None
+        };
         let Some(mut upgrade) = guard.upgrade.take() else {
             return AsgiStatus::Protocol;
         };
@@ -420,23 +634,25 @@ impl WsInvocation {
             return AsgiStatus::Protocol;
         };
 
-        upgrade = upgrade
-            .max_message_size(
-                usize::try_from(self.capacities.ws_max_message_bytes.max(1024)).unwrap_or(65_536),
-            )
-            .max_frame_size(
-                usize::try_from(self.capacities.ws_max_frame_bytes.max(1024)).unwrap_or(65_536),
-            )
-            .read_buffer_size(
-                usize::try_from(self.capacities.ws_read_buffer_bytes.max(1024)).unwrap_or(16_384),
-            )
-            .write_buffer_size(
-                usize::try_from(self.capacities.ws_write_buffer_bytes.max(1024)).unwrap_or(16_384),
-            )
-            .max_write_buffer_size(
-                usize::try_from(self.capacities.ws_max_write_buffer_bytes.max(4096))
-                    .unwrap_or(65_536),
-            );
+        // Prefer regional `WebSocketOptions` stored in `REGION_WEBSOCKET`,
+        // using exact validated `AsgiHostCapacities` when invoked standalone.
+        let opts_owner = guard.ws_options.take();
+        if let Some(opts) = opts_owner.as_deref() {
+            upgrade = upgrade
+                .max_message_size(opts.limits.max_message_bytes.get())
+                .max_frame_size(opts.max_frame_bytes.get())
+                .read_buffer_size(opts.read_buffer_bytes.get())
+                .write_buffer_size(opts.write_buffer_bytes.get())
+                .max_write_buffer_size(opts.max_write_buffer_bytes.get())
+                .accept_unmasked_frames(opts.accept_unmasked_frames);
+        } else if let Some(limits) = standalone_ws_limits {
+            upgrade = upgrade
+                .max_message_size(limits.max_message)
+                .max_frame_size(limits.max_frame)
+                .read_buffer_size(limits.read_buf)
+                .write_buffer_size(limits.write_buf)
+                .max_write_buffer_size(limits.max_write_buf);
+        }
         if let Some(proto) = subproto_str {
             upgrade = upgrade.protocols([proto]);
         }
@@ -549,6 +765,8 @@ impl WsInvocation {
             guard.closed = true;
             self.committed.store(true, Ordering::Release);
             guard.upgrade = None;
+            guard.ws_options = None;
+            guard.socket_frame = None;
             if let Some(head_tx) = guard.head_tx.take() {
                 let mut resp = http::Response::new(Body::empty());
                 *resp.status_mut() = StatusCode::FORBIDDEN;
@@ -566,7 +784,7 @@ impl WsInvocation {
             return AsgiStatus::Pending;
         }
 
-        let close_code = if code == 0 { 1000 } else { code };
+        let close_code = if code == 0 { close_code::NORMAL } else { code };
         guard.pending_outbound = Some(Message::Close(Some(CloseFrame {
             code: close_code,
             reason: Utf8Bytes::from(reason_str.to_owned()),
@@ -587,22 +805,36 @@ impl WsInvocation {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut changed = false;
 
-        // 1. Poll upgrade completion if accepted and awaiting WebSocket ownership.
+        // 1. Poll upgrade completion if accepted and place the live `WebSocket` into its
+        //    pre-reserved `REGION_WEBSOCKET` pinned frame (zero global-heap `Box::pin`).
         if guard.socket.is_none()
             && let Some(rx) = guard.socket_rx.as_mut()
         {
             match Pin::new(rx).poll(cx) {
                 Poll::Ready(Ok(sock)) => {
-                    guard.socket = Some(Box::pin(sock));
                     guard.socket_rx = None;
-                    guard.mojo_wants_send = false;
-                    changed = true;
+                    if let Some(frame) = guard.socket_frame.take() {
+                        guard.socket = Some(frame.initialize(sock));
+                        guard.mojo_wants_send = false;
+                        changed = true;
+                    } else {
+                        self.peer_disconnected.store(true, Ordering::Release);
+                        if guard.mojo_wants_receive && !guard.disconnect_delivered {
+                            guard.pending_inbound =
+                                Some(WsInbound::Disconnect(close_code::ABNORMAL, Bytes::new()));
+                            guard.mojo_wants_receive = false;
+                        }
+                        drop(guard);
+                        return true;
+                    }
                 }
                 Poll::Ready(Err(_)) => {
                     guard.socket_rx = None;
+                    guard.socket_frame = None;
                     self.peer_disconnected.store(true, Ordering::Release);
                     if guard.mojo_wants_receive && !guard.disconnect_delivered {
-                        guard.pending_inbound = Some(WsInbound::Disconnect(1006, Bytes::new()));
+                        guard.pending_inbound =
+                            Some(WsInbound::Disconnect(close_code::ABNORMAL, Bytes::new()));
                         guard.mojo_wants_receive = false;
                     }
                     drop(guard);
@@ -623,9 +855,9 @@ impl WsInvocation {
             let mut drop_socket = false;
             if let Some(sock) = state.socket.as_mut() {
                 if let Some(msg) = pending_msg {
-                    match sock.as_mut().poll_ready(cx) {
+                    match sock.as_pin_mut().poll_ready(cx) {
                         Poll::Ready(Ok(())) => {
-                            if sock.as_mut().start_send(msg).is_err() {
+                            if sock.as_pin_mut().start_send(msg).is_err() {
                                 self.peer_disconnected.store(true, Ordering::Release);
                                 drop_socket = true;
                             } else {
@@ -642,7 +874,7 @@ impl WsInvocation {
                     }
                 }
                 if !drop_socket && state.outbound_flushing {
-                    match sock.as_mut().poll_flush(cx) {
+                    match sock.as_pin_mut().poll_flush(cx) {
                         Poll::Ready(Ok(())) => {
                             state.outbound_flushing = false;
                             if state.mojo_wants_send {
@@ -672,12 +904,13 @@ impl WsInvocation {
         // 3. Drive inbound Stream ONLY when Mojo wants a message (pull backpressure!).
         if guard.mojo_wants_receive && guard.pending_inbound.is_none() {
             while let Some(sock) = guard.socket.as_mut() {
-                match sock.as_mut().poll_next(cx) {
+                match sock.as_pin_mut().poll_next(cx) {
                     Poll::Pending => break,
                     Poll::Ready(None | Some(Err(_))) => {
                         guard.socket = None;
                         self.peer_disconnected.store(true, Ordering::Release);
-                        guard.pending_inbound = Some(WsInbound::Disconnect(1006, Bytes::new()));
+                        guard.pending_inbound =
+                            Some(WsInbound::Disconnect(close_code::ABNORMAL, Bytes::new()));
                         guard.mojo_wants_receive = false;
                         changed = true;
                         break;
@@ -695,14 +928,15 @@ impl WsInvocation {
                         break;
                     }
                     Poll::Ready(Some(Ok(Message::Close(frame)))) => {
-                        let (code, reason) = frame.map_or((1005, Bytes::new()), |f| {
-                            let reason_bytes = if f.reason.is_empty() {
-                                Bytes::new()
-                            } else {
-                                Bytes::from(f.reason)
-                            };
-                            (f.code, reason_bytes)
-                        });
+                        let (code, reason) =
+                            frame.map_or((close_code::STATUS, Bytes::new()), |f| {
+                                let reason_bytes = if f.reason.is_empty() {
+                                    Bytes::new()
+                                } else {
+                                    Bytes::from(f.reason)
+                                };
+                                (f.code, reason_bytes)
+                            });
                         self.peer_disconnected.store(true, Ordering::Release);
                         guard.pending_inbound = Some(WsInbound::Disconnect(code, reason));
                         guard.mojo_wants_receive = false;
@@ -720,14 +954,53 @@ impl WsInvocation {
         changed
     }
 
+    /// Initiate graceful RFC 6455 `1001 Going Away` shutdown when the ASGI host stops,
+    /// delivering `websocket.disconnect` (1001) to Mojo so `host.drained()` never stalls
+    /// on open browser WebSocket connections.
+    pub fn request_server_shutdown(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return;
+        }
+        self.peer_disconnected.store(true, Ordering::Release);
+        if guard.accepted {
+            if guard.socket.is_some() {
+                if guard.pending_outbound.is_none() && !guard.outbound_flushing {
+                    guard.pending_outbound = Some(Message::Close(Some(CloseFrame {
+                        code: close_code::AWAY,
+                        reason: Utf8Bytes::from_static("server shutting down"),
+                    })));
+                }
+                guard.close_after_flush = true;
+            } else {
+                guard.socket_rx = None;
+                guard.socket_frame = None;
+            }
+        }
+        if !guard.disconnect_delivered && guard.pending_inbound.is_none() {
+            guard.pending_inbound = Some(WsInbound::Disconnect(
+                close_code::AWAY,
+                Bytes::from_static(b"server shutting down"),
+            ));
+            guard.mojo_wants_receive = false;
+        }
+        drop(guard);
+        self.wake_bridge.wake();
+    }
+
     pub fn on_mojo_finished(&self, _status: AsgiStatus) {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.upgrade = None;
+        guard.ws_options = None;
         guard.socket_rx = None;
         guard.socket = None;
+        guard.socket_frame = None;
         if let Some(head_tx) = guard.head_tx.take() {
             let mut resp = http::Response::new(Body::empty());
             *resp.status_mut() = StatusCode::FORBIDDEN;

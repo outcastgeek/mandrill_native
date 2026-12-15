@@ -168,6 +168,26 @@ struct SpanStart(Movable):
     var annotations: SharedAnnotations
     var time: Duration
 
+    def into_parts(
+        deinit self,
+    ) -> Tuple[TelemetryText, Optional[SpanId], SharedAnnotations, Duration]:
+        return (self.name^, self.parent^, self.annotations^, self.time)
+
+
+@fieldwise_init
+struct PreparedSpanStart[name_origin: ImmOrigin, context_origin: ImmOrigin](
+    ImplicitlyCopyable
+):
+    var name: StringSpan[Self.name_origin]
+    var _context: Pointer[PreparedTraceContext, Self.context_origin]
+    var time: Duration
+
+    def context(self) -> ref[Self.context_origin] PreparedTraceContext:
+        return self._context[]
+
+    def parent(self) -> Optional[StringSpan[Self.context_origin]]:
+        return self._context[].span()
+
 
 @fieldwise_init
 struct SpanFinish(Movable):
@@ -183,22 +203,22 @@ trait Logging(Deinitable, Movable):
     comptime prepared: Bool
 
     def redact(self, source: SharedAnnotations) raises Defect -> Annotations:
-        raise Defect(5301, "ordinary logging role unavailable")
+        raise Defect.library(LibraryDefect.OrdinaryLoggingRoleUnavailable)
 
     def write(self, event: LogEvent) raises Defect:
-        raise Defect(5301, "ordinary logging role unavailable")
+        raise Defect.library(LibraryDefect.OrdinaryLoggingRoleUnavailable)
 
     def redact_prepared(
         self, source: PreparedTraceContext, mut output: PreparedTraceAnnotations
     ) raises Defect:
-        raise Defect(5302, "prepared logging role unavailable")
+        raise Defect.library(LibraryDefect.PreparedLoggingRoleUnavailable)
 
     def write_prepared[
         message_origin: ImmOrigin, context_origin: ImmOrigin
     ](
         self, event: PreparedLogEvent[message_origin, context_origin]
     ) raises Defect:
-        raise Defect(5302, "prepared logging role unavailable")
+        raise Defect.library(LibraryDefect.PreparedLoggingRoleUnavailable)
 
 
 trait LoggerService(Deinitable, Movable):
@@ -428,12 +448,25 @@ trait HasLogger(Movable):
 
 trait Tracing(Deinitable, Movable):
     comptime redacts: Bool
+    comptime prepared: Bool
 
     def redact(self, source: SharedAnnotations) raises Defect -> Annotations:
-        raise Defect(5303, "tracing redactor unavailable")
+        raise Defect.library(LibraryDefect.TracingRedactorUnavailable)
+
+    def redact_prepared(
+        self, source: PreparedTraceContext, mut output: PreparedTraceAnnotations
+    ) raises Defect:
+        raise Defect.library(LibraryDefect.TracingRedactorUnavailable)
 
     def start(self, event: SpanStart) raises Defect -> Optional[SpanId]:
-        ...
+        raise Defect.library(LibraryDefect.TracingRedactorUnavailable)
+
+    def start_prepared[
+        name_origin: ImmOrigin, context_origin: ImmOrigin
+    ](
+        self, event: PreparedSpanStart[name_origin, context_origin]
+    ) raises Defect -> Optional[SpanId]:
+        raise Defect.library(LibraryDefect.TracingRedactorUnavailable)
 
     def finish(self, event: SpanFinish) raises Defect:
         ...
@@ -458,18 +491,24 @@ struct Tracer[B: Tracing](TracerService):
     var _annotations: PreparedMemory
     var _diagnostics: Diagnostics
     var _prepared_diagnostics: Optional[PreparedDiagnostics]
+    var _pool: Optional[PreparedTracePool]
 
     def __init__(
         out self,
         var diagnostics: Diagnostics,
         var backend: Self.B,
         controls: PreparedMemory,
+        var pool: Optional[PreparedTracePool] = None,
     ) raises MemoryError:
         require_owned_capture[Self.B]()
+        comptime if Self.B.prepared:
+            if not pool:
+                raise MemoryError(MemoryError.InvalidLayout)
         self._backend = controls.reserve[Self.B]().initialize(backend^).share()
         self._annotations = controls.try_clone()
         self._diagnostics = diagnostics^
         self._prepared_diagnostics = None
+        self._pool = pool^
 
     def __init__(
         out self,
@@ -478,11 +517,13 @@ struct Tracer[B: Tracing](TracerService):
         var annotations: PreparedMemory,
         var diagnostics: Diagnostics,
         var prepared: Optional[PreparedDiagnostics],
+        var pool: Optional[PreparedTracePool],
     ):
         self._backend = unsafe_backend^
         self._annotations = annotations^
         self._diagnostics = diagnostics^
         self._prepared_diagnostics = prepared^
+        self._pool = pool^
 
     @staticmethod
     def new(
@@ -499,6 +540,22 @@ struct Tracer[B: Tracing](TracerService):
         var backend: Self.B,
     ) raises MemoryError -> Self:
         return Self(diagnostics^, backend^, controls)
+
+    @staticmethod
+    def new_prepared(
+        controls: PreparedMemory,
+        var diagnostics: Diagnostics,
+        var pool: PreparedTracePool,
+        var backend: Self.B,
+    ) raises MemoryError -> Self:
+        comptime assert (
+            Self.B.prepared
+        ), "new_prepared requires a prepared tracing backend"
+        return Self(diagnostics^, backend^, controls, pool^)
+
+    @staticmethod
+    def prepared_layout() -> MemoryLayout:
+        return MemoryLayout.of[Self.B]()
 
     @staticmethod
     def new_with_start(
@@ -520,6 +577,9 @@ struct Tracer[B: Tracing](TracerService):
         return Self.new_with_start(diagnostics^, backend^, controls)
 
     def try_clone(self) raises MemoryError -> Self:
+        var pool: Optional[PreparedTracePool] = None
+        if self._pool:
+            pool = self._pool.value().try_clone()
         var prepared: Optional[PreparedDiagnostics] = None
         if self._prepared_diagnostics:
             prepared = self._prepared_diagnostics.value().try_clone()
@@ -528,6 +588,7 @@ struct Tracer[B: Tracing](TracerService):
             annotations=self._annotations.try_clone(),
             diagnostics=self._diagnostics.try_clone(),
             prepared=prepared^,
+            pool=pool^,
         )
 
     def diagnostics(ref self) -> ref[self] Diagnostics:
@@ -553,35 +614,102 @@ struct Tracer[B: Tracing](TracerService):
         else:
             self._diagnostics.record(defect^)
 
-    def begin(self, var event: SpanStart) -> Optional[SpanId]:
-        comptime if Self.B.redacts:
-            try:
-                var reservation = self._annotations.reserve[Annotations]()
-                var redacted: Optional[Annotations] = None
+    def begin_prepared[
+        pair_origin: ImmOrigin
+    ](
+        self,
+        name: StringSpan,
+        inherited: TraceContext,
+        annotations: Span[
+            mut=False,
+            Tuple[StringSpan[pair_origin], StringSpan[pair_origin]],
+            _,
+        ],
+        time: Duration,
+    ) raises MemoryError -> Optional[SpanId]:
+        comptime if not Self.B.prepared:
+            raise MemoryError(MemoryError.UnsupportedRunContract)
+        else:
+            var input = self._pool.value().try_store_with_context(
+                inherited, annotations
+            )
+            var id: Optional[SpanId] = None
+            comptime if Self.B.redacts:
+                var output = self._pool.value()._begin(input.span())
                 var failure: Optional[Defect] = None
                 try:
-                    redacted = self._backend.value().redact(event.annotations)
+                    self._backend.value().redact_prepared(input, output)
                 except error:
                     failure = error^
                 _ = self._backend
+                var context = output^._finish()
                 if failure:
                     self.record(failure.take())
                     return None
-                var annotations = redacted.take()
-                event.annotations = SharedAnnotations.from_prepared_owner(
-                    reservation^.initialize(annotations^).share(),
-                    self._annotations,
+                var event = PreparedSpanStart(name, Pointer(to=context), time)
+                try:
+                    id = self._backend.value().start_prepared(event)
+                except error:
+                    self.record(error^)
+                _ = self._backend
+                return id^
+            else:
+                var event = PreparedSpanStart(name, Pointer(to=input), time)
+                try:
+                    id = self._backend.value().start_prepared(event)
+                except error:
+                    self.record(error^)
+                _ = self._backend
+                return id^
+
+    def begin(self, var event: SpanStart) -> Optional[SpanId]:
+        comptime if Self.B.prepared:
+            var empty = Span[
+                mut=False, Tuple[StaticString, StaticString], ImmStaticOrigin
+            ]()
+            var name, parent, annotations, time = event^.into_parts()
+            var inherited = TraceContext(annotations^, parent^)
+            try:
+                return self.begin_prepared(
+                    name.as_str(),
+                    inherited,
+                    empty,
+                    time,
                 )
-            except error:
+            except:
                 self.record(Defect.library(.ProviderCapacityFull))
                 return None
-        var id: Optional[SpanId] = None
-        try:
-            id = self._backend.value().start(event)
-        except error:
-            self.record(error^)
-        _ = self._backend
-        return id^
+        else:
+            comptime if Self.B.redacts:
+                try:
+                    var reservation = self._annotations.reserve[Annotations]()
+                    var redacted: Optional[Annotations] = None
+                    var failure: Optional[Defect] = None
+                    try:
+                        redacted = self._backend.value().redact(
+                            event.annotations
+                        )
+                    except error:
+                        failure = error^
+                    _ = self._backend
+                    if failure:
+                        self.record(failure.take())
+                        return None
+                    var annotations = redacted.take()
+                    event.annotations = SharedAnnotations.from_prepared_owner(
+                        reservation^.initialize(annotations^).share(),
+                        self._annotations,
+                    )
+                except error:
+                    self.record(Defect.library(.ProviderCapacityFull))
+                    return None
+            var id: Optional[SpanId] = None
+            try:
+                id = self._backend.value().start(event)
+            except error:
+                self.record(error^)
+            _ = self._backend
+            return id^
 
     def end(self, event: SpanFinish):
         try:

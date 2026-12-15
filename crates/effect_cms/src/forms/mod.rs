@@ -105,7 +105,7 @@ pub use self::localized_tabs::{
     new_default_localized_tabs_authoring_config, new_default_localized_tabs_media_tools_config,
     new_localized_format_select_helper, new_localized_media_tools_props,
     new_localized_tabs_authoring_props, new_localized_tabs_props, normalize_localized_signal_part,
-    set_localized_authoring_availability, translated_language_name_tab_label, translated_tab_label,
+    translated_language_name_tab_label, translated_tab_label,
 };
 pub use self::mode::{
     Action, ModeDecision, decide_mode, filter_form_actions, filter_submit_actions, hidden_action,

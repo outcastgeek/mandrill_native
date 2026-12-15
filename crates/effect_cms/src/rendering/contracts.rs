@@ -6,6 +6,7 @@
 //! documented empty result; none supplies a required dependency.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use effect::{AtomicRef, Effect};
@@ -41,6 +42,7 @@ pub type ResourceSEOPropsResolver<E, R> =
 /// updates.
 #[derive(Clone, Default)]
 pub struct SEOView {
+    /// Shared atomic handle to the caller's render props, when present.
     handle: Option<AtomicRef<SEOProps>>,
 }
 
@@ -192,6 +194,8 @@ pub struct ListPageOptions<E: Send + 'static> {
     pub translate_key: Option<TranslateKeyFunc<Request>>,
     /// Validates the completed page.
     pub validate_page: Option<ListPageValidator<E>>,
+    /// Optional explicit upper bound on multi-value filter items; `None` imposes no artificial cap.
+    pub max_filter_values: Option<NonZeroUsize>,
 }
 
 impl<E: Send + 'static> Clone for ListPageOptions<E> {
@@ -204,6 +208,7 @@ impl<E: Send + 'static> Clone for ListPageOptions<E> {
             breadcrumb: self.breadcrumb.clone(),
             translate_key: self.translate_key.clone(),
             validate_page: self.validate_page.clone(),
+            max_filter_values: self.max_filter_values,
         }
     }
 }
@@ -218,6 +223,7 @@ impl<E: Send + 'static> Default for ListPageOptions<E> {
             breadcrumb: None,
             translate_key: None,
             validate_page: None,
+            max_filter_values: None,
         }
     }
 }
@@ -266,8 +272,8 @@ pub struct FrameBuilderOptions<E: Send + 'static, R: Send + Sync + 'static> {
     pub queries: Option<QueryService>,
     /// The page-rendering callbacks.
     pub rendering: Option<RenderingCallbacks<E, R>>,
-    /// Fallback page size.
-    pub default_page_size: i64,
+    /// Optional fallback page size used when a context specifies page size zero.
+    pub default_page_size: Option<NonZeroUsize>,
     /// Builds route targets.
     pub route_path: Option<RoutePathBuilder>,
 }
@@ -288,7 +294,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Default for FrameBuilderOption
         Self {
             queries: None,
             rendering: None,
-            default_page_size: 0,
+            default_page_size: None,
             route_path: None,
         }
     }

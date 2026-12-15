@@ -449,6 +449,27 @@ struct SpanId(Equatable, Hashable, Movable, Writable):
             )
         return StringSpan(unsafe_from_utf8=Span(self._inline))
 
+    def try_to_u64(self) -> Optional[UInt64]:
+        """Parse a 1..16 hex-digit `SpanId` back into its `UInt64` value."""
+        var s = self.as_str().as_bytes()
+        var n = len(s)
+        if n == 0 or n > 16:
+            return None
+        var out = UInt64(0)
+        for i in range(n):
+            var c = s[i]
+            var d: UInt64
+            if c >= UInt8(48) and c <= UInt8(57):
+                d = UInt64(c - UInt8(48))
+            elif c >= UInt8(97) and c <= UInt8(102):
+                d = UInt64(c - UInt8(97) + UInt8(10))
+            elif c >= UInt8(65) and c <= UInt8(70):
+                d = UInt64(c - UInt8(65) + UInt8(10))
+            else:
+                return None
+            out = (out << UInt64(4)) | d
+        return out
+
     def __eq__(self, other: Self) -> Bool:
         return self.as_str() == other.as_str()
 

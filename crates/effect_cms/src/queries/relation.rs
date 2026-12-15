@@ -82,10 +82,10 @@ use crate::definitions::{
 
 use super::list_query::{
     PAGE_QUERY_PARAM, ParseNamedPageFunc, QueryValuesRef, RequestLanguageFunc, SEARCH_QUERY_PARAM,
-    check_capacity, check_request_bytes, request_query_value, request_query_value_untrimmed,
+    check_capacity, check_request_bytes, parse_query_bounded, request_query_value_untrimmed,
 };
 use crate::forms::{PreparedMergedForm, PreparedMergedForms};
-use effect::memory::{Bytes, MemoryError};
+use effect::memory::{Bytes, MemoryError, MetadataLock};
 use effect_server::ServerError;
 use std::num::NonZeroUsize;
 
@@ -924,26 +924,21 @@ impl fmt::Display for RelationLookupMode {
 }
 
 /// Shared typed transport failure; cloning retains the same original error value.
-/// The lock permits Send-only causes without imposing Clone or Sync on the cause.
+/// `MetadataLock` permits `Send`-only causes without imposing `Clone` or `Sync` or lock poisoning.
 pub struct RelationLookupDecodeError<E> {
-    /// Shared native cause protected by a lock for borrowed inspection.
-    value: Arc<std::sync::Mutex<E>>,
+    /// Shared native cause protected by a poison-free metadata lock for borrowed inspection.
+    value: Arc<MetadataLock<E>>,
 }
 impl<E> RelationLookupDecodeError<E> {
     /// Retains the original decode error in a shared cause.
     pub fn new(error: E) -> Self {
         Self {
-            value: Arc::new(std::sync::Mutex::new(error)),
+            value: Arc::new(MetadataLock::new(error)),
         }
     }
-    /// Invokes the reader with a borrowed cause while holding the error lock.
+    /// Invokes the reader with a borrowed cause while holding the metadata lock.
     pub fn with_error<A>(&self, read: impl FnOnce(&E) -> A) -> A {
-        read(
-            &self
-                .value
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        self.value.with(|error| read(error))
     }
     #[must_use]
     /// Checks whether two failures retain the same error allocation.
@@ -1286,6 +1281,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> RelationLookupBinding<E, R> {
 pub struct RelationLookupOptions {
     /// Configured page size.
     pub default_page_size: i64,
+    /// Optional maximum number of encoded query segments examined on the non-prepared path.
+    pub max_query_segments: Option<NonZeroUsize>,
     /// Optional named-page parser.
     pub parse_named_page: Option<ParseNamedPageFunc>,
     /// Optional request-language resolver.
@@ -1975,7 +1972,8 @@ fn prepare_lookup_fields<E: Send + 'static, R: Send + Sync + 'static>(
     let fields = (|| {
         check_request_bytes(request, limits.request)?;
         if input.selected.len() > limits.selections.get()
-            || service.options.default_page_size.unsigned_abs() > limits.page_size.get() as u64
+            || !usize::try_from(service.options.default_page_size)
+                .is_ok_and(|page_size| page_size <= limits.page_size.get())
         {
             return Err(ServerError::Memory(MemoryError::NoSlot));
         }
@@ -2108,6 +2106,52 @@ where
     None
 }
 
+/// Parse and validate the lookup page number and offset bounds.
+fn admit_relation_page<E, R>(
+    resolution: &RelationResolution<E, R>,
+    fields: Option<&PreparedMergedForm>,
+) -> Result<(i64, i64), RelationLookupOutcome<E>>
+where
+    E: fmt::Display + Send + 'static,
+    R: Send + Sync + 'static,
+{
+    let request = &resolution.request;
+    let page = if let Some(parse) = &resolution.options.parse_named_page {
+        parse(request, PAGE_QUERY_PARAM)
+    } else {
+        let raw = match fields {
+            Some(fields) => fields
+                .values(PAGE_QUERY_PARAM.as_bytes())
+                .next()
+                .map_or_default(InputBytes::from),
+            None => request_query_value_untrimmed(
+                request,
+                PAGE_QUERY_PARAM,
+                resolution.options.max_query_segments,
+            )
+            .map_err(|error| rejected(&error.to_string()))?,
+        };
+        if raw.is_empty() {
+            1
+        } else {
+            raw.to_str()
+                .ok()
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .ok_or_else(|| rejected("relation lookup page must be an integer"))?
+        }
+    };
+    let page_size = resolution.options.default_page_size;
+    if page <= 0 || page_size <= 0 {
+        return Err(rejected("relation lookup pagination must be positive"));
+    }
+    if page - 1 > i64::MAX / page_size {
+        return Err(rejected(
+            "relation lookup page offset exceeds the integer representation",
+        ));
+    }
+    Ok((page, page_size))
+}
+
 /// Admit the lookup query and run the consumer's scope admission.
 fn admit_relation_query<E, R>(
     resolution: RelationResolution<E, R>,
@@ -2121,43 +2165,10 @@ where
     if let Some(refusal) = relation_query_preflight(&resolution) {
         return refusal;
     }
-    let request = &resolution.request;
-    let page = if let Some(parse) = &resolution.options.parse_named_page {
-        parse(request, PAGE_QUERY_PARAM)
-    } else {
-        let raw = fields.map_or_else(
-            || request_query_value_untrimmed(request, PAGE_QUERY_PARAM),
-            |fields| {
-                fields
-                    .values(PAGE_QUERY_PARAM.as_bytes())
-                    .next()
-                    .map_or_default(InputBytes::from)
-            },
-        );
-        if raw.is_empty() {
-            1
-        } else {
-            match raw.to_str().ok().and_then(|raw| raw.parse::<i64>().ok()) {
-                Some(page) => page,
-                None => {
-                    return effect_sync! { body: move || {
-                        Err(rejected("relation lookup page must be an integer"))
-                    }, };
-                }
-            }
-        }
+    let (page, page_size) = match admit_relation_page(&resolution, fields) {
+        Ok(values) => values,
+        Err(outcome) => return effect_sync! { once; body: move || Err(outcome), },
     };
-    let page_size = resolution.options.default_page_size;
-    if page <= 0 || page_size <= 0 {
-        return effect_sync! { body: move || Err(rejected("relation lookup pagination must be positive")), };
-    }
-    if page - 1 > i64::MAX / page_size {
-        return effect_sync! { body: move || {
-            Err(rejected(
-                "relation lookup page offset exceeds the integer representation",
-            ))
-        }, };
-    }
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for selection in &resolution.selected {
         if !selection.matches(&resolution.descriptor) || !seen.insert(selection.identity_ref()) {
@@ -2169,6 +2180,7 @@ where
         }
     }
     drop(seen);
+    let request = &resolution.request;
     let locale = match &resolution.options.request_language {
         Some(resolve) => {
             let locale = resolve(request);
@@ -2183,10 +2195,21 @@ where
         }
         None => InputBytes::default(),
     };
-    let search = fields.map_or_else(
-        || request_query_value(request, SEARCH_QUERY_PARAM),
-        |fields| QueryValuesRef::Prepared(fields).trimmed(SEARCH_QUERY_PARAM),
-    );
+    let search = match fields {
+        Some(fields) => QueryValuesRef::Prepared(fields).trimmed(SEARCH_QUERY_PARAM),
+        None => {
+            match parse_query_bounded(request.uri().query(), resolution.options.max_query_segments)
+            {
+                Ok(query_values) => {
+                    QueryValuesRef::Ordinary(&query_values).trimmed(SEARCH_QUERY_PARAM)
+                }
+                Err(error) => {
+                    let outcome = rejected(&error.to_string());
+                    return effect_sync! { once; body: move || Err(outcome), };
+                }
+            }
+        }
+    };
     let query = RelationQuery::admit(RelationQueryValue {
         descriptor: resolution.descriptor,
         source_id: resolution.source_id,
@@ -2363,7 +2386,9 @@ fn publish_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
     if admission.request.cancellation().is_requested() {
         return failed_cancelled();
     }
-    let row_count = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+    let Ok(row_count) = i64::try_from(rows.len()) else {
+        return failed_message("relation lookup returned inconsistent page or total");
+    };
     if total < row_count || row_count > query_arc.page_size {
         return failed_message("relation lookup returned inconsistent page or total");
     }
@@ -2382,44 +2407,11 @@ fn publish_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
     if let Err(message) = validate_relation_records(&descriptor, &selected) {
         return failed_message(message);
     }
-    let requested: BTreeSet<&str> = query_arc
-        .selected
-        .iter()
-        .map(RelationSelection::identity_ref)
-        .collect();
-    let mut accounted: BTreeSet<&str> = BTreeSet::new();
-    for record in &selected {
-        let identity = record
-            .selection_ref()
-            .map_or("", RelationSelection::identity_ref);
-        if !requested.contains(identity) || !accounted.insert(identity) {
-            return failed_message("relation lookup hydrated an unrequested or repeated selection");
-        }
+    if let Err(message) =
+        validate_selected_availability(&descriptor, &query_arc.selected, &rows, &selected, &missing)
+    {
+        return failed_message(message);
     }
-    for selection in &missing {
-        let identity = selection.identity_ref();
-        if !selection.belongs_to(&descriptor)
-            || !requested.contains(identity)
-            || !accounted.insert(identity)
-        {
-            return failed_message(
-                "relation lookup returned an invalid, repeated or overlapping missing selection",
-            );
-        }
-        for record in &rows {
-            if record
-                .selection_ref()
-                .is_some_and(|selection| selection.identity_ref() == identity)
-            {
-                return failed_message("relation lookup marked a visible page record unavailable");
-            }
-        }
-    }
-    if accounted.len() != requested.len() {
-        return failed_message("relation lookup omitted requested selection availability");
-    }
-    drop(accounted);
-    drop(requested);
     let has_records = !rows.is_empty() || !selected.is_empty();
     let result = RelationLookupResult {
         publication: Some(Arc::new(RelationLookupPublication {
@@ -2436,6 +2428,52 @@ fn publish_relation_lookup<E: Send + 'static, R: Send + Sync + 'static>(
     } else {
         RelationLookupOutcome::Empty(RelationLookupEmpty { result })
     }
+}
+
+/// Verify that every requested selection is accounted for exactly once as hydrated or missing.
+fn validate_selected_availability(
+    descriptor: &ResourceRelationDescriptor,
+    requested_selections: &[RelationSelection],
+    rows: &[RelationLookupRecord],
+    selected: &[RelationLookupRecord],
+    missing: &[RelationSelection],
+) -> Result<(), &'static str> {
+    let requested: BTreeSet<&str> = requested_selections
+        .iter()
+        .map(RelationSelection::identity_ref)
+        .collect();
+    let mut accounted: BTreeSet<&str> = BTreeSet::new();
+    for record in selected {
+        let identity = record
+            .selection_ref()
+            .map_or("", RelationSelection::identity_ref);
+        if !requested.contains(identity) || !accounted.insert(identity) {
+            return Err("relation lookup hydrated an unrequested or repeated selection");
+        }
+    }
+    for selection in missing {
+        let identity = selection.identity_ref();
+        if !selection.belongs_to(descriptor)
+            || !requested.contains(identity)
+            || !accounted.insert(identity)
+        {
+            return Err(
+                "relation lookup returned an invalid, repeated or overlapping missing selection",
+            );
+        }
+        for record in rows {
+            if record
+                .selection_ref()
+                .is_some_and(|selection| selection.identity_ref() == identity)
+            {
+                return Err("relation lookup marked a visible page record unavailable");
+            }
+        }
+    }
+    if accounted.len() != requested.len() {
+        return Err("relation lookup omitted requested selection availability");
+    }
+    Ok(())
 }
 
 /// Checks combined selected fanout and retained metadata bytes before publishing provider rows.

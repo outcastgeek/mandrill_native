@@ -54,7 +54,7 @@ impl<'a> DurationFormValues<'a> {
 }
 /// Read and Unicode-trim a selected field, returning empty bytes when absent.
 fn value<'a>(values: Option<&DurationFormValues<'a>>, name: &str) -> &'a [u8] {
-    trim_unicode_whitespace(values.and_then(|v| v.first(name)).unwrap_or_default())
+    trim_unicode_whitespace(values.and_then(|v| v.first(name)).map_or(&[][..], |v| v))
 }
 /// Normalize selected fields with text, structured-parts, canonical precedence.
 #[must_use]

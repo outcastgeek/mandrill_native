@@ -210,9 +210,9 @@ def _acquire[
         var native = env.cluster_activation_store().activation_acquire_now(
             rebind_var[RawAddress[R.ActivationStore.Key]](address^._erase()),
             rebind_var[R.ActivationStore.Key](
-                _ErasedIdentity.from_stable[ActivationId.RoleType, 26](
-                    activation^
-                )
+                _ErasedIdentity.from_stable[
+                    ActivationId.RoleType, ActivationId.RoleType.ROLE_TAG
+                ](activation^)
             ),
             Int(now.value()),
             Int(capture.config.value().lease_until.value()),

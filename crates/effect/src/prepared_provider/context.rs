@@ -9,13 +9,20 @@ use std::task::{Context, Poll};
 /// The guard never crosses threads. Entry panic is reported by startup before
 /// submission becomes available; guard-drop panic is retained by owner join.
 /// Clone/entry/guard storage belongs to the named native startup envelope.
-pub trait ProviderWorkerContext: Clone + Send + 'static {
+pub trait ProviderWorkerContext: Send + 'static {
     /// Worker-local context guard kept on the entering worker until it restores native context.
     type Guard<'a>
     where
         Self: 'a;
     /// Installs worker-local context and returns the guard that restores it when dropped.
     fn enter(&self) -> Self::Guard<'_>;
+    /// Retain another worker-local handle for an additional fixed worker thread.
+    ///
+    /// # Errors
+    /// Returns a memory error if a regional context owner cannot retain another handle.
+    fn try_clone(&self) -> Result<Self, crate::memory::MemoryError>
+    where
+        Self: Sized;
 }
 #[derive(Clone, Copy)]
 /// Worker context that installs no native runtime and returns the unit guard.
@@ -25,6 +32,10 @@ impl ProviderWorkerContext for PlainWorker {
     type Guard<'a> = ();
     /// Installs worker-local context and returns the guard that restores it when dropped.
     fn enter(&self) {}
+    /// Copy the unit worker context without allocating.
+    fn try_clone(&self) -> Result<Self, crate::memory::MemoryError> {
+        Ok(*self)
+    }
 }
 
 /// A concrete CPU/blocking job.

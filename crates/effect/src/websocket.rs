@@ -762,6 +762,38 @@ pub struct WebSocketMemory {
     message_bytes: usize,
 }
 impl WebSocketMemory {
+    /// Checked regional storage demand for `WebSocketMemory::prepare`, excluding allocator
+    /// headers, alignment padding, and caller-supplied recipe, cleanup, and metadata pools.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if any control, gate, admission, owner, or message pool cannot be sized.
+    pub fn storage_bytes(
+        capacity: WebSocketMemoryCapacity,
+    ) -> Result<crate::memory::Bytes, crate::memory::MemoryError> {
+        let per_connection = crate::PreparedSemaphore::storage_bytes(capacity.send_waiters)?
+            .checked_add(crate::PreparedSemaphore::storage_bytes(
+                capacity.receive_waiters,
+            )?)?
+            .checked_add(crate::PreparedSemaphore::storage_bytes(
+                capacity.close_waiters,
+            )?)?
+            .checked_add(crate::PreparedProviderAdmission::storage_bytes(
+                capacity.drain_listeners,
+            )?)?;
+        crate::memory::SlotPool::<SocketControls>::storage_bytes(capacity.connections)?
+            .checked_add(per_connection.checked_mul(capacity.connections)?)?
+            .checked_add(crate::memory::FramePool::storage_bytes(
+                capacity.connections,
+                std::alloc::Layout::new::<Inner>(),
+            )?)?
+            .checked_add(crate::memory::SlotPool::<
+                crate::memory::FixedVector<'static, u8>,
+            >::storage_bytes(capacity.retained_messages)?)?
+            .checked_add(
+                crate::memory::FixedVector::<'_, u8>::storage_bytes(capacity.message_bytes)?
+                    .checked_mul(capacity.retained_messages)?,
+            )
+    }
     ///
     /// # Errors
     /// Returns actual regional control, message, owner, recipe, metadata, or cleanup admission refusal while preparing the descriptor.

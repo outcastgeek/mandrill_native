@@ -242,7 +242,7 @@ struct _ReleaseResolver[
 
     def driver_lost(self) -> Self.E:
         return Self.E.defected(
-            Defect.library(LibraryDefect.ScopeCloseDriverDropped, code=1)
+            Defect.library(LibraryDefect.ScopeCloseDriverDropped)
         )
 
     def poll(
@@ -526,9 +526,7 @@ struct _MakeResolver[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def poll(
         mut self, mut context: RunContext
@@ -985,9 +983,7 @@ struct _ResolveMany[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def _unclaim(mut self):
         if self.claimed:

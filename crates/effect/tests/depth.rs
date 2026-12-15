@@ -45,7 +45,7 @@ fn deep_graphs_in_subprocess() -> Result<(), Box<dyn std::error::Error>> {
         // Match the existing 100,000-link continuation stress workload for
         // linked cancellation propagation and destruction, not runtime policy.
         let root = Cancellation::try_new()?;
-        let mut leaf = root.clone();
+        let mut leaf = root.try_clone().expect("test clone");
         for _ in 0..100_000 {
             leaf = leaf.try_child()?;
         }
@@ -274,9 +274,9 @@ fn deep_graphs_in_subprocess() -> Result<(), Box<dyn std::error::Error>> {
         let token = Arc::new(Cancellation::try_new()?);
         let request = Arc::clone(&token);
         let entered = Cancellation::try_new()?;
-        let witness = entered.clone();
+        let witness = entered.try_clone().expect("test clone");
         let forever: Effect<(), (), Cancellation> = effect! { while_loop; guard: || true, body: move || {
-            let witness = witness.clone();
+            let witness = witness.try_clone().expect("test clone");
             effect_sync! { body: move || {
                 let _ = witness.request();
             }, }
@@ -284,7 +284,7 @@ fn deep_graphs_in_subprocess() -> Result<(), Box<dyn std::error::Error>> {
         let (outcome, ()) = block_on(futures_util::future::join(
             forever.run_cancellable(token),
             async move {
-                entered.cancelled().await;
+                let _ = entered.cancelled().await;
                 assert!(request.request());
             },
         ));

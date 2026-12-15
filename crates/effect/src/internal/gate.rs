@@ -14,6 +14,8 @@ pub enum GateError {
     Closed,
     /// Cancellation interrupted the pending admission or wait.
     Interrupted,
+    /// Prepared cancellation listener admission was refused.
+    Memory(/** Exact regional memory refusal. */ crate::memory::MemoryError),
 }
 /// Registration is queued for later processing.
 const STATUS_QUEUED: u8 = 0;
@@ -136,12 +138,8 @@ impl Gate {
             if status == STATUS_CLOSED {
                 return Err(GateError::Closed);
             }
-            match select(
-                std::pin::pin!(changed),
-                std::pin::pin!(cancellation.cancelled()),
-            )
-            .await
-            {
+            let cancelled = cancellation.try_cancelled().map_err(GateError::Memory)?;
+            match select(std::pin::pin!(changed), std::pin::pin!(cancelled)).await {
                 Either::Left(((), _)) => {}
                 Either::Right(((), _)) => return Err(GateError::Interrupted),
             }

@@ -2,7 +2,7 @@
 //!
 //! A semantic review is still required: AST inspection cannot justify a policy.
 //! These checks make new fixed numeric values and unreviewed string-expression
-//! sites visible, including literals emitted inside quote/quote_spanned inputs.
+//! sites visible, including literals emitted inside `quote` / `quote_spanned` inputs.
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -21,19 +21,19 @@ struct Audit {
 impl Audit {
     /// Record numeric and string literals with their source identity and context.
     fn literal(&mut self, literal: &syn::Lit) {
-        let presentation = match (self.file.to_str(), self.item.last().map(String::as_str)) {
+        let presentation = matches!(
+            (self.file.to_str(), self.item.last().map(String::as_str)),
             // Exhaustive typed defect conditions select human diagnostics.
-            (Some("effect/src/defect.rs"), Some("message")) => true,
+            (Some("effect/src/defect.rs"), Some("message"))
             // UnsupportedSyntax AST conditions select compiler diagnostics.
-            (Some("effect_macros/src/parse.rs"), Some("at")) => true,
+            | (Some("effect_macros/src/parse.rs"), Some("at"))
             // Console renders the supplied message; it selects no policy.
-            (Some("effect/src/console.rs"), Some("write")) => true,
+            | (Some("effect/src/console.rs"), Some("write"))
             // A hygienic identifier is derived at compile time from an AST ordinal.
-            (Some("effect_macros/src/async_expand.rs"), Some("checkpoint")) => true,
+            | (Some("effect_macros/src/async_expand.rs"), Some("checkpoint"))
             // Cargo package identity used for dependency-alias resolution.
-            (Some("effect_macros/src/expand.rs"), Some("EFFECT_PACKAGE_NAME")) => true,
-            _ => false,
-        };
+            | (Some("effect_macros/src/expand.rs"), Some("EFFECT_PACKAGE_NAME"))
+        );
         let presentation = presentation
             || match (self.file.to_str(), literal) {
                 (Some("crates/effect_app/src/main.rs"), syn::Lit::Str(value)) => matches!(
@@ -256,13 +256,15 @@ fn module_uses(
             };
             Some(include_directory.join(path.value()))
         });
-        let targets = match custom_path {
-            Some(target) => [Some(target), None],
-            None => [
-                Some(directory.join(&name).with_extension("rs")),
-                Some(directory.join(&name).join("mod.rs")),
-            ],
-        };
+        let targets = custom_path.map_or_else(
+            || {
+                [
+                    Some(directory.join(&name).with_extension("rs")),
+                    Some(directory.join(&name).join("mod.rs")),
+                ]
+            },
+            |target| [Some(target), None],
+        );
         for path in targets.into_iter().flatten() {
             if let Ok(path) = path.canonicalize() {
                 uses.entry(path)
@@ -399,7 +401,10 @@ fn the_inventory_guard_detects_constants_generated_literals_and_string_identitie
         "fn dispatch() { let state = \"closed\"; }",
         "fn failure() { Defect::new(reason); }",
     ] {
-        assert!(!audit(PathBuf::from("effect/src/regression.rs"), source)?.is_empty());
+        assert_ne!(
+            audit(PathBuf::from("effect/src/regression.rs"), source)?,
+            [] as [String; 0]
+        );
     }
 
     // A production alias keeps the same physical file in the inventory even

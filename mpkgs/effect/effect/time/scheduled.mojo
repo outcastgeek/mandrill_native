@@ -215,9 +215,7 @@ struct _Iteration[
             self._wait.value().request_interrupt()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def settle_driver_loss(mut self) -> Self.E:
         """Settle nested accepted ownership before publishing driver loss."""

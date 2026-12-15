@@ -3,7 +3,8 @@
 use super::DiagnosticOverflow;
 use crate::internal::waiting::PreparedWaiting;
 use crate::memory::{
-    Bytes, MemoryError, PreparedMemory, RegionId, SlotLease, SlotPool, Text, TextFormatError,
+    Bytes, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool, Text,
+    TextFormatError,
 };
 use crate::stream::{PreparedChunkPool, PreparedChunkValues};
 use crate::{Defect, DefectKind};
@@ -11,7 +12,7 @@ use std::any::Any;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// Actual queued events, message storage and independently retained drains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +36,10 @@ impl PreparedDiagnosticCapacity {
     pub fn storage_bytes(self) -> Result<Bytes, MemoryError> {
         let message = std::alloc::Layout::array::<u8>(self.bytes_per_message.get())
             .map_err(|_| MemoryError::InvalidLayout)?;
-        PreparedWaiting::<PreparedDiagnostic>::payload_bytes(self.entries.get())?
+        SlotPool::<Core>::storage_bytes(1)?
+            .checked_add(PreparedWaiting::<PreparedDiagnostic>::payload_bytes(
+                self.entries.get(),
+            )?)?
             .checked_add(SlotPool::<Text<'static>>::storage_bytes(
                 self.messages.get(),
             )?)?
@@ -151,12 +155,21 @@ struct Core {
 
 /// A prepared diagnostic sink with the existing discard policies. Exhaustion
 /// increments its loss counter and never tries to report another diagnostic.
-#[derive(Clone)]
 pub struct PreparedDiagnostics {
-    core: Arc<Core>,
+    core: SharedSlot<'static, Core>,
 }
 
 impl PreparedDiagnostics {
+    /// Retain another handle to this prepared diagnostic sink with checked regional ownership.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if the regional control slot cannot retain another handle.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            core: self.core.try_clone()?,
+        })
+    }
+
     /// Provision the queue, UTF-8 owners and drain pages before recording.
     ///
     /// # Errors
@@ -177,17 +190,19 @@ impl PreparedDiagnostics {
         })?;
         let snapshots =
             PreparedChunkPool::prepare(memory, region, capacity.snapshots, capacity.entries)?;
-        Ok(Self {
-            core: Arc::new(Core {
-                state: Mutex::new(State {
-                    entries,
-                    discarded: 0,
-                }),
-                messages,
-                snapshots,
-                limit: capacity.entries,
-                overflow,
+        let mut core = Some(Core {
+            state: Mutex::new(State {
+                entries,
+                discarded: 0,
             }),
+            messages,
+            snapshots,
+            limit: capacity.entries,
+            overflow,
+        });
+        let pool = memory.slots(region, 1, |_| core.take().ok_or(MemoryError::NoSlot))?;
+        Ok(Self {
+            core: pool.checkout()?.share(),
         })
     }
 

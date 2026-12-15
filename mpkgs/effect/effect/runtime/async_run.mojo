@@ -565,7 +565,7 @@ struct EffectOperation[
 
     def driver_lost(self) -> Self.E:
         return self.policy.defect(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
     def settle_driver_loss(mut self) -> Self.E:
@@ -701,9 +701,7 @@ struct RawEffectOperation[
             state._request_interrupt()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def settle_driver_loss(mut self) -> Self.E:
         if case .some(ref state) = self._state:

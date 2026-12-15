@@ -31,4 +31,4 @@ def should_not_compile(
     c: EffectConstruction[AsgiError, _Env],
 ):
     # Invalid: has_trailers is False.
-    _ = h^.send_trailers[AsgiError, _Env](c, _id_err, HeaderBuf())
+    _ = h^.send_trailers[AsgiError, _Env, 1](c, _id_err, HeaderBuf[1]())

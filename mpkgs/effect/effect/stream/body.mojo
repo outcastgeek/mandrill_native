@@ -20,6 +20,7 @@ from ..core.outcome import (
 )
 from ..memory.layout import MemoryLayout
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     MemoryPlan,
@@ -102,14 +103,16 @@ struct StreamBodyMemory[A: Movable & Deinitable, E: Movable & Deinitable](
             raise MemoryError(MemoryError.InvalidLayout)
         var bodies = plan.partition(
             Partition[_BodyFramesTag](
-                instances, body_layout.size(), max(64, body_layout.alignment())
+                instances,
+                body_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, body_layout.alignment()),
             )
         )._seal_backing()
         var emissions = plan.partition(
             Partition[_EmissionFramesTag](
                 instances,
                 size_of[_EmissionCell[Self.A]](),
-                max(64, align_of[_EmissionCell[Self.A]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_EmissionCell[Self.A]]()),
             )
         )._seal_backing()
         var configured_children = children.try_clone().with_panic_diagnostics(

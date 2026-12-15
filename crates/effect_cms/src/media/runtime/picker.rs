@@ -55,7 +55,9 @@ pub(super) fn run_picker_pipeline<E, R, P>(
     form: Option<Arc<ByteFormData>>,
     policy: MediaFormPolicy,
     on_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
-    publish: Arc<dyn Fn(PickerPageState) -> P + Send + Sync + 'static>,
+    publish: Arc<
+        dyn Fn(PickerPageState) -> Result<P, crate::media::MediaError> + Send + Sync + 'static,
+    >,
 ) -> Effect<P, E, R>
 where
     E: Send + 'static,
@@ -80,6 +82,7 @@ where
         let listed_request_capture = request.try_clone();
         let listed_request = crate::media::assets::checked_media_capture(listed_request_capture)?;
         let listed = list_picker_assets(&runtime, listed_request, query, error_msg)?;
+        let publish_on_error = on_error.clone();
         let decoded = decode_picker_surface(&runtime, listed, form, policy, on_error)?;
         let surface = decoded.surface.clone();
         let total = decoded.listed.result.as_ref().map_or(0, |result| result.total);
@@ -121,7 +124,14 @@ where
             total_pages: runtime.total_pages.clone(),
             request: decoded.listed.request,
         };
-        publish(state)
+        match publish(state) {
+            Ok(page) => page,
+            Err(error) => {
+                effect::effect_fail! {
+                    error: publish_on_error(error.to_server_error()),
+                }?
+            }
+        }
     }
 }
 

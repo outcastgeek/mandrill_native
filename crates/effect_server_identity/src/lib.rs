@@ -152,10 +152,17 @@ pub mod authority;
 pub mod capabilities;
 /// Inert Identity definitions and admitted invocation-scoped native compositions.
 pub mod definition;
+/// Upfront pure frame and partition demand calculators for prepared Identity storage and execution.
+pub mod demand;
 /// Explicitly selected native providers and bounded Identity workflow policy.
 pub mod policies;
 pub use definition::{
-    ConfiguredComponents, IdentityComponents, IdentityDefinition, PreparedIdentityInvocation,
+    ConfiguredComponents, IdentityComponents, IdentityDefinition, PreparedIdentityBacking,
+    PreparedIdentityInvocation,
+};
+pub use demand::{
+    IdentityOperationDemand, IdentityRecipeDemand, PartitionDemand,
+    prepared_provider_admission_partition_demand,
 };
 /// Typed native service composition and shared password-work admission.
 pub mod components;
@@ -175,7 +182,9 @@ pub mod native {
 /// Hygienic macro paths for consumers with renamed dependencies.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::definition::{definition_with_factory, error_mapper};
+    pub use crate::definition::{
+        definition_prepared_with_factory, definition_with_factory, error_mapper,
+    };
     pub use effect;
     pub use effect_server;
 }

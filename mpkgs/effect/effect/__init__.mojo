@@ -157,6 +157,7 @@ from .memory.storage import (
     BorrowedLease,
     BorrowedMemory,
     BufferLease,
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     MemoryPlan,
     MemoryReport,
@@ -422,6 +423,7 @@ from .services.telemetry import (
     HasTracer,
     SpanOutcome,
     SpanStart,
+    PreparedSpanStart,
     SpanFinish,
 )
 from .services.telemetry_effect import (

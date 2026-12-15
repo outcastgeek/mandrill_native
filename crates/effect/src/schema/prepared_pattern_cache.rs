@@ -5,6 +5,28 @@ use regex_automata::nfa::thompson::{
     pikevm::{Cache, PikeVM},
 };
 
+/// Structural constants of `regex-automata =0.4.19` (`nfa::thompson::pikevm::{Cache, ActiveStates, SlotTable}`):
+/// Number of `ActiveStates` tables (`curr` and `next`) held in one `PikeVM::Cache`.
+const PIKEVM_ACTIVE_STATE_SETS: usize = 2;
+/// Number of `StateID` backing vectors (`dense` and `sparse`) inside one `SparseSet`.
+const PIKEVM_SPARSE_SET_ARRAYS: usize = 2;
+/// Total `StateID` arrays per `PikeVM::Cache` (`curr.{dense, sparse}` + `next.{dense, sparse}`).
+const PIKEVM_ACTIVE_STATE_ID_ARRAYS_PER_CACHE: usize =
+    PIKEVM_ACTIVE_STATE_SETS * PIKEVM_SPARSE_SET_ARRAYS;
+/// Capture slots required for a single pattern's overall match span (start and end offsets,
+/// matching `nfa.pattern_len() * 2` in `SlotTable::reset` for single-pattern NFAs).
+const PIKEVM_SINGLE_PATTERN_MATCH_SLOTS: usize = 2;
+/// Minimum alternatives needed for a Thompson NFA `Union`/`BinaryUnion` root during cache warmup.
+const PIKEVM_WARMUP_MINIMUM_ALTERNATIVES: usize = 2;
+/// Single root union state added to the fail alternatives in the temporary warmup NFA.
+const PIKEVM_WARMUP_ROOT_STATES: usize = 1;
+/// Native `Vec` buffers owned by one `PikeVM::Cache`:
+/// 1 `stack: Vec<FollowEpsilon>` + 2 `ActiveStates` × (2 `SparseSet` vecs + 1 `SlotTable::table`).
+const PIKEVM_NATIVE_VEC_BUFFERS_PER_CACHE: usize =
+    1 + PIKEVM_ACTIVE_STATE_SETS * (PIKEVM_SPARSE_SET_ARRAYS + 1);
+/// Separately allocated startup `Arc` control wrapping `PreparedPatternCaches` in `json_constraints`.
+const PATTERN_CACHE_STARTUP_ARC_CONTROLS: usize = 1;
+
 /// Region record bytes and checked logical native cache entry counts.
 ///
 /// Native cache arrays, temporary NFA storage, Arc headers and allocator
@@ -63,20 +85,21 @@ pub(super) fn demand(
     }
     let states = nfa.states().len();
     let active = states
-        .checked_mul(4)
+        .checked_mul(PIKEVM_ACTIVE_STATE_ID_ARRAYS_PER_CACHE)
         .ok_or(MemoryError::ArithmeticOverflow)?;
     let slots = nfa.group_info().slot_len();
+    let slots_for_captures = slots.max(PIKEVM_SINGLE_PATTERN_MATCH_SLOTS);
     let capture = states
         .checked_mul(slots)
-        .and_then(|n| n.checked_add(slots.max(2)))
-        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(slots_for_captures))
+        .and_then(|n| n.checked_mul(PIKEVM_ACTIVE_STATE_SETS))
         .ok_or(MemoryError::ArithmeticOverflow)?;
     let fanout = stack
         .checked_add(1)
         .ok_or(MemoryError::ArithmeticOverflow)?
-        .max(2);
+        .max(PIKEVM_WARMUP_MINIMUM_ALTERNATIVES);
     let warmup_states = fanout
-        .checked_add(1)
+        .checked_add(PIKEVM_WARMUP_ROOT_STATES)
         .ok_or(MemoryError::ArithmeticOverflow)?;
     Ok(PreparedPatternCacheDemand {
         region_bytes: SlotPool::<Cache>::storage_bytes(caches)?,
@@ -86,8 +109,8 @@ pub(super) fn demand(
         capture_slots_per_cache: capture,
         warmup_fanout: fanout,
         warmup_states,
-        native_vec_buffers_per_cache: 7,
-        startup_arc_controls: 1,
+        native_vec_buffers_per_cache: PIKEVM_NATIVE_VEC_BUFFERS_PER_CACHE,
+        startup_arc_controls: PATTERN_CACHE_STARTUP_ARC_CONTROLS,
     })
 }
 
@@ -98,11 +121,7 @@ pub(super) fn prepare(
     vm: &PikeVM,
     caches: usize,
 ) -> Result<PreparedPatternCaches, MemoryError> {
-    let needed = demand(vm, caches)?.stack_entries_per_cache;
-    let count = needed
-        .checked_add(1)
-        .ok_or(MemoryError::ArithmeticOverflow)?
-        .max(2);
+    let count = demand(vm, caches)?.warmup_fanout;
     // The builder and its temporary NFA use native startup backing. Its root is
     // checked below before any cache relies on the warm-up fanout.
     let mut builder = thompson::Builder::new();
@@ -163,4 +182,53 @@ pub(super) fn prepare(
         Ok(cache)
     })?;
     Ok(PreparedPatternCaches { pool })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{MemoryPlan, Partition};
+
+    #[test]
+    /// Verify `demand` structural counts match `regex-automata =0.4.19` `Cache::memory_usage()` exactly.
+    fn demand_matches_pikevm_cache_memory_usage() -> Result<(), MemoryError> {
+        let region = RegionId::named("pattern-cache-parity");
+        let bytes = Bytes::new(64 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .prepare()?;
+        for pattern in [
+            "^abc$",
+            "^(foo|bar|baz)+$",
+            "^([a-z]{2,4})-([0-9]+)(?:-([A-Z]+))?$",
+            "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$",
+        ] {
+            let vm = PikeVM::new(pattern).map_err(|_| MemoryError::InvalidLayout)?;
+            let expected = demand(&vm, 1)?;
+            let prepared = prepare(&memory, region, &vm, 1)?;
+            let cache = prepared.pool.checkout()?;
+            let expected_bytes = expected
+                .active_state_ids_per_cache
+                .checked_mul(std::mem::size_of::<regex_automata::util::primitives::StateID>())
+                .and_then(|active_bytes| {
+                    expected
+                        .capture_slots_per_cache
+                        .checked_mul(std::mem::size_of::<usize>())
+                        .and_then(|capture_bytes| active_bytes.checked_add(capture_bytes))
+                })
+                .ok_or(MemoryError::ArithmeticOverflow)?;
+            assert_eq!(
+                cache.memory_usage(),
+                expected_bytes,
+                "PikeVM Cache::memory_usage mismatch for pattern {pattern}"
+            );
+        }
+        Ok(())
+    }
 }

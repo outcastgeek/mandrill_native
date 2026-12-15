@@ -367,8 +367,8 @@ def json_array_constraints[
         element^,
         OrdinaryArrayTarget[C.A](),
         memory,
-        policy.limits.collection,
         policy,
+        policy.limits.collection,
     )
     return JsonArrayConstraintsCodec[C, OrdinaryArrayTarget[C.A]](
         base^, constraints, policy
@@ -405,8 +405,8 @@ def json_prepared_array_constraints[
         ManagedArrayTarget[C.A](arrays^),
         output,
         memory,
-        policy.limits.collection,
         policy,
+        policy.limits.collection,
     )
     var retained: Optional[PreparedJsonValidationPool]
     try:

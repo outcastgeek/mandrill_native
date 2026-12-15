@@ -336,7 +336,7 @@ struct _Projection[
             if not unsigned.accepts(StringSpan(unsafe_from_utf8=text)):
                 return self.fail(unsigned.expected)
             self.check(depth)
-            var start = len(self.document._document.value().text)
+            var start = self.document._document.value().text_len()
             for byte in text:
                 self.tokens._write(byte)
             return self.node(ValueKind.number, depth, start, length)

@@ -3,6 +3,7 @@ from std.sys import size_of, align_of
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.defect import PreparedPanicPool, PreparedPanicReservation
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     PreparedMemory,
     Partition,
@@ -108,7 +109,7 @@ struct PreparedScopePool[E: Movable & Deinitable](
         return PreparedMemory.storage_bytes(
             limits.finalizers,
             size_of[_Registration[Self.E]](),
-            max(64, align_of[_Registration[Self.E]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[_Registration[Self.E]]()),
         )
 
     @staticmethod
@@ -119,7 +120,7 @@ struct PreparedScopePool[E: Movable & Deinitable](
         var bytes = PreparedMemory.storage_bytes(
             scopes,
             size_of[_ScopeMetadata[Self.E]](),
-            max(64, align_of[_ScopeMetadata[Self.E]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[_ScopeMetadata[Self.E]]()),
         )
         bytes = _checked_add(
             bytes, PreparedMemory.storage_bytes(batches, size_of[BufferLease]())
@@ -129,7 +130,7 @@ struct PreparedScopePool[E: Movable & Deinitable](
             PreparedMemory.storage_bytes(
                 batches,
                 Self._batch_bytes(limits),
-                max(64, align_of[_Registration[Self.E]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_Registration[Self.E]]()),
             ),
         )
 
@@ -147,7 +148,7 @@ struct PreparedScopePool[E: Movable & Deinitable](
             Partition[_BatchBytes](
                 count,
                 Self._batch_bytes(limits),
-                max(64, align_of[_Registration[Self.E]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_Registration[Self.E]]()),
             )
         )
         var batches = plan.partition(
@@ -159,7 +160,8 @@ struct PreparedScopePool[E: Movable & Deinitable](
             index: Int,
         ) raises MemoryError {bytes, width} -> BufferLease:
             return bytes._memory.allocate_bytes(
-                width, max(64, align_of[_Registration[Self.E]]())
+                width,
+                max(CACHE_LINE_ALIGNMENT, align_of[_Registration[Self.E]]()),
             )
 
         var batch_pool = batches^.prepare_pool[BufferLease](initialize_batch)
@@ -167,7 +169,7 @@ struct PreparedScopePool[E: Movable & Deinitable](
             Partition[_ScopeRows](
                 scopes,
                 size_of[_ScopeMetadata[Self.E]](),
-                max(64, align_of[_ScopeMetadata[Self.E]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_ScopeMetadata[Self.E]]()),
             )
         )
 
@@ -185,7 +187,7 @@ struct PreparedScopePool[E: Movable & Deinitable](
                 len(batch.value()),
                 limits.finalizers,
                 size_of[_Registration[Self.E]](),
-                max(64, align_of[_Registration[Self.E]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_Registration[Self.E]]()),
             )
             var registrations = borrowed^._unsafe_into_memory()
             batch^._unsafe_transfer_to_plan(registrations._unsafe_header)

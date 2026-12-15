@@ -25,6 +25,7 @@ from .storage import (
     copy_bytes,
 )
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     PreparedMemory,
     MemoryError,
@@ -92,7 +93,11 @@ struct PreparedMemoryKeyValueStore(Movable):
             plan, 1, capacity.entries
         ).try_checkout()
         var owners = plan.partition(
-            Partition[_Owner](1, size_of[_State](), max(64, align_of[_State]()))
+            Partition[_Owner](
+                1,
+                size_of[_State](),
+                max(CACHE_LINE_ALIGNMENT, align_of[_State]()),
+            )
         )
         var state = (
             owners.select(RegionKey[_Owner]())

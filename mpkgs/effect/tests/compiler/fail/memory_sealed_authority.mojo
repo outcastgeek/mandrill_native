@@ -16,5 +16,5 @@ def forge_region(var slab: PreparedMemory) -> SealedRegion[Work]:
 
 
 def main() raises:
-    _ = forge_plan(PreparedMemory(1))
-    _ = forge_region(PreparedMemory(1))
+    _ = forge_plan(PreparedMemory(1, 512))
+    _ = forge_region(PreparedMemory(1, 512))

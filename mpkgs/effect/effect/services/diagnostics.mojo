@@ -110,15 +110,28 @@ struct Diagnostics(Movable):
                     retired = state.entries.pop_front()
             if accept and len(state.entries) == state.entries.capacity():
                 try:
-                    if state.entries.capacity() == Int.max:
+                    var current = state.entries.capacity()
+                    if current == Int.max:
                         raise MemoryError(MemoryError.ArithmeticOverflow)
-                    var capacity = max(2, state.entries.capacity())
-                    capacity = (
-                        capacity * 2 if capacity <= Int.max // 2 else Int.max
+                    var required = current + 1
+                    var capacity = (
+                        max(required, current * 2) if current
+                        <= Int.max // 2 else required
                     )
-                    if state.capacity.limit >= 0:
-                        capacity = min(capacity, state.capacity.limit)
-                    state.entries.reserve_capacity(state.storage, capacity)
+                    if (
+                        state.capacity.limit >= 0
+                        and capacity > state.capacity.limit
+                    ):
+                        capacity = state.capacity.limit
+                    try:
+                        state.entries.reserve_capacity(state.storage, capacity)
+                    except error:
+                        if capacity > required:
+                            state.entries.reserve_capacity(
+                                state.storage, required
+                            )
+                        else:
+                            raise error^
                 except:
                     state.discard()
                     accept = False

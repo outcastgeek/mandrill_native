@@ -1,4 +1,5 @@
 //! Caller-owned native providers for the café stream and finite V07 fixtures.
+//!
 //! Borrowed mode keeps the three SDK originals in the caller and passes
 //! `BorrowedProviders::new(&traces, &metrics, &logs)` to `Environment::new`.
 //! Both modes also require caller-selected nonzero telemetry capacities.
@@ -20,7 +21,7 @@ use std::sync::Arc;
 /// Example errors retain the native typed boundary that failed.
 #[derive(Debug)]
 pub enum CafeError {
-    /// A checked OTel operation failed.
+    /// A checked `OTel` operation failed.
     Otel(#[doc = "Original typed cause retained for this failure."] effect_otel::NativeError),
     /// Owned acquisition/flush/shutdown retained its ordered failures.
     Lifecycle(
@@ -54,7 +55,7 @@ pub struct TelemetryCapacity {
 }
 
 /// Shared services keep request projections on the same clock and native span map.
-#[derive(Clone, effect_server::EffectEnvironment)]
+#[derive(effect_server::EffectEnvironment)]
 #[effect_environment(
     tokio = self.runtime.handle(),
     server_error(error = CafeError, map = CafeError::Server),
@@ -75,7 +76,7 @@ pub struct Environment {
     pub blocking: TokioBlocking,
     /// One monotonic service shared by root and request projections.
     pub clock: Arc<TokioClock>,
-    /// Core tracer and OTel backend use the same existing tracing span map.
+    /// Core tracer and `OTel` backend use the same existing tracing span map.
     pub tracer: Tracer,
     /// Native bridge selected through R, with no global fallback.
     pub otel: effect::memory::RegionalOwner<OtelBackend, effect::memory::RegionAllocator<'static>>,
@@ -84,6 +85,9 @@ pub struct Environment {
 }
 impl Environment {
     /// Bind explicit native providers, runtime and storage bounds supplied by the caller.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string if provider, metric, dispatch, tracing, or backend setup fails.
     pub fn new(
         runtime: Arc<tokio::runtime::Runtime>,
         providers: BorrowedProviders,
@@ -133,8 +137,12 @@ impl Environment {
             },
             |labels| Ok(labels.clone()),
         );
-        let metrics = OtelMetricRecorder::new(providers.clone(), scope.clone(), policy)
-            .map_err(|e| e.to_string())?;
+        let metrics = OtelMetricRecorder::new(
+            providers.try_clone().map_err(|e| e.to_string())?,
+            scope.clone(),
+            policy,
+        )
+        .map_err(|e| e.to_string())?;
         let dispatch = OtelBackend::dispatch(&providers, scope, LogRouting::EffectLogsOnly)
             .map_err(|e| e.to_string())?;
         let redaction = Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m)));
@@ -152,6 +160,7 @@ impl Environment {
             OtelContext::default(),
             redaction,
             metrics,
+            effect_otel::Level::INFO,
         )
         .map_err(|error| error.to_string())?;
         let tracer = otel.tracer().map_err(|error| error.to_string())?;
@@ -170,6 +179,22 @@ impl Environment {
             tracer,
             otel,
             cancellation: Cancellation::try_new().map_err(|error| error.to_string())?,
+        })
+    }
+
+    /// Fallibly clone the shared environment handles without global-heap fallbacks.
+    ///
+    /// # Errors
+    /// Returns a memory error if any regional or admitted handle cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(Self {
+            runtime: Arc::clone(&self.runtime),
+            tasks: self.tasks.try_clone()?,
+            blocking: self.blocking.try_clone()?,
+            clock: Arc::clone(&self.clock),
+            tracer: self.tracer.try_clone()?,
+            otel: self.otel.try_clone()?,
+            cancellation: self.cancellation.try_clone()?,
         })
     }
 }

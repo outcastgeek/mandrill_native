@@ -56,7 +56,7 @@ def refusal(error: MemoryError) -> Int:
 def escape_input() raises MemoryError -> ref[ImmStaticOrigin] Int:
     var local = 42
     var environment = BorrowedEnvironment(
-        local, Environment(PreparedMemory(1), 0)
+        local, Environment(PreparedMemory(1, 512), 0)
     )
     # expected-error: cannot return reference with incompatible origin
     return environment.input()

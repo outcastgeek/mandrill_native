@@ -124,7 +124,7 @@ struct CafeStartup {
     /// Prepared private native Identity diagnostic carriers.
     identity_invocations: Arc<PreparedIdentityInvocations>,
     /// Prepared telemetry provider admission shared by café request work.
-    telemetry: Arc<PreparedProviderAdmission>,
+    telemetry: PreparedProviderAdmission,
     /// Finite construction frames for SQL recipes.
     sql_recipes: FramePool<'static>,
     /// Prepared run and result frames for café SQL execution.
@@ -295,16 +295,23 @@ fn prepare_cafe_startup(
         menu_region,
         DependencyCacheError::Load(CafeProblem::Busy(AdmissionError::Closed)),
     )?;
-    let active = busy.clone();
+    let active = busy.try_clone()?;
     let refusals = PreparedCacheRefusals::new(
         move |reason| {
             if reason == MemoryError::Closed {
-                closed.clone()
+                closed
+                    .try_clone()
+                    .unwrap_or_else(|error| SharedValue::new(DependencyCacheError::Memory(error)))
             } else {
-                busy.clone()
+                busy.try_clone()
+                    .unwrap_or_else(|error| SharedValue::new(DependencyCacheError::Memory(error)))
             }
         },
-        move || active.clone(),
+        move || {
+            active
+                .try_clone()
+                .unwrap_or_else(|error| SharedValue::new(DependencyCacheError::Memory(error)))
+        },
     );
     let prepared = CafeMemory {
         menu: PreparedCacheStorage::prepare(&memory, menu_region, cache_limits)?,
@@ -317,13 +324,13 @@ fn prepare_cafe_startup(
             dependencies,
         )?,
         refusals,
-        availability: Arc::new(PreparedAvailability::prepare(
+        availability: PreparedAvailability::prepare(
             &memory,
             RegionId::named("availability"),
             capacity,
             probe_count,
             response,
-        )?),
+        )?,
         generations: PreparedCatalogGenerations::prepare(
             &memory,
             RegionId::named("catalogue"),
@@ -336,7 +343,8 @@ fn prepare_cafe_startup(
             RegionId::named("output_cache"),
             output_limits,
             output_key_bytes,
-        )?,
+        )?
+        .with_response_backing_bytes(response),
     };
     let sql_region = RegionId::named("sql");
     let sql_cleanup = PreparedCleanupConfig::new(
@@ -372,12 +380,8 @@ fn prepare_cafe_startup(
         region: RegionId::named("identity"),
         capacity: capacity.get(),
     }?);
-    let telemetry = Arc::new(PreparedProviderAdmission::prepare(
-        &memory,
-        RegionId::named("telemetry"),
-        capacity,
-        0,
-    )?);
+    let telemetry =
+        PreparedProviderAdmission::prepare(&memory, RegionId::named("telemetry"), capacity, 0)?;
     Ok(CafeStartup {
         memory,
         prepared,
@@ -483,6 +487,15 @@ pub fn run(
     let sql = effect_sql::sql! {
         client; pool: pool.clone(), recipes:sql_recipes, row_lanes: row_lanes, session_pool: sessions,
     }?;
+    let control = Arc::new(program_memory::scoped(
+        backing,
+        "cafe-host-execution",
+        |error| cafe_error(CafeProblem::Web(WebError::Memory(error))),
+    )?);
+    let fixture_control =
+        program_memory::scoped::<(), CafeError>(backing, "cafe-identity-fixture", |error| {
+            cafe_error(CafeProblem::Web(WebError::Memory(error)))
+        })?;
     let customers = runtime.block_on(customer_identity::configure(
         sql.clone(),
         customer_identity::CustomerPolicy {
@@ -497,6 +510,7 @@ pub fn run(
             bytes,
         },
         (identity, identity_invocations),
+        (&control.storage, &fixture_control.storage),
     ))?;
     match runtime.block_on(effect! { run_with_frames; program: &customers.fixture, environment: Arc::new(()), frames:sql_run_frames, }) {
         effect::Exit::Success(()) => (),
@@ -532,7 +546,7 @@ pub fn run(
     )?);
     let base = Arc::new(cafe_telemetry::Environment::new(
         runtime.clone(),
-        BorrowedProviders::new(&traces, &metrics, &logs),
+        BorrowedProviders::new(&traces, &metrics, &logs)?,
         telemetry_capacity,
         &telemetry_memory,
         telemetry_region,
@@ -540,8 +554,8 @@ pub fn run(
     )?);
     let root_request = Request::from_native(
         http::Request::new(axum::body::Body::empty()),
-        base.cancellation.clone(),
-    );
+        base.cancellation.try_clone()?,
+    )?;
     let root = Arc::new(Environment {
         base,
         request: root_request,
@@ -562,6 +576,7 @@ pub fn run(
         })
     });
     let propagation_construction: effect::EffectConstruction<Environment, CafeError> = effect::effect! {construction;pool:&propagation_frames,on_capacity:|error| cafe_error(CafeProblem::Web(WebError::Memory(error))),}?;
+    let log_storage = propagation_construction.try_clone()?;
     let observation = Observability::new(
         &propagation_construction,
         Propagation::new(
@@ -588,7 +603,12 @@ pub fn run(
             } else {
                 settled
             };
-            effect_otel::otel! { log; level: effect::LogLevel::Info, message: message.clone(), }
+            effect_otel::otel! {
+                log;
+                storage: &log_storage,
+                level: effect::LogLevel::Info,
+                message: message.clone(),
+            }
         },
         |error| cafe_error(CafeProblem::Otel(error)),
     )?
@@ -630,7 +650,7 @@ pub fn run(
         culture.clone(),
         std::env::var("CAFE_CATALOG")?.into(),
         bytes,
-    );
+    )?;
     let cultures = CultureSet::new(vec![culture.clone()], Vec::new(), culture.clone())?;
     let selected = culture.clone();
     let selection = Arc::new(CatalogSelection {
@@ -646,11 +666,6 @@ pub fn run(
     };
     let menu_partition = MenuPartition::new(menu_key.clone());
     let host = prepare_cafe_host(memory, host_storage)?;
-    let control = Arc::new(program_memory::scoped(
-        backing,
-        "cafe-host-execution",
-        |error| cafe_error(CafeProblem::Web(WebError::Memory(error))),
-    )?);
     use effect_server_web::availability::{AvailabilityScopes, CollectionFailure, ProbeFailure};
     let collection = program_memory::scoped(
         backing,
@@ -659,6 +674,7 @@ pub fn run(
     )?;
     let probe = program_memory::scoped(backing, "availability-probe", ProbeFailure::Memory)?;
     let availability_scopes = AvailabilityScopes {
+        storage: control.storage.try_clone()?,
         collection_storage: collection.storage,
         collection_execution: collection.execution,
         probe_storage: probe.storage,
@@ -704,6 +720,11 @@ pub fn run(
         &localization.execution,
     )?;
     let _localization_arena = localization_arena.seal();
+    let menu_source_storage = program_memory::scoped::<
+        Environment,
+        DependencyCacheError<CafeProblem>,
+    >(backing, "cafe-menu-source", DependencyCacheError::Memory)?
+    .storage;
     let app = cafe_application(
         (
             policy,
@@ -721,14 +742,21 @@ pub fn run(
         (vec![resource], cultures, selection),
         (menu_key, menu_partition),
         (prepared, host),
-        (availability_scopes, localization_memory, control.clone()),
+        (
+            availability_scopes,
+            localization_memory,
+            control.clone(),
+            menu_source_storage,
+        ),
     )?;
     let factories = ProviderFactories::new(
+        effect::AdmissionCapacity::Bounded(capacity),
         |builder| Ok(builder.build()),
         |builder| Ok(builder.build()),
         |builder| Ok(builder.build()),
     );
     let shutdown = ShutdownPolicy::new(window, true)?;
+    let app = Arc::new(app);
     let provider_runtime = runtime.clone();
     let root_for_run = root.clone();
     let body_control = control.clone();
@@ -742,6 +770,7 @@ pub fn run(
         let root = root_for_run.clone();
         let provider_runtime = provider_runtime.clone();
         let factories = factories.clone();
+        let scope = Arc::new(scope);
         let run_control = body_control.clone();
         effect! {
             storage: &body_control.storage;
@@ -750,24 +779,68 @@ pub fn run(
             let telemetry_controls = telemetry_controls.clone();
             let scope = scope.clone(); let app = app.clone(); let root = root.clone();
             let provider_runtime = provider_runtime.clone(); let factories = factories.clone();
+            let provider_scope = effect_try_sync! {
+                once;
+                body: {
+                    let scope = scope.clone();
+                    move || scope.try_clone()
+                },
+                on_error |error| { cafe_error(CafeProblem::Web(WebError::Memory(error))) },
+            }?;
             let providers = effect_otel::otel! {
                 acquire;
-                scope: scope.clone(),
+                scope: provider_scope,
                 factories: factories,
                 shutdown: shutdown,
                 on_error: |error| cafe_error(CafeProblem::Lifecycle(error)),
             }?;
             let native = effect_try_sync! { body { providers.with(|owner| owner.borrowed()) }, on_error |error| { cafe_error(CafeProblem::Otel(effect_otel::NativeError::Native(error))) }, }?;
-            let mut base = effect_try_sync! { once; body { cafe_telemetry::Environment::new(provider_runtime, native, telemetry_capacity, &telemetry_memory, telemetry_region, &telemetry_controls) }, on_error |error| { cafe_error(CafeProblem::Otel(effect_otel::NativeError::Native(effect::Defect::new(error)))) }, }?;
-            // The signal backend changes; the inert constructor's unused providers
-            // are replaced before work starts, preserving the original service owners.
-            base.tasks = root.base.tasks.clone(); base.blocking = root.base.blocking.clone();
-            base.clock = root.base.clock.clone(); base.cancellation = root.base.cancellation.clone();
-            let environment = Arc::new(Environment { base: Arc::new(base), request: root.request.clone(), culture: root.culture.clone() });
-            let cancellation = environment.cancellation().clone();
+            let native = effect_try_sync! { once; body { native }, on_error |error| { cafe_error(CafeProblem::Web(WebError::Memory(error))) }, }?;
+            let environment = effect_try_sync! {
+                once;
+                body: move || -> Result<Arc<Environment>, CafeError> {
+                    let mut base = cafe_telemetry::Environment::new(
+                        provider_runtime,
+                        native,
+                        telemetry_capacity,
+                        &telemetry_memory,
+                        telemetry_region,
+                        &telemetry_controls,
+                    )
+                    .map_err(|error| cafe_error(CafeProblem::Otel(effect_otel::NativeError::Native(effect::Defect::new(error)))))?;
+                    // The signal backend changes; the inert constructor's unused providers
+                    // are replaced before work starts, preserving the original service owners.
+                    base.tasks = root.base.tasks.try_clone().map_err(|error| cafe_error(CafeProblem::Web(WebError::Memory(error))))?;
+                    base.blocking = root.base.blocking.try_clone().map_err(|error| cafe_error(CafeProblem::Web(WebError::Memory(error))))?;
+                    base.clock = root.base.clock.clone();
+                    base.cancellation = root.base.cancellation.try_clone().map_err(|error| cafe_error(CafeProblem::Web(WebError::Memory(error))))?;
+                    let request = root.request.try_clone().map_err(|error| cafe_error(CafeProblem::Web(WebError::Memory(error))))?;
+                    Ok(Arc::new(Environment {
+                        base: Arc::new(base),
+                        request,
+                        culture: root.culture.clone(),
+                    }))
+                },
+            }?;
+            let cancellation = effect_try_sync! {
+                once;
+                body: {
+                    let environment = environment.clone();
+                    move || environment.cancellation().try_clone()
+                },
+                on_error |error| { cafe_error(CafeProblem::Web(WebError::Memory(error))) },
+            }?;
+            let fork_scope = effect_try_sync! {
+                once;
+                body: {
+                    let scope = scope.clone();
+                    move || scope.try_clone()
+                },
+                on_error |error| { cafe_error(CafeProblem::Web(WebError::Memory(error))) },
+            }?;
             effect_scope! {
                 fork;
-                scope: scope,
+                scope: fork_scope,
                 program: effect_try_future! {
                     once;
                     body |cancel: Cancellation| {
@@ -777,7 +850,7 @@ pub fn run(
                                     signal?;
                                     let _ = cancellation.request();
                                 }
-                                () = cancel.cancelled() => {}
+                                _ = cancel.cancelled() => {}
                             }
                             Ok::<(), std::io::Error>(())
                         }
@@ -785,7 +858,7 @@ pub fn run(
                     on_error |error| { cafe_error(CafeProblem::Http(ServerError::Io(error))) },
                 },
             }?;
-            run_cafe_application(app, environment, &body_control)?
+            run_cafe_application(&app, environment, &body_control)?
         }
         },
     };
@@ -796,8 +869,8 @@ pub fn run(
     )?;
     let outcome =
         runtime.block_on(program.run_with_frames(root.clone(), control.frames.try_clone()?));
-    runtime.block_on(root.base.tasks.stop().wait())?;
-    runtime.block_on(root.base.blocking.stop().wait())?;
+    runtime.block_on(root.base.tasks.stop()?.wait())?;
+    runtime.block_on(root.base.blocking.stop()?.wait())?;
     logs.shutdown()?;
     traces.shutdown()?;
     metrics.shutdown()?;

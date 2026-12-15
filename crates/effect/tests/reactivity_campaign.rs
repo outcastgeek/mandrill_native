@@ -98,7 +98,7 @@ fn configured_dynamic_graph_histories_match_independent_model() -> Result<(), St
                 let right = right.try_clone().map_err(|error| format!("source owner: {error:?}"))?;
                 let selector = selector.try_clone().map_err(|error| format!("source owner: {error:?}"))?;
                 move |context| {
-                    let branches = context.clone();
+                    let branches = context.try_clone().expect("test clone");
                     let left = match left.try_clone() {
                         Ok(source) => source,
                         Err(error) => return effect::effect_fail! {error: AtomRefError::Publication(effect::PubSubError::Memory(error)),},

@@ -661,11 +661,9 @@ mod tests {
         assert_eq!(count, 1);
 
         conn.revert(MIGRATIONS_TABLE, &down).await?;
-        assert!(
-            conn.list_applied_migrations(MIGRATIONS_TABLE)
-                .await?
-                .is_empty()
-        );
+        let remaining = conn.list_applied_migrations(MIGRATIONS_TABLE).await?;
+        drop(conn);
+        assert_eq!(remaining.len(), 0);
 
         Ok(())
     }
@@ -708,11 +706,9 @@ mod tests {
         assert_eq!(count, 1);
 
         conn.revert(migrations_table, &down).await?;
-        assert!(
-            conn.list_applied_migrations(migrations_table)
-                .await?
-                .is_empty()
-        );
+        let remaining = conn.list_applied_migrations(migrations_table).await?;
+        drop(conn);
+        assert_eq!(remaining.len(), 0);
 
         Ok(())
     }
@@ -730,15 +726,16 @@ mod tests {
             "CREATE TABLE broken(id INTEGER PRIMARY KEY); SELECT missing FROM broken",
         );
 
-        let error = match conn.apply(MIGRATIONS_TABLE, &bad).await {
-            Err(error) => error,
-            Ok(_) => return Err(Error::Protocol("invalid migration succeeded".to_owned())),
+        let Err(error) = conn.apply(MIGRATIONS_TABLE, &bad).await else {
+            return Err(Error::Protocol("invalid migration succeeded".to_owned()));
         };
         assert!(matches!(
             error,
             sqlx_core::migrate::MigrateError::ExecuteMigration(_, 2)
         ));
-        assert_eq!(conn.dirty_version(MIGRATIONS_TABLE).await?, Some(2));
+        let dirty = conn.dirty_version(MIGRATIONS_TABLE).await?;
+        drop(conn);
+        assert_eq!(dirty, Some(2));
 
         Ok(())
     }
@@ -805,6 +802,7 @@ mod tests {
         missing.run(&pool).await?;
 
         pool.close().await;
+        drop(pool);
         Ok(())
     }
 
@@ -866,6 +864,7 @@ mod tests {
             .map_err(|_| Error::Protocol("migration lock was retained after error".to_owned()))??;
 
         pool.close().await;
+        drop(pool);
         remove_known_database_files(&path).await?;
         Ok(())
     }
@@ -875,17 +874,15 @@ mod tests {
     async fn rejects_invalid_migration_table_identifier() -> sqlx_core::Result<()> {
         let mut conn = TursoConnectOptions::new().connect().await?;
 
-        let error = match conn
+        let Err(error) = conn
             .ensure_migrations_table("_sqlx_migrations; DROP TABLE users")
             .await
-        {
-            Err(error) => error,
-            Ok(()) => {
-                return Err(Error::Protocol(
-                    "invalid migration table identifier succeeded".to_owned(),
-                ));
-            }
+        else {
+            return Err(Error::Protocol(
+                "invalid migration table identifier succeeded".to_owned(),
+            ));
         };
+        drop(conn);
 
         assert!(error.to_string().contains("invalid SQLite identifier"));
 

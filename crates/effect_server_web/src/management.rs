@@ -5,11 +5,12 @@
 //! scrape surface; forging Host on the application listener does not reach it.
 
 use crate::effect_future;
-use effect::{Effect, HasCancellation, HasTaskSpawner};
+use effect::{Effect, EffectConstruction, HasCancellation, HasTaskSpawner};
 use effect_server::{HasTokio, HttpProtocols, Route, ServerError, ServerHost, ServerPolicy};
 use effect_server::{router, server};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// Explicit management exposure, validated against the native listener address.
 #[derive(Clone, Copy)]
@@ -46,6 +47,25 @@ pub struct ManagementListener<'a> {
     pub scrape_path: &'a str,
 }
 
+/// Build a reusable framed pass-through request environment binding in `storage`.
+fn framed_passthrough_binding<E: Send + 'static, R: Send + Sync + 'static>(
+    storage: &EffectConstruction<R, E>,
+) -> Result<effect_server::RequestBinding<E, R>, ServerError> {
+    let bind_env = effect_future! {
+        with_env;
+        storage: storage,
+        body: |environment: Arc<R>, _| std::future::ready(environment),
+    };
+    let binding_storage = storage.try_clone().map_err(ServerError::Memory)?;
+    Ok(server! {
+        request_binding;
+        body: move |_| match bind_env.try_clone_recipe() {
+            Ok(effect) => effect,
+            Err(error) => Effect::construction_refused(&binding_storage, error),
+        },
+    })
+}
+
 /// Run a separate native metrics exporter listener in the existing Effect scope.
 ///
 /// Only the supplied scrape path is mounted; application registration descriptions
@@ -54,10 +74,10 @@ pub struct ManagementListener<'a> {
 /// # Errors
 /// Returns native Server route or configuration failure if the scrape path or management listener cannot be constructed.
 pub fn with_host<A, E, R, S>(
-    scope_storage: &effect::EffectConstruction<R, E>,
+    scope_storage: &EffectConstruction<R, E>,
     scope_execution: &effect::PreparedScopedExecution<E>,
     policy: ServerPolicy<E, R>,
-    listener: &ManagementListener<'_>,
+    listener: &ManagementListener<'static>,
     exporter: S,
     use_host: impl Fn(ServerHost) -> Effect<A, E, R> + Send + Sync + 'static,
 ) -> Result<Effect<A, E, R>, ServerError>
@@ -82,17 +102,18 @@ where
     } = listener;
     // Reuse Server's route validation rather than introducing a management matcher.
     Route::validate_literal(scrape_path)?;
-    let path = scrape_path.to_owned();
     let routes = router! {
         native: move |router| {
-        let service = axum::routing::get_service(exporter.clone());
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| router.route(&path, service)))
-            .map_err(|_| ServerError::Configuration("native management route registration conflict".into()))
-    } };
-    let environment = server! {
-        request_binding;
-        body: |_| effect_future! { with_env; body: |environment, _| async move { environment }, },
+            let service = axum::routing::get_service(exporter.clone());
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                router.route(scrape_path, service)
+            }))
+            .map_err(|_| {
+                ServerError::Configuration("native management route registration conflict".into())
+            })
+        }
     };
+    let environment = framed_passthrough_binding(scope_storage)?;
     let server = server! {
         policy: policy,
         environment: environment,
@@ -111,13 +132,15 @@ use effect::memory::{
     PreparedMemory, RegionId, SlotPool,
 };
 #[cfg(feature = "prometheus")]
-use std::{alloc::Layout, sync::Arc};
+use std::alloc::Layout;
 
 /// Independent response owners for the isolated operational metrics listener.
 #[cfg(feature = "prometheus")]
 pub struct PreparedMetricsOutput<E> {
     /// Prepared finite encoded metric response destinations.
     buffers: SlotPool<'static, Buffer<'static>>,
+    /// Exact per-buffer encoded byte capacity provisioned at preparation time.
+    buffer_capacity: usize,
     /// Retained prepared frame owning the capacity-error callback.
     mapper: ErasedSharedFrame,
     /// Pointer to the exact mapper callback retained by the private frame.
@@ -134,6 +157,9 @@ unsafe impl<E> Sync for PreparedMetricsOutput<E> {}
 #[cfg(feature = "prometheus")]
 impl<E> PreparedMetricsOutput<E> {
     /// Checked encoded-output bytes, physical pool metadata, and the capacity mapper.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the combined storage demand cannot be represented.
     pub fn storage_bytes<F>(
         scrapes: usize,
         output_bytes: Bytes,
@@ -147,7 +173,27 @@ impl<E> PreparedMetricsOutput<E> {
             .checked_add(FramePool::storage_bytes(1, Layout::new::<F>())?)
     }
 
+    /// Exact fresh-partition demand for [`Self::prepare`], including every
+    /// internal `RegionAllocator` header and alignment charge.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the partition demand cannot be represented.
+    pub fn partition_demand<F>(
+        scrapes: usize,
+        output_bytes: Bytes,
+        _mapper: &F,
+    ) -> Result<crate::PartitionDemand, MemoryError>
+    where
+        F: Fn(MemoryError) -> E + Send + Sync + 'static,
+    {
+        crate::buffer_pool_partition_demand(scrapes, output_bytes)?
+            .checked_add(crate::frame_pool_partition_demand(1, Layout::new::<F>())?)
+    }
+
     /// Prepare actual response owners and the capacity mapper before any gather runs.
+    ///
+    /// # Errors
+    /// Returns a memory refusal if the selected region cannot back the output buffers or mapper frame.
     pub fn prepare<F>(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -165,29 +211,98 @@ impl<E> PreparedMetricsOutput<E> {
             std::ptr::NonNull::from(mapper.value() as &(dyn Fn(MemoryError) -> E + Send + Sync));
         Ok(Self {
             buffers: memory.buffers(region, scrapes, output_bytes)?,
+            buffer_capacity: output_bytes.get(),
             mapper: mapper.into_erased(),
             errors,
+        })
+    }
+
+    /// Return the exact per-buffer encoded byte capacity provisioned for this output pool.
+    #[must_use]
+    pub const fn buffer_capacity(&self) -> usize {
+        self.buffer_capacity
+    }
+
+    /// Retain another handle to this prepared metrics output pool without allocating.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if the regional pool or mapper owner count is exhausted.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            buffers: self.buffers.try_clone()?,
+            buffer_capacity: self.buffer_capacity,
+            mapper: self.mapper.try_clone()?,
+            errors: self.errors,
         })
     }
 
     /// Invoke the selected mapper while its private prepared callback frame remains retained.
     fn capacity_error(&self, error: MemoryError) -> E {
         // SAFETY: preparation pairs this exact callback pointer with the private
-        // retained mapper frame; self keeps that stable payload live for the call.
-        let _owner = &self.mapper;
+        // retained mapper frame; `self.mapper` keeps that stable payload live for the call.
         let errors = unsafe { self.errors.as_ref() };
         errors(error)
     }
 }
 
-/// Host the supported native Prometheus registry/encoder on a separate loopback
-/// listener. The registry belongs to the caller's native OTel Prometheus reader or
-/// native Prometheus collectors; Web installs no global registry/provider/exporter.
+/// Exact upfront host execution demand for [`with_prometheus_host`] and
+/// [`with_prepared_prometheus_host`].
+///
+/// Combines [`effect_server::PreparedServer::host_execution_demand`] with the
+/// exact scrape-endpoint and pass-through request-binding recipe/work layouts.
+///
+/// # Errors
+/// Returns a layout or arithmetic error if any execution demand cannot be represented.
+#[cfg(feature = "prometheus")]
+pub fn prometheus_host_execution_demand<A, E, R, F>(
+    capacity: effect_server::PreparedHostCapacity,
+    controls: effect_server::PreparedRequestControlCapacity,
+    observers: usize,
+) -> Result<effect_server::PreparedHostExecutionDemand, MemoryError>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: HasTokio + HasCancellation + HasTaskSpawner + Send + Sync + 'static,
+    F: Fn(prometheus::Error) -> E + Send + Sync + 'static,
+{
+    let mut demand = effect_server::PreparedServer::<E, R>::host_execution_demand::<A>(
+        capacity, controls, observers,
+    )?;
+    // Two reusable recipes retained for host lifetime: pass-through request binding + metrics render.
+    let render_capture = Layout::new::<(
+        prometheus::Registry,
+        std::num::NonZeroUsize,
+        Option<PreparedMetricsOutput<E>>,
+        F,
+        fn(MemoryError) -> E,
+    )>();
+    demand.recipe_frames = demand
+        .recipe_frames
+        .checked_add(2)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    demand.recipe_frame_layout =
+        crate::layout_envelope(&[demand.recipe_frame_layout, render_capture])?;
+    demand.work_frame_layout = crate::layout_envelope(&[
+        demand.work_frame_layout,
+        Effect::<Arc<R>, E, R>::sync_execution_layout()?,
+        Effect::<effect_server::Reply<E, R>, E, R>::sync_execution_layout()?,
+    ])?;
+    Ok(demand)
+}
+
+/// Host the supported native Prometheus registry/encoder on a separate loopback listener.
+///
+/// The registry belongs to the caller's native `OTel` Prometheus reader or native
+/// Prometheus collectors; Web installs no global registry/provider/exporter.
 /// Encoding uses the official library and a caller-bounded native byte sink.
 /// `exporter` pairs the caller-owned registry with its maximum encoded response size.
+///
+/// # Errors
+/// Returns native Server route, configuration, or memory failure if the host cannot be constructed.
 #[cfg(feature = "prometheus")]
+#[allow(clippy::too_many_arguments)]
 pub fn with_prometheus_host<A, E, R>(
-    scope_storage: &effect::EffectConstruction<R, E>,
+    scope_storage: &EffectConstruction<R, E>,
     scope_execution: &effect::PreparedScopedExecution<E>,
     policy: ServerPolicy<E, R>,
     exposure: LoopbackExposure,
@@ -218,9 +333,15 @@ where
 
 /// Host the same native exporter with its encoded response leased from an
 /// independent prepared operational region. Native registry gather is unchanged.
+///
+/// # Errors
+/// Returns `ServerError::Memory(MemoryError::ValueTooLarge { .. })` at startup if
+/// `exporter.1` exceeds `output.buffer_capacity()`, or native Server route,
+/// configuration, or memory failure if the host cannot be constructed.
 #[cfg(feature = "prometheus")]
+#[allow(clippy::too_many_arguments)]
 pub fn with_prepared_prometheus_host<A, E, R>(
-    scope_storage: &effect::EffectConstruction<R, E>,
+    scope_storage: &EffectConstruction<R, E>,
     scope_execution: &effect::PreparedScopedExecution<E>,
     policy: ServerPolicy<E, R>,
     exposure: LoopbackExposure,
@@ -229,7 +350,7 @@ pub fn with_prepared_prometheus_host<A, E, R>(
     exporter: (
         prometheus::Registry,
         std::num::NonZeroUsize,
-        Arc<PreparedMetricsOutput<E>>,
+        PreparedMetricsOutput<E>,
     ),
     errors: impl Fn(prometheus::Error) -> E + Send + Sync + 'static,
     use_host: impl Fn(ServerHost) -> Effect<A, E, R> + Send + Sync + 'static,
@@ -256,8 +377,9 @@ where
 #[cfg(feature = "prometheus")]
 /// Build the loopback scrape host using the caller registry, finite byte ceiling
 /// and optional prepared output pool. Native collection and encoding remain provider-owned.
+#[allow(clippy::too_many_arguments)]
 fn prometheus_host<A, E, R>(
-    scope_storage: &effect::EffectConstruction<R, E>,
+    scope_storage: &EffectConstruction<R, E>,
     scope_execution: &effect::PreparedScopedExecution<E>,
     policy: ServerPolicy<E, R>,
     exposure: LoopbackExposure,
@@ -266,7 +388,7 @@ fn prometheus_host<A, E, R>(
     exporter: (
         prometheus::Registry,
         std::num::NonZeroUsize,
-        Option<Arc<PreparedMetricsOutput<E>>>,
+        Option<PreparedMetricsOutput<E>>,
     ),
     errors: impl Fn(prometheus::Error) -> E + Send + Sync + 'static,
     use_host: impl Fn(ServerHost) -> Effect<A, E, R> + Send + Sync + 'static,
@@ -280,7 +402,16 @@ where
     use effect_server::{endpoint, registered, reply};
     use prometheus::Encoder;
     let (registry, maximum_bytes, storage) = exporter;
+    if let Some(prepared) = &storage
+        && maximum_bytes.get() > prepared.buffer_capacity()
+    {
+        return Err(ServerError::Memory(MemoryError::ValueTooLarge {
+            requested: Bytes::new(maximum_bytes.get()),
+            capacity: Bytes::new(prepared.buffer_capacity()),
+        }));
+    }
     let render = effect_try_sync! {
+        storage: scope_storage,
         body: move || {
             let bytes = match &storage {
                 Some(storage) => {
@@ -315,14 +446,11 @@ where
         on_error: ::core::convert::identity,
     };
     let routes = router! {
-        methods(effect_server::HttpMethodSet::new(vec![http::Method::GET])?, scrape_path, registered! {
+        get(scrape_path, registered! {
             endpoint(endpoint! { effect(render) }),
         }),
     }?;
-    let environment = server! {
-        request_binding;
-        body: |_| effect_future! { with_env; body: |environment, _| async move { environment }, },
-    };
+    let environment = framed_passthrough_binding(scope_storage)?;
     let server = server! {
         policy: policy,
         environment: environment,
@@ -354,7 +482,7 @@ struct BoundedMetrics {
 #[cfg(feature = "prometheus")]
 impl std::io::Write for BoundedMetrics {
     /// Append the complete encoder chunk only within the configured byte ceiling.
-    /// Prepared backing failures retain their original MemoryError for later mapping.
+    /// Prepared backing failures retain their original `MemoryError` for later mapping.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let used = match &self.bytes {
             MetricsBytes::Ordinary(bytes) => bytes.len(),

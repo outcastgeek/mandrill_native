@@ -25,6 +25,8 @@ use asgi_server::abi::{
 use asgi_server::bytes_bridge::{lease_foreign_bytes, mojo_owned_to_bytes, release_foreign_bytes};
 use asgi_server::demand::compute_rust_demand;
 use asgi_server::memory_bridge::{snapshot_rust_memory, validate_rust_segment_budget};
+use asgi_server::mojo_effect_bridge::mojo_bridge_shared_tokio_destroy;
+use asgi_server::mojo_effect_bridge::tokio_runtime::SharedTokioHandle;
 use asgi_server::{
     asgi_bridge_send_http_body_foreign, asgi_bridge_send_http_complete_static,
     asgi_bridge_send_http_start, asgi_bridge_send_http_trailers, asgi_bridge_send_lifespan,
@@ -35,7 +37,8 @@ use asgi_server::{
     asgi_invocation_extension_find, asgi_invocation_scope_info, asgi_run_mojo_effect_blocking,
     asgi_tokio_blocking_destroy, asgi_tokio_blocking_poll, asgi_tokio_blocking_start,
     asgi_tokio_runtime_create, asgi_tokio_runtime_destroy, asgi_tokio_runtime_memory_report,
-    asgi_tokio_sleep_destroy, asgi_tokio_sleep_poll, asgi_tokio_sleep_start,
+    asgi_tokio_runtime_shared_handle, asgi_tokio_sleep_cancel, asgi_tokio_sleep_destroy,
+    asgi_tokio_sleep_poll, asgi_tokio_sleep_start,
 };
 use bytes::Bytes;
 use std::alloc::{Layout, alloc, dealloc};
@@ -122,6 +125,10 @@ const fn sample_tokio_cfg() -> AsgiTokioConfig {
         prepared_timers: 16,
         install_os_signal_cancel: 0,
         pad: [0; 3],
+        diag_entries: 64,
+        diag_messages: 64,
+        diag_bytes_per_message: 256,
+        diag_snapshots: 2,
     }
 }
 
@@ -164,7 +171,7 @@ fn budget_from_floor(floor: &AsgiRustDemand, extra_total: usize) -> AsgiRustSegm
     let sum = host_meta + tokio + requests + bodies + websocket + bridge;
     AsgiRustSegmentBudget {
         total_segment_bytes: sum + 512 * 1024 + extra_total,
-        alignment: floor.required_alignment.max(64),
+        alignment: floor.required_alignment,
         host_meta_bytes: host_meta,
         tokio_bytes: tokio,
         requests_bytes: requests,
@@ -565,14 +572,18 @@ unsafe extern "C" fn app_start(
     let kind = match scope_kind {
         ASGI_SCOPE_LIFESPAN => FakeDriverKind::Lifespan { started: false },
         ASGI_SCOPE_WEBSOCKET => {
-            let path = unsafe { info.path.as_bytes() }.unwrap_or(b"");
+            let Some(path) = (unsafe { info.path.as_bytes() }) else {
+                return AsgiStatus::Invalid.as_i32();
+            };
             FakeDriverKind::WebSocket {
                 accepted: false,
                 deny: path == b"/ws-deny",
             }
         }
         ASGI_SCOPE_HTTP => {
-            let path = unsafe { info.path.as_bytes() }.unwrap_or(b"");
+            let Some(path) = (unsafe { info.path.as_bytes() }) else {
+                return AsgiStatus::Invalid.as_i32();
+            };
 
             // Check DemoHeaderTagHook extension projection (id = 777).
             let mut ext = core::mem::MaybeUninit::zeroed();
@@ -1202,8 +1213,272 @@ fn live_tcp_http_streaming_trailers_extensions_websocket_and_lifespan() -> Resul
     if rep_st != AsgiStatus::Ok.as_i32() || report.committed_bytes == 0 {
         return Err("memory report failed".into());
     }
+    if report.websocket.peak_bytes == 0 {
+        return Err("expected REGION_WEBSOCKET peak_bytes > 0 after WS session".into());
+    }
     if !seg_dropped.load(Ordering::Acquire) {
         return Err("segment allocator ctx not released".into());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: SharedTokioHandle regional ABI roundtrip, VTableDropGuard, & timer reuse
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shared_tokio_handle_regional_roundtrip_and_vtable_drop_guard() -> Result<(), String> {
+    // 1) VTableDropGuard must call `drop_ctx` even on early config rejection.
+    let mut bad_cfg = sample_tokio_cfg();
+    bad_cfg.worker_threads = 1;
+    let cap = sample_host_cap();
+    let floor = compute_rust_demand(&sample_tokio_cfg(), &cap).map_err(|e| format!("{e:?}"))?;
+    let budget = budget_from_floor(&floor, 0);
+    let (bad_vtable, bad_dropped) = make_segment_vtable(budget.total_segment_bytes + 1024 * 1024);
+    let mut st = 0;
+    let bad_rt = unsafe {
+        asgi_tokio_runtime_create(
+            &raw const bad_vtable,
+            &raw const budget,
+            &raw const bad_cfg,
+            &raw mut st,
+        )
+    };
+    if !bad_rt.is_null() || st != AsgiStatus::Config.as_i32() {
+        return Err(format!(
+            "expected Config error on worker_threads=1, got {st}"
+        ));
+    }
+    if !bad_dropped.load(Ordering::Acquire) {
+        return Err("VTableDropGuard did not drop vtable ctx on early Config error".into());
+    }
+
+    // 2) `asgi_tokio_runtime_shared_handle` must allocate regionally and pair cleanly with
+    //    `mojo_bridge_shared_tokio_destroy`, with regional `TokioClock::sleep` frames working.
+    let mut tokio_cfg = sample_tokio_cfg();
+    tokio_cfg.prepared_timers = 2;
+    let floor = compute_rust_demand(&tokio_cfg, &cap).map_err(|e| format!("{e:?}"))?;
+    let budget = budget_from_floor(&floor, 0);
+    let (vtable, seg_dropped) = make_segment_vtable(budget.total_segment_bytes + 4 * 1024 * 1024);
+    let rt = unsafe {
+        asgi_tokio_runtime_create(
+            &raw const vtable,
+            &raw const budget,
+            &raw const tokio_cfg,
+            &raw mut st,
+        )
+    };
+    if rt.is_null() || st != AsgiStatus::Ok.as_i32() {
+        return Err(format!("runtime create failed: {st}"));
+    }
+
+    let shared_ptr = unsafe { asgi_tokio_runtime_shared_handle(rt) };
+    if shared_ptr.is_null() {
+        unsafe { asgi_tokio_runtime_destroy(rt) };
+        return Err("shared_handle returned null".into());
+    }
+    {
+        // SAFETY: `RegionalNode<SharedTokioHandle>` is `#[repr(C)]` with value at offset 0.
+        let shared = unsafe { &*shared_ptr.cast::<SharedTokioHandle>() };
+        let cancel = shared
+            .cancellation
+            .try_clone()
+            .map_err(|e| format!("cancel clone: {e:?}"))?;
+        let sleep_res = shared.block_on_safe(async move {
+            let fut = shared.sleep(Duration::from_millis(5), cancel)?;
+            let _ = fut.await;
+            Ok::<(), effect::memory::MemoryError>(())
+        });
+        if let Err(err) = sleep_res {
+            unsafe {
+                mojo_bridge_shared_tokio_destroy(shared_ptr);
+                asgi_tokio_runtime_destroy(rt);
+            }
+            return Err(format!("shared.sleep failed: {err:?}"));
+        }
+    }
+    unsafe { mojo_bridge_shared_tokio_destroy(shared_ptr) };
+
+    // 3) Timer cancellation reclaims regional timer frames (4 iterations with `prepared_timers = 2`).
+    for i in 0..4u32 {
+        let sig = Box::new(WaitSignal::new());
+        let sig_ptr = core::ptr::from_ref(&*sig).cast_mut().cast::<c_void>();
+        let timer =
+            unsafe { asgi_tokio_sleep_start(rt, 10_000, sig_ptr, notify_signal, &raw mut st) };
+        if timer.is_null() || st != AsgiStatus::Ok.as_i32() {
+            unsafe { asgi_tokio_runtime_destroy(rt) };
+            return Err(format!("timer {i} start failed: {st}"));
+        }
+        unsafe {
+            asgi_tokio_sleep_cancel(timer);
+            asgi_tokio_sleep_destroy(timer);
+        }
+        // Allow cooperative TokioClock::sleep task to release its regional timer frame.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    unsafe { asgi_tokio_runtime_destroy(rt) };
+    if !seg_dropped.load(Ordering::Acquire) {
+        return Err(
+            "segment allocator ctx not released after shared handle + runtime destroy".into(),
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Exact-floor demand with `PreparedRequestControlCapacity` & gateway fit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exact_floor_demand_prepares_server_with_request_controls_and_gateway_fits() -> Result<(), String>
+{
+    use asgi_server::extension_hooks::AsgiExtensionList;
+    use asgi_server::memory_bridge::{REGION_HOST_META, snapshot_rust_memory};
+    use asgi_server::server::{HostExecutionStorage, build_prepared_server};
+    use asgi_server::tokio_runtime::AsgiRustRuntime;
+    use asgi_server::ws_bridge::WsConnectionCounter;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::{Mutex, OnceLock};
+
+    // 1) Exact floor (0 extra bytes added to any partition) must admit full runtime +
+    //    `HostExecutionStorage` + `server! { ... request_controls: ..., }` + optional fallback OTel.
+    let tokio_cfg = sample_tokio_cfg();
+    let cap = sample_host_cap();
+    let floor = compute_rust_demand(&tokio_cfg, &cap).map_err(|e| format!("demand: {e:?}"))?;
+    let exact_budget = AsgiRustSegmentBudget {
+        total_segment_bytes: floor.min_total_bytes,
+        alignment: floor.required_alignment,
+        host_meta_bytes: floor.min_host_meta_bytes,
+        tokio_bytes: floor.min_tokio_bytes,
+        requests_bytes: floor.min_requests_bytes,
+        bodies_bytes: floor.min_bodies_bytes,
+        websocket_bytes: floor.min_websocket_bytes,
+        bridge_bytes: floor.min_bridge_bytes,
+        optional_process_bytes: 0,
+    };
+    validate_rust_segment_budget(&exact_budget, &floor)
+        .map_err(|e| format!("exact budget refused: {e:?}"))?;
+
+    let (vtable, seg_dropped) = make_segment_vtable(exact_budget.total_segment_bytes + 4096);
+    {
+        let rt = AsgiRustRuntime::create(vtable, exact_budget, tokio_cfg)
+            .map_err(|e| format!("exact floor runtime create failed: {e:?}"))?;
+        let storage = HostExecutionStorage::prepare(&rt.memory, &tokio_cfg, &cap)
+            .map_err(|e| format!("exact floor HostExecutionStorage failed: {e:?}"))?;
+        let ws_conns = usize::try_from(cap.max_ws_connections)
+            .map_err(|e| format!("exact floor ws count overflow: {e}"))?;
+        let ws_counter = WsConnectionCounter::prepare(&rt.memory, ws_conns)
+            .map_err(|e| format!("exact floor WsConnectionCounter failed: {e:?}"))?;
+        let app_state = Box::new(FakeAppState {
+            startup_seen: AtomicBool::new(false),
+            shutdown_seen: AtomicBool::new(false),
+            ext_seen: AtomicBool::new(false),
+        });
+        let app_vtable = AsgiAppVTable {
+            app_ctx: core::ptr::from_ref(&*app_state).cast_mut().cast::<c_void>(),
+            start: app_start,
+            poll: app_poll,
+            cancel: app_cancel,
+            destroy: app_destroy,
+            fast_sync: None,
+        };
+        let diag_sink = Arc::new(Mutex::new(None));
+        let bound_slot = Arc::new(OnceLock::new());
+        let prepared = build_prepared_server(
+            &rt.memory,
+            &storage,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            Arc::from([]),
+            cap,
+            app_vtable,
+            &AsgiExtensionList::new(),
+            bound_slot,
+            ws_counter,
+            &diag_sink,
+        )
+        .map_err(|e| format!("exact floor build_prepared_server failed: {e:?}"))?;
+        let cancel_pool =
+            effect::PreparedCancellationPool::prepare(&rt.memory, REGION_HOST_META, 1, 1)
+                .map_err(|e| format!("exact floor host cancel pool failed: {e:?}"))?;
+        #[cfg(feature = "otel")]
+        let otel_pair =
+            asgi_server::extension_hooks::build_fallback_otel_env(&rt.memory, REGION_HOST_META)
+                .map_err(|e| format!("exact floor fallback otel failed: {e:?}"))?;
+        let report = snapshot_rust_memory(&rt.memory).map_err(|e| format!("snapshot: {e:?}"))?;
+        if report.host_meta.refusals != 0 || report.requests.refusals != 0 {
+            return Err(format!(
+                "unexpected exact-floor refusals: host_meta={} requests={}",
+                report.host_meta.refusals, report.requests.refusals
+            ));
+        }
+        #[cfg(feature = "otel")]
+        drop(otel_pair);
+        drop(cancel_pool);
+        drop(prepared);
+        drop(storage);
+        drop(rt);
+    }
+    if !seg_dropped.load(Ordering::Acquire) {
+        return Err("exact-floor segment allocator ctx not released on drop".into());
+    }
+
+    // 2) Gateway example budget (`max_conns = 32, max_reqs = 16, protocols = 3`) must fit
+    //    comfortably within its 86 MB `host_meta` and 127 MB total Rust segment caps.
+    let gw_tokio = AsgiTokioConfig {
+        worker_threads: 4,
+        max_blocking_threads: 4,
+        task_admission_limit: 256,
+        blocking_admission_limit: 16,
+        prepared_timers: 64,
+        install_os_signal_cancel: 0,
+        pad: [0; 3],
+        diag_entries: 64,
+        diag_messages: 64,
+        diag_bytes_per_message: 256,
+        diag_snapshots: 2,
+    };
+    let gw_cap = AsgiHostCapacities {
+        max_connections: 32,
+        max_concurrent_requests: 16,
+        max_queued_requests: 16,
+        queue_wait_ms: 500,
+        body_frames_per_request: 8,
+        max_body_chunk_bytes: 65_536,
+        native_byte_buffers: 32,
+        native_bytes_per_buffer: 65_536,
+        max_response_header_fields: 32,
+        max_response_header_bytes: 8192,
+        max_ws_connections: 16,
+        ws_max_message_bytes: 1024 * 1024,
+        ws_read_buffer_bytes: 65_536,
+        ws_write_buffer_bytes: 65_536,
+        ws_max_write_buffer_bytes: 256 * 1024,
+        ws_max_frame_bytes: 65_536,
+        max_scope_extensions: 4,
+        drain_timeout_ms: 3000,
+        http1_header_timeout_ms: 5000,
+        idle_timeout_ms: 30_000,
+        protocols: 3,
+        enable_websockets: 1,
+        enable_lifespan: 1,
+        pad: 0,
+    };
+    let gw_floor =
+        compute_rust_demand(&gw_tokio, &gw_cap).map_err(|e| format!("gw demand: {e:?}"))?;
+    let max_gw_host_meta = 86 * 1024 * 1024;
+    let max_gw_total = 127 * 1024 * 1024;
+    if gw_floor.min_host_meta_bytes > max_gw_host_meta {
+        return Err(format!(
+            "gateway min_host_meta_bytes {} exceeds 86 MB cap {}",
+            gw_floor.min_host_meta_bytes, max_gw_host_meta
+        ));
+    }
+    if gw_floor.min_total_bytes > max_gw_total {
+        return Err(format!(
+            "gateway min_total_bytes {} exceeds 127 MB cap {}",
+            gw_floor.min_total_bytes, max_gw_total
+        ));
     }
     Ok(())
 }

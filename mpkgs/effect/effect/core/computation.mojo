@@ -916,9 +916,7 @@ struct _ProvidedOperation[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4102)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def settle_driver_loss(mut self) -> Self.E:
         if self._environment:
@@ -987,6 +985,26 @@ struct _StoredPendingCapture[
     var on_memory: Optional[def(MemoryError) thin -> Self.E]
     var factory: def(
         Self.C, mut Self.R, RunContext
+    ) thin raises MemoryError -> Self.Op
+
+    @staticmethod
+    def audit_capture():
+        require_owned_capture[Self.C]()
+        require_owned_capture[Self.E]()
+        # factory is a typed thin address; Op/R are roles, not captured owners.
+
+
+@fieldwise_init
+struct _StoredPendingOnceCapture[
+    C: Movable & Deinitable,
+    Op: PendingOperation,
+    E: Movable & Deinitable,
+    R: HasMemory,
+](Movable, UnsafeAuditedCapture):
+    var value: _Once[Self.C]
+    var on_memory: Optional[def(MemoryError) thin -> Self.E]
+    var factory: def(
+        var Self.C, mut Self.R, RunContext
     ) thin raises MemoryError -> Self.Op
 
     @staticmethod
@@ -2221,6 +2239,62 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self.unsafe_pending_reason_with_storage[C, Op, factory](
             construction, capture^
         )
+
+    @staticmethod
+    def pending_once_reason_with_storage[
+        C: Movable & Deinitable,
+        Op: PendingOperation,
+        factory: def(
+            var C, mut Self.R, RunContext
+        ) thin raises MemoryError -> Op,
+    ](construction: EffectConstruction[Self.E, Self.R], var capture: C) -> Self:
+        """Admit a pending operation whose owned capture `C` is consumed atomically once.
+
+        Repeated execution of the same effect reports `LibraryDefect.SyncCallbackConsumed`.
+        """
+        Self.audit_capture()
+        require_owned_capture[C]()
+        require_owned_capture[Op]()
+        comptime assert Op.A == Self.A, "pending operation success must match A"
+        comptime assert (
+            Op.E == FailureReason[Self.E]
+        ), "pending operation reason must match E"
+        var result = Self(construction._on_memory)
+        result._unsafe_cleanup_bound = -1
+        try:
+            var node_slot = construction.memory().reserve[_Node[Self.R]]()
+            var stored = (
+                construction.memory()
+                .reserve[_StoredPendingOnceCapture[C, Op, Self.E, Self.R]]()
+                .initialize(
+                    _StoredPendingOnceCapture[C, Op, Self.E, Self.R](
+                        _Once[C](capture^), construction._on_memory, factory
+                    )
+                )
+                ._unsafe_erase()
+            )
+            var node = (
+                node_slot
+                ^.initialize(
+                    _Node[Self.R](
+                        stored^,
+                        Self._invoke_stored_pending_once_fallible[C, Op],
+                        None,
+                        False,
+                        None,
+                        0,
+                        None,
+                    )
+                )._unsafe_erase()
+            )
+            result._refusal = None
+            result._unsafe_tail = node._unsafe_data().unsafe_bitcast[
+                _Node[Self.R]
+            ]()
+            result._unsafe_head = node^
+        except error:
+            result._set_refusal(error^)
+        return result^
 
     @staticmethod
     def unsafe_pending_reason_with_storage[
@@ -4593,7 +4667,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     @staticmethod
     def _default_once_consumed() -> FailureReason[Self.E]:
         return FailureReason[Self.E].defected(
-            Defect.library(LibraryDefect.SyncCallbackConsumed, code=1001)
+            Defect.library(LibraryDefect.SyncCallbackConsumed)
         )
 
     @staticmethod
@@ -4788,6 +4862,105 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             None,
             None,
             _Pending(held^, poll, settle_loss, Self._interrupt_pending[Op]),
+        )
+
+    @staticmethod
+    def _invoke_stored_pending_once_fallible[
+        C: Movable & Deinitable,
+        Op: PendingOperation,
+    ](
+        capture: Pointer[UInt8, MutUntrackedOrigin],
+        var input: Optional[ErasedLease],
+        var admission: Optional[ErasedLease],
+        mut env: Self.R,
+        mut context: RunContext,
+        fallback: Optional[PreparedMemory],
+    ) -> _Transition:
+        var stored = capture.unsafe_bitcast[
+            _StoredPendingOnceCapture[C, Op, Self.E, Self.R]
+        ]()
+        var output: Reservation[Exit[Op.A, Self.E]]
+        var frame: Reservation[_PendingFrame[Op, Self.E]]
+        try:
+            output = _reserve_step[Exit[Op.A, Self.E]](fallback, env, context)
+        except error:
+            return _typed_transition[Op.A, Self.E](None, None, error^, None)
+        try:
+            frame = _reserve_step[_PendingFrame[Op, Self.E]](
+                fallback, env, context
+            )
+        except error:
+            var exit = _capacity_exit[Op.A, Self.E](stored[].on_memory, error)
+            return _typed_transition[Op.A, Self.E](
+                output^.initialize(exit^)._unsafe_erase(), None, None, None
+            )
+        if context.interrupted():
+            var interrupted = Exit[Op.A, Self.E].failure(
+                FailureReason[Self.E].interrupted()
+            )
+            return _typed_transition[Op.A, Self.E](
+                output^.initialize(interrupted^)._unsafe_erase(),
+                None,
+                None,
+                None,
+            )
+        var expected = Int64(0)
+        if not stored[].value.claim.compare_exchange(expected, 1):
+            var consumed = Exit[Op.A, Self.E].failure(
+                Self._default_once_consumed()
+            )
+            return _typed_transition[Op.A, Self.E](
+                output^.initialize(consumed^)._unsafe_erase(),
+                None,
+                None,
+                None,
+            )
+        if not stored[].value.value:
+            return _typed_transition[Op.A, Self.E](
+                None, None, MemoryError(MemoryError.InvalidLayout), None
+            )
+        var owned_cap = stored[].value.value.take()
+        var expected_root = env.memory()._allocation_identity()
+        var operation: Op
+        try:
+            operation = stored[].factory(owned_cap^, env, context)
+        except error:
+            return _typed_transition[Op.A, Self.E](
+                output
+                ^.initialize(
+                    _capacity_exit[Op.A, Self.E](stored[].on_memory, error)
+                )._unsafe_erase(),
+                None,
+                None,
+                None,
+            )
+        var refused_root: Optional[RunContext] = None
+        if expected_root != env.memory()._allocation_identity():
+            var closing = RunContext()
+            closing.request_cancel()
+            operation.request_interrupt()
+            refused_root = closing^
+        var held = (
+            frame
+            ^.initialize(
+                _PendingFrame[Op, Self.E](
+                    operation^,
+                    output^,
+                    refused_root^,
+                    context._preserve_terminal_success,
+                )
+            )._unsafe_erase()
+        )
+        return _typed_transition[Op.A, Self.E](
+            None,
+            None,
+            None,
+            _Pending(
+                held^,
+                Self._poll_pending_reason[Op],
+                Self._loss_pending_reason[Op],
+                Self._interrupt_pending[Op],
+            ),
         )
 
     @staticmethod
@@ -5166,7 +5339,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         _ = raw^
         var exit = Exit[Op.A, Self.E].failure(
             FailureReason[Self.E].defected(
-                Defect.library(LibraryDefect.RunDriverDropped, code=1)
+                Defect.library(LibraryDefect.RunDriverDropped)
             )
         )
         if frame[].refused_root:
@@ -6815,6 +6988,125 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             next_step,
         )
 
+    def _bind_captured_once[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
+        next: def(var C, var Self.A, mut Self.R) thin -> Effect[
+            B, Self.E, Self.R
+        ],
+        child_cleanup_bound: Int,
+    ](
+        deinit self,
+        var capture: C,
+        mut storage: PreparedMemory,
+        on_memory: Optional[def(MemoryError) thin -> Self.E],
+    ) -> Effect[B, Self.E, Self.R]:
+        comptime assert (
+            child_cleanup_bound >= -1
+        ), "child cleanup bound must be nonnegative or unspecified"
+        require_owned_capture[C]()
+        require_owned_capture[B]()
+        var source_refusal = self._refusal.copy()
+        self._materialize(storage)
+        var bound = self._unsafe_cleanup_bound
+        var result = Effect[B, Self.E, Self.R](on_memory)
+        result._unsafe_head = self._unsafe_head^
+        result._unsafe_tail = self._unsafe_tail^
+        result._refusal = self._refusal^
+        result._unsafe_cleanup_bound = -1
+        if bound >= 0 and child_cleanup_bound >= 0:
+            result._unsafe_cleanup_bound = max(bound, child_cleanup_bound)
+        if result._refusal:
+            return result^
+        try:
+            var node = storage.reserve[_Node[Self.R]]()
+            var captured = (
+                storage.reserve[_StoredBindCapture[_Once[C], Self.E]]()
+                .initialize(
+                    _StoredBindCapture[_Once[C], Self.E](
+                        _Once[C](capture^), on_memory
+                    )
+                )
+                ._unsafe_erase()
+            )
+            var owner = (
+                node
+                ^.initialize(
+                    _Node[Self.R](
+                        captured^,
+                        Self._invoke_bind_captured_once[
+                            C, B, next, child_cleanup_bound
+                        ],
+                        None,
+                        False,
+                        None,
+                        0,
+                        Effect[B, Self.E, Self.R]._validate_output_layout,
+                    )
+                )._unsafe_erase()
+            )
+            var tail = owner._unsafe_data().unsafe_bitcast[_Node[Self.R]]()
+            if result._unsafe_tail:
+                result._unsafe_tail.value()[].next = owner^
+            else:
+                result._unsafe_head = owner^
+            result._unsafe_tail = tail
+            result._needs_prepare = True
+        except error:
+            if source_refusal:
+                result._set_refusal(source_refusal.take())
+            else:
+                result._set_refusal(error^)
+        return result^
+
+    @staticmethod
+    def _invoke_bind_captured_once[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
+        next: def(var C, var Self.A, mut Self.R) thin -> Effect[
+            B, Self.E, Self.R
+        ],
+        child_cleanup_bound: Int,
+    ](
+        capture: Pointer[UInt8, MutUntrackedOrigin],
+        var input: Optional[ErasedLease],
+        var admission: Optional[ErasedLease],
+        mut env: Self.R,
+        mut context: RunContext,
+        fallback: Optional[PreparedMemory],
+    ) -> _Transition:
+        var data = capture.unsafe_bitcast[
+            _StoredBindCapture[_Once[C], Self.E]
+        ]()
+
+        def next_step(
+            var value: Self.A, mut environment: Self.R
+        ) {data} -> Effect[B, Self.E, Self.R]:
+            var expected = Int64(0)
+            if not data[].value.claim.compare_exchange(expected, 1):
+                return Effect[B, Self.E, Self.R].from_exit_once_unclassified(
+                    Exit[B, Self.E].failure(Self._default_once_consumed()),
+                    environment.memory(),
+                )
+            if not data[].value.value:
+                return Effect[B, Self.E, Self.R].from_exit_once_unclassified(
+                    Exit[B, Self.E].failure(Self._default_once_consumed()),
+                    environment.memory(),
+                )
+            var owned_cap = data[].value.value.take()
+            return next(owned_cap^, value^, environment)
+
+        return Self._invoke_bind_policy[B, child_cleanup_bound](
+            capture,
+            input^,
+            admission^,
+            env,
+            context,
+            fallback,
+            data[].on_memory,
+            next_step,
+        )
+
     def flat_map[
         B: Movable & Deinitable,
         next: def(var Self.A, mut Self.R) thin -> Effect[B, Self.E, Self.R],
@@ -7432,6 +7724,32 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
                 error^, construction._on_memory
             )
         return self^._bind_captured[C, B, next, child_cleanup_bound](
+            capture^, storage, construction._on_memory
+        )
+
+    def flat_map_once_with_storage[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
+        next: def(var C, var Self.A, mut Self.R) thin -> Effect[
+            B, Self.E, Self.R
+        ],
+        *,
+        child_cleanup_bound: Int = -1,
+    ](
+        deinit self,
+        construction: EffectConstruction[Self.E, Self.R],
+        var capture: C,
+    ) -> Effect[B, Self.E, Self.R]:
+        """Chain a continuation whose owned capture `C` is consumed atomically once.
+        """
+        var storage: PreparedMemory
+        try:
+            storage = construction._storage.try_clone()
+        except error:
+            return Effect[B, Self.E, Self.R].refused(
+                error^, construction._on_memory
+            )
+        return self^._bind_captured_once[C, B, next, child_cleanup_bound](
             capture^, storage, construction._on_memory
         )
 
@@ -8217,7 +8535,13 @@ struct _GraphState[
                 self._unsafe_complete = True
                 return _capacity_exit[Self.A, Self.E](recipe._on_memory, error)
         # Bounded transitions allow drivers to observe cancellation between work.
-        for _ in range(1024):
+        var step_budget = context.poll_slice
+        if step_budget <= 0:
+            self._unsafe_complete = True
+            return _refused[Self.A, Self.E](
+                MemoryError(MemoryError.InvalidRange, step_budget, 1)
+            )
+        for _ in range(step_budget):
             context._preserve_terminal_success = self._terminal_handoff()
             context.polls += Int(context.polls < Int.max)
             if self._unsafe_pending:

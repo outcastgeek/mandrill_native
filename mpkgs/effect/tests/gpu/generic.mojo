@@ -109,8 +109,8 @@ def main() raises:
     assert_equal(factories.value().load(), Int64(0))
     var selected = selected_context()
     var env = Environment(
-        PreparedMemory(0),
-        PreparedMemory(0),
+        PreparedMemory(0, 512),
+        PreparedMemory(0, 512),
         GPUProvider(selected, control, 0),
     )
     assert_equal(
@@ -119,7 +119,7 @@ def main() raises:
     assert_equal(factories.value().load(), Int64(0))
     var available = Environment(
         PreparedMemory(16, 4096),
-        PreparedMemory(0),
+        PreparedMemory(0, 512),
         GPUProvider(selected, control, 0),
     )
     if selected:

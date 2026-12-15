@@ -70,11 +70,11 @@ def no_memory(error: MemoryError) -> ReceiptError:
 
 
 def verify_inline_refusal() raises:
-    var construction = PreparedMemory(2)
+    var construction = PreparedMemory(2, 512)
     var recipe = Effect[Receipt, ReceiptError, Checkout].leaf[
         Int, issue, no_memory
     ](42, construction)
-    var checkout = Checkout(PreparedMemory(0), 0)
+    var checkout = Checkout(PreparedMemory(0, 512), 0)
     var result = recipe.run(checkout, ReceiptPolicy())
     var code = 0
     try:
@@ -86,7 +86,7 @@ def verify_inline_refusal() raises:
     assert_equal(checkout.storage.usage().active, 0)
     assert_equal(checkout.storage.usage().rejected(MemoryError.NoSlot), 1)
 
-    var funded = Checkout(PreparedMemory(1), 0)
+    var funded = Checkout(PreparedMemory(1, 512), 0)
     var replayed = recipe.run(funded, ReceiptPolicy())
     var total: Int
     try:

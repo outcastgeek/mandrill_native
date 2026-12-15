@@ -5,7 +5,7 @@ from std.testing import assert_equal
 from runtime import Source, Item, Probe, probe, source, on_memory, number
 from cancellation import Gate, Policy
 from effect.core.computation import HasMemory, Exit
-from effect.core.outcome import FailureReason
+from effect.core.outcome import FailureReason, LibraryDefect
 from effect.memory.storage import PreparedMemory, SharedSlot, MemoryError
 from effect.runtime.async_run import start_effect
 from effect.runtime.poll import RunContext
@@ -116,12 +116,12 @@ def new_gate(records: PreparedMemory) raises MemoryError -> SharedSlot[Gate]:
 
 
 def collect_failure[stage_capacity: Int]() raises:
-    var records = PreparedMemory(2)
+    var records = PreparedMemory(2, 512)
     var seen = probe(records)
     var gate = new_gate(records)
     var working = PreparedMemory(24, 2048)
-    var payloads = PreparedMemory(2)
-    var stage = PreparedMemory(stage_capacity)
+    var payloads = PreparedMemory(2, 512)
+    var stage = PreparedMemory(stage_capacity, 512)
     var env = Env(
         runtime.Env(
             working.try_clone(), payloads.try_clone(), seen.try_clone()
@@ -165,7 +165,9 @@ def collect_failure[stage_capacity: Int]() raises:
     comptime if stage_capacity == 1:
         assert_equal(code, -MemoryError.NoSlot * 100 + 9)
     else:
-        assert_equal(code, -7102 * 100 + 9)
+        assert_equal(
+            code, -LibraryDefect.StreamCollectionLimitExceeded.code() * 100 + 9
+        )
     assert_equal(gate._unsafe_mut_pointer()[].classified.load(), 1)
     assert_equal(seen._unsafe_mut_pointer()[].sources.load(), 1)
     assert_equal(seen._unsafe_mut_pointer()[].closes.load(), 1)
@@ -174,17 +176,17 @@ def collect_failure[stage_capacity: Int]() raises:
 
 
 def fold_failure() raises:
-    var records = PreparedMemory(2)
+    var records = PreparedMemory(2, 512)
     var seen = probe(records)
     var gate = new_gate(records)
     var working = PreparedMemory(24, 2048)
-    var payloads = PreparedMemory(1)
+    var payloads = PreparedMemory(1, 512)
     var env = Env(
         runtime.Env(
             working.try_clone(), payloads.try_clone(), seen.try_clone()
         ),
         gate.try_clone(),
-        PreparedMemory(1),
+        PreparedMemory(1, 512),
     )
     var construction = PreparedMemory(2, 2048)
     comptime plan = stream_plan[Int, ClosingSource, Env, closing]().filter[
@@ -222,17 +224,17 @@ def fold_failure() raises:
 
 
 def early_take() raises:
-    var records = PreparedMemory(2)
+    var records = PreparedMemory(2, 512)
     var seen = probe(records)
     var gate = new_gate(records)
     var working = PreparedMemory(24, 2048)
-    var payloads = PreparedMemory(1)
+    var payloads = PreparedMemory(1, 512)
     var env = Env(
         runtime.Env(
             working.try_clone(), payloads.try_clone(), seen.try_clone()
         ),
         gate.try_clone(),
-        PreparedMemory(1),
+        PreparedMemory(1, 512),
     )
     var construction = PreparedMemory(2, 2048)
     comptime plan = stream_plan[Int, ClosingSource, Env, closing]().filter[

@@ -1,6 +1,7 @@
 """One admitted shutdown context with bounded off-gate retirement owners."""
 from std.sys import size_of, align_of
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     Partition,
     PreparedMemory,
@@ -44,7 +45,7 @@ struct _ShutdownRow[S: Movable & Deinitable, V: Movable & Deinitable](
                 Partition[_SubscriberBytes](
                     Int(subscribers > 0),
                     max(1, _checked_mul(subscribers, size_of[Subscriber]())),
-                    max(64, align_of[Subscriber]()),
+                    max(CACHE_LINE_ALIGNMENT, align_of[Subscriber]()),
                 )
             )
             ^._seal_backing()
@@ -54,7 +55,7 @@ struct _ShutdownRow[S: Movable & Deinitable, V: Movable & Deinitable](
                 Partition[_RetiredBytes](
                     Int(retained_values > 0),
                     max(1, _checked_mul(retained_values, size_of[Value]())),
-                    max(64, align_of[Value]()),
+                    max(CACHE_LINE_ALIGNMENT, align_of[Value]()),
                 )
             )
             ^._seal_backing()

@@ -7,6 +7,7 @@ from ...core.capture import require_owned_capture
 from ...core.computation import Exit
 from ...core.outcome import Outcome, FailureReason, Refusal, CleanupRecord
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     HasMemory,
     PreparedMemory,
     MemoryError,
@@ -67,7 +68,9 @@ struct OwnedBlocking[
 
     @staticmethod
     def execution_layout() raises MemoryError -> MemoryLayout:
-        var alignment = max(64, Self.Channel.required_alignment())
+        var alignment = max(
+            CACHE_LINE_ALIGNMENT, Self.Channel.required_alignment()
+        )
         var channel_bytes = Self.Channel.storage_bytes(1, alignment)
         return (
             Self.Base.execution_layout()
@@ -86,7 +89,9 @@ struct OwnedBlocking[
         var base = Self.Base.admit(memory, environment, context)
         try:
             var reserved = memory.reserve[Self.R]()
-            var alignment = max(64, Self.Channel.required_alignment())
+            var alignment = max(
+                CACHE_LINE_ALIGNMENT, Self.Channel.required_alignment()
+            )
             var channel = Self.Channel.prepare(memory, 1, alignment)
             var sender, receiver = channel.try_channel()
             var retirement: Optional[Reservation[CleanupRecord[Self.E]]] = None

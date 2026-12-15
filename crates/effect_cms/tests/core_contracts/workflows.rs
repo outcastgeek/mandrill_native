@@ -1,4 +1,4 @@
-use super::run;
+use super::{run, run_ok};
 use effect::{effect, effect_sync};
 use effect_cms::{
     access as a, commands as c, definitions::*, mutations as m, queries as q, validation as v,
@@ -7,7 +7,7 @@ use effect_server::{BodyLimit, ByteFieldBounds, ByteFormPolicy, Request};
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -20,24 +20,33 @@ impl std::fmt::Display for Failure {
     }
 }
 impl std::error::Error for Failure {}
-fn request(uri: &str) -> Result<effect_server::Request, effect::memory::MemoryError> {
-    Ok(Request::from_native(
-        http::Request::builder()
-            .method("POST")
-            .uri(uri)
-            .body(effect_server::native::axum::body::Body::empty())
-            .unwrap(),
-        effect::Cancellation::try_new()?,
-    ))
+const fn nz(value: usize) -> NonZeroUsize {
+    NonZeroUsize::MIN.saturating_add(value.saturating_sub(1))
 }
-fn policy() -> ByteFormPolicy {
+fn request(uri: &str) -> Result<effect_server::Request, String> {
+    let native = http::Request::builder()
+        .method("POST")
+        .uri(uri)
+        .body(effect_server::native::axum::body::Body::empty())
+        .map_err(|error| error.to_string())?;
+    let cancel = effect::Cancellation::try_new().map_err(|error| error.to_string())?;
+    Request::from_native(native, cancel).map_err(|error| error.to_string())
+}
+const fn policy() -> ByteFormPolicy {
     ByteFormPolicy {
-        body: BodyLimit::new(NonZeroUsize::new(4096).unwrap()),
-        fields: NonZeroUsize::new(32).unwrap(),
+        body: BodyLimit::new(nz(4096)),
+        fields: nz(32),
         values: ByteFieldBounds {
-            count: NonZeroUsize::new(8).unwrap(),
-            bytes: NonZeroUsize::new(1024).unwrap(),
+            count: nz(8),
+            bytes: nz(1024),
         },
+    }
+}
+const fn action_policy() -> v::ActionFormPolicy {
+    v::ActionFormPolicy {
+        urlencoded: policy(),
+        query_segments: nz(64),
+        body_segments: nz(64),
     }
 }
 fn registry() -> Arc<dyn Registry + Send + Sync> {
@@ -50,7 +59,7 @@ fn registry() -> Arc<dyn Registry + Send + Sync> {
 
 #[test]
 fn list_query_admits_repeated_filters_after_page_callback_and_reuses_description()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), String> {
     let filters = SharedList::new(vec![
         ResourceFilterDefinition {
             key: ResourceFilterKey::new(RESOURCE_FILTER_TAG),
@@ -75,23 +84,26 @@ fn list_query_admits_repeated_filters_after_page_callback_and_reuses_description
     let service = q::new_query_service(
         resources,
         q::Options {
-            default_page_size: 20,
+            default_page_size: nz(20),
+            max_filter_values: None,
+            max_query_segments: None,
             parse_named_page: Some(Arc::new(move |_, name| {
                 assert_eq!(name, "page");
                 seen.fetch_add(1, Ordering::SeqCst);
                 assert!(filters.with_element_mut(1, |f| f.default_value = "after".into()));
                 3
             })),
-            ..Default::default()
+            request_language: None,
+            detail_params: q::CanonicalRouteParams::default(),
         },
     );
-    let program = service.list_query::<Failure, ()>(
+    let program = service.list_query::<()>(
         &request("/resources?tag=rust&tag=ffi&tag=rust&tag=")?,
         &ResourceKind::new("sample"),
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     for _ in 0..2 {
-        let query = run(program.clone()).unwrap();
+        let query = run_ok(program.clone())?;
         assert_eq!((query.page, query.page_size), (3, 20));
         assert_eq!(
             query.values_for_filter(&ResourceFilterKey::new(RESOURCE_FILTER_TAG)),
@@ -105,9 +117,7 @@ fn list_query_admits_repeated_filters_after_page_callback_and_reuses_description
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let unknown =
-        run(service
-            .list_query::<Failure, ()>(&request("/?search=x")?, &ResourceKind::new("unknown")))
-        .unwrap();
+        run_ok(service.list_query::<()>(&request("/?search=x")?, &ResourceKind::new("unknown")))?;
     assert_eq!((unknown.page, unknown.page_size), (1, 20));
     assert!(unknown.search.is_empty());
     Ok(())
@@ -115,30 +125,44 @@ fn list_query_admits_repeated_filters_after_page_callback_and_reuses_description
 
 #[test]
 fn filter_toggle_and_search_token_contracts_preserve_encoding_order_and_limits()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), String> {
     let filter = ResourceFilterDefinition {
         key: ResourceFilterKey::new(RESOURCE_FILTER_TAG),
         param: "tag".into(),
         mode: ResourceFilterMode::new(RESOURCE_FILTER_MODE_MULTI_ALL),
         ..Default::default()
     };
+    let toggle_req = request("/resources?tag=rust&search=ffi&page=4")?;
     let options = q::FilterToggleURLOptions {
-        request: Some(request("/resources?tag=rust&search=ffi&page=4")?),
+        request: Some(&toggle_req),
         base_path: "/resources".into(),
         definition: filter,
         value: "zig".into(),
         reset_page: true,
         sort_values: true,
+        max_filter_values: None,
+        max_query_segments: None,
     };
     assert_eq!(
-        q::resource_filter_toggle_url(&options),
+        q::resource_filter_toggle_url(&options).map_err(|error| error.to_string())?,
         "/resources?search=ffi&tag=rust&tag=zig"
+    );
+    assert_eq!(
+        q::resource_filter_toggle_url(&q::FilterToggleURLOptions {
+            max_filter_values: Some(NonZeroUsize::MIN),
+            ..options.clone()
+        }),
+        Err(q::QueryError::FilterValueLimitExceeded {
+            observed: 2,
+            limit: NonZeroUsize::MIN,
+        })
     );
     assert_eq!(
         q::resource_filter_toggle_url(&q::FilterToggleURLOptions {
             value: "rust".into(),
             ..options
-        }),
+        })
+        .map_err(|error| error.to_string())?,
         "/resources?search=ffi"
     );
     assert_eq!(
@@ -154,25 +178,38 @@ fn filter_toggle_and_search_token_contracts_preserve_encoding_order_and_limits()
         q::search_tokens("Rust, rust! ffi · CAFÉ 42"),
         ["rust", "ffi", "café", "42"]
     );
+    let two = nz(2);
+    assert_eq!(
+        q::search_tokens_with_options(
+            "one two two",
+            &q::SearchTokenOptions {
+                max_tokens: Some(two),
+            }
+        ),
+        Ok(vec!["one".to_owned(), "two".to_owned()])
+    );
     assert_eq!(
         q::search_tokens_with_options(
             "one two three two",
-            &q::SearchTokenOptions { max_tokens: 2 }
+            &q::SearchTokenOptions {
+                max_tokens: Some(two),
+            }
         ),
-        ["one", "two"]
+        Err(q::SearchTokenLimitError {
+            observed: 3,
+            limit: two,
+        })
     );
     Ok(())
 }
 
 #[test]
-fn default_detail_service_admits_query_values_without_registry_or_language()
--> Result<(), Box<dyn std::error::Error>> {
+fn default_detail_service_admits_query_values_without_registry_or_language() -> Result<(), String> {
     let service = q::DetailService::default();
-    let query = run(service.detail_query::<Failure, ()>(
+    let query = run_ok(service.detail_query::<()>(
         &request("/?id=42&slug=hello")?,
         &ResourceKind::new("unknown"),
-    ))
-    .unwrap();
+    ))?;
     assert_eq!(query.id, "42");
     assert_eq!(query.slug, "hello");
     assert!(query.parent.is_empty() && query.locale.is_empty());
@@ -181,7 +218,7 @@ fn default_detail_service_admits_query_values_without_registry_or_language()
 
 #[test]
 fn access_public_bypass_skips_resolver_and_principal_rules_keep_configured_roles()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), String> {
     let principal = a::AccessPrincipal::new(
         "id",
         "user",
@@ -197,37 +234,43 @@ fn access_public_bypass_skips_resolver_and_principal_rules_keep_configured_roles
     let seen = calls.clone();
     let resolver: a::PrincipalResolver<Failure, ()> = Arc::new(move |_| {
         let seen = seen.clone();
-        effect_sync! {body:move || {seen.fetch_add(1,Ordering::SeqCst);None},}
+        effect_sync! {body: move || { seen.fetch_add(1, Ordering::SeqCst); None },}
     });
-    let public = run(a::require_managed_principal_access(
-        &request("/")?,
-        false,
-        a::PrincipalAccessOptions::default(),
-        &resolver,
-    ))
-    .unwrap();
+    let public = run_ok(
+        a::require_managed_principal_access(
+            &request("/")?,
+            false,
+            a::PrincipalAccessOptions::default(),
+            &resolver,
+        )
+        .map_err(|error| error.to_string())?,
+    )?;
     assert!(public.is_bypassed() && public.proceeds());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let denied = run(a::require_principal_access(
-        &request("/")?,
-        false,
-        a::PrincipalAccessOptions::default(),
-        &resolver,
-    ))
-    .unwrap();
+    let denied = run_ok(
+        a::require_principal_access(
+            &request("/")?,
+            false,
+            a::PrincipalAccessOptions::default(),
+            &resolver,
+        )
+        .map_err(|error| error.to_string())?,
+    )?;
     assert!(!denied.proceeds());
     assert!(denied.into_response().is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let allowed = run(a::require_principal_access(
-        &request("/")?,
-        true,
-        a::PrincipalAccessOptions {
-            principal: Some(principal),
-            ..Default::default()
-        },
-        &resolver,
-    ))
-    .unwrap();
+    let allowed = run_ok(
+        a::require_principal_access(
+            &request("/")?,
+            true,
+            a::PrincipalAccessOptions {
+                principal: Some(principal),
+                ..Default::default()
+            },
+            &resolver,
+        )
+        .map_err(|error| error.to_string())?,
+    )?;
     assert!(allowed.is_allowed());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
@@ -235,7 +278,7 @@ fn access_public_bypass_skips_resolver_and_principal_rules_keep_configured_roles
 
 #[test]
 fn command_execution_uses_mutated_identity_live_bindings_and_result_map_aliases()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), String> {
     let bindings = c::ResourceCommandBindings::<Failure, ()>::default();
     let result_params = SharedMap::default();
     let shared = result_params.clone();
@@ -264,7 +307,29 @@ fn command_execution_uses_mutated_identity_live_bindings_and_result_map_aliases(
     );
     let executed = Arc::new(AtomicUsize::new(0));
     let calls = executed.clone();
-    bindings.set(ResourceKind::new("sample"),ResourceAction::new(RESOURCE_ACTION_CREATE),Some(Arc::new(move |_,input| {let params=shared.clone();let calls=calls.clone();effect! {let params=params.clone();let calls=calls.clone();let values=input.with(|i|i.form_values.clone())?;assert_eq!(values[&c::InputBytes::from("stage")],"validated");calls.fetch_add(1,Ordering::SeqCst);c::MutationResult {redirect_route:"published".into(),redirect_params:params,..Default::default()}}})));
+    bindings.set(
+        ResourceKind::new("sample"),
+        ResourceAction::new(RESOURCE_ACTION_CREATE),
+        Some(Arc::new(move |_, input| {
+            let params = shared.clone();
+            let calls = calls.clone();
+            effect! {
+                let params = params.clone();
+                let calls = calls.clone();
+                let values = input.with(|i| i.form_values.clone())?;
+                assert_eq!(
+                    values.get(&c::InputBytes::from("stage")).map(c::InputBytes::as_bytes),
+                    Some(b"validated".as_slice())
+                );
+                calls.fetch_add(1, Ordering::SeqCst);
+                c::MutationResult {
+                    redirect_route: "published".into(),
+                    redirect_params: params,
+                    ..Default::default()
+                }
+            }
+        })),
+    );
     let handle = c::CommandInputHandle::new(c::CommandInput {
         kind: ResourceKind::new("wrong"),
         action: ResourceAction::new("wrong"),
@@ -272,32 +337,30 @@ fn command_execution_uses_mutated_identity_live_bindings_and_result_map_aliases(
     });
     let program = service.execute(&request("/")?, Some(handle.clone()));
     assert_eq!(executed.load(Ordering::SeqCst), 0);
-    let result = run(program.clone()).unwrap();
+    let result = run_ok(program.clone())?;
     assert_eq!(result.redirect_route, "published");
     assert_eq!(
         result_params.get(&"edited".to_owned()).as_deref(),
         Some("yes")
     );
     assert_eq!(
-        run(handle.with::<_, Failure, ()>(|input| input.action.clone()))
-            .unwrap()
-            .as_str(),
+        run_ok(handle.with::<_, Failure, ()>(|input| input.action.clone()))?.as_str(),
         RESOURCE_ACTION_CREATE
     );
     assert_eq!(executed.load(Ordering::SeqCst), 1);
     assert_eq!(validation_calls.load(Ordering::SeqCst), 1);
-    assert!(run(program).is_ok());
+    assert!(run(program)?.is_ok());
     assert_eq!(executed.load(Ordering::SeqCst), 2);
     assert!(matches!(
-        run(service.execute(&request("/")?, None)),
+        run(service.execute(&request("/")?, None))?,
         Err(c::CommandError::InvalidRequest(_))
     ));
     Ok(())
 }
 
 #[test]
-fn command_missing_executor_and_refused_action_never_invoke_result_validator()
--> Result<(), Box<dyn std::error::Error>> {
+fn command_missing_executor_and_refused_action_never_invoke_result_validator() -> Result<(), String>
+{
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
     let service = c::CommandService::<Failure, ()>::new(
@@ -321,7 +384,7 @@ fn command_missing_executor_and_refused_action_never_invoke_result_validator()
                 action: ResourceAction::new(action),
                 ..Default::default()
             })),
-        ));
+        ))?;
         assert!(if unsupported {
             matches!(result, Err(c::CommandError::UnsupportedAction(_)))
         } else {
@@ -334,11 +397,11 @@ fn command_missing_executor_and_refused_action_never_invoke_result_validator()
 
 #[test]
 fn validation_result_error_takes_precedence_over_supported_and_refused_actions()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), String> {
     let validation = v::ActionValidationService::<Failure, ()>::new(
         registry(),
         None,
-        policy(),
+        action_policy(),
         v::Options {
             validators: v::Validators {
                 validation_result: Some(Arc::new(|_| Err(Failure("result rejected")))),
@@ -348,12 +411,11 @@ fn validation_result_error_takes_precedence_over_supported_and_refused_actions()
         },
     );
     for action in [RESOURCE_ACTION_CREATE, RESOURCE_ACTION_UPDATE] {
-        let outcome = run(validation.validate_action_input(
+        let outcome = run_ok(validation.validate_action_input(
             Some(&request("/")?),
             &ResourceKind::new("sample"),
             &ResourceAction::new(action),
-        ))
-        .unwrap();
+        ))?;
         let (input, _, cause) = outcome.into_projection();
         assert!(input.is_none());
         assert!(matches!(
@@ -366,25 +428,33 @@ fn validation_result_error_takes_precedence_over_supported_and_refused_actions()
     Ok(())
 }
 
-#[test]
-fn mutation_runs_validation_before_command_and_stops_on_before_failure()
--> Result<(), Box<dyn std::error::Error>> {
-    let seen = Arc::new(Mutex::new(Vec::new()));
+fn mutation_fixture_services(
+    seen: &Arc<Mutex<Vec<&'static str>>>,
+) -> (
+    v::ActionValidationService<Failure, ()>,
+    c::CommandService<Failure, ()>,
+) {
     let log = seen.clone();
     let validation = v::ActionValidationService::<Failure, ()>::new(
         registry(),
         Some(q::new_query_service(
             registry(),
             q::Options {
-                default_page_size: 20,
-                ..Default::default()
+                default_page_size: nz(20),
+                max_filter_values: None,
+                max_query_segments: None,
+                parse_named_page: None,
+                request_language: None,
+                detail_params: q::CanonicalRouteParams::default(),
             },
         )),
-        policy(),
+        action_policy(),
         v::Options {
             validators: v::Validators {
                 command_input: Some(Arc::new(move |input| {
-                    log.lock().unwrap().push("validate");
+                    log.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push("validate");
                     input
                         .form_values
                         .insert("validation".into(), "present".into());
@@ -397,7 +467,29 @@ fn mutation_runs_validation_before_command_and_stops_on_before_failure()
     );
     let bindings = c::ResourceCommandBindings::default();
     let log = seen.clone();
-    bindings.set(ResourceKind::new("sample"),ResourceAction::new(RESOURCE_ACTION_CREATE),Some(Arc::new(move |_,input| {let log=log.clone();effect! {let log=log.clone();let values=input.with(|i|i.form_values.clone())?;assert_eq!(values[&c::InputBytes::from("stage")],"before");assert_eq!(values[&c::InputBytes::from("validation")],"present");log.lock().unwrap().push("command");c::MutationResult::default()}})));
+    bindings.set(
+        ResourceKind::new("sample"),
+        ResourceAction::new(RESOURCE_ACTION_CREATE),
+        Some(Arc::new(move |_, input| {
+            let log = log.clone();
+            effect! {
+                let log = log.clone();
+                let values = input.with(|i| i.form_values.clone())?;
+                assert_eq!(
+                    values.get(&c::InputBytes::from("stage")).map(c::InputBytes::as_bytes),
+                    Some(b"before".as_slice())
+                );
+                assert_eq!(
+                    values.get(&c::InputBytes::from("validation")).map(c::InputBytes::as_bytes),
+                    Some(b"present".as_slice())
+                );
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("command");
+                c::MutationResult::default()
+            }
+        })),
+    );
     let commands = c::CommandService::new(
         registry(),
         c::Options {
@@ -405,12 +497,24 @@ fn mutation_runs_validation_before_command_and_stops_on_before_failure()
             ..Default::default()
         },
     );
+    (validation, commands)
+}
+
+#[test]
+fn mutation_runs_validation_before_command_and_stops_on_before_failure() -> Result<(), String> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (validation, commands) = mutation_fixture_services(&seen);
     let log = seen.clone();
     let before: m::BeforeExecute<Failure> = Arc::new(move |input| {
-        log.lock().unwrap().push("before");
+        log.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push("before");
         assert_eq!(
-            input.form_values[&c::InputBytes::from("validation")],
-            "present"
+            input
+                .form_values
+                .get(&c::InputBytes::from("validation"))
+                .map(c::InputBytes::as_bytes),
+            Some(b"present".as_slice())
         );
         input.form_values.insert("stage".into(), "before".into());
         (v::ValidationResult::default(), None)
@@ -423,11 +527,25 @@ fn mutation_runs_validation_before_command_and_stops_on_before_failure()
         &commands,
         Some(before),
     );
-    assert!(seen.lock().unwrap().is_empty());
-    let applied = run(program).unwrap();
-    assert_eq!(applied.result().unwrap().kind.as_str(), "sample");
-    assert_eq!(*seen.lock().unwrap(), ["validate", "before", "command"]);
-    seen.lock().unwrap().clear();
+    assert!(
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    );
+    let applied = run_ok(program)?;
+    assert_eq!(
+        applied
+            .result()
+            .ok_or("missing applied result")?
+            .kind
+            .as_str(),
+        "sample"
+    );
+    assert_eq!(
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        ["validate", "before", "command"]
+    );
+    seen.lock().unwrap_or_else(PoisonError::into_inner).clear();
     let log = seen.clone();
     let result = run(m::execute_resource_mutation_with_before(
         &request("/")?,
@@ -436,17 +554,23 @@ fn mutation_runs_validation_before_command_and_stops_on_before_failure()
         &validation,
         &commands,
         Some(Arc::new(move |_| {
-            log.lock().unwrap().push("before");
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push("before");
             (
                 v::ValidationResult::default(),
                 Some(Failure("before failed")),
             )
         })),
+    ))?;
+    assert!(matches!(
+        result,
+        Err(ref error) if matches!(error.cause(), m::MutationCause::Before(Failure("before failed")))
     ));
-    assert!(
-        matches!(result,Err(ref error) if matches!(error.cause(),m::MutationCause::Before(Failure("before failed"))))
+    assert_eq!(
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        ["validate", "before"]
     );
-    assert_eq!(*seen.lock().unwrap(), ["validate", "before"]);
     Ok(())
 }
 
@@ -456,23 +580,33 @@ fn binder_collections_keep_live_maps_and_ordered_callback_replacement() {
     let second = Mutex::new("original");
     let bindings = v::new_bindings_from::<c::CommandInput, Failure, ()>(2, |index, b| {
         if index == 0 {
-            *second.lock().unwrap() = "replacement";
-            visited.lock().unwrap().push("first");
+            *second.lock().unwrap_or_else(PoisonError::into_inner) = "replacement";
+            visited
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push("first");
         } else {
-            visited.lock().unwrap().push(*second.lock().unwrap());
+            let label = *second.lock().unwrap_or_else(PoisonError::into_inner);
+            visited
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(label);
             b.set(
                 ResourceKind::new("sample"),
                 ResourceAction::new("create"),
-                Some(Arc::new(|_, _| effect_sync! {body:|| (),})),
+                Some(Arc::new(|_, _| effect_sync! {body: || (),})),
             );
         }
     });
-    assert_eq!(*visited.lock().unwrap(), ["first", "replacement"]);
+    assert_eq!(
+        *visited.lock().unwrap_or_else(PoisonError::into_inner),
+        ["first", "replacement"]
+    );
     let copy = bindings.clone();
     bindings.set(
         ResourceKind::new("sample"),
         ResourceAction::new("update"),
-        Some(Arc::new(|_, _| effect_sync! {body:|| (),})),
+        Some(Arc::new(|_, _| effect_sync! {body: || (),})),
     );
     assert!(
         copy.get(&ResourceKind::new("sample"), &ResourceAction::new("update"))
@@ -480,10 +614,7 @@ fn binder_collections_keep_live_maps_and_ordered_callback_replacement() {
     );
 }
 
-fn schema_policy() -> effect::SchemaPolicy {
-    fn nz(n: usize) -> NonZeroUsize {
-        NonZeroUsize::new(n).unwrap()
-    }
+const fn schema_policy() -> effect::SchemaPolicy {
     effect::SchemaPolicy {
         parse: effect::ParsePolicy {
             limits: effect::ParseLimits {
@@ -504,12 +635,15 @@ fn schema_policy() -> effect::SchemaPolicy {
     }
 }
 #[test]
-fn native_contract_routes_caller_selector_and_preserves_setup_error_identity() {
+fn native_contract_routes_caller_selector_and_preserves_setup_error_identity() -> Result<(), String>
+{
     let policy = schema_policy();
     let context = effect::ParseContext::new(policy);
-    let builtin = Arc::new(v::NativeContractValidator::builtin(policy.parse).unwrap());
+    let builtin = Arc::new(
+        v::NativeContractValidator::builtin(policy.parse).map_err(|error| error.to_string())?,
+    );
     let platform = v::NativeContractHandle {
-        validator: Some(builtin.clone()),
+        validator: Some(builtin),
         error: None,
     };
     let project = v::NativeContractHandle::default();
@@ -523,7 +657,7 @@ fn native_contract_routes_caller_selector_and_preserves_setup_error_identity() {
         None,
         &context,
     )
-    .unwrap();
+    .map_err(|error| error.to_string())?;
     assert!(matches!(
         v::route_native_contract(
             "#CallerInput",
@@ -544,23 +678,24 @@ fn native_contract_routes_caller_selector_and_preserves_setup_error_identity() {
         Some(&|_| false),
         &effect::ParseContext::new(policy),
     )
-    .unwrap();
+    .map_err(|error| error.to_string())?;
     let cause: Arc<dyn std::error::Error + Send + Sync> = Arc::new(Failure("setup failed"));
     let failed = v::NativeContractHandle {
         validator: None,
         error: Some(cause.clone()),
     };
-    let error = v::route_native_contract(
+    let Err(error) = v::route_native_contract(
         v::SELECTOR_MUTATION_RESULT,
         &document,
         &failed,
         &project,
         None,
         &effect::ParseContext::new(policy),
-    )
-    .unwrap_err();
+    ) else {
+        return Err("expected setup error".into());
+    };
     assert!(
-        matches!(error,v::NativeContractError::Setup(ref retained) if Arc::ptr_eq(retained,&cause))
+        matches!(error, v::NativeContractError::Setup(ref retained) if Arc::ptr_eq(retained, &cause))
     );
     assert!(
         v::validate_native_value(
@@ -575,18 +710,21 @@ fn native_contract_routes_caller_selector_and_preserves_setup_error_identity() {
         v::validate_native_command_input(None, None, &effect::ParseContext::new(policy)),
         Err(v::NativeContractError::MissingInput)
     ));
+    Ok(())
 }
 
 #[test]
-fn native_contract_reports_selector_relative_field_path_and_rejects_unknown_or_malformed_values() {
+fn native_contract_reports_selector_relative_field_path_and_rejects_unknown_or_malformed_values()
+-> Result<(), String> {
     let policy = schema_policy();
-    let error = v::validate_builtin_contract(
+    let Err(error) = v::validate_builtin_contract(
         v::SELECTOR_MUTATION_RESULT,
         &serde_json::json!({"Kind":"sample","Action":"create","RedirectRoute":""}),
         policy,
-    )
-    .unwrap_err();
-    assert!(!error.issues().is_empty());
+    ) else {
+        return Err("expected builtin contract validation error".into());
+    };
+    assert_ne!(error.issues(), []);
     assert!(
         error
             .issues()
@@ -607,146 +745,169 @@ fn native_contract_reports_selector_relative_field_path_and_rejects_unknown_or_m
         )
         .is_err()
     );
+    Ok(())
 }
 
 #[test]
 fn command_input_form_parser_trims_values_rejects_malformed_and_honors_initialized_form()
--> Result<(), Box<dyn std::error::Error>> {
-    fn form(body: &str) -> Result<effect_server::Request, effect::memory::MemoryError> {
-        Ok(Request::from_native(
-            http::Request::builder()
-                .method("POST")
-                .uri("/resource?title=query")
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(effect_server::native::axum::body::Body::from(
-                    body.to_owned(),
-                ))
-                .unwrap(),
-            effect::Cancellation::try_new()?,
-        ))
+-> Result<(), String> {
+    fn form(body: &str) -> Result<effect_server::Request, String> {
+        let native = http::Request::builder()
+            .method("POST")
+            .uri("/resource?title=query")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(effect_server::native::axum::body::Body::from(
+                body.to_owned(),
+            ))
+            .map_err(|error| error.to_string())?;
+        let cancel = effect::Cancellation::try_new().map_err(|error| error.to_string())?;
+        Request::from_native(native, cancel).map_err(|error| error.to_string())
     }
     let kind = ResourceKind::new("sample");
     let action = ResourceAction::new(RESOURCE_ACTION_CREATE);
-    let error = run(v::build_command_input::<()>(
+    let Err(error) = run(v::build_command_input::<()>(
         None,
         Some(&form("title=++hello++&bad=%zz")?),
         &kind,
         &action,
-        policy(),
-    ))
-    .unwrap_err();
+        action_policy(),
+    ))?
+    else {
+        return Err("expected malformed form parse failure".into());
+    };
     assert!(error.to_string().contains("parse form:"));
-    let input = run(v::build_command_input::<()>(
+    let input = run_ok(v::build_command_input::<()>(
         None,
         Some(&form("title=++hello++")?),
         &kind,
         &action,
-        policy(),
-    ))
-    .unwrap();
-    assert_eq!(input.form_values[&c::InputBytes::from("title")], "hello");
+        action_policy(),
+    ))?;
+    assert_eq!(
+        input
+            .form_values
+            .get(&c::InputBytes::from("title"))
+            .map(c::InputBytes::as_bytes),
+        Some(b"hello".as_slice())
+    );
     let initialized = effect_server::ByteFormData {
         values: std::collections::BTreeMap::from([(
             b"title".to_vec(),
             vec![b"current initialized".to_vec()],
         )]),
     };
-    let input = run(v::build_command_input_from_form::<()>(
+    let input = run_ok(v::build_command_input_from_form::<()>(
         None,
         Some(&form("bad=%zz")?),
         &kind,
         &action,
-        policy(),
+        action_policy(),
         Some(initialized),
-    ))
-    .unwrap();
+    ))?;
     assert_eq!(
-        input.form_values[&c::InputBytes::from("title")],
-        "current initialized"
+        input
+            .form_values
+            .get(&c::InputBytes::from("title"))
+            .map(c::InputBytes::as_bytes),
+        Some(b"current initialized".as_slice())
     );
     Ok(())
 }
 
 #[test]
-fn access_redirect_forbidden_and_unauthorized_publish_exact_dispositions()
--> Result<(), Box<dyn std::error::Error>> {
-    let resolver: a::PrincipalResolver<Failure, ()> = Arc::new(|_| effect_sync! {body:||None,});
+fn access_redirect_forbidden_and_unauthorized_publish_exact_dispositions() -> Result<(), String> {
+    let resolver: a::PrincipalResolver<Failure, ()> = Arc::new(|_| effect_sync! {body: || None,});
     let redirect = a::new_redirect_access_response(
         Some(Arc::new(|_| "/login".into())),
-        effect_server::BodyStatus::new(http::StatusCode::FOUND).unwrap(),
+        effect_server::BodyStatus::new(http::StatusCode::FOUND)
+            .map_err(|error| error.to_string())?,
     );
-    let outcome = run(a::require_managed_principal_access(
-        &request("/")?,
-        true,
-        a::PrincipalAccessOptions {
-            redirect_unauthenticated: Some(redirect),
-            ..Default::default()
-        },
-        &resolver,
-    ))
-    .unwrap();
+    let outcome = run_ok(
+        a::require_managed_principal_access(
+            &request("/")?,
+            true,
+            a::PrincipalAccessOptions {
+                redirect_unauthenticated: Some(redirect),
+                ..Default::default()
+            },
+            &resolver,
+        )
+        .map_err(|error| error.to_string())?,
+    )?;
     assert!(!outcome.proceeds());
     let response = outcome
         .into_response()
-        .unwrap()
-        .into_finite(NonZeroUsize::new(4096).unwrap())
-        .unwrap();
+        .ok_or("missing redirect response")?
+        .into_finite(nz(4096))
+        .map_err(|error| error.to_string())?;
     assert_eq!(response.status, http::StatusCode::FOUND);
-    assert_eq!(response.headers[http::header::LOCATION], "/login");
+    assert_eq!(
+        response
+            .headers
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("/login")
+    );
     let forbidden = a::new_status_key_access_response(
-        effect_server::BodyStatus::new(http::StatusCode::FORBIDDEN).unwrap(),
+        effect_server::BodyStatus::new(http::StatusCode::FORBIDDEN)
+            .map_err(|error| error.to_string())?,
         "forbidden".into(),
         None,
     );
     let member = a::AccessPrincipal::new("id", "user", "", vec!["MEMBER".into()], "", "");
-    let outcome = run(a::require_managed_principal_access(
-        &request("/")?,
-        true,
-        a::PrincipalAccessOptions {
-            principal: Some(member),
-            can_access: Some(a::principal_has_any_role(&["ADMIN".into()])),
-            render_forbidden: Some(forbidden),
-            ..Default::default()
-        },
-        &resolver,
-    ))
-    .unwrap();
+    let outcome = run_ok(
+        a::require_managed_principal_access(
+            &request("/")?,
+            true,
+            a::PrincipalAccessOptions {
+                principal: Some(member),
+                can_access: Some(a::principal_has_any_role(&["ADMIN".into()])),
+                render_forbidden: Some(forbidden),
+                ..Default::default()
+            },
+            &resolver,
+        )
+        .map_err(|error| error.to_string())?,
+    )?;
     assert!(!outcome.proceeds());
     let response = outcome
         .into_response()
-        .unwrap()
-        .into_finite(NonZeroUsize::new(4096).unwrap())
-        .unwrap();
+        .ok_or("missing forbidden response")?
+        .into_finite(nz(4096))
+        .map_err(|error| error.to_string())?;
     assert_eq!(response.status, http::StatusCode::FORBIDDEN);
     assert_eq!(response.bytes.as_ref(), b"Forbidden\n");
     let unauthorized = a::new_status_key_access_response(
-        effect_server::BodyStatus::new(http::StatusCode::UNAUTHORIZED).unwrap(),
+        effect_server::BodyStatus::new(http::StatusCode::UNAUTHORIZED)
+            .map_err(|error| error.to_string())?,
         "unauthorized".into(),
         None,
     );
-    let outcome = run(a::require_principal_access(
-        &request("/")?,
-        false,
-        a::PrincipalAccessOptions {
-            render_unauthorized: Some(unauthorized),
-            ..Default::default()
-        },
-        &resolver,
-    ))
-    .unwrap();
+    let outcome = run_ok(
+        a::require_principal_access(
+            &request("/")?,
+            false,
+            a::PrincipalAccessOptions {
+                render_unauthorized: Some(unauthorized),
+                ..Default::default()
+            },
+            &resolver,
+        )
+        .map_err(|error| error.to_string())?,
+    )?;
     assert!(!outcome.proceeds());
     let response = outcome
         .into_response()
-        .unwrap()
-        .into_finite(NonZeroUsize::new(4096).unwrap())
-        .unwrap();
+        .ok_or("missing unauthorized response")?
+        .into_finite(nz(4096))
+        .map_err(|error| error.to_string())?;
     assert_eq!(response.status, http::StatusCode::UNAUTHORIZED);
     Ok(())
 }
 
 #[test]
 fn command_action_availability_is_ordered_reusable_and_appends_translation_once()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), String> {
     let resource = ResourceDefinition {
         kind: ResourceKind::new("sample"),
         actions: SharedList::new(vec![
@@ -770,7 +931,7 @@ fn command_action_availability_is_ordered_reusable_and_appends_translation_once(
     ));
     let program = service.actions(&request("/")?, &ResourceKind::new("sample"));
     for _ in 0..2 {
-        let actions = run(program.clone()).unwrap();
+        let actions = run_ok(program.clone())?;
         assert_eq!(
             actions
                 .iter()
@@ -783,6 +944,6 @@ fn command_action_availability_is_ordered_reusable_and_appends_translation_once(
             ]
         );
     }
-    assert!(run(service.actions(&request("/")?, &ResourceKind::new("unknown"))).is_err());
+    assert!(run(service.actions(&request("/")?, &ResourceKind::new("unknown")))?.is_err());
     Ok(())
 }

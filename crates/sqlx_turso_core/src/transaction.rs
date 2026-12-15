@@ -117,6 +117,10 @@ impl TransactionManager for TursoTransactionManager {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "test fixtures retain connections and transactions across assertions"
+)]
 /// Native/`SQLx` transaction ownership, nested savepoints, drop rollback, and error settlement contracts.
 mod tests {
     use sqlx_core::{
@@ -129,7 +133,7 @@ mod tests {
     use crate::{TursoConnectOptions, TursoConnection};
 
     #[tokio::test]
-    /// Verify successful outer commit makes writes visible after SQLx transaction ownership ends.
+    /// Verify successful outer commit makes writes visible after `SQLx` transaction ownership ends.
     async fn commits_top_level_transaction() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -258,13 +262,10 @@ mod tests {
         let mut connection = TursoConnectOptions::new().connect().await?;
         let mut transaction = connection.begin().await?;
 
-        let error = match transaction.begin_with("BEGIN IMMEDIATE").await {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(sqlx_core::Error::Protocol(
-                    "custom nested begin succeeded".to_owned(),
-                ));
-            }
+        let Err(error) = transaction.begin_with("BEGIN IMMEDIATE").await else {
+            return Err(sqlx_core::Error::Protocol(
+                "custom nested begin succeeded".to_owned(),
+            ));
         };
         assert!(matches!(
             error,
@@ -366,7 +367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify SQLx operations and savepoints participate inside a native-owned outer transaction.
+    /// Verify `SQLx` operations and savepoints participate inside a native-owned outer transaction.
     async fn native_owned_transaction_runs_sqlx_and_nested_savepoints() -> sqlx_core::Result<()> {
         let database = turso::Builder::new_local(":memory:")
             .build()
@@ -418,7 +419,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify native connection calls share the transaction state established through SQLx.
+    /// Verify native connection calls share the transaction state established through `SQLx`.
     async fn native_operations_participate_in_sqlx_owned_transaction() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)
@@ -445,7 +446,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify wrapping native transaction modes never transfers their outer settlement authority to SQLx.
+    /// Verify wrapping native transaction modes never transfers their outer settlement authority to `SQLx`.
     async fn native_transaction_modes_retain_outer_ownership_during_sqlx_use()
     -> sqlx_core::Result<()> {
         let database = turso::Builder::new_local(":memory:")
@@ -496,7 +497,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify configured native drop behavior governs writes made through the borrowed SQLx adapter.
+    /// Verify configured native drop behavior governs writes made through the borrowed `SQLx` adapter.
     async fn native_drop_behaviors_preserve_sqlx_changes_exactly() -> sqlx_core::Result<()> {
         let database = turso::Builder::new_local(":memory:")
             .build()
@@ -597,7 +598,7 @@ mod tests {
 
     #[tokio::test]
     #[should_panic(expected = "Transaction dropped unexpectedly")]
-    /// Verify native panic-on-drop policy remains observable after SQLx operations borrow the transaction.
+    /// Verify native panic-on-drop policy remains observable after `SQLx` operations borrow the transaction.
     async fn native_panic_drop_behavior_is_preserved_across_sqlx_use() {
         let result: sqlx_core::Result<()> = async {
             let database = turso::Builder::new_local(":memory:")
@@ -633,19 +634,16 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify direct native transaction control cannot silently invalidate an active SQLx transaction.
+    /// Verify direct native transaction control cannot silently invalidate an active `SQLx` transaction.
     async fn detects_native_control_that_ends_sqlx_transaction() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         let mut transaction = connection.begin().await?;
         transaction.native_execute("COMMIT", ()).await?;
 
-        let error = match (&mut *transaction).execute("SELECT 1").await {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(sqlx_core::Error::Protocol(
-                    "SQLx reused a transaction ended by native code".to_owned(),
-                ));
-            }
+        let Err(error) = (&mut *transaction).execute("SELECT 1").await else {
+            return Err(sqlx_core::Error::Protocol(
+                "SQLx reused a transaction ended by native code".to_owned(),
+            ));
         };
         assert!(
             error
@@ -789,29 +787,23 @@ mod tests {
             .await
             .map_err(sqlx_core::error::Error::config)?;
 
-        let error = match (&mut connection)
+        let Err(error) = (&mut connection)
             .fetch_one("SELECT COUNT(*) AS count FROM test")
             .await
-        {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(sqlx_core::Error::Protocol(
-                    "invalid scheduled rollback succeeded".to_owned(),
-                ));
-            }
+        else {
+            return Err(sqlx_core::Error::Protocol(
+                "invalid scheduled rollback succeeded".to_owned(),
+            ));
         };
         assert!(matches!(error, sqlx_core::error::Error::Database(_)));
 
-        let error = match (&mut connection)
+        let Err(error) = (&mut connection)
             .fetch_one("SELECT COUNT(*) AS count FROM test")
             .await
-        {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(sqlx_core::Error::Protocol(
-                    "connection remained reusable after cleanup failure".to_owned(),
-                ));
-            }
+        else {
+            return Err(sqlx_core::Error::Protocol(
+                "connection remained reusable after cleanup failure".to_owned(),
+            ));
         };
         assert!(matches!(error, sqlx_core::error::Error::WorkerCrashed));
 

@@ -311,8 +311,8 @@ mod tests {
         .metadata(region)?
         .prepare()?;
         let capacity = PreparedDefinitionCapacity {
-            registrations: NonZeroUsize::MIN.saturating_add(2),
-            metadata: NonZeroUsize::MIN.saturating_add(32 * 1024 - 1),
+            registrations: NonZeroUsize::new(3).ok_or(MemoryError::InvalidLayout)?,
+            metadata: NonZeroUsize::new(32 * 1024).ok_or(MemoryError::InvalidLayout)?,
         };
         let demand = DefinitionRegistry::prepared_storage_bytes(capacity)?;
         let before = memory.usage(region)?.active_payload;

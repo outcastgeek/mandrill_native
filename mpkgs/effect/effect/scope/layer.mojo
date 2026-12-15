@@ -654,7 +654,7 @@ def _lose_effect_layer[
     if reason:
         return reason.take()
     return FailureReason[E].defected(
-        Defect.library(LibraryDefect.RunDriverDropped, code=4103)
+        Defect.library(LibraryDefect.RunDriverDropped)
     )
 
 
@@ -755,7 +755,7 @@ struct _ProjectionOperation[
 
     def driver_lost(self) -> Self.E:
         return FailureReason[Self.ErrorType].defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4101)
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
     def request_interrupt(mut self):
@@ -957,7 +957,7 @@ struct _ProvidedOperation[
 
     def driver_lost(self) -> Self.E:
         return FailureReason[Self.ErrorType].defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4102)
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
     def request_interrupt(mut self):
@@ -991,9 +991,7 @@ struct _ProvidedOperation[
         elif self._close_report.value().primary.is_success():
             self._close_report.value().primary = PrimaryOutcome[
                 Self.ErrorType
-            ].defected(
-                Defect.library(LibraryDefect.RunDriverDropped, code=4102)
-            )
+            ].defected(Defect.library(LibraryDefect.RunDriverDropped))
         _ = self._scope._poll_close(
             self._close_report.value(), context, allow_suspend=False
         )
@@ -1386,7 +1384,7 @@ def _lose_merge[
     if state[].stage == 1 and state[].right_child:
         return state[].right_child.value().settle_driver_loss()
     return FailureReason[E].defected(
-        Defect.library(LibraryDefect.RunDriverDropped, code=4104)
+        Defect.library(LibraryDefect.RunDriverDropped)
     )
 
 
@@ -1541,7 +1539,7 @@ def _lose_provide[
     if state[].stage == 1 and state[].second_child:
         return state[].second_child.value().settle_driver_loss()
     return FailureReason[E].defected(
-        Defect.library(LibraryDefect.RunDriverDropped, code=4105)
+        Defect.library(LibraryDefect.RunDriverDropped)
     )
 
 
@@ -1690,7 +1688,7 @@ def _lose_factory_layer[
         if reason:
             return reason.take()
     return FailureReason[E].defected(
-        Defect.library(LibraryDefect.RunDriverDropped, code=4103)
+        Defect.library(LibraryDefect.RunDriverDropped)
     )
 
 
@@ -1830,9 +1828,7 @@ struct _BuildLayerEffect[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4103)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if self.child:

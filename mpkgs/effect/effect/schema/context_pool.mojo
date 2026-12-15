@@ -9,6 +9,7 @@ from ._context_state import (
 )
 from ..memory.buffer import PreparedValues
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     Region,
     RegionKey,
@@ -37,7 +38,7 @@ struct PreparedParseContextCapacity(ImplicitlyCopyable, Writable):
     var segments_per_path: Int
 
     def demand(
-        self, alignment: Int = 64
+        self, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> PreparedParseContextDemand:
         if self.roots < 0 or self.paths < 0 or self.segments_per_path < 0:
             raise MemoryError(MemoryError.InvalidLayout)

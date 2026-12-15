@@ -86,7 +86,9 @@ def _request[
     _check[R]()
     # SAFETY: only the exact typed request role selects this retained owner tag.
     return rebind_var[R.Store.Key](
-        _ErasedIdentity.from_stable[ClusterRequestId.RoleType, 24](value^)
+        _ErasedIdentity.from_stable[
+            ClusterRequestId.RoleType, ClusterRequestId.RoleType.ROLE_TAG
+        ](value^)
     )
 
 
@@ -96,7 +98,9 @@ def _observer[
     _check[R]()
     # SAFETY: only the exact typed observer role selects this retained owner tag.
     return rebind_var[R.Store.Key](
-        _ErasedIdentity.from_stable[ClusterObserverId.RoleType, 25](value^)
+        _ErasedIdentity.from_stable[
+            ClusterObserverId.RoleType, ClusterObserverId.RoleType.ROLE_TAG
+        ](value^)
     )
 
 

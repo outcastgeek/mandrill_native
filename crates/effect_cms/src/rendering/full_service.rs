@@ -19,6 +19,7 @@ use crate::routing::{
 use crate::seo::Service as SEOService;
 use effect::Effect;
 use effect_server::Request;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// Rendering capability requiring list, detail, and dashboard page construction.
@@ -160,8 +161,8 @@ pub struct FullFrameBuilderOptions<E: Send + 'static, R: Send + Sync + 'static> 
     pub queries: Option<crate::queries::QueryService>,
     /// Retained list/detail service or optional complete rendering callbacks.
     pub rendering: Option<FullRenderingCallbacks<E, R>>,
-    /// Configured default page size passed to frame construction.
-    pub default_page_size: i64,
+    /// Optional default page size passed to frame construction.
+    pub default_page_size: Option<NonZeroUsize>,
     /// Optional resolver for resource route paths.
     pub route_path: Option<RoutePathBuilder>,
 }
@@ -263,8 +264,11 @@ pub struct RenderingServiceOptions<E: Send + 'static> {
     pub validate_detail_page: Option<DetailPageValidator<E>>,
     /// Optional validation hook applied to assembled dashboard pages.
     pub validate_dashboard_page: Option<DashboardPageValidator<E>>,
+    /// Optional explicit upper bound on multi-value filter items; `None` imposes no artificial cap.
+    pub max_filter_values: Option<NonZeroUsize>,
 }
 /// Compose list, detail, and dashboard services over the same resource registry and supplied hooks.
+#[must_use]
 pub fn new_definition_rendering_service<E: Send + 'static>(
     resources: Arc<dyn Registry + Send + Sync>,
     seo: SEOService<E>,
@@ -278,6 +282,7 @@ pub fn new_definition_rendering_service<E: Send + 'static>(
         breadcrumb: options.breadcrumb.clone(),
         translate_key: options.translate_key.clone(),
         validate_page: options.validate_list_page,
+        max_filter_values: options.max_filter_values,
     };
     let detail = DetailPageOptions {
         is_management_request: options.is_management_request,
@@ -317,12 +322,12 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for FullFrameBuilderOpti
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Default for FullFrameBuilderOptions<E, R> {
-    /// Start with absent optional capabilities and zero-valued page-size configuration where applicable.
+    /// Start with absent optional capabilities and no default page-size override.
     fn default() -> Self {
         Self {
             queries: None,
             rendering: None,
-            default_page_size: 0,
+            default_page_size: None,
             route_path: None,
         }
     }
@@ -397,6 +402,7 @@ impl<E: Send + 'static> Default for RenderingServiceOptions<E> {
             validate_list_page: None,
             validate_detail_page: None,
             validate_dashboard_page: None,
+            max_filter_values: None,
         }
     }
 }
@@ -413,6 +419,7 @@ impl<E: Send + 'static> Clone for RenderingServiceOptions<E> {
             validate_list_page: self.validate_list_page.clone(),
             validate_detail_page: self.validate_detail_page.clone(),
             validate_dashboard_page: self.validate_dashboard_page.clone(),
+            max_filter_values: self.max_filter_values,
         }
     }
 }

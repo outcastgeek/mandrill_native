@@ -50,7 +50,7 @@ def _admission(var error: SemaphoreError) -> _Reason:
     if error.code == SemaphoreError.interrupted:
         return .interrupted()
     if error.code == SemaphoreError.driver_lost:
-        return .defected(Defect.library(LibraryDefect.RunDriverDropped, code=1))
+        return .defected(Defect.library(LibraryDefect.RunDriverDropped))
     return .expected(InvalidationError.from_admission(error^))
 
 
@@ -215,7 +215,7 @@ struct OrderedInvalidation(PendingOperation, UnsafeAuditedCapture):
         return .interrupted()
 
     def driver_lost(self) -> Self.E:
-        return .defected(Defect.library(LibraryDefect.RunDriverDropped, code=1))
+        return .defected(Defect.library(LibraryDefect.RunDriverDropped))
 
 
 def start[

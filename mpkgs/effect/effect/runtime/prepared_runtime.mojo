@@ -5,6 +5,7 @@ from ..core.computation import Effect, EffectConstruction, Exit, HasMemory
 from ..core.outcome import FailureReason, Outcome, Defect, LibraryDefect
 from ..memory.layout import MemoryLayout
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     MemoryPlan,
     Partition,
@@ -317,10 +318,10 @@ struct PreparedRunDemand(Copyable, ImplicitlyCopyable, Movable):
 
     def storage_bytes(self) raises MemoryError -> Int:
         var w = PreparedMemory.storage_bytes(
-            self.work_slots, self.work_slot_bytes, 64
+            self.work_slots, self.work_slot_bytes, CACHE_LINE_ALIGNMENT
         )
         var c = PreparedMemory.storage_bytes(
-            self.cleanup_slots, self.cleanup_slot_bytes, 64
+            self.cleanup_slots, self.cleanup_slot_bytes, CACHE_LINE_ALIGNMENT
         )
         return _checked_add(w, c)
 
@@ -351,12 +352,14 @@ struct PreparedRunPlan(Movable, UnsafeAuditedCapture):
         _ = demand.storage_bytes()
         var work = plan.partition(
             Partition[_RunWorkRegion](
-                demand.work_slots, demand.work_slot_bytes, 64
+                demand.work_slots, demand.work_slot_bytes, CACHE_LINE_ALIGNMENT
             )
         )
         var cleanup = plan.partition(
             Partition[_RunCleanupRegion](
-                demand.cleanup_slots, demand.cleanup_slot_bytes, 64
+                demand.cleanup_slots,
+                demand.cleanup_slot_bytes,
+                CACHE_LINE_ALIGNMENT,
             )
         )
         return Self(

@@ -82,7 +82,7 @@ def main() raises:
     _ = retried^
     assert_equal(memory.usage().active, 0)
 
-    var invalid_memory = PreparedMemory(0)
+    var invalid_memory = PreparedMemory(0, 512)
     var empty: List[String] = []
     var empty_rejected = False
     try:

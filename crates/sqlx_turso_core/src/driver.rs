@@ -318,12 +318,12 @@ impl TursoDriver {
             .map_err(|error| map_turso_error_with_options(error, options))?;
 
         for (key, value) in options.pragmas() {
-            let Some(value) = value else {
+            let Some(value) = value.as_deref() else {
                 continue;
             };
 
             connection
-                .pragma_update(key, value)
+                .pragma_update(key.as_ref(), value)
                 .await
                 .map_err(|error| map_turso_error_with_options(error, options))?;
         }

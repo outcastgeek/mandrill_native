@@ -920,8 +920,11 @@ impl<A: Send + 'static, K: Registration<A>> Registered<A, K> {
                 }
             }
             let changed = pin!(changed);
-            let cancelled = pin!(cancellation.cancelled());
-            let _ = select(changed, cancelled).await;
+            let cancelled = match cancellation.try_cancelled() {
+                Ok(cancelled) => cancelled,
+                Err(error) => return Exit::Die(Defect::from(error)),
+            };
+            let _ = select(changed, pin!(cancelled)).await;
         }
     }
 }

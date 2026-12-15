@@ -7,6 +7,7 @@ from effect.core.capture import UnsafeAuditedCapture
 from .bytes import AsgiBytes, _bytes_equal_ptr
 from .errors import AsgiError
 from .ffi import (
+    ASGI_BOUND_ADDR_IP_BYTES,
     ASGI_EVENT_HTTP_DISCONNECT,
     ASGI_EVENT_HTTP_REQUEST,
     ASGI_EVENT_LIFESPAN_SHUTDOWN,
@@ -27,6 +28,7 @@ from .ffi import (
     CAsgiSlice,
     ffi_extensions_add_demo_tag,
     ffi_extensions_destroy,
+    ffi_extensions_enable_endpoint_byte_pools,
     ffi_extensions_new,
     ffi_host_request_shutdown,
     ffi_invocation_extension_find,
@@ -34,6 +36,20 @@ from .ffi import (
     ffi_invocation_is_committed,
     ffi_invocation_scope_info,
 )
+
+
+@inline(.always)
+def _slice_to_span(
+    slice: CAsgiSlice,
+) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    if slice.data == c_size_t(0) or slice.len == c_size_t(0):
+        return Span[mut=False, UInt8, ImmUntrackedOrigin]()
+    return Span[mut=False, UInt8, ImmUntrackedOrigin](
+        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+            unsafe_from_address=Int(slice.data)
+        ),
+        length=Int(slice.len),
+    )
 
 
 @inline(.always)
@@ -200,12 +216,11 @@ struct AsgiExtensions(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def create(memory: PreparedMemory) raises MemoryError -> Self:
+        var reservation = memory.reserve[_ExtensionListOwner]()
         var raw = ffi_extensions_new()
-        var slot = (
-            memory.reserve[_ExtensionListOwner]()
-            .initialize(_ExtensionListOwner(raw))
-            .share()
-        )
+        if raw == c_size_t(0):
+            raise MemoryError(MemoryError.BackingAllocationFailed)
+        var slot = reservation^.initialize(_ExtensionListOwner(raw)).share()
         return Self(slot^)
 
     def try_clone(self) raises MemoryError -> Self:
@@ -228,6 +243,62 @@ struct AsgiExtensions(Movable, UnsafeAuditedCapture):
 
     def raw_handle(self) -> c_size_t:
         return self._owner.value().handle
+
+    def enable_endpoint_byte_pools(
+        self,
+        encoded_buffers: Int,
+        encoded_bytes: Int,
+        decoded_buffers: Int,
+        decoded_bytes: Int,
+        output_buffers: Int,
+        output_bytes: Int,
+        response_header_buffers: Int,
+        response_header_bytes: Int,
+    ) raises AsgiError:
+        """Enable opt-in `PreparedEndpointBytePools` inside `REGION_BODIES` for sibling extensions
+        (`Csp::header_prepared`, `PreparedWorkflowGroup`, etc.).
+        """
+        if (
+            encoded_buffers < 0
+            or encoded_bytes < 0
+            or decoded_buffers < 0
+            or decoded_bytes < 0
+            or output_buffers < 0
+            or output_bytes < 0
+            or response_header_buffers < 0
+            or response_header_bytes < 0
+        ):
+            raise AsgiError.config()
+        ffi_extensions_enable_endpoint_byte_pools(
+            self._owner.value().handle,
+            c_size_t(encoded_buffers),
+            c_size_t(encoded_bytes),
+            c_size_t(decoded_buffers),
+            c_size_t(decoded_bytes),
+            c_size_t(output_buffers),
+            c_size_t(output_bytes),
+            c_size_t(response_header_buffers),
+            c_size_t(response_header_bytes),
+        )
+
+
+def extension_id(name: StaticString) -> UInt64:
+    """Deterministic FNV-1a 64-bit extension ID for collision-free `AsgiScope.find_extension` keys.
+    Evaluates cleanly at `comptime`.
+    """
+    var raw = name.as_bytes()
+    var hash = UInt64(0xCBF29CE484222325)
+    for i in range(len(raw)):
+        hash = hash ^ UInt64(raw[i])
+        hash = hash * UInt64(0x100000001B3)
+    return hash
+
+
+comptime EXT_OTEL_CONTEXT = extension_id("effect.otel.context")
+comptime EXT_WEB_FORWARDED = extension_id("effect.web.forwarded")
+comptime EXT_WEB_NONCE = extension_id("effect.web.nonce")
+comptime EXT_WEB_LOCALE = extension_id("effect.web.locale")
+comptime EXT_IDENTITY_GRANT = extension_id("effect.identity.grant")
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +323,12 @@ struct AsgiHeaderView(
     def value_equals(self, expected: StaticString) -> Bool:
         return _slice_equals_static(self.value, expected)
 
+    def name_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self.name)
+
+    def value_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self.value)
+
     def name_string(self) -> String:
         return _slice_to_string(self.name)
 
@@ -273,6 +350,9 @@ struct AsgiExtensionView(
 
     def data_equals(self, expected: StaticString) -> Bool:
         return _slice_equals_static(self.data, expected)
+
+    def data_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self.data)
 
     def data_string(self) -> String:
         return _slice_to_string(self.data)
@@ -374,6 +454,30 @@ struct AsgiScope(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
 
     def query_equals(self, expected: StaticString) -> Bool:
         return _slice_equals_static(self._view.query_string, expected)
+
+    def method_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self._view.method)
+
+    def scheme_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self._view.scheme)
+
+    def path_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self._view.path)
+
+    def raw_path_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self._view.raw_path)
+
+    def root_path_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self._view.root_path)
+
+    def query_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self._view.query_string)
+
+    def client_host_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self._view.client_host)
+
+    def server_host_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+        return _slice_to_span(self._view.server_host)
 
     def method_string(self) -> String:
         return _slice_to_string(self._view.method)
@@ -605,7 +709,7 @@ struct AsgiConnection(
 
 @fieldwise_init
 struct AsgiBoundAddress(Copyable, Movable, UnsafeAuditedCapture):
-    var _ip: Array[UInt8, 64]
+    var _ip: Array[UInt8, ASGI_BOUND_ADDR_IP_BYTES]
     var _ip_len: Int
     var _port: UInt16
 
@@ -614,23 +718,22 @@ struct AsgiBoundAddress(Copyable, Movable, UnsafeAuditedCapture):
         pass
 
     @staticmethod
-    def from_c(raw: CAsgiBoundAddr) -> Self:
-        var clamped = Int(raw.ip_len)
-        if clamped > 64:
-            clamped = 64
-        return Self(raw.ip_bytes.copy(), clamped, raw.port)
+    def from_c(raw: CAsgiBoundAddr) raises AsgiError -> Self:
+        var ip_len = Int(raw.ip_len)
+        if ip_len < 0 or ip_len > ASGI_BOUND_ADDR_IP_BYTES:
+            raise AsgiError.protocol()
+        return Self(raw.ip_bytes.copy(), ip_len, raw.port)
 
     def port(self) -> UInt16:
         return self._port
 
     def ip_string(self) -> String:
-        if self._ip_len <= 0:
+        if self._ip_len <= 0 or self._ip_len > ASGI_BOUND_ADDR_IP_BYTES:
             return String("")
-        var clamped = min(self._ip_len, 64)
         var full = Span(self._ip)
         var span = Span(
             unsafe_ptr=full.unsafe_ptr(),
-            length=clamped,
+            length=self._ip_len,
         )
         return String(StringSpan(unsafe_from_utf8=span))
 

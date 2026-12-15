@@ -53,9 +53,9 @@ fn root_registrars_are_lazy_ordered_skip_missing_router_and_stop_on_failure() ->
     };
     assert!(batch.registered.router.is_none());
     assert!(calls.lock().map_err(|_| "lock")?.is_empty());
-    let router: effect_server::Router<String, ()> =
+    let http_router: effect_server::Router<String, ()> =
         effect_server::router! {}.map_err(|e| e.to_string())?;
-    let program = effect_scope! {storage:&storage.construction,execution:&execution,body:move |scope| routes.register_routes(&startup,&scope,Some(router.clone()),None)};
+    let program = effect_scope! {storage:&storage.construction,execution:&execution,body:move |scope| routes.register_routes(&startup,&scope,Some(http_router.clone()),None)};
     assert!(calls.lock().map_err(|_| "lock")?.is_empty());
     let exit = futures_executor::block_on(program.run_with_frames(Arc::new(()), storage.frames));
     assert!(matches!(exit,Exit::Fail(error)if error=="registration failed"));
@@ -88,7 +88,7 @@ fn permission_any_all_normalize_and_wrap_actual_handler() -> Result<(), String> 
     let handler: RouteHandler<String, ()> =
         Arc::new(|_| effect_sync! {body:||effect_server::reply!{text("protected".to_owned())}});
     let mut route = ManagedRoute::new("articles", " get ", "/articles", handler);
-    route.permissions = vec![" edit ".into(), "".into(), "edit".into(), "view".into()];
+    route.permissions = vec![" edit ".into(), String::new(), "edit".into(), "view".into()];
     let registration = access
         .protect(&route)
         .map_err(|e| e.to_string())?
@@ -125,8 +125,8 @@ fn route_metadata_reconciles_create_conflict_and_does_not_duplicate_existing_per
         name: "view".into(),
     };
     let seen = calls.clone();
-    let lookup = lookup_count.clone();
-    let record_clone = record.clone();
+    let lookup = lookup_count;
+    let record_clone = record;
     let routes: RouteByPathAndMethod<String, R> = Arc::new(move |path, method| {
         assert_eq!(path, "/articles");
         assert_eq!(method, "GET");
@@ -165,6 +165,24 @@ fn route_metadata_reconciles_create_conflict_and_does_not_duplicate_existing_per
     let handler: RouteHandler<String, R> =
         Arc::new(|_| effect_sync! {body:||effect_server::reply!{empty()}});
     let route = ManagedRoute::new("articles", "get", "/articles", handler);
+    assert!(matches!(
+        access.metadata_sync(&route, &["view".into()]),
+        Err(AccessControlError::MissingMetadataSyncPolicy { .. })
+    ));
+    let access = AccessControl {
+        metadata_sync_policy: Some(MetadataSyncPolicy {
+            attempts: NonZeroUsize::MIN,
+            retry_delay: Duration::ZERO,
+            concurrency_slots: NonZeroUsize::MIN,
+        }),
+        ..access
+    };
+    assert!(
+        access
+            .metadata_sync(&route, &["view".into()])
+            .map_err(|error| error.to_string())?
+            .is_some()
+    );
     let exit = futures_executor::block_on(
         access
             .sync_metadata(&route, &["view".into()])
@@ -183,11 +201,20 @@ fn legacy_redirect_preserves_repeated_query_and_mutation_uses_live_sorted_params
 -> Result<(), String> {
     let request = request("/old?tag=a&tag=b")?;
     let path: RoutePathBuilder = Arc::new(|_, _, _| "/new".into());
+    assert!(
+        routing::new_query_preserving_route_redirect_handler::<String, ()>(
+            "new",
+            Some(path.clone()),
+            http::StatusCode::OK,
+        )
+        .is_err()
+    );
     let redirect = routing::new_query_preserving_route_redirect_handler::<String, ()>(
         "new",
         Some(path),
         http::StatusCode::PERMANENT_REDIRECT,
-    );
+    )
+    .map_err(|error| error.to_string())?;
     let finite = run(redirect(&request))?
         .into_finite(NonZeroUsize::MIN.saturating_add(4095))
         .map_err(|e| e.to_string())?;
@@ -199,9 +226,11 @@ fn legacy_redirect_preserves_repeated_query_and_mutation_uses_live_sorted_params
             .and_then(|v| v.to_str().ok()),
         Some("/new?tag=a&tag=b")
     );
-    let mut result = effect_cms::commands::MutationResult::default();
-    result.redirect_route = "article".into();
-    result.redirect_language = "fr".into();
+    let result = effect_cms::commands::MutationResult {
+        redirect_route: "article".into(),
+        redirect_language: "fr".into(),
+        ..Default::default()
+    };
     let _ = result.redirect_params.insert("z".into(), "last".into());
     let _ = result.redirect_params.insert("a".into(), "first".into());
     let builder: MutationResultRoutePathBuilder =

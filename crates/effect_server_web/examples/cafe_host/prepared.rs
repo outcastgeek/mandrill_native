@@ -6,8 +6,8 @@ use effect_server::native::http::StatusCode;
 use effect_server::{
     BodyStatus, PreparedEndpointBytePools, PreparedHostCapacity, PreparedHttp1Limits,
     PreparedHttpLimits, PreparedHttpTimeouts, PreparedRequestControlCapacity,
-    PreparedRequestStorageCapacity, PreparedRequestStoragePool, PreparedServer, Server,
-    ServerError, StaticOverloadReply, server,
+    PreparedRequestStorageCapacity, PreparedRequestStoragePool, PreparedResponseHeadersPool,
+    PreparedServer, Server, ServerError, StaticOverloadReply, server,
 };
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -113,6 +113,7 @@ impl HostStorage {
             1,
         )?
         .checked_add(PreparedRequestStoragePool::demand(self.request)?.region_bytes)?
+        .checked_add(PreparedResponseHeadersPool::demand(self.request.requests)?.region_bytes)?
         .checked_add(FramePool::storage_bytes(
             1,
             PreparedServer::<CafeError, Environment>::result_frame_layout::<()>(),
@@ -238,6 +239,9 @@ impl HostPreparation {
             .map_err(ServerError::Memory)?;
         let requests = PreparedRequestStoragePool::prepare(&memory, region, storage.request)
             .map_err(ServerError::Memory)?;
+        let response_headers =
+            PreparedResponseHeadersPool::prepare(&memory, region, storage.request.requests)
+                .map_err(ServerError::Memory)?;
         let prepared = server! {
             source: server,
             http1_header_timeout: storage.window,
@@ -254,6 +258,11 @@ impl HostPreparation {
             request_storage(requests),
         }
         .map_err(ServerError::Memory)?;
+        let prepared = server! {
+            prepared_configure;
+            source: prepared,
+            response_headers_pool(Arc::new(response_headers)),
+        };
         let prepared = server! {
             prepared_configure;
             source: prepared,

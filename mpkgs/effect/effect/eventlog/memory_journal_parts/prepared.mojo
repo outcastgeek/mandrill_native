@@ -2,6 +2,7 @@
 from std.sys import size_of, align_of
 from std.utils.lock import BlockingScopedLock
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -157,7 +158,7 @@ struct PreparedMemoryEventJournal(Movable, UnsafeAuditedCapture):
         )
         var total = PreparedMemory.storage_bytes(0, 0)
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Entries](
                 count,
                 _checked_mul(
@@ -167,37 +168,37 @@ struct PreparedMemoryEventJournal(Movable, UnsafeAuditedCapture):
             ).storage_bytes(),
         )
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Identities](
                 count, _checked_mul(identities, size_of[IdentityRecord]())
             ).storage_bytes(),
         )
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Streams](
                 count, size_of[PreparedStream]()
             ).storage_bytes(),
         )
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Directory](
                 1, _checked_mul(count, size_of[StreamRecord]())
             ).storage_bytes(),
         )
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_PayloadBytes](
                 capacity.payloads, capacity.bytes_per_payload
             ).storage_bytes(),
         )
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Payloads](
                 capacity.payloads, size_of[ByteBuffer]()
             ).storage_bytes(),
         )
         return _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             _row_bytes[PreparedJournalEntry](
                 capacity.pages, capacity.entries_per_page
             ),

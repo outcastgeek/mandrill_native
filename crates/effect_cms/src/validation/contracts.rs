@@ -213,8 +213,8 @@ impl Error for BuiltinContractError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::UnknownSelector(_) => None,
-            Self::Unavailable { cause, .. } => Some(cause.as_ref() as &(dyn Error + 'static)),
-            Self::Invalid { error, .. } => Some(error as &(dyn Error + 'static)),
+            Self::Unavailable { cause, .. } => Some(cause.as_ref()),
+            Self::Invalid { error, .. } => Some(error),
         }
     }
 }
@@ -475,6 +475,23 @@ macro_rules! issue_diagnostic {
     };
 }
 
+/// Pass a static schema diagnostic code and message to a visitor with no length metadata.
+fn with_static_diagnostic<R>(
+    code: &'static str,
+    message: &'static str,
+    visit: impl FnOnce(&'static str, fmt::Arguments<'_>, DiagnosticLengths) -> R,
+) -> R {
+    visit(code, format_args!("{message}"), [None, None])
+}
+
+/// Pass a static `VALIDATION_ISSUE_SCHEMA` diagnostic message to a visitor with no length metadata.
+fn with_schema_text<R>(
+    message: &'static str,
+    visit: impl FnOnce(&'static str, fmt::Arguments<'_>, DiagnosticLengths) -> R,
+) -> R {
+    with_static_diagnostic(VALIDATION_ISSUE_SCHEMA, message, visit)
+}
+
 /// Classify a schema issue and pass its borrowed message and length arguments to a visitor.
 pub(super) fn with_issue_diagnostic<R>(
     kind: &SchemaIssueKind,
@@ -485,11 +502,11 @@ pub(super) fn with_issue_diagnostic<R>(
     };
 
     match kind {
-        SchemaIssueKind::Memory(error) => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "validation storage refused: {error}",
-        ),
+        SchemaIssueKind::Memory(error) => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "validation storage refused: {error}")
+        }
         SchemaIssueKind::MissingField(name) => with_detail(&Required(name), visit),
+        SchemaIssueKind::StaticMissingField(name) => with_detail(&Required(name), visit),
         SchemaIssueKind::UnknownField(name) => with_detail(&Unknown(name), visit),
         SchemaIssueKind::PreparedUnknownField(name) => with_detail(&Unknown(name.as_str()), visit),
         SchemaIssueKind::DuplicateField(name) => with_detail(&Duplicate(name), visit),
@@ -499,33 +516,29 @@ pub(super) fn with_issue_diagnostic<R>(
         SchemaIssueKind::LiteralMismatch
         | SchemaIssueKind::InvalidTag
         | SchemaIssueKind::NoAlternative
-        | SchemaIssueKind::AmbiguousAlternatives { .. } => issue_diagnostic!(visit;
+        | SchemaIssueKind::AmbiguousAlternatives { .. } => with_static_diagnostic(
             VALIDATION_ISSUE_INVALID_OPTION,
             "value is not one of the permitted values",
+            visit,
         ),
-        SchemaIssueKind::PatternMismatch => issue_diagnostic!(visit;
+        SchemaIssueKind::PatternMismatch => with_static_diagnostic(
             VALIDATION_ISSUE_INVALID_FORMAT,
             "value does not match the required format",
+            visit,
         ),
-        SchemaIssueKind::TypeMismatch { expected, actual } => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "expected {expected:?} but received {actual:?}",
-        ),
-        SchemaIssueKind::VersionMismatch { expected, actual } => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "expected version {expected} but received {actual:?}",
-        ),
-        SchemaIssueKind::LengthMismatch { expected, actual } => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "expected length {expected} but received {actual}",
-        ),
-        SchemaIssueKind::OutOfRange => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "numeric value is outside the permitted range",
-        ),
-        SchemaIssueKind::NonFinite => {
-            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "numeric value must be finite",)
+        SchemaIssueKind::TypeMismatch { expected, actual } => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "expected {expected:?} but received {actual:?}")
         }
+        SchemaIssueKind::VersionMismatch { expected, actual } => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "expected version {expected} but received {actual:?}")
+        }
+        SchemaIssueKind::LengthMismatch { expected, actual } => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "expected length {expected} but received {actual}")
+        }
+        SchemaIssueKind::OutOfRange => {
+            with_schema_text("numeric value is outside the permitted range", visit)
+        }
+        SchemaIssueKind::NonFinite => with_schema_text("numeric value must be finite", visit),
         SchemaIssueKind::InvalidValue { code } => with_detail(&Invalid(code), visit),
         SchemaIssueKind::Constraint { name, operand } => {
             with_constraint_diagnostic(name, operand, visit)
@@ -541,10 +554,9 @@ pub(super) fn with_issue_diagnostic<R>(
         SchemaIssueKind::UnsupportedRepresentation { kind } => {
             with_detail(&Representation(kind), visit)
         }
-        SchemaIssueKind::LimitExceeded { resource } => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "validation limit exceeded: {resource:?}",
-        ),
+        SchemaIssueKind::LimitExceeded { resource } => {
+            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "validation limit exceeded: {resource:?}")
+        }
         SchemaIssueKind::ResourceDemand {
             resource,
             limit,
@@ -553,31 +565,23 @@ pub(super) fn with_issue_diagnostic<R>(
             VALIDATION_ISSUE_SCHEMA,
             "validation demand {observed} for {resource:?} exceeds limit {limit}",
         ),
-        SchemaIssueKind::PatternBudget => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "validation pattern budget exceeded",
-        ),
+        SchemaIssueKind::PatternBudget => {
+            with_schema_text("validation pattern budget exceeded", visit)
+        }
         SchemaIssueKind::InvalidDefinition => {
-            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "contract definition is invalid",)
+            with_schema_text("contract definition is invalid", visit)
         }
-        SchemaIssueKind::MissingValidator => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "contract validation path is unavailable",
-        ),
-        SchemaIssueKind::MissingWriter => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "contract encoding path is unavailable",
-        ),
-        SchemaIssueKind::InputConsumed => issue_diagnostic!(visit;
-            VALIDATION_ISSUE_SCHEMA,
-            "validation input was already consumed",
-        ),
-        SchemaIssueKind::MergeConflict => {
-            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "encoded values conflict",)
+        SchemaIssueKind::MissingValidator => {
+            with_schema_text("contract validation path is unavailable", visit)
         }
-        SchemaIssueKind::Multiple => {
-            issue_diagnostic!(visit; VALIDATION_ISSUE_SCHEMA, "multiple contract issues",)
+        SchemaIssueKind::MissingWriter => {
+            with_schema_text("contract encoding path is unavailable", visit)
         }
+        SchemaIssueKind::InputConsumed => {
+            with_schema_text("validation input was already consumed", visit)
+        }
+        SchemaIssueKind::MergeConflict => with_schema_text("encoded values conflict", visit),
+        SchemaIssueKind::Multiple => with_schema_text("multiple contract issues", visit),
     }
 }
 

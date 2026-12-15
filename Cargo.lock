@@ -1634,6 +1634,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -1699,6 +1700,7 @@ dependencies = [
  "rustls",
  "sqlx-turso-sqlx",
  "tokio",
+ "zstd 0.14.3",
 ]
 
 [[package]]
@@ -1737,7 +1739,6 @@ dependencies = [
  "hyper-util",
  "maud",
  "percent-encoding",
- "regex",
  "serde",
  "serde_json",
  "sha1 0.10.7",

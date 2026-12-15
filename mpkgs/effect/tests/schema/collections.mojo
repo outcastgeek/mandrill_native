@@ -81,7 +81,9 @@ def main() raises:
         DuplicateFields.reject(),
     )
     var context = ParseContext(policy, buffers)
-    var ordinary = json_array(json_i64(parser, writers), parser, controls, 4)
+    var ordinary = json_array(
+        json_i64(parser, writers), parser, controls, policy, 4
+    )
     var input = parser.parse(String("[1,2,3]").as_bytes(), context)
     var values = ordinary.decode(input, context)
     assert_equal(len(values), 3)
@@ -118,14 +120,18 @@ def main() raises:
         controls,
     )
     var managed = json_prepared_array(
-        json_i64(parser, writers), pool^, parser, controls, 4
+        json_i64(parser, writers), pool^, parser, controls, policy, 4
     )
     var fixed = managed.decode(input, context)
     assert_equal(len(fixed), 3)
     var managed_json = managed.encode(fixed, context)
     assert_equal(managed_json.count(), 3)
     var pair = json_tuple2(
-        json_i64(parser, writers), json_bool(parser, writers), parser, controls
+        json_i64(parser, writers),
+        json_bool(parser, writers),
+        parser,
+        controls,
+        policy,
     )
     var pair_json = parser.parse(String("[7,true]").as_bytes(), context)
     var decoded = pair.decode(pair_json, context)
@@ -153,6 +159,7 @@ def main() raises:
             json_i64(parser, writers), controls
         ),
         controls,
+        policy,
     )
     var boxed_values = boxed_array.decode_unconfigured(input)
     var boxed_context: Optional[ParseContext] = None
@@ -179,6 +186,7 @@ def main() raises:
             json_bool(parser, writers), controls
         ),
         controls,
+        policy,
     )
     boxed_pair.validate_in_ref((Int64(8), True), boxed_context)
     var written_pair = pair.encode(decoded, context)
@@ -301,7 +309,7 @@ def prefix_and_nullable() raises:
         json_prepared_nullable,
     )
 
-    var optional = json_nullable(json_i64(parser, writers), controls)
+    var optional = json_nullable(json_i64(parser, writers), controls, policy)
     var prepared_optional = json_prepared_nullable(
         json_i64(parser, writers), parser, policy, controls
     )

@@ -156,7 +156,7 @@ struct ClusterClient[
         var identity: _ErasedIdentity
         try:
             identity = _ErasedIdentity.from_stable[
-                ClusterRequestId.RoleType, 24
+                ClusterRequestId.RoleType, ClusterRequestId.RoleType.ROLE_TAG
             ](request.try_clone())
         except error:
             return _capacity_exit[MessageAcceptance, Self.Error](
@@ -396,12 +396,14 @@ struct ClusterClient[
             var data = Data(
                 self.try_clone(),
                 address^._erase(),
-                _ErasedIdentity.from_stable[ClusterRequestId.RoleType, 24](
-                    request^
-                ),
-                _ErasedIdentity.from_stable[ClusterObserverId.RoleType, 25](
-                    observer^
-                ),
+                _ErasedIdentity.from_stable[
+                    ClusterRequestId.RoleType,
+                    ClusterRequestId.RoleType.ROLE_TAG,
+                ](request^),
+                _ErasedIdentity.from_stable[
+                    ClusterObserverId.RoleType,
+                    ClusterObserverId.RoleType.ROLE_TAG,
+                ](observer^),
                 call^,
                 construction.try_clone(),
             )
@@ -451,12 +453,14 @@ struct ClusterClient[
             construction,
             _Acknowledge(
                 address^._erase(),
-                _ErasedIdentity.from_stable[ClusterRequestId.RoleType, 24](
-                    request^
-                ),
-                _ErasedIdentity.from_stable[ClusterObserverId.RoleType, 25](
-                    observer^
-                ),
+                _ErasedIdentity.from_stable[
+                    ClusterRequestId.RoleType,
+                    ClusterRequestId.RoleType.ROLE_TAG,
+                ](request^),
+                _ErasedIdentity.from_stable[
+                    ClusterObserverId.RoleType,
+                    ClusterObserverId.RoleType.ROLE_TAG,
+                ](observer^),
             ),
         )
 

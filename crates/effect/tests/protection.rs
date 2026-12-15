@@ -77,12 +77,12 @@ fn ensuring_awaits_masked_cleanup_after_cancellation_but_skips_pre_cancelled_sta
         __dsl_program
     };
     let entered = Cancellation::try_new()?;
-    let entered_witness = entered.clone();
+    let entered_witness = entered.try_clone().expect("test clone");
     let program = effect_resource! {
     ensuring; program: effect_future! { body: move |cancel| {
             assert!(entered_witness.request());
             async move {
-                cancel.cancelled().await;
+                let _ = cancel.cancelled().await;
             }
         }, }, release: { let __dsl_cleanup = finalizer; move |_| __dsl_cleanup.clone() },
     };
@@ -143,7 +143,7 @@ fn wait_for_cancel(entered: Cancellation) -> Effect<(), Error, Cancellation> {
     effect_future! { body: move |cancel| {
         let _ = entered.request();
         async move {
-            cancel.cancelled().await;
+            let _ = cancel.cancelled().await;
         }
     }, }
 }
@@ -172,10 +172,9 @@ fn interruption_cleanup_is_masked_awaited_and_runs_once() -> Result<(), Box<dyn 
         })
     }, };
     let entered = Cancellation::try_new()?;
-    let program =
-        effect_on_interrupt! { program: wait_for_cancel(entered.clone()), finalizer: finalizer, };
+    let program = effect_on_interrupt! { program: wait_for_cancel(entered.try_clone().expect("test clone")), finalizer: finalizer, };
     let (outcome, ()) = block_on(join(program.run_cancellable(cancellation), async move {
-        entered.cancelled().await;
+        let _ = entered.cancelled().await;
         assert!(request.request());
     }));
     assert_eq!(outcome, Exit::Interrupted);
@@ -190,9 +189,9 @@ fn nested_cleanup_failures_retain_interruption_and_release_order_without_clone()
     let cancellation = Arc::new(Cancellation::try_new()?);
     let request = Arc::clone(&cancellation);
     let entered = Cancellation::try_new()?;
-    let program = effect_on_interrupt! { program: effect_on_interrupt! { program: wait_for_cancel(entered.clone()), finalizer: effect_try_sync! { body: { let __dsl_error = || Error("inner"); move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }, }, finalizer: effect_try_sync! { body: { let __dsl_error = || Error("outer"); move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }, };
+    let program = effect_on_interrupt! { program: effect_on_interrupt! { program: wait_for_cancel(entered.try_clone().expect("test clone")), finalizer: effect_try_sync! { body: { let __dsl_error = || Error("inner"); move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }, }, finalizer: effect_try_sync! { body: { let __dsl_error = || Error("outer"); move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }, };
     let (outcome, ()) = block_on(join(program.run_cancellable(cancellation), async move {
-        entered.cancelled().await;
+        let _ = entered.cancelled().await;
         assert!(request.request());
     }));
     assert_eq!(
@@ -212,11 +211,11 @@ fn finalizer_panic_is_retained_as_a_release_defect() -> Result<(), Box<dyn std::
     let cancellation = Arc::new(Cancellation::try_new()?);
     let request = Arc::clone(&cancellation);
     let entered = Cancellation::try_new()?;
-    let program = effect_on_interrupt! { program: wait_for_cancel(entered.clone()), finalizer: effect_sync! { body: || {
+    let program = effect_on_interrupt! { program: wait_for_cancel(entered.try_clone().expect("test clone")), finalizer: effect_sync! { body: || {
         std::panic::resume_unwind(Box::new("cleanup"))
     }, }, };
     let (outcome, ()) = block_on(join(program.run_cancellable(cancellation), async move {
-        entered.cancelled().await;
+        let _ = entered.cancelled().await;
         assert!(request.request());
     }));
     assert_eq!(

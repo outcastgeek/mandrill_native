@@ -29,7 +29,7 @@ use uuid::Uuid;
 /// Private component record codec v1, independent of public account-view schemas.
 const COMPONENT_CODEC_VERSION: u16 = 1;
 /// The compile-time nonzero v1 protocol identity; no operational limit is implied.
-fn component_version() -> NonZeroU16 {
+const fn component_version() -> NonZeroU16 {
     NonZeroU16::MIN
 }
 
@@ -42,6 +42,9 @@ pub struct KeyDocument {
 }
 impl KeyDocument {
     /// Validate using the native parser before a document can be persisted/published.
+    ///
+    /// # Errors
+    /// Returns a data-protection error if `xml` is not a valid native key ring document.
     pub fn parse(xml: String) -> Result<Self, DataProtectionError> {
         let ring = DataProtectionKeyRing::parse_xml(&xml)?;
         Ok(Self {
@@ -72,7 +75,7 @@ impl RecordCodec<KeyDocument> for KeyDocumentCodec {
     fn version(&self) -> NonZeroU16 {
         component_version()
     }
-    /// Persist the exact native XML bytes; this ownership conversion is required by SQLx.
+    /// Persist the exact native XML bytes; this ownership conversion is required by `SQLx`.
     fn encode(&self, value: &KeyDocument) -> Result<Vec<u8>, RecordError> {
         Ok(value.xml.as_bytes().to_vec())
     }
@@ -81,8 +84,12 @@ impl RecordCodec<KeyDocument> for KeyDocumentCodec {
         if version.get() != COMPONENT_CODEC_VERSION {
             return Err(RecordError::Corrupt);
         }
-        let xml = String::from_utf8(bytes.to_vec()).map_err(|_| RecordError::Corrupt)?;
-        KeyDocument::parse(xml).map_err(|_| RecordError::Corrupt)
+        let xml = std::str::from_utf8(bytes).map_err(|_| RecordError::Corrupt)?;
+        let ring = DataProtectionKeyRing::parse_xml(xml).map_err(|_| RecordError::Corrupt)?;
+        Ok(KeyDocument {
+            xml: xml.to_owned(),
+            ring: Arc::new(ring),
+        })
     }
 }
 
@@ -121,7 +128,7 @@ pub struct KeyRingSnapshot {
 impl KeyRingSnapshot {
     /// Inspect the acknowledged storage generation without exposing key bytes.
     #[must_use]
-    pub fn revision(&self) -> Uuid {
+    pub const fn revision(&self) -> Uuid {
         self.revision
     }
 }
@@ -132,6 +139,7 @@ impl DataProtectionKeyRingSource for KeyRingSnapshot {
     }
 }
 /// Durable key-document repository with acknowledged-only generation publication.
+///
 /// Retention of readable keys within a document is owned by explicit caller policy;
 /// this adapter never invents rotation/retention durations or generates cryptography.
 pub struct KeyRepository {
@@ -162,6 +170,9 @@ impl KeyRepository {
         }
     }
     /// Select bounded, reusable record bytes for this native repository.
+    ///
+    /// # Errors
+    /// Returns a memory error if the configured record policy exceeds `memory`'s buffer size.
     pub fn with_prepared_memory(
         mut self,
         memory: Arc<PreparedRecordMemory>,
@@ -170,11 +181,16 @@ impl KeyRepository {
         Ok(self)
     }
     /// Borrow the underlying selected key-record adapter for definition configuration checks.
-    pub fn records(&self) -> &SqlRecordAdapter<KeyDocument, KeyDocumentCodec> {
+    #[must_use]
+    pub const fn records(&self) -> &SqlRecordAdapter<KeyDocument, KeyDocumentCodec> {
         &self.records
     }
-    /// Retain the currently published generation. Missing acquisition is typed;
-    /// no native default key ring is silently created.
+    /// Retain the currently published generation.
+    ///
+    /// Missing acquisition is typed; no native default key ring is silently created.
+    ///
+    /// # Errors
+    /// Returns [`DataProtectionError::NoDefaultKey`] if no generation has been published yet.
     pub fn snapshot(&self) -> Result<KeyRingSnapshot, DataProtectionError> {
         self.current
             .read()
@@ -184,6 +200,9 @@ impl KeyRepository {
     }
     /// Load acknowledged XML asynchronously, validate its native readable generation,
     /// then atomically publish it. Failure leaves the last good generation retained.
+    ///
+    /// # Errors
+    /// Returns a record error if the key document is absent, corrupt, or SQL persistence fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -206,8 +225,12 @@ impl KeyRepository {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot.clone());
         Ok(snapshot)
     }
-    /// Create/conditionally replace a validated caller-supplied key document. Native
-    /// XML is parsed before I/O; only acknowledged writes publish the new generation.
+    /// Create/conditionally replace a validated caller-supplied key document.
+    ///
+    /// Native XML is parsed before I/O; only acknowledged writes publish the new generation.
+    ///
+    /// # Errors
+    /// Returns a record error if size bounds, admission, revision checks, or SQL persistence fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -220,7 +243,6 @@ impl KeyRepository {
         self.records.check_selected_size(document.xml().len())?;
         let buffer = self.records.reserve_buffer()?;
         let _publication = self.publication.lock().await;
-        let admission = self.records.reserve_write_with(buffer)?;
         let ring = document.ring();
         let (revision, _) = self
             .records
@@ -229,7 +251,7 @@ impl KeyRepository {
                 self.id,
                 (expected, None),
                 document,
-                admission,
+                self.records.reserve_write_with(buffer)?,
                 None,
             )
             .await?;
@@ -244,7 +266,7 @@ impl KeyRepository {
 
 /// Opaque native protected ticket bytes. They are not arbitrary JSON identity proofs.
 pub struct StoredTicket {
-    /// Native AuthenticationTicketFormat output; secrets are excluded from Debug.
+    /// Native `AuthenticationTicketFormat` output; secrets are excluded from Debug.
     protected: String,
 }
 impl std::fmt::Debug for StoredTicket {
@@ -269,7 +291,9 @@ impl RecordCodec<StoredTicket> for StoredTicketCodec {
         if version.get() != COMPONENT_CODEC_VERSION {
             return Err(RecordError::Corrupt);
         }
-        let protected = String::from_utf8(bytes.to_vec()).map_err(|_| RecordError::Corrupt)?;
+        let protected = std::str::from_utf8(bytes)
+            .map_err(|_| RecordError::Corrupt)?
+            .to_owned();
         Ok(StoredTicket { protected })
     }
 }
@@ -297,6 +321,7 @@ impl PreparedRecordCodec<StoredTicket> for StoredTicketCodec {
     }
 }
 /// Stored session persistence with explicit native protection and revocation semantics.
+///
 /// Native cookie/stamp mode is a distinct definition selection and makes no stored
 /// revocation promise. Current-user/security-version eligibility uses a trusted validator.
 pub struct SessionRepository<T> {
@@ -343,6 +368,9 @@ impl<T: AuthenticationTicketFormat + 'static> SessionRepository<T> {
         }
     }
     /// Select bounded, reusable record bytes for this native repository.
+    ///
+    /// # Errors
+    /// Returns a memory error if the configured record policy exceeds `memory`'s buffer size.
     pub fn with_prepared_memory(
         mut self,
         memory: Arc<PreparedRecordMemory>,
@@ -352,11 +380,15 @@ impl<T: AuthenticationTicketFormat + 'static> SessionRepository<T> {
     }
     /// Borrow the selected adapter for a definition's configuration fence.
     #[must_use]
-    pub fn records(&self) -> &SqlRecordAdapter<StoredTicket, StoredTicketCodec> {
+    pub const fn records(&self) -> &SqlRecordAdapter<StoredTicket, StoredTicketCodec> {
         &self.records
     }
     /// Protect with the native serializer/algorithm, then acknowledge stored-session acceptance.
+    ///
     /// Caller supplies expiry deliberately; protected native-ticket expiry is checked again on load.
+    ///
+    /// # Errors
+    /// Returns a session error if ticket protection, admission, or SQL persistence fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -391,7 +423,11 @@ impl<T: AuthenticationTicketFormat + 'static> SessionRepository<T> {
             .map_err(SessionError::Storage)
     }
     /// Load current unrevoked storage, then authenticate/decode/check native ticket expiry.
+    ///
     /// This alone is not current-user eligibility; the trusted authentication workflow revalidates it.
+    ///
+    /// # Errors
+    /// Returns a session error if SQL lookup, decoding, or ticket unprotection fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -420,6 +456,9 @@ impl<T: AuthenticationTicketFormat + 'static> SessionRepository<T> {
             .map_err(SessionError::Ticket)
     }
     /// Revoke exactly the stored revision and await acknowledgment before reporting logout.
+    ///
+    /// # Errors
+    /// Returns a session error if SQL persistence fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"

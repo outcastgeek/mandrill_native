@@ -94,7 +94,7 @@ def main() raises:
     except error:
         code = error.code
     assert_equal(code, 105)
-    var counters = PreparedMemory(1)
+    var counters = PreparedMemory(1, 512)
     var calls = counters.reserve[Int]().initialize(0).share()
     var repeated = queue.offer_with[Environment, Factory](
         construction, Factory(calls.try_clone())

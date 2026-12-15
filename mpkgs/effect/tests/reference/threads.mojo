@@ -107,7 +107,7 @@ def finish(
 
 
 def main() raises:
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var admitted = AtomicRef[State].prepare(memory, State(0))
     var reference: AtomicRef[State]
     try:

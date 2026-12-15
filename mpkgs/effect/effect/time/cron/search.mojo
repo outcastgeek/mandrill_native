@@ -245,17 +245,32 @@ def _emit[
         return
     if len(page) == page.capacity():
         comptime if growing:
-            if page.capacity() > Int.max // 2:
+            var current = page.capacity()
+            if current == Int.max:
                 raise PreparedCronError[ZError](
                     CronEvalErrorKind.Memory,
                     memory_error=MemoryError(MemoryError.ArithmeticOverflow),
                 )
+            var required = current + 1
+            var target = (
+                max(required, current * 2) if current
+                <= Int.max // 2 else required
+            )
             try:
-                page.reserve_capacity(memory, max(1, page.capacity() * 2))
+                page.reserve_capacity(memory, target)
             except error:
-                raise PreparedCronError[ZError](
-                    CronEvalErrorKind.Memory, memory_error=error^
-                )
+                if target > required:
+                    try:
+                        page.reserve_capacity(memory, required)
+                    except retry_error:
+                        raise PreparedCronError[ZError](
+                            CronEvalErrorKind.Memory,
+                            memory_error=retry_error^,
+                        )
+                else:
+                    raise PreparedCronError[ZError](
+                        CronEvalErrorKind.Memory, memory_error=error^
+                    )
         else:
             raise PreparedCronError[ZError](
                 CronEvalErrorKind.Memory,

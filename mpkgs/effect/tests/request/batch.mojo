@@ -79,7 +79,7 @@ def writer_boundaries() raises:
 def main() raises:
     writer_boundaries()
     var memory = PreparedMemory(40, 4096)
-    var payloads = PreparedMemory(2)
+    var payloads = PreparedMemory(2, 512)
     var batch = PreparedRequestBatch[SlotLease[Int], SlotLease[Int], Int](
         memory, 2, 0
     )

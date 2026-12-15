@@ -26,6 +26,19 @@ impl PreparedSqlBatchCapacity {
         }
         .demand::<BatchEntry>()
     }
+
+    /// Exact worst-case partition bytes (including allocator headers and alignment slack)
+    /// for preparing this batch pool in one shared region.
+    ///
+    /// # Errors
+    /// Returns a memory error if the batch storage layout or combined partition byte count overflows.
+    pub fn partition_demand(self) -> Result<Bytes, MemoryError> {
+        PreparedSqlRowsCapacity {
+            outputs: self.batches,
+            rows_per_output: self.statements_per_batch,
+        }
+        .partition_demand::<BatchEntry>()
+    }
 }
 /// Startup-prepared batch vectors, distinct from statement storage.
 pub struct PreparedSqlBatchPool {
@@ -62,6 +75,23 @@ pub struct PreparedSqlBatchItem<A> {
     pub value: either::Either<sqlx::TursoQueryResult, A>,
 }
 impl PreparedSqlBatchPool {
+    /// Requested region vector bytes for `capacity` (excluding allocator overhead).
+    ///
+    /// # Errors
+    /// Returns a memory error if the batch storage layout or combined byte count overflows.
+    pub fn storage_bytes(capacity: PreparedSqlBatchCapacity) -> Result<Bytes, MemoryError> {
+        capacity.demand()
+    }
+
+    /// Exact worst-case partition bytes (including allocator headers and alignment slack)
+    /// for preparing `capacity` in one shared region.
+    ///
+    /// # Errors
+    /// Returns a memory error if the batch storage layout or combined partition byte count overflows.
+    pub fn partition_demand(capacity: PreparedSqlBatchCapacity) -> Result<Bytes, MemoryError> {
+        capacity.partition_demand()
+    }
+
     /// Prepare every batch vector at startup.
     ///
     /// # Errors

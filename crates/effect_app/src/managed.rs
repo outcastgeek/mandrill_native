@@ -651,7 +651,7 @@ mod program_memory_tests {
     /// Region identifier funding memory control and metadata storage.
     const METADATA: RegionId = RegionId(86);
     /// Build the finite test root with the requested data allocation policy.
-    fn root(policy: MemoryPolicy) -> effect::memory::PreparedMemory<'static> {
+    fn root(policy: MemoryPolicy) -> Result<effect::memory::PreparedMemory<'static>, MemoryError> {
         MemoryPlan::new(
             Bytes::new(2 * 1024 * 1024),
             &[
@@ -668,69 +668,65 @@ mod program_memory_tests {
                     capacity: Bytes::new(64 * 1024),
                 },
             ],
-        )
-        .unwrap()
+        )?
         .policy(policy)
-        .alignment(4096)
-        .unwrap()
-        .metadata(METADATA)
-        .unwrap()
+        .alignment(4096)?
+        .metadata(METADATA)?
         .prepare_in(System)
-        .unwrap()
     }
     /// Return the explicit small input and output limits used by managed-memory tests.
-    fn limits() -> AppMemoryLimits {
-        AppMemoryLimits {
+    fn limits() -> Result<AppMemoryLimits, MemoryError> {
+        Ok(AppMemoryLimits {
             total_bytes: Bytes::new(256 * 1024),
-            input_bytes: NonZeroUsize::new(64).unwrap(),
-            output_bytes: NonZeroUsize::new(512).unwrap(),
-            samples: NonZeroUsize::new(3).unwrap(),
-            runs: NonZeroUsize::new(1).unwrap(),
-        }
+            input_bytes: NonZeroUsize::new(64).ok_or(MemoryError::InvalidLayout)?,
+            output_bytes: NonZeroUsize::new(512).ok_or(MemoryError::InvalidLayout)?,
+            samples: NonZeroUsize::new(3).ok_or(MemoryError::InvalidLayout)?,
+            runs: NonZeroUsize::new(1).ok_or(MemoryError::InvalidLayout)?,
+        })
     }
     #[test]
     /// Verify that nested data policies retain one physical root after parent drop.
-    fn nested_data_policies_retain_one_physical_root_after_parent_drop() {
+    fn nested_data_policies_retain_one_physical_root_after_parent_drop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lim = limits()?;
         for mode in [
             AppMemoryMode::PreparedReuse,
             AppMemoryMode::BoundedAllocation,
         ] {
-            let root = root(MemoryPolicy::BoundedAllocation).seal();
-            let allocator = root.allocator(DATA_BACKING).unwrap();
-            let workspace = Workspace::prepare_in(limits(), mode, allocator).unwrap();
-            assert_eq!(root.usage(DATA_BACKING).unwrap().active_allocations, 1);
-            assert_eq!(
-                root.usage(DATA_BACKING).unwrap().active_payload,
-                limits().total_bytes
-            );
-            assert_eq!(root.usage(PROCESS).unwrap().active_allocations, 0);
-            assert_eq!(workspace.memory.report().reserved, limits().total_bytes);
+            let root = root(MemoryPolicy::BoundedAllocation)?.seal();
+            let allocator = root.allocator(DATA_BACKING)?;
+            let workspace = Workspace::prepare_in(lim, mode, allocator)?;
+            assert_eq!(root.usage(DATA_BACKING)?.active_allocations, 1);
+            assert_eq!(root.usage(DATA_BACKING)?.active_payload, lim.total_bytes);
+            assert_eq!(root.usage(PROCESS)?.active_allocations, 0);
+            assert_eq!(workspace.memory.report().reserved, lim.total_bytes);
             match mode {
                 AppMemoryMode::PreparedReuse => assert!(matches!(
                     workspace.memory.allocator(DATA),
                     Err(MemoryError::PreparedOnly)
                 )),
                 AppMemoryMode::BoundedAllocation => {
-                    assert!(workspace.memory.allocator(DATA).is_ok())
+                    assert!(workspace.memory.allocator(DATA).is_ok());
                 }
             }
             drop(root);
             let output = workspace
                 .output
-                .format_message(&workspace.memory, format_args!("retained root"))
-                .unwrap();
+                .format_message(&workspace.memory, format_args!("retained root"))?;
             drop(workspace);
             assert_eq!(output.as_str(), "retained root");
         }
+        Ok(())
     }
     #[test]
     /// Verify that program capability rejects aliases and prepared only root.
-    fn program_capability_rejects_aliases_and_prepared_only_root() {
+    fn program_capability_rejects_aliases_and_prepared_only_root()
+    -> Result<(), Box<dyn std::error::Error>> {
         /// Global program allocator routing bootstrap and activated process allocations.
         static GLOBAL: ProgramAllocator = ProgramAllocator::new();
         assert!(matches!(
             AppProgramMemory::from_prepared(
-                root(MemoryPolicy::BoundedAllocation),
+                root(MemoryPolicy::BoundedAllocation)?,
                 DATA_BACKING,
                 DATA_BACKING,
                 &GLOBAL
@@ -739,7 +735,7 @@ mod program_memory_tests {
         ));
         assert!(matches!(
             AppProgramMemory::from_prepared(
-                root(MemoryPolicy::PreparedReuse),
+                root(MemoryPolicy::PreparedReuse)?,
                 DATA_BACKING,
                 PROCESS,
                 &GLOBAL
@@ -747,32 +743,31 @@ mod program_memory_tests {
             Err(AppProgramMemoryError::Memory(MemoryError::PreparedOnly))
         ));
         let mut program = AppProgramMemory::from_prepared(
-            root(MemoryPolicy::BoundedAllocation),
+            root(MemoryPolicy::BoundedAllocation)?,
             DATA_BACKING,
             PROCESS,
             &GLOBAL,
-        )
-        .unwrap();
+        )?;
         assert_eq!(program.report().reserved, Bytes::new(2 * 1024 * 1024));
         assert_eq!(program.allocator_usage().allocation_calls, 0);
-        program.activate().unwrap();
-        program.activate().unwrap();
+        program.activate()?;
+        program.activate()?;
         assert_eq!(
             program.allocator_usage().process_reserved,
             Bytes::new(512 * 1024)
         );
         let mut replacement = AppProgramMemory::from_prepared(
-            root(MemoryPolicy::BoundedAllocation),
+            root(MemoryPolicy::BoundedAllocation)?,
             DATA_BACKING,
             PROCESS,
             &GLOBAL,
-        )
-        .unwrap();
+        )?;
         assert!(matches!(
             replacement.activate(),
             Err(AppProgramMemoryError::Allocator(
                 ProgramAllocatorError::AlreadyActivated
             ))
         ));
+        Ok(())
     }
 }

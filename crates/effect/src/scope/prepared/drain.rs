@@ -279,6 +279,10 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> PreparedScopeClose
     /// Returns layout or arithmetic errors when typed close controls or
     /// finalizer demand cannot be represented.
     pub fn demand(_finalizers: usize) -> Result<PreparedScopeCloseDemand, MemoryError> {
+        /// Cleanup accumulators reserved for canonical scope close (close drain + body merge).
+        const CLEANUP_ACCUMULATOR_SITES: usize = 2;
+        /// Panic-capture slots reserved for canonical scope close.
+        const CLOSE_PANIC_SITES: usize = 1;
         let (pending, complete) =
             FutureReservation::<WaitOutcome<E>, ScopeCloseStatus, E>::layouts();
         let layouts = [
@@ -297,12 +301,12 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> PreparedScopeClose
             .pad_to_align();
         // O(1) physical frames: 1 Drain + 1 Resume (reused across all sequential LIFO
         // finalizers) + 1 waiter + 2 waiting (pending/complete) + 1 joined + 1 terminal.
-        let frames = 7;
+        let frames = layouts.len();
         Ok(PreparedScopeCloseDemand {
             frame_layout,
             frames,
-            cleanup_sites: 2,
-            panic_sites: 1,
+            cleanup_sites: CLEANUP_ACCUMULATOR_SITES,
+            panic_sites: CLOSE_PANIC_SITES,
             cleanup_frame_layout: crate::PreparedCleanupPool::<E>::frame_layout(),
         })
     }

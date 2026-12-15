@@ -20,6 +20,7 @@ from ..core.computation import (
     EffectConstruction,
 )
 from ..core.outcome import (
+    LibraryDefect,
     FailureReason,
     Refusal,
     Defect,
@@ -170,7 +171,7 @@ struct _ContextBody[
             self.done = True
             return Exit[Self.A, Self.E].failure(
                 FailureReason[Self.E].defected(
-                    Defect(5304, "telemetry context owner lost")
+                    Defect.library(LibraryDefect.TelemetryContextOwnerLost)
                 )
             )
         var parent = context.trace^
@@ -204,7 +205,7 @@ struct _ContextBody[
         if result:
             return result.take()
         return FailureReason[Self.E].defected(
-            Defect(5305, "telemetry driver lost")
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 
@@ -273,7 +274,7 @@ struct _AnnotationOperation[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(5305, "annotation driver lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         self.state.interrupted()
@@ -463,7 +464,7 @@ struct _SpanOperation[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(5305, "span driver lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         self.state.interrupted()

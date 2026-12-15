@@ -38,16 +38,19 @@ where
     let rows = clone_relation_rows(&input.rows);
     let reject = |code: &str, cause| reject_relation_rows(&rows, code, cause);
 
-    let Some(request) = input.request else {
-        return Err(reject(
-            "invalid_request",
-            RelationValidationCause::Message(
-                "relation validation requires its request and bound capabilities".to_owned(),
-            ),
-        ));
-    };
-    if request.cancellation().is_requested() {
-        return Err(reject("cancelled", RelationValidationCause::Cancelled));
+    match input.request.as_ref() {
+        None => {
+            return Err(reject(
+                "invalid_request",
+                RelationValidationCause::Message(
+                    "relation validation requires its request and bound capabilities".to_owned(),
+                ),
+            ));
+        }
+        Some(request) if request.cancellation().is_requested() => {
+            return Err(reject("cancelled", RelationValidationCause::Cancelled));
+        }
+        Some(_) => {}
     }
     let Some(resources) = service.resources() else {
         return Err(reject(
@@ -66,6 +69,43 @@ where
         ));
     };
 
+    let (descriptor, order_field) = resolve_bound_relation(
+        resources.as_ref(),
+        binding.source(),
+        binding.relation(),
+        &input,
+        &reject,
+    )?;
+
+    validate_rows(&rows, &descriptor, order_field.as_str(), &reject)?;
+
+    let Some(request) = input.request else {
+        return Err(reject(
+            "invalid_request",
+            RelationValidationCause::Message(
+                "relation validation requires its request and bound capabilities".to_owned(),
+            ),
+        ));
+    };
+    let value = Arc::new(RelationRowsValue::new(
+        request,
+        descriptor,
+        input.source_id,
+        input.revision,
+        input.operation,
+        input.save_mode,
+        rows,
+    ));
+    Ok(DecodedRelationRows { value })
+}
+
+fn resolve_bound_relation<E>(
+    resources: &dyn crate::definitions::Registry,
+    bound_source: &crate::definitions::ResourceKind,
+    bound_relation: &str,
+    input: &RelationValidationInput,
+    reject: &impl Fn(&str, RelationValidationCause<E>) -> RelationRowsRejected<E>,
+) -> Result<(crate::definitions::ResourceRelationDescriptor, String), RelationRowsRejected<E>> {
     let resource = match resources.definition(&input.source) {
         Ok(resource) => resource,
         Err(error) => {
@@ -92,7 +132,7 @@ where
             ),
         ));
     };
-    if &input.source != binding.source() || definition.name.as_str() != binding.relation() {
+    if &input.source != bound_source || definition.name.as_str() != bound_relation {
         return Err(reject(
             "invalid_relation",
             RelationValidationCause::Message(
@@ -118,24 +158,10 @@ where
             ),
         ));
     }
-
-    validate_rows(
-        &rows,
-        &descriptor,
-        definition.editor.order_field.as_str(),
-        &reject,
-    )?;
-
-    let value = Arc::new(RelationRowsValue::new(
-        request,
+    Ok((
         descriptor,
-        input.source_id,
-        input.revision,
-        input.operation,
-        input.save_mode,
-        rows,
-    ));
-    Ok(DecodedRelationRows { value })
+        definition.editor.order_field.as_str().to_owned(),
+    ))
 }
 
 fn reject_relation_rows<E>(

@@ -13,6 +13,7 @@ from ..projection_store import (
 )
 from ..types import JournalCursor
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -56,13 +57,13 @@ struct PreparedProjectionCapacity(ImplicitlyCopyable):
             raise MemoryError(MemoryError.InvalidLayout)
         var total = PreparedMemory.storage_bytes(0, 0)
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Bytes](
                 self.snapshots, self.bytes_per_snapshot
             ).storage_bytes(),
         )
         total = _checked_add(
-            _aligned(total, 64),
+            _aligned(total, CACHE_LINE_ALIGNMENT),
             Partition[_Cells](
                 self.snapshots, size_of[ByteBuffer]()
             ).storage_bytes(),
@@ -73,7 +74,7 @@ struct PreparedProjectionCapacity(ImplicitlyCopyable):
             PreparedMemory.storage_bytes(
                 _checked_add(self.snapshots, 2),
                 layout.size(),
-                max(64, layout.alignment()),
+                max(CACHE_LINE_ALIGNMENT, layout.alignment()),
             ),
         )
 

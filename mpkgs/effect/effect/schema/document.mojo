@@ -103,7 +103,7 @@ struct PreparedJsonDocument(Movable):
             document.reserve_nodes(_checked_add(document.used, 1))
         except error:
             raise SchemaIssue.backing(error)
-        var start = len(document.text)
+        var start = document.text_len()
         if kind == ValueKind.string:
             try:
                 _ = StringSpan(from_utf8=text)
@@ -111,16 +111,13 @@ struct PreparedJsonDocument(Movable):
                 raise SchemaIssue(SchemaIssueKind.invalid_utf8)
             self._quote(text)
             try:
-                document.reserve_text(
-                    _checked_add(len(document.text), len(text))
-                )
-                document.text.extend(text)
+                document.extend_text(text)
             except error:
                 raise SchemaIssue.backing(error)
         elif kind == ValueKind.number:
             try:
                 document.reserve_text(
-                    _checked_add(len(document.text), len(text))
+                    _checked_add(document.text_len(), len(text))
                 )
             except error:
                 raise SchemaIssue.backing(error)
@@ -187,19 +184,16 @@ struct PreparedJsonDocument(Movable):
                 if (
                     start < 0
                     or count != len(name)
-                    or start > len(document.text) - count
+                    or start > document.text_len() - count
                 ):
                     raise SchemaIssue(SchemaIssueKind.invalid_definition)
                 value.key_start = start
                 value.key_length = count
             else:
-                value.key_start = len(document.text)
+                value.key_start = document.text_len()
                 value.key_length = len(name)
                 try:
-                    document.reserve_text(
-                        _checked_add(len(document.text), len(name))
-                    )
-                    document.text.extend(name)
+                    document.extend_text(name)
                 except error:
                     raise SchemaIssue.backing(error)
         value.parent = parent
@@ -288,7 +282,7 @@ struct PreparedJsonDocument(Movable):
         """Parse writer staging into this already admitted document generation.
         """
         self._document.value().used = 0
-        self._document.value().text.clear()
+        self._document.value().clear_text()
         var parser = _Parser(
             input,
             Pointer[_Document, MutUntrackedOrigin](
@@ -357,7 +351,7 @@ struct PreparedJsonDocument(Movable):
                 _checked_add(self._document.value().used, additional)
             )
             self._document.value().reserve_text(
-                _checked_add(len(self._document.value().text), len(name))
+                _checked_add(self._document.value().text_len(), len(name))
             )
         except error:
             raise SchemaIssue.backing(error)
@@ -366,10 +360,9 @@ struct PreparedJsonDocument(Movable):
         mut self, name: Span[mut=False, UInt8, _]
     ) raises SchemaIssue -> Tuple[Int, Int]:
         ref document = self._document.value()
-        var start = len(document.text)
+        var start = document.text_len()
         try:
-            document.reserve_text(_checked_add(start, len(name)))
-            document.text.extend(name)
+            document.extend_text(name)
         except error:
             raise SchemaIssue.backing(error)
         return start, len(name)
@@ -396,7 +389,7 @@ struct PreparedJsonDocument(Movable):
             raise SchemaIssue(SchemaIssueKind.node_limit)
         if names.count() > 0 and self._policy.limits.depth < 2:
             raise SchemaIssue(SchemaIssueKind.depth_limit)
-        var text = len(self._document.value().text)
+        var text = self._document.value().text_len()
         var bytes = self._bytes
         try:
             for index in range(names.count()):
@@ -628,7 +621,7 @@ def _admit_document(
                 raise SchemaIssue.limit(SchemaResource.RepresentationChecks)
             raise SchemaIssue.backing(error)
     document.value().used = 0
-    document.value().text.clear()
+    document.value().clear_text()
     return PreparedJsonDocument(
         _DocumentLease(document^, None), publication^, policy, 0, writer^
     )
@@ -806,7 +799,7 @@ __extension PreparedJsonParserPool:
             JsonWriterPolicy(policy.limits.bytes, policy.limits.depth)
         )
         document.value().used = 0
-        document.value().text.clear()
+        document.value().clear_text()
         return PreparedJsonParseReservation(
             PreparedJsonDocument(
                 _DocumentLease(document^, None),

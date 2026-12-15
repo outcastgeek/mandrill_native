@@ -13,6 +13,7 @@ from ..pub_sub import (
 from ..pub_sub_capacity import PubSubMemoryCapacity, native_count
 from ..notification import Notification
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -91,17 +92,17 @@ struct PubSubConstruction[T: Movable & Deinitable](
                 Partition[_Hubs](
                     instances,
                     size_of[_Hub[Self.T]](),
-                    max(64, align_of[_Hub[Self.T]]()),
+                    max(CACHE_LINE_ALIGNMENT, align_of[_Hub[Self.T]]()),
                 )
             )
             var metadata_region = plan.partition(
-                Partition[_Metadata](records, width, 64)
+                Partition[_Metadata](records, width, CACHE_LINE_ALIGNMENT)
             )
             var event_region = plan.partition(
                 Partition[_Events](
                     event_count,
                     size_of[Notification](),
-                    max(64, align_of[Notification]()),
+                    max(CACHE_LINE_ALIGNMENT, align_of[Notification]()),
                 )
             )
             var metadata = metadata_region^._seal_backing()

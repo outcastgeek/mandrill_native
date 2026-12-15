@@ -1,7 +1,6 @@
 """Caller-owned regional effect_tokio runtime capability and 0%-CPU outer Effect runner."""
 
 from std.ffi import c_size_t
-from std.utils.lock import BlockingScopedLock, BlockingSpinLock
 from effect import (
     Effect,
     Exit,
@@ -11,17 +10,14 @@ from effect import (
     MemoryError,
     Outcome,
     PreparedMemory,
-    RawEffectOperation,
     Refusal,
     RegionAllocator,
-    RunDriver,
-    RunObserver,
     SharedSlot,
     classify,
-    start_raw_effect,
 )
 from effect.memory.frames import RunFrames
-from effect.memory.storage import ReturnWaker
+from effect.memory.storage import Reservation
+from effect.runtime.ffi_runner import run_ffi_effect_exit
 from effect.core.capture import UnsafeAuditedCapture
 from .config import AsgiRustSegmentBudget, AsgiTokioConfig
 from .errors import AsgiError
@@ -32,20 +28,17 @@ from .ffi import (
     CAsgiRustMemoryReport,
     CAsgiRustSegmentBudget,
     CAsgiTokioConfig,
-    CAsgiWakeFn,
     ffi_run_mojo_effect_blocking,
     ffi_tokio_runtime_create,
     ffi_tokio_runtime_destroy,
     ffi_tokio_runtime_is_cancelled,
     ffi_tokio_runtime_memory_report,
     ffi_tokio_runtime_request_cancel,
+    ffi_tokio_runtime_shared_handle,
 )
 from .memory import (
     AsgiRustMemorySnapshot,
     export_region_allocator,
-    pin_in_memory,
-    pinned_ptr,
-    unpin_and_drop,
 )
 
 
@@ -89,8 +82,24 @@ struct AsgiTokioRuntime(Movable, UnsafeAuditedCapture):
     ) raises AsgiError -> Self:
         """Create the regional Rust+Tokio+Effect root strictly inside `rust_segment_allocator`.
         """
+        if (
+            not tokio_cfg.is_valid()
+            or budget.total_segment_bytes <= 0
+            or budget.alignment <= 0
+            or (budget.alignment & (budget.alignment - 1)) != 0
+            or budget.host_meta_bytes < 0
+            or budget.tokio_bytes < 0
+            or budget.requests_bytes < 0
+            or budget.bodies_bytes < 0
+            or budget.websocket_bytes < 0
+            or budget.bridge_bytes < 0
+            or budget.optional_process_bytes < 0
+        ):
+            raise AsgiError.config()
+        var owner_reservation: Reservation[_TokioRuntimeOwner]
         var vtable: CAsgiAllocatorVTable
         try:
+            owner_reservation = control_memory.reserve[_TokioRuntimeOwner]()
             vtable = export_region_allocator(
                 rust_segment_allocator, control_memory
             )
@@ -107,22 +116,23 @@ struct AsgiTokioRuntime(Movable, UnsafeAuditedCapture):
         if raw_rt == c_size_t(0) or status != ASGI_OK:
             raise AsgiError.from_status(status)
 
-        try:
-            var slot = (
-                control_memory.reserve[_TokioRuntimeOwner]()
-                .initialize(_TokioRuntimeOwner(raw_rt))
-                .share()
-            )
-            return Self(slot^)
-        except err:
-            ffi_tokio_runtime_destroy(raw_rt)
-            raise AsgiError.from_memory(err)
+        var slot = (
+            owner_reservation^.initialize(_TokioRuntimeOwner(raw_rt)).share()
+        )
+        return Self(slot^)
 
     def try_clone(self) raises MemoryError -> Self:
         return Self(self._owner.try_clone())
 
     def raw_handle(self) -> c_size_t:
         return self._owner.value().handle
+
+    def shared_tokio_handle(self) -> c_size_t:
+        """Clone a `SharedTokioHandle*` for sibling Rust bridges (`effect_sql`, `effect_otel`,
+        `effect_server_identity`, `effect_server_web`) so all packages share ONE Tokio pool.
+        Caller transfers ownership to the sibling bridge or frees via `mojo_bridge_shared_tokio_destroy`.
+        """
+        return ffi_tokio_runtime_shared_handle(self.raw_handle())
 
     def memory_report(self) raises AsgiError -> AsgiRustMemorySnapshot:
         """Snapshot the 7 physically disjoint partitions inside the Rust segment.
@@ -150,192 +160,8 @@ trait HasTokioRuntime(HasMemory):
 
 
 # ---------------------------------------------------------------------------
-# Cross-runtime wake helpers (shared by outer runner, host ops, tokio ops, driver)
+# 0%-Idle-CPU Outer Effect Runner (`effect.runtime.ffi_runner.run_ffi_effect_exit`)
 # ---------------------------------------------------------------------------
-
-
-struct _RustWakeSlot(Movable, UnsafeAuditedCapture):
-    """Pre-admitted wake target allowing Mojo `ReturnWaker` to wake Rust's `WakeBridge`.
-    """
-
-    var gate: BlockingSpinLock
-    var wake_ctx: c_size_t
-    var wake_fn: Optional[CAsgiWakeFn]
-
-    @staticmethod
-    def audit_capture():
-        pass
-
-    def __init__(
-        out self,
-        wake_ctx: c_size_t = c_size_t(0),
-        wake_fn: Optional[CAsgiWakeFn] = None,
-    ):
-        self.gate = BlockingSpinLock()
-        self.wake_ctx = wake_ctx
-        self.wake_fn = wake_fn
-
-    def set_target(mut self, wake_ctx: c_size_t, wake_fn: CAsgiWakeFn):
-        with BlockingScopedLock(self.gate):
-            self.wake_ctx = wake_ctx
-            self.wake_fn = wake_fn
-
-    def clear_target(mut self):
-        with BlockingScopedLock(self.gate):
-            self.wake_ctx = c_size_t(0)
-            self.wake_fn = None
-
-    def fire(self):
-        var ptr = Pointer[Self, MutUntrackedOrigin](
-            unsafe_from_address=Int(Pointer(to=self))
-        )
-        var ctx: c_size_t
-        var cb: Optional[CAsgiWakeFn]
-        with BlockingScopedLock(ptr[].gate):
-            ctx = ptr[].wake_ctx
-            cb = ptr[].wake_fn
-        if case .some(fn_ptr) = cb:
-            if ctx != c_size_t(0):
-                fn_ptr(ctx)
-
-
-def _notify_rust_wake_slot(slot: _RustWakeSlot):
-    slot.fire()
-
-
-struct _MojoWakeBox(Movable):
-    """Pinned inside consumer memory so Rust tasks wake Mojo's `ReturnWaker` cleanly.
-    """
-
-    var gate: BlockingSpinLock
-    var waker: Optional[ReturnWaker]
-
-    def __init__(out self, var waker: Optional[ReturnWaker] = None):
-        self.gate = BlockingSpinLock()
-        self.waker = waker^
-
-    def install(mut self, var waker: ReturnWaker):
-        var prev: Optional[ReturnWaker] = None
-        with BlockingScopedLock(self.gate):
-            if self.waker:
-                prev = self.waker.take()
-            self.waker = waker^
-        _ = prev^
-
-    def clear(mut self):
-        var prev: Optional[ReturnWaker] = None
-        with BlockingScopedLock(self.gate):
-            if self.waker:
-                prev = self.waker.take()
-        _ = prev^
-
-    def fire(mut self):
-        var target: Optional[ReturnWaker] = None
-        with BlockingScopedLock(self.gate):
-            if self.waker:
-                target = self.waker.take()
-        if case .some(ref w) = target:
-            w.notify()
-        _ = target^
-
-
-def _wake_mojo_from_rust(ctx: c_size_t) abi("C"):
-    if ctx == c_size_t(0):
-        return
-    var box = pinned_ptr[_MojoWakeBox](ctx)
-    box[].fire()
-
-
-# ---------------------------------------------------------------------------
-# 0%-Idle-CPU Outer Effect Runner (`effect_tokio::RuntimeOwner::block_on`)
-# ---------------------------------------------------------------------------
-
-
-struct _OuterDriverState[
-    A: Movable & Deinitable,
-    E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
-](Movable):
-    var driver: RunDriver[RawEffectOperation[Self.A, Self.E, Self.R]]
-    var wake_slot: SharedSlot[_RustWakeSlot]
-
-    def __init__(
-        out self,
-        var driver: RunDriver[RawEffectOperation[Self.A, Self.E, Self.R]],
-        var wake_slot: SharedSlot[_RustWakeSlot],
-    ):
-        self.driver = driver^
-        self.wake_slot = wake_slot^
-
-    def __deinit__(deinit self):
-        self.wake_slot._unsafe_mut_pointer()[].clear_target()
-        _ = self.driver^
-        _ = self.wake_slot^
-
-
-def _outer_install_waker[
-    A: Movable & Deinitable,
-    E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
-](raw_drv: c_size_t, wake_ctx: c_size_t, wake_fn: CAsgiWakeFn) abi("C"):
-    if raw_drv == c_size_t(0):
-        return
-    var state = pinned_ptr[_OuterDriverState[A, E, R]](raw_drv)
-    state[].wake_slot._unsafe_mut_pointer()[].set_target(wake_ctx, wake_fn)
-    try:
-        var waker = ReturnWaker.from_shared[
-            _RustWakeSlot, _notify_rust_wake_slot
-        ](state[].wake_slot.try_clone())
-        _ = state[].driver.register_waker(waker^)
-    except:
-        pass
-
-
-def _outer_poll[
-    A: Movable & Deinitable,
-    E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
-](raw_drv: c_size_t) abi("C") -> Int32:
-    if raw_drv == c_size_t(0):
-        return ASGI_OK
-    var state = pinned_ptr[_OuterDriverState[A, E, R]](raw_drv)
-    # Advance cooperative Mojo graph steps until either settled or natively parked.
-    for _ in range(128):
-        if state[].driver.poll():
-            return ASGI_OK
-        if state[].driver.wake_armed():
-            try:
-                var waker = ReturnWaker.from_shared[
-                    _RustWakeSlot, _notify_rust_wake_slot
-                ](state[].wake_slot.try_clone())
-                _ = state[].driver.register_waker(waker^)
-            except:
-                state[].wake_slot.value().fire()
-            return ASGI_PENDING
-        if state[].driver.native_suspended():
-            return ASGI_PENDING
-    # Still making cooperative progress after 128 quantums: yield back to Tokio cleanly.
-    state[].wake_slot.value().fire()
-    return ASGI_PENDING
-
-
-def _outer_cancel[
-    A: Movable & Deinitable,
-    E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
-](raw_drv: c_size_t) abi("C"):
-    if raw_drv == c_size_t(0):
-        return
-    var state = pinned_ptr[_OuterDriverState[A, E, R]](raw_drv)
-    state[].driver.request_cancel()
-
-
-def _outer_destroy[
-    A: Movable & Deinitable,
-    E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
-](raw_drv: c_size_t) abi("C"):
-    unpin_and_drop[_OuterDriverState[A, E, R]](raw_drv)
 
 
 def run_effect_exit[
@@ -351,7 +177,7 @@ def run_effect_exit[
 ) -> Exit[A, E]:
     """Drive ANY outer `Effect[A, E, R]` on `effect_tokio::RuntimeOwner::block_on`.
 
-    Parks at 0% idle CPU with zero Mojo coroutine frames and preserves raw `Exit[A, E]`.
+    Delegates directly to `effect.runtime.ffi_runner.run_ffi_effect_exit`.
     """
     var rt_keepalive: AsgiTokioRuntime
     var control_mem: PreparedMemory
@@ -366,58 +192,16 @@ def run_effect_exit[
             FailureReason[E].refused(Refusal.from_memory(err))
         )
     var rt_handle = rt_keepalive.raw_handle()
-
-    var wake_slot: SharedSlot[_RustWakeSlot]
-    try:
-        wake_slot = (
-            control_mem.reserve[_RustWakeSlot]()
-            .initialize(_RustWakeSlot())
-            .share()
-        )
-    except err:
-        _ = program^
-        _ = environment^
-        _ = frames^
-        return Exit[A, E].failure(
-            FailureReason[E].refused(Refusal.from_memory(err))
-        )
-
-    var started = start_raw_effect(
-        program^, environment^, wake=True, frames=frames^
-    )
-    var driver: RunDriver[RawEffectOperation[A, E, R]]
-    var observer: RunObserver[A, FailureReason[E]]
-    try:
-        driver, observer = started^.take()
-    except reason:
-        return Exit[A, E].failure(reason^)
-
-    var raw_drv: c_size_t
-    try:
-        raw_drv = pin_in_memory[_OuterDriverState[A, E, R]](
-            control_mem,
-            _OuterDriverState[A, E, R](driver^, wake_slot^),
-        )
-    except err:
-        return Exit[A, E].failure(
-            FailureReason[E].refused(Refusal.from_memory(err))
-        )
-
-    _ = ffi_run_mojo_effect_blocking(
-        rt_handle,
-        raw_drv,
-        _outer_poll[A, E, R],
-        _outer_cancel[A, E, R],
-        _outer_destroy[A, E, R],
-        _outer_install_waker[A, E, R],
-    )
-
-    var settled = observer.poll()
-    _ = observer^
+    var exit = run_ffi_effect_exit[
+        A,
+        E,
+        R,
+        ffi_run_mojo_effect_blocking,
+        ASGI_OK,
+        ASGI_PENDING,
+    ](rt_handle, control_mem, program^, environment^, frames=frames^)
     _ = rt_keepalive^
-    if settled:
-        return settled.take()
-    return Exit[A, E].failure(FailureReason[E].interrupted())
+    return exit^
 
 
 def run_effect[

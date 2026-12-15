@@ -24,7 +24,7 @@ mod collection;
 mod configuration;
 /// Stable-address typed frame storage and phased runtime payload retirement.
 mod frame;
-pub(crate) use frame::WeakFrameValue;
+pub use frame::WeakFrameValue;
 /// Region-backed fixed identity index.
 mod index;
 /// Owned native raw allocation capabilities and matching release callbacks.

@@ -7,11 +7,11 @@
 //! sections in the source order; definition assembly resolves detail render props,
 //! alternate-language links and the management edit/delete targets before delegating.
 
-use effect::{Effect, effect, effect_ref, effect_sync};
+use effect::{Effect, effect, effect_map_error, effect_ref, effect_sync};
 use effect_server::Request;
 
 use crate::definitions::{ResourceKind, SharedMap};
-use crate::queries::{ResourceDetailQuery, first_non_blank};
+use crate::queries::{QueryError, ResourceDetailQuery, first_non_blank};
 use crate::routing::optional_route_path;
 
 use super::contracts::{
@@ -66,7 +66,7 @@ pub fn build_resource_detail_frame<E, R>(
     options: FrameBuilderOptions<E, R>,
 ) -> Effect<ResourceDetailFrame, E, R>
 where
-    E: Send + 'static,
+    E: From<QueryError> + Send + 'static,
     R: Send + Sync + 'static,
 {
     let queries = options.queries;
@@ -88,7 +88,10 @@ where
         let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let query_program = queries.as_ref().map_or_else(|| effect_sync! {
             body { ResourceDetailQuery::default() }
-        }, |source| source.detail_query::<E, R>(&request, &kind));
+        }, |source| effect_map_error! {
+            program: source.detail_query::<R>(&request, &kind),
+            map: E::from,
+        });
         let query = query_program?;
         let render_program = rendering.as_ref().map(|source| source(&request, &kind, query));
         let page_vm = match render_program {
@@ -120,7 +123,7 @@ pub fn build_resource_detail_page<E, R>(
     options: PageBuilderOptions<E, R>,
 ) -> Effect<PageVM, E, R>
 where
-    E: Send + 'static,
+    E: From<QueryError> + Send + 'static,
     R: Send + Sync + 'static,
 {
     let frames = options.frames;
@@ -185,7 +188,7 @@ pub fn build_definition_detail_page<E, R>(
     options: DefinitionResourcePageBuilderOptions<E, R>,
 ) -> Effect<PageVM, E, R>
 where
-    E: Send + 'static,
+    E: From<QueryError> + Send + 'static,
     R: Send + Sync + 'static,
 {
     let request = match request.try_clone() {
@@ -310,8 +313,9 @@ where
 
 /// Pair the flat route parameter names and values for the path builder.
 fn detail_params(values: &[String]) -> Vec<(String, String)> {
-    let mut params = Vec::with_capacity(values.len() / 2);
-    for pair in values.as_chunks::<2>().0 {
+    let pairs = values.as_chunks::<2>().0;
+    let mut params = Vec::with_capacity(pairs.len());
+    for pair in pairs {
         let Some(name) = pair.first() else {
             continue;
         };
@@ -323,6 +327,7 @@ fn detail_params(values: &[String]) -> Vec<(String, String)> {
     params
 }
 
+/// Replace a detail page's title when a non-empty override is provided.
 fn page_with_current_title(page: PageVM, current_title: String) -> PageVM {
     let mut page = page;
     if !current_title.is_empty() {

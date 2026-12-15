@@ -3,6 +3,123 @@
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 
+/// Take an optional `storage` field when supplied by the caller.
+fn take_storage(fields: &mut crate::domain_expand::Fields) -> syn::Result<Option<TokenStream>> {
+    if fields.contains("storage") {
+        Ok(Some(fields.take("storage")?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Expand lifecycle and server-hook modes of `otel!`.
+fn expand_lifecycle(
+    mode: &str,
+    mut fields: crate::domain_expand::Fields,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
+    if mode == "close" {
+        let storage = take_storage(&mut fields)?;
+        let source = fields.transform("source", |value, _| Ok(quote!(&(#value))))?;
+        let output = storage.map_or_else(
+            || quote!((#source).close()),
+            |storage| quote!((#source).close(#storage)),
+        );
+        return fields.finish(output);
+    }
+    if mode == "install_request_hooks" {
+        let hooks = fields.transform("hooks", |value, _| Ok(quote!(&(#value))))?;
+        let server = fields.take("server")?;
+        let propagation = fields.take("propagation")?;
+        return fields.finish(quote!((#hooks).install(#server, #propagation)));
+    }
+    if mode == "start" {
+        let factories = fields.take("factories")?;
+        let shutdown = fields.take("shutdown")?;
+        return fields.finish(quote!(#path::OwnedProviders::start(#factories, #shutdown)));
+    }
+    if mode == "start_prepared" {
+        let storage = fields.take("storage")?;
+        let prepared = fields.take("prepared")?;
+        let shutdown = fields.take("shutdown")?;
+        return fields
+            .finish(quote!(#path::PreparedOwnedProviders::start(#storage, #prepared, #shutdown)));
+    }
+    let scope = fields.take("scope")?;
+    let factories = fields.take("factories")?;
+    let shutdown = fields.take("shutdown")?;
+    let on_error = fields.role("on_error", 1, crate::domain_expand::BodyCategory::Native)?;
+    fields.finish(
+        quote!(#path::OwnedProviders::acquire_with_error(#scope, #factories, #shutdown, #on_error)),
+    )
+}
+
+/// Expand context, attribute, tag, log, and event signal modes of `otel!`.
+fn expand_signal(
+    mode: &str,
+    mut fields: crate::domain_expand::Fields,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
+    if mode == "current_context" {
+        let output = take_storage(&mut fields)?.map_or_else(
+            || quote!(#path::Otel::current_context()),
+            |storage| quote!(#path::Otel::current_context_in(#storage)),
+        );
+        return fields.finish(output);
+    }
+    if mode == "envelope" {
+        let storage = take_storage(&mut fields)?;
+        let context = fields.take("context")?;
+        let program = fields.take("program")?;
+        let output = storage.map_or_else(
+            || quote!(#path::Otel::envelope(#context, #program)),
+            |storage| quote!(#path::Otel::envelope_in(#storage, #context, #program)),
+        );
+        return fields.finish(output);
+    }
+    if mode == "tag" || mode == "attribute" {
+        let storage = take_storage(&mut fields)?;
+        let key = fields.take("key")?;
+        let value = fields.take("value")?;
+        let output = storage.map_or_else(
+            || {
+                let method = proc_macro2::Ident::new(mode, Span::mixed_site());
+                quote!(#path::Otel::#method(#key, #value))
+            },
+            |storage| {
+                let method = proc_macro2::Ident::new(&format!("{mode}_in"), Span::mixed_site());
+                quote!(#path::Otel::#method(#storage, #key, #value))
+            },
+        );
+        return fields.finish(output);
+    }
+    if mode == "log" {
+        let storage = take_storage(&mut fields)?;
+        let level = fields.take("level")?;
+        let message = fields.take("message")?;
+        let output = storage.map_or_else(
+            || quote!(#path::Otel::log(#level, #message)),
+            |storage| quote!(#path::Otel::log_in(#storage, #level, #message)),
+        );
+        return fields.finish(output);
+    }
+    let storage = take_storage(&mut fields)?;
+    let name = fields.take("name")?;
+    let output = match (storage, fields.contains("attributes")) {
+        (Some(storage), true) => {
+            let attributes = fields.take("attributes")?;
+            quote!(#path::Otel::event_with_in(#storage, #name, #attributes))
+        }
+        (Some(storage), false) => quote!(#path::Otel::event_in(#storage, #name)),
+        (None, true) => {
+            let attributes = fields.take("attributes")?;
+            quote!(#path::Otel::event_with(#name, #attributes))
+        }
+        (None, false) => quote!(#path::Otel::event(#name)),
+    };
+    fields.finish(output)
+}
+
 /// Validate D01 fields and lower inline binds using the extension's Effect export.
 ///
 /// Configuration expressions evaluate once in written order. `body { ... }`
@@ -35,53 +152,23 @@ pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
         "span",
     )?;
     let mut fields = input.fields;
-    if mode == "current_context" {
-        return fields.finish(quote!(#path::Otel::current_context()));
+    if matches!(
+        mode.as_str(),
+        "close" | "install_request_hooks" | "start" | "start_prepared" | "acquire"
+    ) {
+        return expand_lifecycle(&mode, fields, &path);
     }
-    if mode == "envelope" {
-        let context = fields.take("context")?;
-        let program = fields.take("program")?;
-        return fields.finish(quote!(#path::Otel::envelope(#context, #program)));
+    if matches!(
+        mode.as_str(),
+        "current_context" | "envelope" | "tag" | "attribute" | "log" | "event"
+    ) {
+        return expand_signal(&mode, fields, &path);
     }
-    if mode == "close" {
-        let source = fields.transform("source", |value, _| Ok(quote!(&(#value))))?;
-        return fields.finish(quote!((#source).close()));
-    }
-    if mode == "install_request_hooks" {
-        let hooks = fields.transform("hooks", |value, _| Ok(quote!(&(#value))))?;
-        let server = fields.take("server")?;
-        let propagation = fields.take("propagation")?;
-        return fields.finish(quote!((#hooks).install(#server, #propagation)));
-    }
-    if mode == "start" || mode == "start_prepared" {
-        let shutdown = fields.take("shutdown")?;
-        let output = if mode == "start" {
-            let factories = fields.take("factories")?;
-            quote!(#path::OwnedProviders::start(#factories, #shutdown))
-        } else {
-            let prepared = fields.take("prepared")?;
-            quote!(#path::PreparedOwnedProviders::start(#prepared, #shutdown))
-        };
-        return fields.finish(output);
-    }
-    if mode == "acquire" {
-        let scope = fields.take("scope")?;
-        let factories = fields.take("factories")?;
-        let shutdown = fields.take("shutdown")?;
-        let on_error = fields.role("on_error", 1, crate::domain_expand::BodyCategory::Native)?;
-        return fields.finish(quote!(#path::OwnedProviders::acquire_with_error(#scope, #factories, #shutdown, #on_error)));
-    }
-    if mode == "tag" || mode == "attribute" {
-        let key = fields.take("key")?;
-        let value = fields.take("value")?;
-        let method = proc_macro2::Ident::new(&mode, Span::mixed_site());
-        return fields.finish(quote!(#path::Otel::#method(#key, #value)));
-    }
-    if mode == "log" {
-        let level = fields.take("level")?;
-        let message = fields.take("message")?;
-        return fields.finish(quote!(#path::Otel::log(#level, #message)));
-    }
+    let storage = if mode == "instrumented_span" {
+        None
+    } else {
+        take_storage(&mut fields)?
+    };
     let name = fields.take("name")?;
     if mode == "instrumented_span" {
         let core = quote!(#path::__private::effect);
@@ -96,21 +183,13 @@ pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
             quote!(#path::__private::tracing_span(#name, #program, #select)),
         );
     }
-    if mode == "event" {
-        let output = if fields.contains("attributes") {
-            let attributes = fields.take("attributes")?;
-            quote!(#path::Otel::event_with(#name, #attributes))
-        } else {
-            quote!(#path::Otel::event(#name))
-        };
-        return fields.finish(output);
-    }
-    span(fields, &name, &path)
+    span(fields, storage.as_ref(), &name, &path)
 }
 
 /// Construct an instrumented span from the selected name, options and body callback.
 fn span(
     mut fields: crate::domain_expand::Fields,
+    storage: Option<&TokenStream>,
     name: &TokenStream,
     path: &TokenStream,
 ) -> syn::Result<TokenStream> {
@@ -158,5 +237,13 @@ fn span(
     } else {
         quote!(::std::vec::Vec::new())
     };
-    fields.finish(quote!(#path::Otel::span(#name, #path::SpanOptions { kind: #kind, parent: #parent, attributes: #attributes, links: #links }, #body)))
+    let output = storage.map_or_else(
+        || {
+            quote!(#path::Otel::span(#name, #path::SpanOptions { kind: #kind, parent: #parent, attributes: #attributes, links: #links }, #body))
+        },
+        |storage| {
+            quote!(#path::Otel::span_in(#storage, #name, #path::SpanOptions { kind: #kind, parent: #parent, attributes: #attributes, links: #links }, #body))
+        },
+    );
+    fields.finish(output)
 }

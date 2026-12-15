@@ -68,13 +68,12 @@ pub use self::form::{
     media_asset_form_input_from_record, media_asset_form_input_from_request,
 };
 pub use self::model::{
-    ContentMediaAttachmentStore, DEFAULT_MEDIA_LIBRARY_PAGE_SIZE, MEDIA_KIND_DOCUMENT,
-    MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO, MEDIA_SORT_ALPHA, MEDIA_SORT_NEWEST, MEDIA_SORT_OLDEST,
-    MEDIA_SOURCE_KIND_EMBED, MEDIA_SOURCE_KIND_REMOTE, MEDIA_SOURCE_KIND_UPLOAD,
-    MEDIA_STATUS_ARCHIVED, MEDIA_STATUS_DRAFT, MEDIA_STATUS_READY, MediaAssetEditUrl,
-    MediaAssetFormInput, MediaAssetIdGenerator, MediaAssetListResult, MediaAssetNowUnix,
-    MediaAssetRecord, MediaAssetStore, MediaAssetURLResolver, MediaStoreAttachmentOptions,
-    PreparedMediaAttachmentStoreRecord,
+    ContentMediaAttachmentStore, MEDIA_KIND_DOCUMENT, MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO,
+    MEDIA_SORT_ALPHA, MEDIA_SORT_NEWEST, MEDIA_SORT_OLDEST, MEDIA_SOURCE_KIND_EMBED,
+    MEDIA_SOURCE_KIND_REMOTE, MEDIA_SOURCE_KIND_UPLOAD, MEDIA_STATUS_ARCHIVED, MEDIA_STATUS_DRAFT,
+    MEDIA_STATUS_READY, MediaAssetEditUrl, MediaAssetFormInput, MediaAssetIdGenerator,
+    MediaAssetListResult, MediaAssetNowUnix, MediaAssetRecord, MediaAssetStore,
+    MediaAssetURLResolver, MediaStoreAttachmentOptions, PreparedMediaAttachmentStoreRecord,
 };
 pub use self::normalize::{
     apply_media_asset_form_record, media_looks_renderable_as_image, normalize_media_asset_ids,
@@ -85,18 +84,21 @@ pub use self::normalize::{
     prepare_record_for_update, record_from_form, resolve_media_asset_form_provider,
     resolve_media_provider, validate_media_asset_url,
 };
+pub(crate) use self::normalize::{prepare_record_for_create_sync, prepare_record_for_update_sync};
 
 /// Project shortcode assets in their stored order.
-#[must_use]
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::Overflow`] if an item index exceeds `i64::MAX`.
 pub fn media_shortcode_items_from_result(
     result: Option<&MediaAssetListResult>,
     role: &str,
     image_kind: &str,
     resolve: Option<&MediaAssetURLResolver>,
     edit_url: &(dyn Fn(&MediaAssetRecord) -> String + Send + Sync),
-) -> Vec<MediaAttachmentFormItem> {
+) -> Result<Vec<MediaAttachmentFormItem>, crate::media::MediaError> {
     let Some(result) = result else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut items = Vec::with_capacity(result.items.len());
     for (index, asset) in result.items.iter().enumerate() {
@@ -117,11 +119,11 @@ pub fn media_shortcode_items_from_result(
             &edit_url(asset),
             image_kind,
             resolve,
-        ) {
+        )? {
             items.push(item);
         }
     }
-    items
+    Ok(items)
 }
 
 /// Resolve an asset's primary URL.
@@ -200,12 +202,14 @@ pub fn media_asset_display_name(asset: &MediaAssetRecord) -> InputBytes {
 
 /// Build one presented attachment item from an asset and an attachment row.
 ///
-/// A blank trimmed asset identity yields [`None`]. Every text field is trimmed, the
+/// A blank trimmed asset identity yields `Ok(None)`. Every text field is trimmed, the
 /// resolved URLs use the supplied resolver, the title and alternative text use the
 /// existing first-nonblank precedence, and the shortcode text is derived from the
 /// asset identity and stored role. A blank row identity receives
 /// `<asset identity>-<index>` as its form key.
-#[must_use]
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::Overflow`] if `index` exceeds `i64::MAX`.
 pub fn media_attachment_form_item_from_records(
     index: usize,
     asset: &MediaAssetRecord,
@@ -213,13 +217,15 @@ pub fn media_attachment_form_item_from_records(
     edit_url: &str,
     image_kind: &str,
     resolve: Option<&MediaAssetURLResolver>,
-) -> Option<MediaAttachmentFormItem> {
+) -> Result<Option<MediaAttachmentFormItem>, crate::media::MediaError> {
     if asset.id.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
+    let position = i64::try_from(index)
+        .map_err(|_| crate::media::MediaError::Overflow("attachment position"))?;
     let mut item = MediaAttachmentFormItem {
         key: attachment.id.trim(),
-        position: i64::try_from(index).unwrap_or(i64::MAX),
+        position,
         asset_id: asset.id.trim().to_owned().into(),
         kind: asset.kind.trim().to_owned(),
         role: attachment.role.trim(),
@@ -245,7 +251,7 @@ pub fn media_attachment_form_item_from_records(
     if item.key.is_empty() {
         item.key = InputBytes::from([asset.id.as_bytes(), format!("-{index}").as_bytes()].concat());
     }
-    Some(item)
+    Ok(Some(item))
 }
 
 /// List one owner's stored attachments as presented items.
@@ -528,25 +534,81 @@ fn first_non_blank(values: &[InputBytes]) -> InputBytes {
         .iter()
         .map(InputBytes::trim)
         .find(|v| !v.is_empty())
-        .unwrap_or_default()
+        .unwrap_or_else(InputBytes::default)
+}
+
+/// Check whether a character counts as a word character for shortcode boundaries.
+fn is_shortcode_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// Extract the last quoted `id="..."` value inside a `[media ...]` shortcode body.
+fn extract_media_shortcode_id(body: &str) -> Option<&str> {
+    let bytes = body.as_bytes();
+    let mut found = None;
+    let mut offset = 0usize;
+    while offset + 4 <= bytes.len() {
+        let is_id_attr = bytes
+            .get(offset..offset + 4)
+            .is_some_and(|window| window.eq_ignore_ascii_case(b"id=\""));
+        if is_id_attr {
+            let preceded_by_word = body
+                .get(..offset)
+                .and_then(|prefix| prefix.chars().next_back())
+                .is_none_or(is_shortcode_word_char);
+            if !preceded_by_word {
+                let value_start = offset + 4;
+                if let Some(rel_end) = body.get(value_start..).and_then(|rest| rest.find('"')) {
+                    let value = body.get(value_start..value_start + rel_end)?;
+                    if !value.is_empty() {
+                        found = Some(value);
+                    }
+                }
+            }
+        }
+        offset += 1;
+    }
+    found
 }
 
 /// Collect asset identities embedded in media shortcodes.
 #[must_use]
 pub fn media_shortcode_asset_ids(content: &str) -> std::collections::BTreeSet<String> {
-    static PATTERN: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
-        std::sync::LazyLock::new(|| {
-            regex::Regex::new(r#"(?i)\[media[^\]]*\bid="([^"]+)"[^\]]*\]"#)
-        });
-    let Ok(pattern) = PATTERN.as_ref() else {
-        return std::collections::BTreeSet::new();
-    };
-    pattern
-        .captures_iter(content)
-        .filter_map(|capture| capture.get(1))
-        .map(|value| value.as_str().trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .collect()
+    const PREFIX: &[u8] = b"[media";
+    let bytes = content.as_bytes();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut cursor = 0usize;
+    while let Some(rel_open) = bytes
+        .get(cursor..)
+        .and_then(|rest| rest.iter().position(|byte| *byte == b'['))
+    {
+        let open = cursor + rel_open;
+        let body_start = open + PREFIX.len();
+        let matches_prefix = bytes
+            .get(open..body_start)
+            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX));
+        if !matches_prefix {
+            cursor = open + 1;
+            continue;
+        }
+        let Some(rel_close) = bytes
+            .get(body_start..)
+            .and_then(|rest| rest.iter().position(|byte| *byte == b']'))
+        else {
+            break;
+        };
+        let close = body_start + rel_close;
+        if let Some(body) = content.get(body_start..close)
+            && let Some(raw_id) = extract_media_shortcode_id(body)
+        {
+            let trimmed = raw_id.trim();
+            if !trimmed.is_empty() {
+                ids.insert(trimmed.to_owned());
+            }
+        }
+        cursor = close + 1;
+    }
+    ids
 }
 /// Render the full-width embedded media shortcode.
 #[must_use]
@@ -568,9 +630,9 @@ pub(crate) fn media_action_url_root_id(raw: &str) -> String {
     let query = raw
         .split('#')
         .next()
-        .unwrap_or_default()
+        .map_or("", |value| value)
         .split_once('?')
-        .map_or_default(|(_, query)| query);
+        .map_or("", |(_, query)| query);
     let values = effect_server::decode_url_encoded_pairs_partial(query.as_bytes());
     values
         .values

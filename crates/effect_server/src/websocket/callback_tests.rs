@@ -75,6 +75,7 @@ fn upgrade_admission_is_bounded_and_reusable_without_global_allocation()
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn selected_policy_group_is_inert_checked_and_released_with_last_alias()
 -> Result<(), Box<dyn std::error::Error>> {
     let region = RegionId(0);

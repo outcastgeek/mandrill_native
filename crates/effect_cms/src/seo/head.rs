@@ -8,9 +8,9 @@
 //!
 //! # Details
 //!
-//! - Simple tags are emitted exactly when their value is not empty, without trimming.
+//! - Simple tags (including `twitter:card`) are emitted only when their value is not empty,
+//!   without trimming or substituting hidden defaults.
 //! - The keyword list is emitted when it has at least one entry, joined with `, `.
-//! - An empty Twitter card falls back to `summary_large_image`.
 //! - A supplied Open Graph or Twitter tag is emitted only when its content and its
 //!   name/property are both non-empty. An extra tag uses its name first and its
 //!   property only when the name is empty.
@@ -76,8 +76,6 @@ pub fn seo_head(seo: &SEOProps) -> Markup {
         }
         @if !seo.twitter_card.is_empty() {
             meta name="twitter:card" content=(seo.twitter_card);
-        } @else {
-            meta name="twitter:card" content="summary_large_image";
         }
         @if !seo.title.is_empty() {
             meta name="twitter:title" content=(seo.title);

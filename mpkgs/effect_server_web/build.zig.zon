@@ -1,0 +1,10 @@
+.{
+    .name = .effect_server_web_build,
+    .fingerprint = 0x9788ab73b0cf6ef5,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "rust", "include" },
+}

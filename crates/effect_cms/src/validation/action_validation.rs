@@ -33,6 +33,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use effect::memory::MemoryError;
@@ -51,8 +52,8 @@ use crate::definitions::{
 };
 use crate::forms::PreparedMergedForms;
 use crate::queries::{
-    PreparedDetailLimits, PreparedListLimits, QueryService, ResourceDetailQuery, ResourceListQuery,
-    check_request_bytes,
+    PreparedDetailLimits, PreparedListLimits, QueryError, QueryService, ResourceDetailQuery,
+    ResourceListQuery, check_request_bytes,
 };
 
 use super::bindings::Options;
@@ -60,6 +61,17 @@ use super::result::{
     CODE_INVALID_QUERY, CODE_INVALID_REQUEST, CODE_UNSUPPORTED_ACTION, ValidationCode,
     ValidationResult, invalid_validation_result_from_error, success_validation_result,
 };
+
+/// Explicit URL-encoded body and encoded-segment bounds for action-validation form parsing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActionFormPolicy {
+    /// URL-encoded body byte, field-count, and value bounds.
+    pub urlencoded: ByteFormPolicy,
+    /// Maximum encoded query segments examined per request.
+    pub query_segments: NonZeroUsize,
+    /// Maximum encoded URL-encoded body segments examined per request.
+    pub body_segments: NonZeroUsize,
+}
 
 /// A validation workflow contract failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,6 +85,23 @@ pub enum ActionValidationError {
     InvalidRequest(
         /// Diagnostic detail describing the malformed request.
         String,
+    ),
+    /// Encoded query segment count exceeded the caller-configured policy limit.
+    QuerySegmentLimitExceeded {
+        /// Observed encoded query segment count.
+        observed: usize,
+        /// Caller-configured maximum query segment count.
+        limit: NonZeroUsize,
+    },
+    /// Encoded URL-encoded body segment count exceeded the caller-configured policy limit.
+    BodySegmentLimitExceeded {
+        /// Caller-configured maximum body segment count.
+        limit: NonZeroUsize,
+    },
+    /// List or detail query admission violated an explicit limit or memory bound.
+    Query(
+        /// Underlying query admission refusal.
+        QueryError,
     ),
     /// An action the definition does not declare.
     UnsupportedAction(
@@ -99,10 +128,20 @@ impl ActionValidationError {
 }
 
 impl fmt::Display for ActionValidationError {
+    /// Format the action-validation contract failure for display.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownResource(error) => fmt::Display::fmt(error, formatter),
             Self::InvalidRequest(detail) => write!(formatter, "{ERR_INVALID_REQUEST}: {detail}"),
+            Self::QuerySegmentLimitExceeded { observed, limit } => write!(
+                formatter,
+                "{ERR_INVALID_REQUEST}: parse form: query segment count {observed} exceeds configured limit {limit}"
+            ),
+            Self::BodySegmentLimitExceeded { limit } => write!(
+                formatter,
+                "{ERR_INVALID_REQUEST}: parse form: body segment count exceeds configured limit {limit}"
+            ),
+            Self::Query(error) => write!(formatter, "{ERR_INVALID_REQUEST}: {error}"),
             Self::UnsupportedAction(action) => {
                 write!(formatter, "{ERR_UNSUPPORTED_ACTION}: {action}")
             }
@@ -116,7 +155,21 @@ impl fmt::Display for ActionValidationError {
     }
 }
 
-impl Error for ActionValidationError {}
+impl Error for ActionValidationError {
+    /// Expose the underlying resource-lookup or query admission error when present.
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::UnknownResource(error) => Some(error),
+            Self::Query(error) => Some(error),
+            Self::InvalidRequest(_)
+            | Self::QuerySegmentLimitExceeded { .. }
+            | Self::BodySegmentLimitExceeded { .. }
+            | Self::UnsupportedAction(_)
+            | Self::UnsupportedFilter(_)
+            | Self::InvalidFilter(_) => None,
+        }
+    }
+}
 
 /// The cause of a rejected validation outcome.
 #[derive(Clone, Debug)]
@@ -137,6 +190,7 @@ impl<E> fmt::Display for ActionValidationCause<E>
 where
     E: fmt::Display,
 {
+    /// Format the underlying contract or consumer rejection cause.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Contract(error) => fmt::Display::fmt(error, formatter),
@@ -149,6 +203,7 @@ impl<E> Error for ActionValidationCause<E>
 where
     E: Error + 'static,
 {
+    /// Expose the wrapped contract or consumer error as the error source.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Contract(error) => Some(error),
@@ -160,7 +215,9 @@ where
 /// An accepted action input.
 #[derive(Clone)]
 pub struct ActionValidationAccepted {
+    /// Handle retaining the accepted command input.
     input: CommandInputHandle,
+    /// Accepted validation result projection.
     result: ValidationResult,
 }
 
@@ -177,6 +234,7 @@ impl ActionValidationAccepted {
         &self.result
     }
 
+    /// Decompose the accepted outcome into its command input handle and result.
     fn into_parts(self) -> (CommandInputHandle, ValidationResult) {
         (self.input, self.result)
     }
@@ -185,8 +243,11 @@ impl ActionValidationAccepted {
 /// A rejected action input.
 #[derive(Clone)]
 pub struct ActionValidationRejected<E> {
+    /// Parsed command-input identity when decoding completed before rejection.
     input: Option<CommandInputHandle>,
+    /// Invalid-form validation result projection.
     result: ValidationResult,
+    /// Original contract or consumer failure responsible for rejection.
     cause: ActionValidationCause<E>,
 }
 
@@ -213,7 +274,9 @@ impl<E> ActionValidationRejected<E> {
 /// An outcome stopped by the result validator.
 #[derive(Clone, Debug)]
 pub struct ActionValidationStopped<E> {
+    /// Validation result whose publication was stopped.
     result: ValidationResult,
+    /// Failure returned by the consumer result validator.
     cause: E,
 }
 
@@ -365,10 +428,15 @@ fn prepare_action_outcome<E>(
 
 /// The W6 action-validation service.
 pub struct ActionValidationService<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Registered resource definitions checked for action and filter validity.
     resources: Arc<dyn Registry + Send + Sync>,
+    /// Optional query service admitting list and detail queries.
     queries: Option<QueryService>,
-    form_policy: ByteFormPolicy,
+    /// Explicit URL-encoded body and query/body segment limits.
+    form_policy: ActionFormPolicy,
+    /// Consumer-supplied action bindings, validators, and path catalog.
     options: Options<CommandInput, E, R>,
+    /// Optional prepared form and query input configuration.
     prepared_input: Option<Arc<PreparedValidationInput<E>>>,
 }
 
@@ -385,6 +453,7 @@ pub struct PreparedValidationInput<E> {
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for ActionValidationService<E, R> {
+    /// Clone shared registry, query, binding, and prepared-input handles.
     fn clone(&self) -> Self {
         Self {
             resources: Arc::clone(&self.resources),
@@ -409,7 +478,7 @@ where
     pub fn new(
         resources: Arc<dyn Registry + Send + Sync>,
         queries: Option<QueryService>,
-        form_policy: ByteFormPolicy,
+        form_policy: ActionFormPolicy,
         options: Options<CommandInput, E, R>,
     ) -> Self {
         Self {
@@ -421,6 +490,7 @@ where
         }
     }
 
+    /// Attach prepared form and query input backing to this service.
     pub(crate) fn with_prepared_input(mut self, prepared: Arc<PreparedValidationInput<E>>) -> Self {
         self.prepared_input = Some(prepared);
         self
@@ -591,6 +661,7 @@ where
         }
     }
 
+    /// Build the command-input acquisition effect on either the ordinary or prepared path.
     fn input_effect(
         &self,
         request: Option<&Request>,
@@ -608,6 +679,7 @@ where
         ))
     }
 
+    /// Run query, detail-target, command-input, resource, and result validators in order.
     fn finish_effect(
         &self,
         input: CommandInputHandle,
@@ -665,6 +737,7 @@ where
         }
     }
 
+    /// Execute synchronous in-place validation stages against the mutable command input.
     fn finish_in_place(
         &self,
         input: &mut CommandInput,
@@ -704,6 +777,7 @@ where
         None
     }
 
+    /// Finalize an accepted action outcome after running the optional result validator.
     fn accepted(
         &self,
         input_handle: CommandInputHandle,
@@ -724,6 +798,7 @@ where
         })
     }
 
+    /// Finalize a rejected action outcome after running the optional result validator.
     fn rejected(
         &self,
         input: Option<CommandInputHandle>,
@@ -755,6 +830,7 @@ where
     }
 }
 
+/// Validate pagination, sort, and single/multi-value filters against a resource definition.
 fn validate_list_query_definition(
     definition: &ResourceDefinition,
     query: &ResourceListQuery,
@@ -771,25 +847,20 @@ fn validate_list_query_definition(
         .map(|filter| (filter.key.clone(), filter))
         .collect();
 
-    if !query.sort.is_empty() {
-        let filter = filter_definitions
-            .get(&ResourceFilterKey::new(RESOURCE_FILTER_SORT))
-            .cloned()
-            .unwrap_or_default();
-        if !query.sort.trim().is_empty()
-            && !filter.allowed.is_empty()
-            && !filter.allowed.with(|allowed| {
-                allowed
-                    .iter()
-                    .any(|allowed| allowed.as_str().as_bytes() == query.sort.as_bytes())
-            })
-        {
-            return Err(ActionValidationError::InvalidFilter(format!(
-                "{}={}",
-                filter.key,
-                crate::byte_text::encoding_text(query.sort.as_bytes())
-            )));
-        }
+    if !query.sort.trim().is_empty()
+        && let Some(filter) = filter_definitions.get(&ResourceFilterKey::new(RESOURCE_FILTER_SORT))
+        && !filter.allowed.is_empty()
+        && !filter.allowed.with(|allowed| {
+            allowed
+                .iter()
+                .any(|allowed| allowed.as_str().as_bytes() == query.sort.as_bytes())
+        })
+    {
+        return Err(ActionValidationError::InvalidFilter(format!(
+            "{}={}",
+            filter.key,
+            crate::byte_text::encoding_text(query.sort.as_bytes())
+        )));
     }
     for (key, value) in &query.filters {
         let Some(filter) = filter_definitions.get(key) else {
@@ -835,6 +906,7 @@ fn validate_list_query_definition(
     Ok(())
 }
 
+/// Report whether an action requires a detail target that is absent from `detail`.
 fn missing_detail_target(action: &ResourceAction, detail: &ResourceDetailQuery) -> bool {
     let target_action = action.as_str() == RESOURCE_ACTION_UPDATE
         || action.as_str() == RESOURCE_ACTION_DELETE
@@ -859,7 +931,7 @@ pub fn build_command_input<R>(
     request: Option<&Request>,
     kind: &ResourceKind,
     action: &ResourceAction,
-    form_policy: ByteFormPolicy,
+    form_policy: ActionFormPolicy,
 ) -> Effect<CommandInput, ActionValidationError, R>
 where
     R: Send + Sync + 'static,
@@ -876,7 +948,7 @@ pub fn build_command_input_from_form<R>(
     request: Option<&Request>,
     kind: &ResourceKind,
     action: &ResourceAction,
-    form_policy: ByteFormPolicy,
+    form_policy: ActionFormPolicy,
     initialized_form: Option<ByteFormData>,
 ) -> Effect<CommandInput, ActionValidationError, R>
 where
@@ -909,21 +981,27 @@ where
             let body = effect_try_future! {
                 once;
                 body: move |_| async move { read_validation_body(&body_request, form_policy).await },
-                on_error: |error| ActionValidationError::invalid_request(format!("parse form: {error}")),
+                on_error: move |error| map_body_parse_error(&error, form_policy.body_segments),
             }?;
             let query_values = effect_try_sync! {
                 once;
-                body: move || query_form_values(&query_request),
+                body: move || query_form_values(&query_request, form_policy.query_segments),
             }?;
                 (body, query_values, request)
             }
         };
         let list_query = match query_service.as_ref() {
-            Some(service) => service.list_query::<ActionValidationError, R>(&request, &kind)?,
+            Some(service) => effect_map_error! {
+                program: service.list_query::<R>(&request, &kind),
+                map: ActionValidationError::Query,
+            }?,
             None => ResourceListQuery::default(),
         };
         let detail_query = match query_service.as_ref() {
-            Some(service) => service.detail_query::<ActionValidationError, R>(&request, &kind)?,
+            Some(service) => effect_map_error! {
+                program: service.detail_query::<R>(&request, &kind),
+                map: ActionValidationError::Query,
+            }?,
             None => ResourceDetailQuery::default(),
         };
         CommandInput {
@@ -939,12 +1017,13 @@ where
     }
 }
 
+/// Build a command input from prepared form storage and explicit list/detail query limits.
 fn build_prepared_command_input<E, R>(
     queries: Option<QueryService>,
     request: Option<&Request>,
     kind: &ResourceKind,
     action: &ResourceAction,
-    form_policy: ByteFormPolicy,
+    form_policy: ActionFormPolicy,
     prepared: Arc<PreparedValidationInput<E>>,
 ) -> Effect<CommandInput, ActionValidationCause<E>, R>
 where
@@ -967,8 +1046,9 @@ where
             let queries = queries.clone();
             async move {
                 let request = request.map_err(ServerError::Memory)?.ok_or_else(|| ServerError::Invalid("request is nil".into()))?;
-                check_request_bytes(&request, prepared.list.request.min(prepared.detail.request))?;
-                let form = prepared.storage.read_validation(&request, form_policy).await?;
+                check_request_bytes(&request, prepared.list.request)?;
+                check_request_bytes(&request, prepared.detail.request)?;
+                let form = prepared.storage.read_validation(&request, form_policy.urlencoded).await?;
                 if let Some(diagnostic) = form.validation_diagnostic() {
                     return Err(ServerError::Invalid(diagnostic.to_string()));
                 }
@@ -1008,10 +1088,11 @@ pub fn form_values_from_form(form: &ByteFormData) -> BTreeMap<InputBytes, InputB
 
 /// Read the request's untrimmed merged form values as exact bytes.
 ///
-/// An absent request or any body/query parse failure yields no values.
+/// An absent request yields an empty map; body or query parse failures and
+/// segment-limit refusals fail explicitly with [`ActionValidationError`].
 pub fn form_values<R>(
     request: Option<&Request>,
-    form_policy: ByteFormPolicy,
+    form_policy: ActionFormPolicy,
 ) -> Effect<BTreeMap<InputBytes, InputBytes>, ActionValidationError, R>
 where
     R: Send + Sync + 'static,
@@ -1029,41 +1110,46 @@ where
                 let body = effect_try_future! {
                     once;
                     body: move |_| async move { read_validation_body(&body_request, form_policy).await },
-                    on_error: |error| ActionValidationError::invalid_request(format!("parse form: {error}")),
-                };
-                let body = effect! { either; program: body, }?;
-                body.map_or_else(|_| BTreeMap::new(), |body| {
-                    query_form_values(&request).map_or_else(
-                        |_| BTreeMap::new(),
-                        |query_values| untrimmed_form_values(body.as_ref(), &query_values),
-                    )
-                })
+                    on_error: move |error| map_body_parse_error(&error, form_policy.body_segments),
+                }?;
+                let query_values = effect_try_sync! {
+                    once;
+                    body: move || query_form_values(&request, form_policy.query_segments),
+                }?;
+                untrimmed_form_values(body.as_ref(), &query_values)
             }
         }
     }
 }
 
+/// Map a URL-encoded body parsing failure into a typed action-validation error.
+fn map_body_parse_error(error: &ServerError, body_segments: NonZeroUsize) -> ActionValidationError {
+    if matches!(error, ServerError::Limit(reason) if reason == "form segments") {
+        ActionValidationError::BodySegmentLimitExceeded {
+            limit: body_segments,
+        }
+    } else {
+        ActionValidationError::invalid_request(format!("parse form: {error}"))
+    }
+}
+
+/// Parse URL query pairs under the caller's explicit encoded-segment limit.
 fn query_form_values(
     request: &Request,
+    max_segments: NonZeroUsize,
 ) -> Result<BTreeMap<InputBytes, Vec<InputBytes>>, ActionValidationError> {
-    if request
-        .uri()
-        .query()
-        .unwrap_or_default()
-        .as_bytes()
-        .split(|b| *b == b'&')
-        .count()
-        > 10_000
-    {
-        return Err(ActionValidationError::invalid_request(
-            "parse form: form segments",
-        ));
+    let Some(query) = request.uri().query().filter(|query| !query.is_empty()) else {
+        return Ok(BTreeMap::new());
+    };
+    let observed = query.as_bytes().split(|byte| *byte == b'&').count();
+    if observed > max_segments.get() {
+        return Err(ActionValidationError::QuerySegmentLimitExceeded {
+            observed,
+            limit: max_segments,
+        });
     }
-    let decoded =
-        decode_url_encoded_pairs(request.uri().query().unwrap_or_default().as_bytes(), true)
-            .map_err(|error| {
-                ActionValidationError::invalid_request(format!("parse form: {error}"))
-            })?;
+    let decoded = decode_url_encoded_pairs(query.as_bytes(), true)
+        .map_err(|error| ActionValidationError::invalid_request(format!("parse form: {error}")))?;
     Ok(decoded
         .into_iter()
         .map(|(key, values)| {
@@ -1075,6 +1161,7 @@ fn query_form_values(
         .collect())
 }
 
+/// Lift an invalid-request failure into a typed one-shot effect.
 fn failed_value<A, R>(detail: &str) -> Effect<A, ActionValidationError, R>
 where
     A: Send + 'static,
@@ -1090,6 +1177,7 @@ where
     }
 }
 
+/// Report whether the request method carries a URL-encoded form body.
 fn reads_body_form(request: &Request) -> bool {
     matches!(
         request.method(),
@@ -1097,9 +1185,10 @@ fn reads_body_form(request: &Request) -> bool {
     )
 }
 
+/// Read an optional URL-encoded request body under the caller's explicit body and segment policy.
 async fn read_validation_body(
     request: &Request,
-    policy: ByteFormPolicy,
+    policy: ActionFormPolicy,
 ) -> Result<Option<ByteFormData>, ServerError> {
     if let Some(values) = request.peek_completed_form_fields() {
         return Ok(Some(values));
@@ -1114,22 +1203,30 @@ async fn read_validation_body(
     let (urlencoded, diagnostic) = crate::form_media::form_media_type(raw);
     let values = if urlencoded {
         let body = match request
-            .read_partial_byte_form_with_segment_limit(policy, std::num::NonZeroUsize::new(10_000))
+            .read_partial_byte_form_with_segment_limit(
+                policy.urlencoded,
+                Some(policy.body_segments),
+            )
             .await
         {
             Ok(body) => body,
             Err(error) => {
-                return Err(match (diagnostic, &error) {
-                    (_, ServerError::Limit(_)) => error,
-                    (Some(diagnostic), _) => ServerError::Invalid(diagnostic.into()),
-                    _ => error,
-                });
+                if matches!(error, ServerError::Limit(_)) {
+                    return Err(error);
+                }
+                if let Some(diagnostic) = diagnostic {
+                    return Err(ServerError::Invalid(diagnostic.into()));
+                }
+                return Err(error);
             }
         };
         if let Some(error) = diagnostic {
             return Err(ServerError::Invalid(error.into()));
         }
         if let Some(error) = &body.diagnostic {
+            if let ServerError::Limit(reason) = error {
+                return Err(ServerError::Limit(reason.clone()));
+            }
             return Err(ServerError::Invalid(format!("parse form: {error}")));
         }
         Some(ByteFormData {
@@ -1145,6 +1242,7 @@ async fn read_validation_body(
     Ok(values)
 }
 
+/// Merge body-before-query first values while trimming Unicode whitespace at value boundaries.
 fn merged_form_values(
     body: Option<&ByteFormData>,
     query: &BTreeMap<InputBytes, Vec<InputBytes>>,
@@ -1152,6 +1250,7 @@ fn merged_form_values(
     collect_first_form_values(body, query, true)
 }
 
+/// Merge body-before-query first values without trimming whitespace.
 fn untrimmed_form_values(
     body: Option<&ByteFormData>,
     query: &BTreeMap<InputBytes, Vec<InputBytes>>,
@@ -1159,6 +1258,7 @@ fn untrimmed_form_values(
     collect_first_form_values(body, query, false)
 }
 
+/// Collect the first body or query value per field key, optionally trimming Unicode whitespace.
 fn collect_first_form_values(
     body: Option<&ByteFormData>,
     query: &BTreeMap<InputBytes, Vec<InputBytes>>,
@@ -1228,12 +1328,18 @@ pub fn trim_unicode_whitespace(bytes: &[u8]) -> &[u8] {
     trimmed
 }
 
+/// Exclusive upper bound of single-byte ASCII UTF-8 code units (RFC 3629).
+const UTF8_ASCII_LIMIT: u8 = 0x80;
+/// Maximum byte width of one encoded UTF-8 scalar value (RFC 3629).
+const UTF8_MAX_SCALAR_BYTES: usize = 4;
+
+/// Decode the leading UTF-8 scalar and its byte width, if valid.
 fn first_text_rune(bytes: &[u8]) -> Option<(char, usize)> {
     let first = *bytes.first()?;
-    if first < 0x80 {
+    if first < UTF8_ASCII_LIMIT {
         return Some((char::from(first), 1));
     }
-    for width in 2..=4 {
+    for width in 2..=UTF8_MAX_SCALAR_BYTES {
         if bytes.len() < width {
             break;
         }
@@ -1247,12 +1353,13 @@ fn first_text_rune(bytes: &[u8]) -> Option<(char, usize)> {
     None
 }
 
+/// Decode the trailing UTF-8 scalar and its byte width, if valid.
 fn last_text_rune(bytes: &[u8]) -> Option<(char, usize)> {
     let last = *bytes.last()?;
-    if last < 0x80 {
+    if last < UTF8_ASCII_LIMIT {
         return Some((char::from(last), 1));
     }
-    for width in 2..=4 {
+    for width in 2..=UTF8_MAX_SCALAR_BYTES {
         if bytes.len() < width {
             break;
         }

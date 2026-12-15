@@ -64,6 +64,7 @@ struct Counts(Movable):
 @fieldwise_init
 struct Backend(Tracing):
     comptime redacts = False
+    comptime prepared = False
     var counts: SharedSlot[Counts]
 
     def start(self, event: SpanStart) raises Defect -> Optional[SpanId]:

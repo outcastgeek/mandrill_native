@@ -1,4 +1,5 @@
 //! Public native composition of the source's eleven service owners.
+/// Request and validation-translation context shared across CMS services.
 mod context;
 /// Source definition-runtime defaults over the canonical owner constructors.
 mod factory;

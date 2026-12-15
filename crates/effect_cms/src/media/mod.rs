@@ -50,3 +50,127 @@ pub mod presentation;
 
 /// Media fragment flows over supplied consumer capabilities and native replies.
 pub mod flows;
+
+/// Typed configuration, pagination, identity, clock, status, and overflow errors for media workflows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MediaError {
+    /// A configured or requested page size or limit was not strictly positive (`<= 0`).
+    InvalidPageSize(
+        /// The rejected non-positive page size value.
+        i64,
+    ),
+    /// A requested page number was unparseable or not strictly positive (`<= 0`).
+    InvalidPage(
+        /// The rejected raw page parameter text.
+        String,
+    ),
+    /// A query offset was negative (`< 0`).
+    NegativeOffset(
+        /// The rejected negative offset value.
+        i64,
+    ),
+    /// Pagination state was inconsistent or violated a positivity/non-negativity invariant.
+    InvalidPagination(
+        /// Static description of the violated pagination invariant.
+        &'static str,
+    ),
+    /// A required identity generator was absent or produced a blank identity.
+    MissingIdGenerator,
+    /// A required Unix timestamp source was absent or produced a non-positive timestamp.
+    MissingClock,
+    /// An integer conversion or arithmetic operation overflowed its target range.
+    Overflow(
+        /// Static label identifying the overflowing value.
+        &'static str,
+    ),
+    /// An HTTP status code was invalid or forbidden for a body-bearing reply.
+    InvalidStatus(
+        /// The rejected HTTP status code.
+        u16,
+    ),
+    /// A request or media capture failed to reserve or retain prepared memory.
+    Memory(
+        /// The underlying memory admission failure.
+        effect::memory::MemoryError,
+    ),
+}
+
+impl std::fmt::Display for MediaError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPageSize(value) => {
+                write!(formatter, "media page size must be positive, got {value}")
+            }
+            Self::InvalidPage(value) => {
+                write!(
+                    formatter,
+                    "media page must be a positive integer, got {value:?}"
+                )
+            }
+            Self::NegativeOffset(value) => {
+                write!(
+                    formatter,
+                    "media query offset must be non-negative, got {value}"
+                )
+            }
+            Self::InvalidPagination(reason) => {
+                write!(formatter, "invalid media pagination: {reason}")
+            }
+            Self::MissingIdGenerator => {
+                formatter.write_str("media identity generator is missing or returned a blank id")
+            }
+            Self::MissingClock => formatter
+                .write_str("media clock source is missing or returned a non-positive timestamp"),
+            Self::Overflow(field) => write!(formatter, "integer overflow computing {field}"),
+            Self::InvalidStatus(status) => {
+                write!(formatter, "invalid body-bearing HTTP status code {status}")
+            }
+            Self::Memory(error) => write!(formatter, "media memory admission failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for MediaError {}
+
+impl From<effect::memory::MemoryError> for MediaError {
+    fn from(error: effect::memory::MemoryError) -> Self {
+        Self::Memory(error)
+    }
+}
+
+impl From<crate::rendering::PaginationError> for MediaError {
+    fn from(error: crate::rendering::PaginationError) -> Self {
+        match error {
+            crate::rendering::PaginationError::NonPositivePageSize { page_size } => {
+                Self::InvalidPageSize(page_size)
+            }
+            crate::rendering::PaginationError::NegativeTotal { .. } => {
+                Self::InvalidPagination("total count cannot be negative")
+            }
+            crate::rendering::PaginationError::NegativeOffset { offset } => {
+                Self::NegativeOffset(offset)
+            }
+            crate::rendering::PaginationError::PageOutOfRange { page, .. } => {
+                Self::InvalidPage(page.to_string())
+            }
+            crate::rendering::PaginationError::Overflow => Self::Overflow("pagination"),
+        }
+    }
+}
+
+impl MediaError {
+    /// Convert a media failure into an `effect_server::ServerError` for flow/controller error mappers.
+    pub(crate) fn to_server_error(&self) -> effect_server::ServerError {
+        match self {
+            Self::Memory(memory) => effect_server::ServerError::Memory(*memory),
+            Self::InvalidPageSize(_)
+            | Self::InvalidPage(_)
+            | Self::NegativeOffset(_)
+            | Self::InvalidPagination(_)
+            | Self::MissingIdGenerator
+            | Self::MissingClock
+            | Self::Overflow(_)
+            | Self::InvalidStatus(_) => effect_server::ServerError::Invalid(self.to_string()),
+        }
+    }
+}

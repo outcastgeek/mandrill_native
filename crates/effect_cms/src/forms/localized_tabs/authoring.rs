@@ -2,8 +2,7 @@
 //!
 //! The authoring widget is the localized-tabs child owner's authoring contract:
 //!
-//! - the project-wide authoring availability switch, set once by the application
-//!   (the preserved source-level switch, not a dependency locator);
+//! - explicit per-options authoring availability (`LocalizedTabsAuthoringOptions::translation_available`);
 //! - the authoring props built from the caller's translated text keys;
 //! - the deterministic signal names for each widget, language and field;
 //! - the form root attributes that bind the submit-blocking/translating state;
@@ -14,23 +13,14 @@
 //! normalized to lower-case `[a-z0-9_]` parts and scoped by widget key; the source
 //! widget key is used when no widget key is supplied. The `data-signals` object
 //! keeps every distinct signal once, including the four form-level signals.
-//!
-//! The authoring availability switch is the source behavior: it is unset initially,
-//! which reads as available; once set, its value is used.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use effect_server::Request;
 
 use crate::localization::{NormalizerRef, TranslateKeyFunc, normalize_authoring_language};
 
 use super::{LocalizedTab, LocalizedTabsProps};
-
-/// Configured process-wide availability for localized authoring.
-static LOCALIZED_AUTHORING_AVAILABILITY: AtomicBool = AtomicBool::new(false);
-/// Records whether availability has been explicitly configured.
-static LOCALIZED_AUTHORING_AVAILABILITY_SET: AtomicBool = AtomicBool::new(false);
 
 /// Signal controlling automatic translation for one widget.
 const LOCALIZED_SIGNAL_AUTO_TRANSLATE: &str = "locAutoTranslate";
@@ -155,20 +145,6 @@ pub struct LocalizedAuthoringSignals {
     pub status_text: String,
 }
 
-/// Set the project-wide authoring availability.
-pub fn set_localized_authoring_availability(available: bool) {
-    LOCALIZED_AUTHORING_AVAILABILITY.store(available, Ordering::SeqCst);
-    LOCALIZED_AUTHORING_AVAILABILITY_SET.store(true, Ordering::SeqCst);
-}
-
-/// Read configured availability, treating unset availability as enabled.
-fn localized_authoring_is_available() -> bool {
-    if !LOCALIZED_AUTHORING_AVAILABILITY_SET.load(Ordering::SeqCst) {
-        return true;
-    }
-    LOCALIZED_AUTHORING_AVAILABILITY.load(Ordering::SeqCst)
-}
-
 /// Build the authoring widget state.
 #[must_use]
 pub fn new_localized_tabs_authoring_props(
@@ -182,7 +158,7 @@ pub fn new_localized_tabs_authoring_props(
             .as_ref()
             .map_or_else(|| key.to_owned(), |translate| translate(request, key))
     };
-    let translation_available = options.translation_available && localized_authoring_is_available();
+    let translation_available = options.translation_available;
     LocalizedTabsAuthoringProps {
         enabled: true,
         translation_available,
@@ -1215,7 +1191,7 @@ pub fn localized_tabs_language(props: &LocalizedTabsProps, lang: &str) -> String
 }
 
 /// Quote byte-preserving input for JavaScript, escaping invalid bytes and control characters explicitly.
-fn quoted_js_bytes(value: &[u8]) -> String {
+pub(in crate::forms) fn quoted_js_bytes(value: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut output = String::from("\"");
     for chunk in value.utf8_chunks() {
@@ -1245,7 +1221,7 @@ fn quoted_js_bytes(value: &[u8]) -> String {
 
 /// Trim text and serialize it as a JSON string literal for generated JavaScript.
 pub fn quoted_js(value: &str) -> String {
-    serde_json::to_string(value.trim()).unwrap_or_else(|_| "\"\"".to_owned())
+    quoted_js_bytes(value.trim().as_bytes())
 }
 
 /// Expose the reactive transport-disabled attribute expression for the selected widget.

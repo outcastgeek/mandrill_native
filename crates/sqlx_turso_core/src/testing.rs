@@ -10,8 +10,10 @@ use sqlx_core::{
 
 use crate::{Turso, TursoConnectOptions, TursoConnection, lifecycle::known_database_files};
 
-/// Base test directory; process-specific children isolate concurrent test binaries.
-const TEST_DATABASE_ROOT: &str = "/tmp/sqlx-turso/test-dbs";
+/// Subdirectory beneath `std::env::temp_dir()` isolating `#[sqlx::test]` databases by process.
+const TEST_DATABASE_SUBDIR: &str = "sqlx-turso-test-dbs";
+/// Optional environment variable overriding the base directory for `#[sqlx::test]` databases.
+const TEST_DATABASE_ROOT_ENV: &str = "SQLX_TURSO_TEST_DB_ROOT";
 
 impl TestSupport for Turso {
     async fn test_context(args: &TestArgs) -> Result<TestContext<Self>, Error> {
@@ -25,7 +27,7 @@ impl TestSupport for Turso {
             connect_opts: TursoConnectOptions::new()
                 .filename(&path)
                 .create_if_missing(true),
-            pool_opts: PoolOptions::new().max_connections(16),
+            pool_opts: PoolOptions::new(),
             db_name: path.to_string_lossy().into_owned(),
         })
     }
@@ -72,9 +74,19 @@ fn test_database_path(test_path: &str) -> PathBuf {
     path
 }
 
+/// Resolve the shared base directory for test databases from `SQLX_TURSO_TEST_DB_ROOT` or `std::env::temp_dir()`.
+fn test_database_base_root() -> PathBuf {
+    std::env::var_os(TEST_DATABASE_ROOT_ENV)
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || std::env::temp_dir().join(TEST_DATABASE_SUBDIR),
+            PathBuf::from,
+        )
+}
+
 /// Select the current process's isolated directory beneath the shared test root.
 fn test_database_root() -> PathBuf {
-    PathBuf::from(TEST_DATABASE_ROOT).join(std::process::id().to_string())
+    test_database_base_root().join(std::process::id().to_string())
 }
 
 /// Remove known database sidecars while preserving unrelated files and directories.
@@ -98,7 +110,7 @@ fn remove_database_files(
 mod tests {
     use sqlx_core::testing::TestSupport;
 
-    use super::{TEST_DATABASE_ROOT, Turso, test_database_path, test_database_root};
+    use super::{Turso, test_database_base_root, test_database_path, test_database_root};
 
     #[test]
     /// Derive a process-scoped database filename from the `SQLx` test path.
@@ -106,7 +118,7 @@ mod tests {
         let root = test_database_root();
         assert_eq!(
             root,
-            std::path::Path::new(TEST_DATABASE_ROOT).join(std::process::id().to_string())
+            test_database_base_root().join(std::process::id().to_string())
         );
         assert!(test_database_path("module::test").starts_with(root));
     }
@@ -115,8 +127,8 @@ mod tests {
     /// Verify that bulk cleanup leaves directories belonging to other processes untouched.
     async fn bulk_cleanup_preserves_other_process_directories() -> sqlx_core::Result<()> {
         let current_root = test_database_root();
-        let sibling_root = std::path::Path::new(TEST_DATABASE_ROOT)
-            .join(format!("other-process-{}", std::process::id()));
+        let sibling_root =
+            test_database_base_root().join(format!("other-process-{}", std::process::id()));
         tokio::fs::create_dir_all(&current_root).await?;
         tokio::fs::create_dir_all(&sibling_root).await?;
         tokio::fs::write(current_root.join("owned.db"), b"owned").await?;

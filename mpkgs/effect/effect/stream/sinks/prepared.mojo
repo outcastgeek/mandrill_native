@@ -5,6 +5,7 @@ from ...core.computation import Exit
 from ...core.outcome import FailureReason, Defect, LibraryDefect
 from ...memory.layout import MemoryLayout
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     MemoryPlan,
     MemoryUsage,
@@ -13,6 +14,7 @@ from ...memory.storage import (
     Region,
     SlotPool,
     PoolLease,
+    _validate_alignment,
 )
 from ...runtime.poll import RunContext
 from ...runtime.wake import _schedule_resume
@@ -44,21 +46,27 @@ struct PreparedFoldPool[S: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def storage_bytes(
-        folds: Int, alignment: Int = 64
+        folds: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
+        _validate_alignment(alignment, Self.layout().alignment())
         return PreparedMemory.storage_bytes(
             folds,
             Self.layout().size(),
-            max(alignment, Self.layout().alignment()),
+            alignment,
         )
 
     @staticmethod
-    def prepare(plan: MemoryPlan, folds: Int) raises MemoryError -> Self:
+    def prepare(
+        plan: MemoryPlan,
+        folds: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
+    ) raises MemoryError -> Self:
         require_owned_capture[Self.S]()
         var layout = Self.layout()
+        _validate_alignment(alignment, layout.alignment())
         var cells = plan.partition(
             Partition[_FoldCells[Self.S]](
-                folds, layout.size(), alignment=max(64, layout.alignment())
+                folds, layout.size(), alignment=alignment
             )
         )
         return Self.prepare(cells^)

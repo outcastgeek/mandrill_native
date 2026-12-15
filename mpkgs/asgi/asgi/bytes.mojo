@@ -2,15 +2,20 @@
 
 from std.ffi import c_int, c_size_t, external_call
 from std.memory import ImmPointer, unsafe_memcpy
-from effect import MemoryError, RegionAllocation, RegionAllocator
+from effect import (
+    CACHE_LINE_ALIGNMENT,
+    MemoryError,
+    RegionAllocation,
+    RegionAllocator,
+)
 from effect.core.capture import UnsafeAuditedCapture
+from effect.memory.ffi_bridge import pin_in_memory, unpin_and_drop
 from .ffi import (
     CAsgiForeignBytes,
     CAsgiMojoOwnedBytes,
     CAsgiSlice,
     ffi_foreign_bytes_release,
 )
-from .memory import pin_in_memory, unpin_and_drop
 
 comptime ASGI_BYTES_STATIC = UInt8(0)
 comptime ASGI_BYTES_MOJO_OWNED = UInt8(1)
@@ -57,7 +62,7 @@ def _bytes_equal_ptr(
     if n <= 0:
         return True
     if n >= 8:
-        if n >= 64:
+        if n >= CACHE_LINE_ALIGNMENT:
             return external_call["memcmp", c_int](a, b, c_size_t(n)) == 0
         var i = 0
         while i + 8 <= n:
@@ -235,6 +240,24 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
             unsafe_from_address=Int(self._data)
         )
         return _bytes_equal_ptr(ptr, raw.unsafe_ptr(), n)
+
+    def as_span(self) -> Span[mut=False, UInt8, origin_of(self)]:
+        """Borrow live payload bytes zero-copy without heap allocation."""
+        if self._len <= 0 or self._data == c_size_t(0):
+            return Span(
+                unsafe_ptr=Pointer[UInt8, origin_of(self)](
+                    unsafe_from_address=Int(
+                        StaticString("\0").as_bytes().unsafe_ptr()
+                    )
+                ),
+                length=0,
+            )
+        return Span(
+            unsafe_ptr=Pointer[UInt8, origin_of(self)](
+                unsafe_from_address=Int(self._data)
+            ),
+            length=self._len,
+        )
 
     def to_utf8_string(self) -> String:
         """Decode UTF-8 payload bytes losslessly into an owned `String`."""

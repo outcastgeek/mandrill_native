@@ -130,7 +130,8 @@ pub fn collect_media_attachment_inputs(
 ) -> Vec<MediaAttachmentInput> {
     let columns = AttachmentColumns::new(form);
     let count = columns.len();
-    let mut collected: Vec<(u64, usize, MediaAttachmentInput)> = Vec::with_capacity(count);
+    let mut collected: Vec<(AttachmentOrder, usize, MediaAttachmentInput)> =
+        Vec::with_capacity(count);
     for index in 0..count {
         // The item is constructed completely — which invokes the caller's role
         // normalizer — before a blank asset identity is skipped.
@@ -158,14 +159,44 @@ pub fn collect_media_attachment_inputs(
         }
         let parsed = parse_attachment_position(slice_string_value(columns.positions, index), -1);
         let position = if parsed >= 0 {
-            parsed.unsigned_abs()
+            AttachmentOrder::Parsed(parsed.unsigned_abs())
         } else {
-            index as u64
+            AttachmentOrder::Index(index)
         };
         collected.push((position, index, item));
     }
     collected.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     collected.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// Lossless sort position comparing parsed non-negative positions with row indices without narrowing casts.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AttachmentOrder {
+    /// Non-negative position parsed from the form column.
+    Parsed(u64),
+    /// Original repeated-column row index used when no valid position was supplied.
+    Index(usize),
+}
+
+impl Ord for AttachmentOrder {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (*self, *other) {
+            (Self::Parsed(left), Self::Parsed(right)) => left.cmp(&right),
+            (Self::Index(left), Self::Index(right)) => left.cmp(&right),
+            (Self::Parsed(left), Self::Index(right)) => {
+                u64::try_from(right).map_or(std::cmp::Ordering::Less, |right| left.cmp(&right))
+            }
+            (Self::Index(left), Self::Parsed(right)) => {
+                u64::try_from(left).map_or(std::cmp::Ordering::Greater, |left| left.cmp(&right))
+            }
+        }
+    }
+}
+
+impl PartialOrd for AttachmentOrder {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Borrowed repeated form columns, retaining each column's own length and order.
@@ -222,8 +253,12 @@ impl<'a> AttachmentColumns<'a> {
             self.alt_overrides.len(),
         ]
         .into_iter()
-        .max()
-        .unwrap_or(0)
+        .fold(
+            0,
+            |longest, length| {
+                if length > longest { length } else { longest }
+            },
+        )
     }
 }
 

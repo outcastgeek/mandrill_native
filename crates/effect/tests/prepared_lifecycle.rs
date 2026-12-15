@@ -237,7 +237,10 @@ fn contextual_exit_mode_refuses_before_factory_without_selected_frames()
             move |_: Arc<()>, context: NativeContext| {
                 entered.fetch_add(1, Ordering::Relaxed);
                 async move {
-                    assert!(!context.cancellation().is_requested());
+                    assert!(matches!(
+                        context.cancellation(),
+                        Ok(cancel) if !cancel.is_requested()
+                    ));
                     Exit::Success(9)
                 }
             }

@@ -978,9 +978,7 @@ struct _DeferredAwaitValueOp[
                 return taken.take()
             return Exit[Self.Value, Self.Failure].failure(
                 FailureReason[Self.Failure].defected(
-                    Defect.library(
-                        LibraryDefect.DeferredOutcomeConsumed, code=1
-                    )
+                    Defect.library(LibraryDefect.DeferredOutcomeConsumed)
                 )
             )
         except error:
@@ -1007,7 +1005,7 @@ struct _DeferredAwaitValueOp[
 
     def driver_lost(self) -> FailureReason[Self.Failure]:
         return FailureReason[Self.Failure].defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 

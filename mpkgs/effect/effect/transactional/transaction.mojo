@@ -767,9 +767,7 @@ struct _Atomic[Value: Movable & Deinitable, DomainError: Movable & Deinitable](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def settle_driver_loss(mut self) -> Self.E:
         self._unlink()

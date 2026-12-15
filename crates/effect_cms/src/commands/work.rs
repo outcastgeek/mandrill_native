@@ -21,7 +21,9 @@ pub struct CommandWorkLimits {
 
 /// Region-backed admission for command and mutation working lifetimes.
 pub struct PreparedCommandWork {
+    /// Active command execution slots reserved from the consumer region.
     slots: SlotPool<'static, ()>,
+    /// Configured active-slot, metadata-byte, and entry-count limits.
     limits: CommandWorkLimits,
 }
 
@@ -49,6 +51,7 @@ impl PreparedCommandWork {
         })
     }
 
+    /// Admit a request under the configured path-and-query metadata limit and checkout a work slot.
     pub(super) fn reserve(&self, request: &Request) -> Result<SlotLease<'static, ()>, MemoryError> {
         let raw = request
             .uri()
@@ -58,6 +61,7 @@ impl PreparedCommandWork {
         self.slots.checkout()
     }
 
+    /// Verify that a resource kind and action identity fit within the configured metadata byte bound.
     pub(super) fn check_identity(
         &self,
         kind: &ResourceKind,
@@ -71,6 +75,7 @@ impl PreparedCommandWork {
         check_size(bytes, self.limits.metadata.get())
     }
 
+    /// Verify that all command input fields, form pairs, and filters fit within the configured bounds.
     pub(super) fn check_input(&self, input: &CommandInput) -> Result<(), MemoryError> {
         let mut bytes = 0;
         let list = &input.list_query;
@@ -119,6 +124,7 @@ impl PreparedCommandWork {
     }
 }
 
+/// Reject a byte or entry count exceeding `capacity`.
 const fn check_size(requested: usize, capacity: usize) -> Result<(), MemoryError> {
     if requested > capacity {
         return Err(MemoryError::ValueTooLarge {
@@ -129,6 +135,7 @@ const fn check_size(requested: usize, capacity: usize) -> Result<(), MemoryError
     Ok(())
 }
 
+/// Add `count` into `*used` with overflow and capacity checks.
 fn add(used: &mut usize, count: usize, capacity: usize) -> Result<(), MemoryError> {
     *used = used
         .checked_add(count)
@@ -136,6 +143,7 @@ fn add(used: &mut usize, count: usize, capacity: usize) -> Result<(), MemoryErro
     check_size(*used, capacity)
 }
 
+/// Add two byte lengths into `*used` with overflow and capacity checks.
 fn add_pair(
     used: &mut usize,
     first: usize,

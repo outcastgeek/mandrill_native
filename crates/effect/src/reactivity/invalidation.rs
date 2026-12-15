@@ -442,6 +442,94 @@ impl InvalidationOperations {
     }
 }
 impl InvalidationMemory {
+    /// Checked regional storage demand for `InvalidationMemory::prepare`, excluding allocator
+    /// headers, alignment padding, and caller-supplied recipe/cleanup pools.
+    ///
+    /// # Errors
+    /// Returns an invalidation error if options are invalid or any pool layout overflows.
+    pub fn storage_bytes(
+        options: PubSubOptions,
+        limits: InvalidationMemoryCapacity,
+    ) -> Result<crate::memory::Bytes, InvalidationError> {
+        let subscribers = limits
+            .instances
+            .checked_mul(limits.hub.subscriptions)
+            .ok_or_else(|| memory_error(crate::memory::MemoryError::ArithmeticOverflow))?;
+        let hubs = crate::pub_sub::PubSubConstruction::<InvalidationBatch>::storage_bytes(
+            options,
+            limits.hub,
+            limits.instances,
+        )
+        .map_err(InvalidationError::PubSub)?;
+        let rest = (|| -> Result<crate::memory::Bytes, crate::memory::MemoryError> {
+            crate::memory::FramePool::storage_bytes(
+                limits.instances,
+                std::alloc::Layout::new::<
+                    crate::internal::destruction::MetadataLock<RegistryState>,
+                >(),
+            )?
+            .checked_add(
+                crate::memory::SlotPool::<
+                    crate::memory::FixedVector<'static, (InvalidationKey, NonZeroU64)>,
+                >::storage_bytes(limits.instances)?,
+            )?
+            .checked_add(
+                crate::memory::FixedVector::<'_, (InvalidationKey, NonZeroU64)>::storage_bytes(
+                    limits.keys,
+                )?
+                .checked_mul(limits.instances)?,
+            )?
+            .checked_add(
+                crate::memory::SlotPool::<
+                    crate::memory::FixedVector<'static, crate::PubSubValue<InvalidationBatch>>,
+                >::storage_bytes(subscribers)?,
+            )?
+            .checked_add(
+                crate::memory::FixedVector::<'_, crate::PubSubValue<InvalidationBatch>>::storage_bytes(
+                    options.capacity.get(),
+                )?
+                .checked_mul(subscribers)?,
+            )?
+            .checked_add(
+                crate::pub_sub::PubSubPublicationMemory::<InvalidationBatch>::storage_bytes(
+                    limits.publications,
+                )?,
+            )?
+            .checked_add(
+                crate::pub_sub::PubSubShutdownMemory::<InvalidationBatch>::storage_bytes(
+                    limits.shutdown,
+                )?,
+            )?
+            .checked_add(
+                crate::memory::SlotPool::<crate::memory::FixedVector<'static, InvalidationKey>>::storage_bytes(
+                    limits.batches,
+                )?,
+            )?
+            .checked_add(
+                crate::memory::FixedVector::<'_, InvalidationKey>::storage_bytes(
+                    limits.keys_per_batch,
+                )?
+                .checked_mul(limits.batches)?,
+            )?
+            .checked_add(
+                crate::memory::SlotPool::<crate::memory::FixedVector<'static, InvalidationKey>>::storage_bytes(
+                    limits.pending_writes,
+                )?,
+            )?
+            .checked_add(
+                crate::memory::FixedVector::<'_, InvalidationKey>::storage_bytes(
+                    limits.keys_per_batch,
+                )?
+                .checked_mul(limits.pending_writes)?,
+            )?
+            .checked_add(crate::SemaphoreMemory::storage_bytes(
+                limits.instances,
+                limits.order_waiters,
+            )?)
+        })()
+        .map_err(memory_error)?;
+        hubs.checked_add(rest).map_err(memory_error)
+    }
     ///
     /// # Errors
     ///

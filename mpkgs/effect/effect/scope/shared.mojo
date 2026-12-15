@@ -296,7 +296,7 @@ struct SharedScope[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             gate.state[].registered += 1
             return
         var primary = PrimaryOutcome[Self.E].defected(
-            Defect.library(LibraryDefect.ScopeRegistrationClosed, code=4108)
+            Defect.library(LibraryDefect.ScopeRegistrationClosed)
         )
         if gate.state[].phase == 0:
             primary = PrimaryOutcome[Self.E].refused(
@@ -390,9 +390,7 @@ struct SharedRegistration[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4109)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         # Rejected registration is already protected cleanup. Before acceptance,
@@ -411,7 +409,7 @@ struct SharedRegistration[
                 return Outcome[NoneType, Self.E].success(None)
             self._entry = rejected^
             var primary = PrimaryOutcome[Self.EType].defected(
-                Defect.library(LibraryDefect.ScopeRegistrationClosed, code=4108)
+                Defect.library(LibraryDefect.ScopeRegistrationClosed)
             )
             if code == 2:
                 primary = PrimaryOutcome[Self.EType].refused(

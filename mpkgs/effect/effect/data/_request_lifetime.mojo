@@ -106,7 +106,7 @@ struct _CloseLifetime[Domain: Movable & Deinitable](
 
     def driver_lost(self) -> Self.E:
         return Self.E.defected(
-            Defect.library(LibraryDefect.ScopeCloseDriverDropped, code=1)
+            Defect.library(LibraryDefect.ScopeCloseDriverDropped)
         )
 
     def settle_driver_loss(mut self) -> Self.E:
@@ -116,7 +116,7 @@ struct _CloseLifetime[Domain: Movable & Deinitable](
             return self.driver_lost()
         if self._report:
             self._report.value().primary = PrimaryOutcome[Self.Domain].defected(
-                Defect.library(LibraryDefect.ScopeCloseDriverDropped, code=1)
+                Defect.library(LibraryDefect.ScopeCloseDriverDropped)
             )
         if self._scope:
             # The canonical synchronous scope drain invokes each accepted

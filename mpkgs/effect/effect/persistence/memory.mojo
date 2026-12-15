@@ -17,7 +17,7 @@ from .types import (
 from .store import ConditionalKeyValueStore
 from .batch import _Batch, StoreBatch, LegacyBatchReadItem
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
-from ..core.outcome import Outcome, FailureReason, Defect
+from ..core.outcome import Outcome, FailureReason, Defect, LibraryDefect
 from ..memory.storage import PreparedMemory, SharedSlot, MemoryError
 from ..runtime.poll import PendingOperation, RunContext
 from ..encoding.bytes import SharedPreparedBytes
@@ -244,9 +244,7 @@ struct LegacyMemoryStoreOperation[capacity: Int](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect(5102, "volatile store operation abandoned")
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def poll(
         mut self, mut context: RunContext

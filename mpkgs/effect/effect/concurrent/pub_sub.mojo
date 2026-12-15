@@ -42,6 +42,7 @@ from ..runtime.cancellation import (
 )
 from .queue._core import _Notice as _QueueNotice
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     Region,
     MemoryError,
@@ -796,6 +797,74 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         except error:
             raise PreparedPubSubError.memory(error^)
         return result^
+
+    @staticmethod
+    def _hub_layout() -> MemoryLayout:
+        return MemoryLayout.of[_Hub[Self.T]]()
+
+    @staticmethod
+    def _payload_layout() -> MemoryLayout:
+        return PreparedPayloadPool[Self.T].layout()
+
+    @staticmethod
+    def _subscriber_layout() -> MemoryLayout:
+        return MemoryLayout.of[_Subscriber[Self.T]]().maximum(
+            MemoryLayout.of[_Registry[Self.T]]()
+        )
+
+    @staticmethod
+    def _link_layout(
+        capacity: BoundedQueueCapacity,
+    ) raises MemoryError -> MemoryLayout:
+        return MemoryLayout(
+            max(
+                1,
+                _checked_mul(
+                    capacity.value(), size_of[Optional[PubSubValue[Self.T]]]()
+                ),
+            ),
+            align_of[Optional[PubSubValue[Self.T]]](),
+        )
+
+    @staticmethod
+    def _operation_layout(
+        subscribers: Int, recipients: Int
+    ) raises MemoryError -> MemoryLayout:
+        if subscribers < 0 or recipients < subscribers:
+            raise MemoryError(MemoryError.InvalidRange)
+        var layout = (
+            MemoryLayout.of[_PublicationRow[Self.T]]()
+            .maximum(MemoryLayout.of[_Control]())
+            .maximum(_PublicationRow[Self.T]._work_layout())
+        )
+        if recipients > 0:
+            layout = layout.maximum(
+                MemoryLayout(
+                    _checked_mul(recipients, size_of[PubSubValue[Self.T]]()),
+                    align_of[PubSubValue[Self.T]](),
+                )
+            ).maximum(
+                MemoryLayout(
+                    _checked_mul(
+                        recipients, size_of[PreparedPayloadLink[Self.T]]()
+                    ),
+                    align_of[PreparedPayloadLink[Self.T]](),
+                )
+            )
+        if subscribers > 0:
+            layout = layout.maximum(
+                MemoryLayout(
+                    _checked_mul(subscribers, size_of[_Delivery[Self.T]]()),
+                    align_of[_Delivery[Self.T]](),
+                )
+            )
+        return layout
+
+    @staticmethod
+    def _listener_layout() -> MemoryLayout:
+        return MemoryLayout.of[_Control]().maximum(
+            _PublicationRow[Self.T]._work_layout()
+        )
 
     def __init__(
         out self,
@@ -1780,6 +1849,19 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     def audit_capture():
         require_owned_capture[Self.T]()
 
+    # Exact scratch cells consumed by _capture_publication_context:
+    # 1 _CancellationState + 1 native _Forward + 1 external _Forward + 1 _Observer.
+    comptime _SCRATCH_CANCELLATION_STATE_CELLS: Int = 1
+    comptime _SCRATCH_NATIVE_FORWARD_CELLS: Int = 1
+    comptime _SCRATCH_EXTERNAL_FORWARD_CELLS: Int = 1
+    comptime _SCRATCH_OBSERVER_CELLS: Int = 1
+    comptime _SCRATCH_CELLS_PER_PUBLICATION: Int = (
+        Self._SCRATCH_CANCELLATION_STATE_CELLS
+        + Self._SCRATCH_NATIVE_FORWARD_CELLS
+        + Self._SCRATCH_EXTERNAL_FORWARD_CELLS
+        + Self._SCRATCH_OBSERVER_CELLS
+    )
+
     @staticmethod
     def _work_layout() -> MemoryLayout:
         return (
@@ -1791,7 +1873,7 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
     def storage_alignment() -> Int:
         return max(
-            64,
+            CACHE_LINE_ALIGNMENT,
             max(
                 Self._work_layout().alignment(),
                 max(
@@ -1826,12 +1908,14 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             1, size_of[_Control](), Self.storage_alignment()
         )
         var scratch = Partition[_ScratchCells](
-            4, work.size(), max(64, work.alignment())
+            Self._SCRATCH_CELLS_PER_PUBLICATION,
+            work.size(),
+            max(CACHE_LINE_ALIGNMENT, work.alignment()),
         )
         var retained = Partition[_RetainBytes](
             Int(recipients > 0),
             max(1, _checked_mul(recipients, size_of[PubSubValue[Self.T]]())),
-            max(64, align_of[PubSubValue[Self.T]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[PubSubValue[Self.T]]()),
         )
         var preclaimed = Partition[_PreclaimBytes](
             Int(recipients > 0),
@@ -1841,12 +1925,12 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                     recipients, size_of[PreparedPayloadLink[Self.T]]()
                 ),
             ),
-            max(64, align_of[PreparedPayloadLink[Self.T]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[PreparedPayloadLink[Self.T]]()),
         )
         var delivered = Partition[_DeliveryBytes](
             Int(subscribers > 0),
             max(1, _checked_mul(subscribers, size_of[_Delivery[Self.T]]())),
-            max(64, align_of[_Delivery[Self.T]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[_Delivery[Self.T]]()),
         )
         var cursor = control.storage_bytes()
         cursor = _checked_add(
@@ -1886,7 +1970,9 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         var scratch = (
             plan.partition(
                 Partition[_ScratchCells](
-                    4, work.size(), max(64, work.alignment())
+                    Self._SCRATCH_CELLS_PER_PUBLICATION,
+                    work.size(),
+                    max(CACHE_LINE_ALIGNMENT, work.alignment()),
                 )
             )
             ^._seal_backing()
@@ -1901,7 +1987,7 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                             recipients, size_of[PubSubValue[Self.T]]()
                         ),
                     ),
-                    max(64, align_of[PubSubValue[Self.T]]()),
+                    max(CACHE_LINE_ALIGNMENT, align_of[PubSubValue[Self.T]]()),
                 )
             )
             ^._seal_backing()
@@ -1916,7 +2002,10 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                             recipients, size_of[PreparedPayloadLink[Self.T]]()
                         ),
                     ),
-                    max(64, align_of[PreparedPayloadLink[Self.T]]()),
+                    max(
+                        CACHE_LINE_ALIGNMENT,
+                        align_of[PreparedPayloadLink[Self.T]](),
+                    ),
                 )
             )
             ^._seal_backing()
@@ -1929,7 +2018,7 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                         1,
                         _checked_mul(subscribers, size_of[_Delivery[Self.T]]()),
                     ),
-                    max(64, align_of[_Delivery[Self.T]]()),
+                    max(CACHE_LINE_ALIGNMENT, align_of[_Delivery[Self.T]]()),
                 )
             )
             ^._seal_backing()
@@ -2116,7 +2205,8 @@ def _pub_sub_geometry[
         ),
     )
     var hub_alignment = max(
-        64, max(align_of[_Hub[T]](), align_of[Optional[PubSubValue[T]]]())
+        CACHE_LINE_ALIGNMENT,
+        max(align_of[_Hub[T]](), align_of[Optional[PubSubValue[T]]]()),
     )
     var hub_count = 4 + Int(replay > 0)
     var subscriber_bytes = max(
@@ -2127,7 +2217,7 @@ def _pub_sub_geometry[
         max(size_of[_Subscriber[T]](), size_of[_Registry[T]]()),
     )
     var subscriber_alignment = max(
-        64,
+        CACHE_LINE_ALIGNMENT,
         max(
             Notification.state_layout().alignment(),
             max(align_of[_Subscriber[T]](), align_of[_Registry[T]]()),
@@ -2146,7 +2236,9 @@ def _pub_sub_geometry[
     return _PubSubGeometry(
         _RegionDemand(hub_count, hub_bytes, hub_alignment),
         _RegionDemand(
-            payloads, payload_layout.size(), max(64, payload_layout.alignment())
+            payloads,
+            payload_layout.size(),
+            max(CACHE_LINE_ALIGNMENT, payload_layout.alignment()),
         ),
         _RegionDemand(
             _checked_mul(subscribers, 4), subscriber_bytes, subscriber_alignment
@@ -2156,24 +2248,24 @@ def _pub_sub_geometry[
             _checked_mul(
                 options.capacity.value(), size_of[Optional[PubSubValue[T]]]()
             ),
-            max(64, align_of[Optional[PubSubValue[T]]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[Optional[PubSubValue[T]]]()),
         ),
         _RegionDemand(
             publishers,
             size_of[_PublicationRow[T]](),
-            max(64, align_of[_PublicationRow[T]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[_PublicationRow[T]]()),
         ),
         _RegionDemand(
             subscribers,
             size_of[Notification](),
-            max(64, align_of[Notification]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[Notification]()),
         ),
         _PublicationRow[T].storage_bytes(subscribers, recipients),
         _PublicationRow[T].storage_alignment(),
         _RegionDemand(
             1,
             size_of[_PreparedShutdownRow[T]](),
-            max(64, align_of[_PreparedShutdownRow[T]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[_PreparedShutdownRow[T]]()),
         ),
         _RegionDemand(
             Int(subscribers > 0),
@@ -2183,12 +2275,12 @@ def _pub_sub_geometry[
                     subscribers, size_of[SharedSlot[_Subscriber[T]]]()
                 ),
             ),
-            max(64, align_of[SharedSlot[_Subscriber[T]]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[SharedSlot[_Subscriber[T]]]()),
         ),
         _RegionDemand(
             Int(retired > 0),
             max(1, _checked_mul(retired, size_of[PubSubValue[T]]())),
-            max(64, align_of[PubSubValue[T]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[PubSubValue[T]]()),
         ),
     )
 

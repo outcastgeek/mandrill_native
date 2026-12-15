@@ -6,6 +6,7 @@ from .identity import AtomId
 from .collections import AtomMap, AtomSet, MapEntry
 from .graph import Graph, Node
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -167,22 +168,24 @@ struct AtomRegistryMemory(Movable, UnsafeAuditedCapture):
         ):
             raise MemoryError(MemoryError.InvalidRange)
         var graphs = PreparedMemory.storage_bytes(
-            capacity.instances, size_of[Graph](), max(64, align_of[Graph]())
+            capacity.instances,
+            size_of[Graph](),
+            max(CACHE_LINE_ALIGNMENT, align_of[Graph]()),
         )
         var owners = PreparedMemory.storage_bytes(
             capacity.instances,
             size_of[GraphLeaseOwner](),
-            max(64, align_of[GraphLeaseOwner]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[GraphLeaseOwner]()),
         )
         var nodes = PreparedMemory.storage_bytes(
             capacity.instances,
             max(1, _checked_mul(capacity.atoms, size_of[MapEntry[Node]]())),
-            max(64, align_of[MapEntry[Node]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[MapEntry[Node]]()),
         )
         var reverse = PreparedMemory.storage_bytes(
             capacity.instances,
             max(1, _checked_mul(capacity.atoms, size_of[MapEntry[AtomSet]]())),
-            max(64, align_of[MapEntry[AtomSet]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[MapEntry[AtomSet]]()),
         )
         var sets = _checked_mul(
             capacity.instances,
@@ -204,21 +207,23 @@ struct AtomRegistryMemory(Movable, UnsafeAuditedCapture):
         _ = Self.storage_bytes(capacity)
         var graphs = plan.partition(
             Partition[_Graphs](
-                capacity.instances, size_of[Graph](), max(64, align_of[Graph]())
+                capacity.instances,
+                size_of[Graph](),
+                max(CACHE_LINE_ALIGNMENT, align_of[Graph]()),
             )
         )
         var owners = plan.partition(
             Partition[_Owners](
                 capacity.instances,
                 size_of[GraphLeaseOwner](),
-                max(64, align_of[GraphLeaseOwner]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[GraphLeaseOwner]()),
             )
         )
         var nodes = plan.partition(
             Partition[_Nodes](
                 capacity.instances,
                 max(1, _checked_mul(capacity.atoms, size_of[MapEntry[Node]]())),
-                max(64, align_of[MapEntry[Node]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[MapEntry[Node]]()),
             )
         )
         var reverse = plan.partition(
@@ -228,7 +233,7 @@ struct AtomRegistryMemory(Movable, UnsafeAuditedCapture):
                     1,
                     _checked_mul(capacity.atoms, size_of[MapEntry[AtomSet]]()),
                 ),
-                max(64, align_of[MapEntry[AtomSet]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[MapEntry[AtomSet]]()),
             )
         )
 

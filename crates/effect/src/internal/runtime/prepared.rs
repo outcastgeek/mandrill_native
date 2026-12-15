@@ -1240,7 +1240,7 @@ where
             Domain::payload(contexts, listeners, clock_ticks)?.checked_mul(capacity)?;
         Ok(PreparedRunDemand {
             frame_layout,
-            frames_per_run: 6,
+            frames_per_run: layouts.len(),
             panic_sites: 1,
             record_payload: SlotPool::<Root<A, E>>::storage_bytes(capacity)?
                 .checked_add(SlotPool::<Recipe<F, G>>::storage_bytes(1)?)?

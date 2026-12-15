@@ -66,11 +66,11 @@ async fn native_upgrade(
                     metadata(&pending.0.delivery).take();
                 }
                 let observer = pending;
-                if let Some(send) = send
+                let taken = send
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
+                    .take();
+                if let Some(send) = taken {
                     let _ = send.send(observer);
                 }
                 let publication = publication
@@ -205,6 +205,7 @@ impl effect::HasCancellation for Environment {
 /// Register the production release before starting acquisition, then retain both
 /// its primary error and a failure injected after the actual native disposal.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn native_registered_release_preserves_primary_and_activation_cancellation()
 -> Result<(), TestError> {
     use futures_util::FutureExt;
@@ -362,7 +363,13 @@ async fn native_registered_release_preserves_primary_and_activation_cancellation
                 );
                 assert!(details.rest.is_empty());
             }
-            exit => panic!("native terminal channels lost: {exit:?}"),
+            exit @ (Exit::Success(())
+            | Exit::Fail(_)
+            | Exit::Die(_)
+            | Exit::Interrupted
+            | Exit::FinalizationFailed(_)) => {
+                return Err(format!("native terminal channels lost: {exit:?}").into());
+            }
         }
         assert_eq!(observed.0.disposals.load(Ordering::SeqCst), 1);
         let mut byte = [0];
@@ -418,7 +425,12 @@ async fn native_failed_callback_retains_cause_after_rejected_delivery() -> Resul
             error.into_inner().is::<hyper::Error>(),
             "typed cleanup lost the original Hyper upgrade cause"
         ),
-        result => panic!("native failure was lost after rejected error delivery: {result:?}"),
+        result => {
+            return Err(format!(
+                "native failure was lost after rejected error delivery: {result:?}"
+            )
+            .into());
+        }
     }
     assert!(
         pending.0.release_acknowledgement.lock().await.is_none(),

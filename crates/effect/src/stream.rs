@@ -613,18 +613,24 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Stream<A, E
                             use futures_util::StreamExt;
 
                             let next = {
-                                let cancelled = pin!(context.cancellation.cancelled());
+                                let cancelled = match context.cancellation.try_cancelled() {
+                                    Ok(cancelled) => cancelled,
+                                    Err(error) => return Exit::Die(Defect::from(error)),
+                                };
                                 let mut stream = {
                                     let lock = pin!(stream.lock());
-                                    match select(lock, cancelled).await {
+                                    match select(lock, pin!(cancelled)).await {
                                         Either::Left((stream, _)) => stream,
                                         Either::Right(_) => return Exit::Interrupted,
                                     }
                                 };
                                 let next = {
                                     let next = pin!(stream.next());
-                                    let cancelled = pin!(context.cancellation.cancelled());
-                                    match select(next, cancelled).await {
+                                    let cancelled = match context.cancellation.try_cancelled() {
+                                        Ok(cancelled) => cancelled,
+                                        Err(error) => return Exit::Die(Defect::from(error)),
+                                    };
+                                    match select(next, pin!(cancelled)).await {
                                         Either::Left((next, _)) => next,
                                         Either::Right(_) => return Exit::Interrupted,
                                     }

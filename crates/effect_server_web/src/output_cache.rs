@@ -6,22 +6,24 @@
 //! acquire a finite witness through this constructor.
 
 use crate::WebError;
-use crate::{effect_die, effect_map, effect_map_error, effect_try_sync};
+use crate::{effect_die, effect_future, effect_map, effect_map_error, effect_try_sync};
 use effect::cache;
 use effect::memory::{
-    Buffer, BufferLease, BufferView, Bytes, MemoryError, PreparedMemory, RegionId, SlotLease,
-    SlotPool,
+    Buffer, BufferLease, BufferView, Bytes, MemoryError, MetadataLock, PreparedMemory, RegionId,
+    SharedFrameValue, SlotLease, SlotPool,
 };
 use effect::{
     AdmissionCapacity, Cache, CacheAdmission, CacheCapacity, CacheConfig, CacheKey, CacheOptions,
-    CacheTtl, Effect, HasClock, HasTaskSpawner, PreparedCacheCapacity, PreparedCacheRefusals,
-    PreparedCacheStorage, ProviderAdmission, Scope, SharedValue, effect, service,
+    CacheTtl, Effect, EffectConstruction, Exit, HasClock, HasTaskSpawner, PreparedCacheCapacity,
+    PreparedCacheRefusals, PreparedCacheStorage, ProviderAdmission, Scope, SharedValue, effect,
 };
-use effect_server::{FiniteReply, HasRequest, Reply, Request, ResourceValidators};
-use effect_server::{reply, server};
+use effect_server::reply;
+use effect_server::{FiniteReply, HasRequest, PartitionDemand, Reply, Request, ResourceValidators};
 use http::{HeaderName, HeaderValue, Method};
+use std::alloc::Layout;
+use std::mem::align_of;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Trusted application partition selection borrowing the environment and request without credentials.
@@ -156,14 +158,29 @@ pub struct PreparedFiniteSource<E: Send + 'static, R: Send + Sync + 'static> {
     render: Arc<PreparedRender<E, R>>,
     /// Validated native header names that participate in key variation.
     vary: Arc<[HeaderName]>,
+    /// Prepared recipe construction authority framing renderer effects.
+    storage: EffectConstruction<R, E>,
 }
 
-impl<E: Send + 'static, R: Send + Sync + 'static> Clone for PreparedFiniteSource<E, R> {
-    /// Share the same prepared renderer and checked Vary metadata without cloning response bytes.
-    fn clone(&self) -> Self {
-        Self {
+impl<E: Send + 'static, R: Send + Sync + 'static> PreparedFiniteSource<E, R> {
+    /// Share the same prepared renderer, checked Vary metadata, and construction authority.
+    ///
+    /// # Errors
+    /// Returns the regional ownership refusal if recipe construction storage cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
             render: self.render.clone(),
             vary: self.vary.clone(),
+            storage: self.storage.try_clone()?,
+        })
+    }
+
+    /// Construct a framed failure effect for a renderer-side web error.
+    fn error_effect(&self, error: WebError, errors: &OutputErrors<E>) -> Effect<FiniteReply, E, R> {
+        effect::effect_from_result! {
+            once;
+            storage: &self.storage,
+            result: Err(errors(error)),
         }
     }
 }
@@ -264,7 +281,7 @@ struct PreparedOutputKey {
     /// Unambiguous encoded cache identity retained in prepared backing.
     identity: BufferView<'static>,
     /// One-shot authorized request and key dimensions retained until model rendering.
-    input: Mutex<Option<PreparedOutputInput>>,
+    input: MetadataLock<Option<PreparedOutputInput>>,
 }
 
 /// Cache metadata and typed key/reply cells prepared in the application's shared region.
@@ -273,6 +290,10 @@ pub struct PreparedOutputCacheStorage<E: Send + 'static> {
     cache: PreparedCacheStorage<PreparedOutputKey, FiniteReply, E>,
     /// Exact retained and active cache capacities used to validate policy agreement.
     capacity: PreparedCacheCapacity,
+    /// Configured per-key encoded byte capacity used to validate policy key bounds at startup.
+    key_backing_bytes: NonZeroUsize,
+    /// Optional host response buffer capacity declared for upfront validation against policy response bounds.
+    response_backing_bytes: Option<Bytes>,
     /// Reusable prepared buffers for unambiguous cache-key identity bytes.
     keys: SlotPool<'static, Buffer<'static>>,
     /// Selected finite concurrent-render capacity.
@@ -297,6 +318,24 @@ impl<E: Send + 'static> PreparedOutputCacheStorage<E> {
             .checked_add(SlotPool::<()>::storage_bytes(capacity.active.get())?)
     }
 
+    /// Exact fresh-partition demand (including allocator headers and alignment) for the
+    /// prepared key buffer pool and renderer admission pool, excluding the core cache storage.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if key or renderer pool demand cannot be represented.
+    pub fn key_and_renderer_partition_demand(
+        capacity: PreparedCacheCapacity,
+        key_backing_bytes: NonZeroUsize,
+    ) -> Result<PartitionDemand, MemoryError> {
+        let key_slots = slot_pool_demand::<Buffer<'static>>(capacity.keys.get())?;
+        let key_buffers = PartitionDemand::for_repeated_layout(
+            Layout::array::<u8>(key_backing_bytes.get()).map_err(|_| MemoryError::InvalidLayout)?,
+            capacity.keys.get(),
+        )?;
+        let renderers = slot_pool_demand::<()>(capacity.active.get())?;
+        key_slots.checked_add(key_buffers)?.checked_add(renderers)
+    }
+
     /// Provision the cache records before traffic begins.
     ///
     /// # Errors
@@ -310,6 +349,8 @@ impl<E: Send + 'static> PreparedOutputCacheStorage<E> {
         Ok(Self {
             cache: PreparedCacheStorage::prepare(memory, region, capacity)?,
             capacity,
+            key_backing_bytes,
+            response_backing_bytes: None,
             keys: memory.buffers(
                 region,
                 capacity.keys.get(),
@@ -318,6 +359,22 @@ impl<E: Send + 'static> PreparedOutputCacheStorage<E> {
             renderers: memory.slots(region, capacity.active.get(), |_| Ok(()))?,
         })
     }
+
+    /// Declare the host response output buffer capacity so [`OutputCache::scoped_prepared`]
+    /// validates `policy.response_bytes <= capacity` explicitly at startup.
+    #[must_use]
+    pub const fn with_response_backing_bytes(mut self, capacity: Bytes) -> Self {
+        self.response_backing_bytes = Some(capacity);
+        self
+    }
+}
+
+/// Exact fresh-partition demand for a single `SlotPool<T>` of `count` slots.
+fn slot_pool_demand<T>(count: usize) -> Result<PartitionDemand, MemoryError> {
+    let size = SlotPool::<T>::storage_bytes(count)?.get();
+    let align = align_of::<T>().max(align_of::<usize>());
+    let layout = Layout::from_size_align(size, align).map_err(|_| MemoryError::InvalidLayout)?;
+    PartitionDemand::for_layout(layout)
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for FiniteSource<E, R> {
     /// Share only the inert callback; response bytes retain native shared ownership.
@@ -451,8 +508,9 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
     /// buffer already admitted for the request producing this response.
     ///
     /// # Errors
-    /// Returns a configuration error if the prepared finite encoded witness or its Vary metadata is incompatible with caching.
+    /// Returns a configuration or memory error if the prepared finite encoded witness, its Vary metadata, or its recipe storage is invalid.
     pub fn prepared_encoded<A: Send + 'static>(
+        storage: &EffectConstruction<R, E>,
         media: HeaderValue,
         mut headers: http::HeaderMap,
         prepare_model: impl Fn(PreparedOutputInput) -> Effect<A, E, R> + Send + Sync + 'static,
@@ -464,34 +522,56 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
             "finite encoded cache metadata",
             "finite encoded Vary",
         )?;
-        let headers = Arc::new(headers);
-        let write = Arc::new(write);
+        let captured: SharedFrameValue<(http::HeaderMap, _)> = storage
+            .capture((headers, write))
+            .map_err(WebError::Memory)?;
+        let render_storage = storage.try_clone().map_err(WebError::Memory)?;
+        let source_storage = storage.try_clone().map_err(WebError::Memory)?;
         Ok(PreparedFiniteSource {
             vary,
+            storage: source_storage,
             render: Arc::new(move |key, output, maximum, errors| {
-                let write = write.clone();
-                let headers = headers.clone();
-                let output = Mutex::new(Some(output));
+                let (bind_storage, body_storage, captured) = match (|| {
+                    Ok::<_, MemoryError>((
+                        render_storage.try_clone()?,
+                        render_storage.try_clone()?,
+                        captured.try_clone()?,
+                    ))
+                })() {
+                    Ok(owners) => owners,
+                    Err(error) => return Effect::construction_refused(&render_storage, error),
+                };
+                let output = MetadataLock::new(Some(output));
                 effect! {
                     bind;
+                    storage: &bind_storage,
                     program: prepare_model(key),
                     body: move |model| {
-                        let write = write.clone();
-                        let headers = headers.clone();
+                        let captured = match captured.try_clone() {
+                            Ok(captured) => captured,
+                            Err(error) => return Effect::construction_refused(&body_storage, error),
+                        };
                         let errors = errors.clone();
-                        let Some(mut output) = output
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take()
-                        else {
+                        let Some(mut output) = output.with(Option::take) else {
                             return effect_die! {
+                                storage: &body_storage,
                                 defect: effect::Defect::from(effect::LibraryDefect::SyncCallbackConsumed),
                             };
                         };
                         effect_try_sync! {
                             once;
+                            storage: &body_storage,
                             body: move || {
-                                let maximum = maximum.min(output.output.capacity().get());
+                                let capacity = output.output.capacity();
+                                if maximum > capacity.get() {
+                                    return Err(errors(WebError::Memory(
+                                        MemoryError::ValueTooLarge {
+                                            requested: Bytes::new(maximum),
+                                            capacity,
+                                        },
+                                    )));
+                                }
+                                let (headers, write) = captured.value();
                                 let mut writer = PreparedOutputWriter {
                                     output: &mut output.output,
                                     maximum,
@@ -504,7 +584,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> FiniteSource<E, R> {
                                 let view = BufferView::new(output.output.share());
                                 Ok(FiniteReply {
                                     status: http::StatusCode::OK,
-                                    headers: headers.as_ref().clone(),
+                                    headers: headers.clone(),
                                     bytes: bytes::Bytes::from_owner(view),
                                 })
                             },
@@ -536,6 +616,47 @@ fn renderer_capacity_error<E>(errors: &OutputErrors<E>) -> E {
     errors(WebError::Configuration(
         "output renderer active capacity".into(),
     ))
+}
+
+/// Validate finite output policy against the prepared source Vary dimensions and storage bounds.
+fn validate_prepared_policy<E: Send + 'static, R: Send + Sync + 'static>(
+    policy: FiniteOutputPolicy,
+    source: &PreparedFiniteSource<E, R>,
+    storage: &PreparedOutputCacheStorage<E>,
+) -> Result<FiniteOutputPolicy, WebError> {
+    let policy = policy.validate()?;
+    if source
+        .vary
+        .iter()
+        .any(|name| !policy.vary_headers.contains(name))
+    {
+        return Err(WebError::Configuration(
+            "output Vary missing key dimension".into(),
+        ));
+    }
+    if !matches!(
+        storage.capacity.retention,
+        CacheCapacity::Bounded(entries) if entries == policy.entries
+    ) || storage.capacity.active != policy.maximum_active
+    {
+        return Err(WebError::Configuration(
+            "output cache capacity differs from policy".into(),
+        ));
+    }
+    if storage.key_backing_bytes < policy.key_bytes {
+        return Err(WebError::Configuration(
+            "output key backing smaller than policy".into(),
+        ));
+    }
+    if let Some(capacity) = storage.response_backing_bytes
+        && policy.response_bytes.get() > capacity.get()
+    {
+        return Err(WebError::Memory(MemoryError::ValueTooLarge {
+            requested: Bytes::new(policy.response_bytes.get()),
+            capacity,
+        }));
+    }
+    Ok(policy)
 }
 
 /// Validate fixed cacheability and parse Vary header names in a single header pass.
@@ -602,6 +723,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> PreparedFiniteSource<E, R> {
             .request
             .take_prepared_output_buffer()
             .map_err(crate::application::web_server_error)?;
+        let capacity = output.capacity();
+        if maximum > capacity.get() {
+            return Err(WebError::Memory(MemoryError::ValueTooLarge {
+                requested: Bytes::new(maximum),
+                capacity,
+            }));
+        }
         Ok((self.render)(
             input,
             RenderReservation {
@@ -630,11 +758,13 @@ enum CacheBackend<E: Send + 'static, R: Send + Sync + 'static> {
         /// Selected finite-only source and checked fixed response metadata.
         source: PreparedFiniteSource<E, R>,
         /// Reusable prepared buffers for unambiguous cache-key identity bytes.
-        keys: Arc<SlotPool<'static, Buffer<'static>>>,
+        keys: SlotPool<'static, Buffer<'static>>,
         /// Selected finite concurrent-render capacity.
-        renderers: Arc<SlotPool<'static, ()>>,
+        renderers: SlotPool<'static, ()>,
         /// Prepared shared refusal values for cache and selection admission errors.
         refusals: PreparedCacheRefusals<E>,
+        /// Prepared recipe construction authority framing request-path cache effects.
+        construction: EffectConstruction<R, SharedValue<E>>,
     },
 }
 
@@ -657,12 +787,14 @@ impl<E: Send + 'static, R: Send + Sync + 'static> CacheBackend<E, R> {
                 keys,
                 renderers,
                 refusals,
+                construction,
             } => Self::Prepared {
                 cache: cache.try_clone()?,
-                source: source.clone(),
-                keys: keys.clone(),
-                renderers: renderers.clone(),
+                source: source.try_clone()?,
+                keys: keys.try_clone()?,
+                renderers: renderers.try_clone()?,
                 refusals: refusals.clone(),
+                construction: construction.try_clone()?,
             },
         })
     }
@@ -809,15 +941,13 @@ impl<E: Send + 'static, R: HasClock + HasTaskSpawner + HasRequest + Send + Sync 
         }
     }
 
-    /// Acquire a finite cache whose key backing and combined miss/bypass
-    /// render slots come from the selected region. Responses retain the host's
-    /// admitted output slot through cache hits and HTTP delivery.
-    #[allow(clippy::too_many_arguments)] // The scoped gate and authentication/partition roles are independent.
     /// Acquire the finite output cache within the supplied scope using prepared storage.
-    /// Validate Vary key coverage and exact retention/active capacities before acquisition.
-    /// Load failures are not cached; request gates and partition callbacks remain
-    /// selected application policy.
+    /// Validate Vary key coverage, exact retention/active capacities, key backing capacity,
+    /// and declared response buffer capacity before acquisition. Load failures are not cached;
+    /// request gates and partition callbacks remain selected application policy.
+    #[allow(clippy::too_many_arguments)] // The scoped gate, construction, and authentication/partition roles are independent.
     pub fn scoped_prepared(
+        construction: &EffectConstruction<R, SharedValue<E>>,
         scope: Scope<SharedValue<E>>,
         policy: FiniteOutputPolicy,
         source: PreparedFiniteSource<E, R>,
@@ -828,109 +958,338 @@ impl<E: Send + 'static, R: HasClock + HasTaskSpawner + HasRequest + Send + Sync 
         errors: impl Fn(WebError) -> E + Send + Sync + 'static,
     ) -> Effect<Self, SharedValue<E>, R> {
         let errors: OutputErrors<E> = Arc::new(errors);
-        let policy = policy.validate().and_then(|policy| {
-            if source.vary.iter().any(|name| !policy.vary_headers.contains(name)) {
-                return Err(WebError::Configuration("output Vary missing key dimension".into()));
-            }
-            if !matches!(storage.capacity.retention, CacheCapacity::Bounded(entries) if entries == policy.entries)
-                || storage.capacity.active != policy.maximum_active
-            {
-                return Err(WebError::Configuration("output cache capacity differs from policy".into()));
-            }
-            Ok(policy)
-        });
-        let policy = match policy {
+        let policy = match validate_prepared_policy(policy, &source, &storage) {
             Ok(policy) => policy,
             Err(error) => {
-                return effect_try_sync! { body: move || Err(SharedValue::new(errors(error.clone()))), };
+                let failure = match error {
+                    WebError::Memory(reason) => refusals.memory(reason),
+                    other @ (WebError::Configuration(_)
+                    | WebError::Metadata(_)
+                    | WebError::Localization(_)
+                    | WebError::Rejected(_)
+                    | WebError::Availability(_)
+                    | WebError::ResponseLimit { .. }) => SharedValue::new(errors(other)),
+                };
+                return effect::effect_from_result! {
+                    once;
+                    storage: construction,
+                    result: Err(failure),
+                };
             }
         };
-        let keys = Arc::new(storage.keys);
-        let renderers = Arc::new(storage.renderers);
-        let renderers_for_load = renderers.clone();
-        let source_for_load = source.clone();
-        let errors_for_load = errors.clone();
+        let (renderers_for_load, source_for_load, body_storage, cache_construction) = match (|| {
+            Ok::<_, MemoryError>((
+                storage.renderers.try_clone()?,
+                source.try_clone()?,
+                construction.try_clone()?,
+                construction.try_clone()?,
+            ))
+        })(
+        ) {
+            Ok(owners) => owners,
+            Err(error) => return Effect::construction_refused(construction, error),
+        };
+        let keys = storage.keys;
+        let renderers = storage.renderers;
+        let cache = Self::acquire_prepared_cache(
+            scope,
+            &policy,
+            storage.cache,
+            refusals.clone(),
+            source_for_load,
+            renderers_for_load,
+            errors.clone(),
+        );
+        let gate: Arc<dyn Fn(Request) -> Effect<(), E, R> + Send + Sync> = Arc::new(gate);
+        let authenticated: Arc<dyn Fn(&R) -> bool + Send + Sync> = Arc::new(authenticated);
+        let partition: OutputPartitioner<R> = Arc::new(partition);
+        effect! {
+            bind;
+            storage: construction,
+            program: cache,
+            body: move |cache| {
+                let built = (|| {
+                    Ok::<_, MemoryError>(Self {
+                        cache: CacheBackend::Prepared {
+                            cache,
+                            source: source.try_clone()?,
+                            keys: keys.try_clone()?,
+                            renderers: renderers.try_clone()?,
+                            refusals: refusals.clone(),
+                            construction: cache_construction.try_clone()?,
+                        },
+                        policy: policy.clone(),
+                        gate: gate.clone(),
+                        authenticated: authenticated.clone(),
+                        partition: partition.clone(),
+                        errors: errors.clone(),
+                    })
+                })()
+                .map_err(|error| refusals.memory(error));
+                effect::effect_from_result! {
+                    once;
+                    storage: &body_storage,
+                    result: built,
+                }
+            },
+        }
+    }
+
+    /// Acquire the underlying core prepared cache with its bounded loader closure.
+    fn acquire_prepared_cache(
+        scope: Scope<SharedValue<E>>,
+        policy: &FiniteOutputPolicy,
+        memory: PreparedCacheStorage<PreparedOutputKey, FiniteReply, E>,
+        refusals: PreparedCacheRefusals<E>,
+        source: PreparedFiniteSource<E, R>,
+        renderers: SlotPool<'static, ()>,
+        errors: OutputErrors<E>,
+    ) -> Effect<Cache<PreparedOutputKey, FiniteReply, E>, SharedValue<E>, R> {
         let admission_error = errors.clone();
-        let refusal_for_cache = refusals.clone();
         let maximum = policy.response_bytes.get();
-        let cache = cache! {
+        cache! {
             scope: scope,
             config: CacheConfig {
-                equal: Arc::new(|left: &PreparedOutputKey, right: &PreparedOutputKey| left.identity.as_ref() == right.identity.as_ref()),
-                ttl: Some(policy.retain), capacity: CacheCapacity::Bounded(policy.entries),
+                equal: Arc::new(|left: &PreparedOutputKey, right: &PreparedOutputKey| {
+                    left.identity.as_ref() == right.identity.as_ref()
+                }),
+                ttl: Some(policy.retain),
+                capacity: CacheCapacity::Bounded(policy.entries),
                 cache_failure: Arc::new(|_| false),
             },
             options: CacheOptions {
                 ttl: CacheTtl::Fixed(Some(policy.retain)),
                 admission: CacheAdmission::Bounded {
                     maximum: policy.maximum_active,
-                    capacity_error: Arc::new(move || admission_error(WebError::Memory(MemoryError::NoSlot))),
+                    capacity_error: Arc::new(move || {
+                        admission_error(WebError::Memory(MemoryError::NoSlot))
+                    }),
                 },
             },
-            memory: storage.cache,
-            refusals: refusal_for_cache,
+            memory: memory,
+            refusals: refusals,
             load_shared: move |key: CacheKey<PreparedOutputKey>| {
-                let input = key.input.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                let errors = errors_for_load.clone();
-                match input.ok_or(WebError::Memory(MemoryError::MissingRuntimeStorage))
-                    .and_then(|input| source_for_load.render_for(input, &renderers_for_load, maximum, errors.clone()))
+                let input = key.input.with(Option::take);
+                match input
+                    .ok_or(WebError::Memory(MemoryError::MissingRuntimeStorage))
+                    .and_then(|input| source.render_for(input, &renderers, maximum, errors.clone()))
                 {
                     Ok(render) => render,
-                    Err(error) => effect_try_sync! { body: move || Err(errors(error.clone())), },
+                    Err(error) => source.error_effect(error, &errors),
                 }
-            },
-        };
-        let gate = Arc::new(gate);
-        let authenticated = Arc::new(authenticated);
-        let partition = Arc::new(partition);
-        effect_map! {
-            program: cache,
-            map: move |cache| Self {
-                cache: CacheBackend::Prepared {
-                    cache, source: source.clone(), keys: keys.clone(), renderers: renderers.clone(), refusals: refusals.clone(),
-                },
-                policy: policy.clone(),
-                gate: gate.clone(), authenticated: authenticated.clone(), partition: partition.clone(), errors: errors.clone(),
             },
         }
     }
     /// Authorize/evaluate mutation preconditions on every invocation, then consult
     /// finite cache only for eligible GET/HEAD unauthenticated cookie-free requests.
     pub fn reply(&self) -> Effect<Reply<SharedValue<E>, R>, SharedValue<E>, R> {
+        match &self.cache {
+            CacheBackend::Prepared {
+                construction,
+                refusals,
+                ..
+            } => self.reply_prepared(construction, refusals),
+            CacheBackend::Ordinary { .. } => self.reply_ordinary(),
+        }
+    }
+
+    /// Execute the prepared finite output gate, key selection, and cache/render resolution
+    /// in one regionally framed effect without per-request heap wrappers.
+    fn reply_prepared(
+        &self,
+        construction: &EffectConstruction<R, SharedValue<E>>,
+        refusals: &PreparedCacheRefusals<E>,
+    ) -> Effect<Reply<SharedValue<E>, R>, SharedValue<E>, R> {
         let owner = match self.try_clone() {
-            Ok(owner) => Arc::new(owner),
+            Ok(owner) => owner,
             Err(error) => {
-                return effect::effect_from_result! { once; result: Err(self.selection_error(WebError::Memory(error))), };
+                return effect::effect_from_result! {
+                    once;
+                    storage: construction,
+                    result: Err(refusals.memory(error)),
+                };
             }
         };
-        effect! {
-            let owner = Arc::clone(&owner);
-            let gate_request = server! { request; }?;
-            effect_map_error! { program: (owner.gate)(gate_request), map: SharedValue::new, }?;
-            let key_owner = Arc::clone(&owner);
-            let selected = service! {
-                env |env: &R| {
-                    key_owner
-                        .key(env, env.request())
-                        .map_err(|error| key_owner.selection_error(error))
+        let refusals = refusals.clone();
+        effect_future! {
+            exit_with_context;
+            storage: construction,
+            body: move |env: Arc<R>, context| {
+                let owner = owner.try_clone();
+                let refusals = refusals.clone();
+                async move {
+                    let owner = match owner {
+                        Ok(owner) => owner,
+                        Err(error) => return Exit::Fail(refusals.memory(error)),
+                    };
+                    let gate_request = match env.request().try_clone() {
+                        Ok(request) => request,
+                        Err(error) => return Exit::Die(effect::Defect::from(error)),
+                    };
+                    match effect! {
+                        run_in_context;
+                        context: context,
+                        program: (owner.gate)(gate_request),
+                        environment: Arc::clone(&env),
+                    }
+                    .await
+                    .into_failure::<Reply<SharedValue<E>, R>>()
+                    {
+                        Ok(()) => {}
+                        Err(failure) => return failure.map_error(SharedValue::new),
+                    }
+                    let selected = match owner.key(&env, env.request()) {
+                        Ok(selected) => selected,
+                        Err(error) => return Exit::Fail(owner.selection_error(error)),
+                    };
+                    owner.resolve_prepared_exit(selected, env, context).await
+                }
+            },
+        }
+    }
+
+    /// Resolve a prepared output selection inside the active execution context.
+    async fn resolve_prepared_exit(
+        &self,
+        selected: AuthorizedOutput,
+        env: Arc<R>,
+        context: effect::NativeContext,
+    ) -> Exit<Reply<SharedValue<E>, R>, SharedValue<E>> {
+        match (&self.cache, selected) {
+            (
+                CacheBackend::Prepared {
+                    cache, refusals, ..
                 },
-            }?;
-            let finite = owner.resolve_finite(selected)?;
-            reply! { finite(finite) }
+                AuthorizedOutput::Prepared {
+                    input,
+                    identity: Some(identity),
+                },
+            ) => match cache.prepare_key(PreparedOutputKey {
+                identity,
+                input: MetadataLock::new(Some(input)),
+            }) {
+                Ok(key) => match effect! {
+                    run_in_context;
+                    context: context,
+                    program: cache.get_prepared(key),
+                    environment: env,
+                }
+                .await
+                .into_failure::<Reply<SharedValue<E>, R>>()
+                {
+                    Ok(value) => match value.with(Clone::clone) {
+                        Ok(finite) => Exit::Success(reply! { finite(finite) }),
+                        Err(defect) => Exit::Die(defect),
+                    },
+                    Err(failure) => failure,
+                },
+                Err((error, abandoned)) => {
+                    drop(abandoned);
+                    Exit::Fail(refusals.memory(error))
+                }
+            },
+            (
+                CacheBackend::Prepared {
+                    source, renderers, ..
+                },
+                AuthorizedOutput::Prepared {
+                    input,
+                    identity: None,
+                },
+            ) => match source.render_for(
+                input,
+                renderers,
+                self.policy.response_bytes.get(),
+                self.errors.clone(),
+            ) {
+                Ok(render) => match effect! {
+                    run_in_context;
+                    context: context,
+                    program: render,
+                    environment: env,
+                }
+                .await
+                .into_failure::<Reply<SharedValue<E>, R>>()
+                {
+                    Ok(finite) => Exit::Success(reply! { finite(finite) }),
+                    Err(failure) => failure.map_error(SharedValue::new),
+                },
+                Err(error) => Exit::Fail(self.selection_error(error)),
+            },
+            (
+                CacheBackend::Ordinary { .. },
+                AuthorizedOutput::Ordinary(_) | AuthorizedOutput::Prepared { .. },
+            )
+            | (CacheBackend::Prepared { .. }, AuthorizedOutput::Ordinary(_)) => Exit::Die(
+                effect::Defect::from(effect::LibraryDefect::PreparedConstructionUnbound),
+            ),
+        }
+    }
+
+    /// Execute the ordinary finite output gate, key selection, and cache/render resolution
+    /// without wrapping the owner in a per-request `Arc`.
+    fn reply_ordinary(&self) -> Effect<Reply<SharedValue<E>, R>, SharedValue<E>, R> {
+        let owner = match self.try_clone() {
+            Ok(owner) => owner,
+            Err(error) => {
+                return effect::effect_from_result! {
+                    once;
+                    result: Err(self.selection_error(WebError::Memory(error))),
+                };
+            }
+        };
+        let errors = self.errors.clone();
+        effect_future! {
+            exit_with_context;
+            body: move |env: Arc<R>, context| {
+                let owner = owner.try_clone();
+                let errors = errors.clone();
+                async move {
+                    let owner = match owner {
+                        Ok(owner) => owner,
+                        Err(error) => {
+                            return Exit::Fail(SharedValue::new(errors(WebError::Memory(error))));
+                        }
+                    };
+                    let gate_request = match env.request().try_clone() {
+                        Ok(request) => request,
+                        Err(error) => return Exit::Die(effect::Defect::from(error)),
+                    };
+                    match effect! {
+                        run_in_context;
+                        context: context,
+                        program: (owner.gate)(gate_request),
+                        environment: Arc::clone(&env),
+                    }
+                    .await
+                    .into_failure::<Reply<SharedValue<E>, R>>()
+                    {
+                        Ok(()) => {}
+                        Err(failure) => return failure.map_error(SharedValue::new),
+                    }
+                    let selected = match owner.key(&env, env.request()) {
+                        Ok(selected) => selected,
+                        Err(error) => return Exit::Fail(owner.selection_error(error)),
+                    };
+                    match effect! {
+                        run_in_context;
+                        context: context,
+                        program: owner.resolve_finite(selected),
+                        environment: env,
+                    }
+                    .await
+                    .into_failure::<Reply<SharedValue<E>, R>>()
+                    {
+                        Ok(finite) => Exit::Success(reply! { finite(finite) }),
+                        Err(failure) => failure,
+                    }
+                }
+            },
         }
     }
 
     /// Resolve an authorized output selection against the selected cache backend or bypass renderer.
-    fn resolve_finite(
-        &self,
-        selected: Result<AuthorizedOutput, SharedValue<E>>,
-    ) -> Effect<FiniteReply, SharedValue<E>, R> {
-        let selected = match selected {
-            Ok(selected) => selected,
-            Err(error) => {
-                return effect::effect_from_result! { once; result: Err(error), };
-            }
-        };
+    fn resolve_finite(&self, selected: AuthorizedOutput) -> Effect<FiniteReply, SharedValue<E>, R> {
         match (&self.cache, selected) {
             (
                 CacheBackend::Ordinary { cache, .. },
@@ -957,44 +1316,10 @@ impl<E: Send + 'static, R: HasClock + HasTaskSpawner + HasRequest + Send + Sync 
                 effect_map_error! { program: render, map: SharedValue::new, }
             }
             (
-                CacheBackend::Prepared {
-                    cache, refusals, ..
-                },
-                AuthorizedOutput::Prepared {
-                    input,
-                    identity: Some(identity),
-                },
-            ) => match cache.prepare_key(PreparedOutputKey {
-                identity,
-                input: Mutex::new(Some(input)),
-            }) {
-                Ok(key) => unwrap_cached_reply(cache.get_prepared(key)),
-                Err((error, abandoned)) => {
-                    drop(abandoned);
-                    effect::effect_from_result! { once; result: Err(refusals.memory(error)), }
-                }
-            },
-            (
-                CacheBackend::Prepared {
-                    source, renderers, ..
-                },
-                AuthorizedOutput::Prepared {
-                    input,
-                    identity: None,
-                },
-            ) => match source.render_for(
-                input,
-                renderers,
-                self.policy.response_bytes.get(),
-                self.errors.clone(),
-            ) {
-                Ok(render) => effect_map_error! { program: render, map: SharedValue::new, },
-                Err(error) => {
-                    effect::effect_from_result! { once; result: Err(self.selection_error(error)), }
-                }
-            },
-            (CacheBackend::Ordinary { .. }, AuthorizedOutput::Prepared { .. })
-            | (CacheBackend::Prepared { .. }, AuthorizedOutput::Ordinary(_)) => {
+                CacheBackend::Prepared { .. },
+                AuthorizedOutput::Ordinary(_) | AuthorizedOutput::Prepared { .. },
+            )
+            | (CacheBackend::Ordinary { .. }, AuthorizedOutput::Prepared { .. }) => {
                 effect_die! {
                     defect: effect::Defect::from(effect::LibraryDefect::PreparedConstructionUnbound),
                 }

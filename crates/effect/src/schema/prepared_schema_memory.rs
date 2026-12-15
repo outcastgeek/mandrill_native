@@ -40,6 +40,9 @@ pub struct PreparedSchemaMemory {
     /// Selected invocation-root and immutable path-snapshot pool.
     contexts: Arc<PreparedParseContextPool>,
 }
+/// Public `Arc`-wrapped schema pool owners (`writers`, `validation`, `parser`, `contexts`).
+const PREPARED_SCHEMA_POOL_ARCS: usize = 4;
+
 impl PreparedSchemaMemoryCapacity {
     /// Compute pool backing once; caller-supplied frame pool and outer Arc are separate.
     ///
@@ -55,7 +58,7 @@ impl PreparedSchemaMemoryCapacity {
             .checked_add(context.region_bytes)?;
         let startup_arc_controls = context
             .startup_arc_controls
-            .checked_add(4)
+            .checked_add(PREPARED_SCHEMA_POOL_ARCS)
             .ok_or(MemoryError::ArithmeticOverflow)?;
         let startup_arc_payload_bytes = context
             .startup_arc_payload_bytes

@@ -329,7 +329,7 @@ fn parse_display(date_time: &str, time_zone: &str) -> Option<(ZonedDateTime, boo
     if value.is_empty() {
         return None;
     }
-    let zone = TemporalZone::normalize(time_zone).unwrap_or(None);
+    let zone = TemporalZone::normalize(time_zone).ok().flatten();
     if let Some(zone) = zone {
         if let Some(instant) = parse_instant(value) {
             return Some((zone.local_at(instant), true));
@@ -395,7 +395,7 @@ fn time_zone_label(date_time: &str, time_zone: &str) -> String {
             return label.to_owned();
         }
     }
-    let normalized = TemporalZone::normalize(time_zone).unwrap_or(None);
+    let normalized = TemporalZone::normalize(time_zone).ok().flatten();
     match normalized {
         Some(zone) if !zone.name().trim().is_empty() => zone.name().to_owned(),
         _ => "UTC".to_owned(),
@@ -404,12 +404,15 @@ fn time_zone_label(date_time: &str, time_zone: &str) -> String {
 
 /// The localized month name for a one-based month, with the key fallback.
 fn localized_month_name<C: TemporalContext + ?Sized>(ctx: &C, month: u32) -> String {
-    let english = ENGLISH_MONTHS
-        .get(usize::try_from(month.saturating_sub(1)).unwrap_or(usize::MAX))
+    let english = month
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| ENGLISH_MONTHS.get(index))
         .copied()
-        .unwrap_or_default();
-    let Some(key) = MONTH_KEYS
-        .get(usize::try_from(month).unwrap_or(usize::MAX))
+        .map_or("", |name| name);
+    let Some(key) = usize::try_from(month)
+        .ok()
+        .and_then(|index| MONTH_KEYS.get(index))
         .copied()
     else {
         return english.to_owned();
@@ -608,7 +611,7 @@ pub fn format_date_iso(unix_ts: i64, local: &TemporalZone) -> String {
 /// Resolve the normalized time-zone name.
 #[must_use]
 pub fn normalized_time_zone_name(time_zone: &str) -> String {
-    match TemporalZone::normalize(time_zone).unwrap_or(None) {
+    match TemporalZone::normalize(time_zone).ok().flatten() {
         Some(zone) if !zone.name().trim().is_empty() => zone.name().to_owned(),
         _ => "UTC".to_owned(),
     }

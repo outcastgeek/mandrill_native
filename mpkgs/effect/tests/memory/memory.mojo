@@ -35,7 +35,7 @@ struct Reenter(Movable):
 
 
 def produced() raises MemoryError -> SlotLease[Int]:
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var result = memory.reserve[Int]().initialize(17)
     memory.close()
     return result^
@@ -53,7 +53,7 @@ def pair(memory: PreparedMemory) raises MemoryError:
 
 
 def verify_pool_validation() raises:
-    var sealed = PreparedMemory(1)
+    var sealed = PreparedMemory(1, 512)
     sealed.seal()
     var refused = False
     try:
@@ -62,7 +62,7 @@ def verify_pool_validation() raises:
         assert_equal(error.code, MemoryError.Sealed)
         refused = True
     assert_true(refused)
-    var busy = PreparedMemory(1)
+    var busy = PreparedMemory(1, 512)
     var alias = busy.try_clone()
     refused = False
     try:
@@ -139,7 +139,7 @@ def verify_closed_pool_retirement() raises:
 
 
 def verify_usage_snapshots() raises:
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var lease = memory.reserve[Int]().initialize(1)
     var before = memory.usage()
     for _ in range(2):
@@ -157,7 +157,7 @@ def verify_usage_snapshots() raises:
 
 
 def verify_weak_slots() raises:
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var drops = 0
     var count = Pointer[Int, MutUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=drops))
@@ -180,7 +180,7 @@ def verify_weak_slots() raises:
     assert_equal(drops, 2)
     assert_true(not current.upgrade())
 
-    var limited = PreparedMemory(1, owner_limit=3)
+    var limited = PreparedMemory(1, 512, owner_limit=3)
     var value = limited.reserve[Int]().initialize(19).share()
     var limited_weak = value.downgrade()
     var refused = False
@@ -203,7 +203,7 @@ def verify_weak_slots() raises:
     _ = value^
     assert_true(not retry_weak^.into_shared())
 
-    var ending_memory = PreparedMemory(1)
+    var ending_memory = PreparedMemory(1, 512)
     var ending_owner = ending_memory.reserve[Int]().initialize(23).share()
     var ending_alias = ending_owner.try_clone()
     var ending_weak = ending_owner.downgrade()
@@ -248,7 +248,7 @@ def verify_weak_slots() raises:
 
 
 def verify_unwrap_and_diagnostics() raises:
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var value = memory.reserve[Int]().initialize(37).share()
     var alias = value.try_clone()
     var weak = value.downgrade()
@@ -337,7 +337,7 @@ def main() raises:
     verify_closed_pool_retirement()
     verify_usage_snapshots()
     verify_weak_slots()
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var drops = 0
     try:
         var held = memory.reserve[Probe]().initialize(
@@ -404,7 +404,7 @@ def main() raises:
     assert_equal(reused.get(128), 0)
     assert_equal(arena.usage().peak_backing, 256)
     _ = reused
-    var limited = PreparedMemory(1, owner_limit=2)
+    var limited = PreparedMemory(1, 512, owner_limit=2)
     var shared_limit = limited.reserve[Int]().initialize(2).share()
     var refused_share = False
     try:
@@ -431,7 +431,7 @@ def main() raises:
     except error:
         assert_equal(error.code, MemoryError.NoSlot)
     assert_equal(rollback_count, 2)
-    var bundle = PreparedMemory(1)
+    var bundle = PreparedMemory(1, 512)
     var refused_pair = False
     try:
         pair(bundle)
@@ -440,7 +440,7 @@ def main() raises:
         refused_pair = True
     assert_true(refused_pair)
     assert_equal(bundle.usage().active, 0)
-    var ready = PreparedMemory(1, bounded=False)
+    var ready = PreparedMemory(1, 512, bounded=False)
     var preseal = ready.reserve[Int]()
     ready.seal()
     var refused_seal = False
@@ -470,7 +470,7 @@ def main() raises:
     _ = f2
     assert_equal(fragment.usage().active, 0)
     var extracted_drops = 0
-    var extraction = PreparedMemory(1)
+    var extraction = PreparedMemory(1, 512)
     var extraction_pointer = Pointer[Int, MutUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=extracted_drops))
     )
@@ -497,7 +497,7 @@ def main() raises:
     var preserved = pool.try_checkout()
     assert_equal(preserved.value(), 10)
     var reentrant_refusals = 0
-    var reentrant_memory = PreparedMemory(1)
+    var reentrant_memory = PreparedMemory(1, 512)
     var reentrant_pointer = Pointer[Int, MutUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=reentrant_refusals))
     )

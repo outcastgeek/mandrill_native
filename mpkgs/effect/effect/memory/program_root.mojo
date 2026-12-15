@@ -29,8 +29,8 @@ def prepare_process_root[
     Adapter: AnyType
 ](
     total_bytes: Int,
-    slot_bytes: Int = 256,
-    alignment: Int = 4096,
+    slot_bytes: Int,
+    alignment: Int,
 ) raises MemoryError -> PreparedMemory:
     """Prepare the largest positive cell count within the complete byte budget.
 

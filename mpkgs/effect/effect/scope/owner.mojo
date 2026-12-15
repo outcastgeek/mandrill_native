@@ -607,7 +607,7 @@ def _lose_finalizer[
     if case .some(ref operation) = pointer[].release:
         return rebind_var[FailureReason[E]](operation.settle_driver_loss())
     return FailureReason[E].defected(
-        Defect.library(LibraryDefect.ScopeCloseDriverDropped, code=4106)
+        Defect.library(LibraryDefect.ScopeCloseDriverDropped)
     )
 
 
@@ -1053,7 +1053,9 @@ def _poll_child[
         except:
             return Outcome[NoneType, FailureReason[E]].failure(
                 FailureReason[E].defected(
-                    Defect(4110, "scope child completion unavailable")
+                    Defect.library(
+                        LibraryDefect.ScopeChildCompletionUnavailable
+                    )
                 )
             )
     var settled = child[].observed
@@ -1078,7 +1080,7 @@ def _lose_child[
     var ready, child = owner[].begin_take()
     if not ready:
         return FailureReason[E].defected(
-            Defect.library(LibraryDefect.ScopeCloseDriverDropped, code=4107)
+            Defect.library(LibraryDefect.ScopeCloseDriverDropped)
         )
     if case .some(var state) = child^:
         if state.completion:
@@ -1104,7 +1106,9 @@ def _lose_child[
                             return reason^
             except:
                 return FailureReason[E].defected(
-                    Defect(4110, "scope child completion unavailable")
+                    Defect.library(
+                        LibraryDefect.ScopeChildCompletionUnavailable
+                    )
                 )
         elif not state.observed:
             return rebind_var[FailureReason[E]](
@@ -1754,7 +1758,7 @@ def _lose_standalone_release[
             pointer[].operation.value().settle_driver_loss()
         )
     return FailureReason[E].defected(
-        Defect.library(LibraryDefect.ScopeCloseDriverDropped, code=4106)
+        Defect.library(LibraryDefect.ScopeCloseDriverDropped)
     )
 
 
@@ -2130,7 +2134,7 @@ struct ScopeOwner[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             return False
         if not self._metadata_owner:
             report.primary = PrimaryOutcome[Self.E].defected(
-                Defect.library(LibraryDefect.ScopeOutcomeConsumed, code=4113)
+                Defect.library(LibraryDefect.ScopeOutcomeConsumed)
             )
             return True
         var gate = _ScopeMetadataGate(Pointer(to=self._metadata.value()))
@@ -2244,7 +2248,7 @@ struct ScopeOwner[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                     self._rejected_report = ScopeFinalization[Self.E](
                         PrimaryOutcome[Self.E].defected(
                             Defect.library(
-                                LibraryDefect.ScopeRegistrationClosed, code=4108
+                                LibraryDefect.ScopeRegistrationClosed
                             )
                         )
                     )
@@ -2281,7 +2285,7 @@ struct ScopeOwner[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                 gate.state[].registered += 1
                 return
             var primary = PrimaryOutcome[Self.E].defected(
-                Defect.library(LibraryDefect.ScopeRegistrationClosed, code=4108)
+                Defect.library(LibraryDefect.ScopeRegistrationClosed)
             )
             if gate.state[].phase == 0:
                 primary = PrimaryOutcome[Self.E].refused(
@@ -2357,7 +2361,7 @@ struct ScopeOwner[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         # pending cleanup. Settle this admitted synchronous release immediately.
         var report = ScopeFinalization[Self.E](
             PrimaryOutcome[Self.E].defected(
-                Defect.library(LibraryDefect.ScopeRegistrationClosed, code=4108)
+                Defect.library(LibraryDefect.ScopeRegistrationClosed)
             )
         )
         var pointer = entry._unsafe_data().unsafe_bitcast[
@@ -2963,9 +2967,7 @@ struct ScopeOwner[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                 retain_cleanup_failure(
                     report.cleanups,
                     FailureReason[Self.E].defected(
-                        Defect.library(
-                            LibraryDefect.ScopeCloseDriverDropped, code=4107
-                        )
+                        Defect.library(LibraryDefect.ScopeCloseDriverDropped)
                     ),
                     pointer[].cleanup.take(),
                 )

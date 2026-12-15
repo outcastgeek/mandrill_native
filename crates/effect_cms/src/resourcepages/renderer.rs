@@ -88,14 +88,20 @@ pub struct ResourcePageRendererOptions {
 #[derive(Clone)]
 /// Configured publisher applying page overrides before the canonical page renderers.
 pub struct ResourcePageRenderer {
+    /// Retained consumer overrides, shell callbacks, and translation hooks.
     options: ResourcePageRendererOptions,
 }
 #[derive(Debug)]
-/// Typed failure preventing a resource page from producing its required editor markup.
+/// Typed failure preventing a resource page from producing its required form markup.
 pub enum ResourceRenderError {
     /// The named field has no prepared editor component.
     MissingTypedEditor(
         /// Field name whose typed editor could not be found.
+        String,
+    ),
+    /// The named textarea or collection field has non-positive `rows` and no configured default.
+    MissingTextareaRows(
+        /// Field name requiring an explicit positive textarea row count.
         String,
     ),
 }
@@ -105,10 +111,14 @@ impl std::fmt::Display for ResourceRenderError {
             Self::MissingTypedEditor(name) => {
                 write!(f, "field {name}: typed editor component is required")
             }
+            Self::MissingTextareaRows(name) => {
+                write!(f, "field {name}: explicit textarea row count is required")
+            }
         }
     }
 }
 impl std::error::Error for ResourceRenderError {}
+/// Extract the prepared editor markup required for a typed-value form field.
 ///
 /// # Errors
 /// Returns `MissingTypedEditor` with the field name when no prepared editor is supplied.
@@ -180,9 +190,10 @@ impl ResourcePageRenderer {
             section_container_id: o.section_container_id.clone(),
         }
     }
+    /// Render the form override when accepted, otherwise render canonical form content through the configured layout.
     ///
     /// # Errors
-    /// Returns a missing typed-editor error when the selected default form rendering requires an unavailable editor.
+    /// Returns [`ResourceRenderError`] when default form rendering requires an unavailable editor or textarea row count.
     pub fn form_page(
         &self,
         request: &Request,
@@ -297,12 +308,8 @@ pub fn new_resource_page_layout_renderer(
     render: Option<ResourcePageLayoutComponent>,
 ) -> ResourcePageLayoutRenderer {
     Arc::new(move |props, body| {
-        Some(
-            render
-                .as_ref()
-                .and_then(|r| r(props, body.clone()))
-                .unwrap_or(body),
-        )
+        let wrapped = render.as_ref().and_then(|r| r(props, body.clone()));
+        Some(wrapped.unwrap_or(body))
     })
 }
 /// Apply an optional layout, retaining the original body when the layout declines.
@@ -311,11 +318,13 @@ fn layout(
     body: Markup,
     render: Option<&ResourcePageLayoutRenderer>,
 ) -> Markup {
-    render.and_then(|r| r(props, body.clone())).unwrap_or(body)
+    let wrapped = render.and_then(|r| r(props, body.clone()));
+    wrapped.unwrap_or(body)
 }
+/// Render canonical form content and apply a layout with the breadcrumb-derived title.
 ///
 /// # Errors
-/// Returns a missing typed-editor error from the managed form page content.
+/// Returns [`ResourceRenderError`] from the managed form page content.
 pub fn managed_resource_form_page(
     c: ResourceRenderContext<'_>,
     p: &ResourceFormPageVM,

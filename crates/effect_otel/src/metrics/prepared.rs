@@ -1,6 +1,9 @@
 use super::{
     MetricDefinition, MetricPolicy, NativeInstrument, NativeInstrumentKind, OtelMetricError,
 };
+use crate::demand::{
+    PartitionDemand, fixed_vector_demand, regional_owner_demand, slot_pool_demand,
+};
 use effect::memory::{
     Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool,
     Text,
@@ -97,6 +100,44 @@ impl PreparedOtelMetricCapacity {
             .checked_add(label_storage.checked_mul(series)?)?
             .checked_add(super::PreparedRegistryOwner::storage_bytes())
     }
+
+    /// Exact fresh-partition demand for [`crate::OtelMetricRecorder::new_prepared`],
+    /// including region allocator headers, block rounding, and worst-case sequential
+    /// alignment padding for the shared registry owner and every internal descriptor,
+    /// series, draft, label, text, and attribute table.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the descriptor,
+    /// series, label, or registry backing cannot be represented.
+    pub fn partition_demand(self, policy: &MetricPolicy) -> Result<PartitionDemand, MemoryError> {
+        let descriptors = policy.descriptors.get();
+        let series = self.series_slots(policy)?;
+        let labels = self.labels_per_series.get();
+        let text_layout = Layout::array::<u8>(self.label_bytes_per_series.get())
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let per_series = PartitionDemand::for_layout(text_layout)?
+            .checked_add(fixed_vector_demand::<Label>(labels)?)?
+            .checked_add(fixed_vector_demand::<KeyValue>(labels)?)?;
+        fixed_vector_demand::<DescriptorOwner>(descriptors)?
+            .checked_add(slot_pool_demand::<Descriptor>(descriptors)?)?
+            .checked_add(
+                fixed_vector_demand::<SeriesOwner>(policy.series_per_descriptor.get())?
+                    .checked_mul(descriptors)?,
+            )?
+            .checked_add(slot_pool_demand::<Series>(series)?)?
+            .checked_add(per_series.checked_mul(series)?)?
+            .checked_add(slot_pool_demand::<()>(self.drafts.get())?)?
+            .checked_add(regional_owner_demand::<Registry>()?)
+    }
+
+    /// Exact fresh-partition byte capacity for [`crate::OtelMetricRecorder::new_prepared`].
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if the descriptor,
+    /// series, label, or registry backing cannot be represented.
+    pub fn partition_bytes(self, policy: &MetricPolicy) -> Result<Bytes, MemoryError> {
+        Ok(self.partition_demand(policy)?.partition_bytes)
+    }
 }
 
 /// Byte ranges identifying one label key and value in a prepared series record.
@@ -135,14 +176,13 @@ impl Series {
         })
     }
 
-    /// Iterate the staged label keys and values without changing their backing storage.
-    fn labels(&self) -> impl Iterator<Item = (&str, &str)> {
+    /// Iterate the staged label keys and values without substituting empty strings
+    /// if an internal slice range were ever invalid.
+    fn labels(&self) -> impl Iterator<Item = Option<(&str, &str)>> {
         let text = self.text.as_str();
         self.labels.as_slice().iter().map(move |label| {
-            (
-                text.get(label.key.clone()).unwrap_or_default(),
-                text.get(label.value.clone()).unwrap_or_default(),
-            )
+            text.get(label.key.clone())
+                .zip(text.get(label.value.clone()))
         })
     }
 
@@ -153,7 +193,7 @@ impl Series {
             && self.labels().eq(labels
                 .as_map()
                 .iter()
-                .map(|(key, value)| (key.as_ref(), value.as_ref())))
+                .map(|(key, value)| Some((key.as_ref(), value.as_ref()))))
     }
 
     /// Borrow admitted native attributes or charge the complete SDK attribute collection at ingress.
@@ -178,9 +218,15 @@ impl SeriesDraft {
         }
         for (key, value) in labels.as_map() {
             let start = self.slot.text.as_str().len();
-            self.slot.text.try_push_str(key).map_err(capacity_error)?;
+            self.slot
+                .text
+                .try_push_str(key)
+                .map_err(OtelMetricError::Memory)?;
             let split = self.slot.text.as_str().len();
-            self.slot.text.try_push_str(value).map_err(capacity_error)?;
+            self.slot
+                .text
+                .try_push_str(value)
+                .map_err(OtelMetricError::Memory)?;
             let end = self.slot.text.as_str().len();
             self.slot
                 .labels
@@ -199,8 +245,12 @@ impl SeriesDraft {
         let series = &mut *self.slot;
         let text = series.text.as_str();
         for label in series.labels.as_slice() {
-            let key = text.get(label.key.clone()).unwrap_or_default();
-            let value = text.get(label.value.clone()).unwrap_or_default();
+            let key = text
+                .get(label.key.clone())
+                .ok_or(OtelMetricError::Memory(MemoryError::InvalidRange))?;
+            let value = text
+                .get(label.value.clone())
+                .ok_or(OtelMetricError::Memory(MemoryError::InvalidRange))?;
             // The SDK requires owned strings, but the region owns the indexed KeyValue
             // array. The native conversions run once per new series.
             series
@@ -209,7 +259,7 @@ impl SeriesDraft {
                 .map_err(|_| OtelMetricError::CapacityReached)?;
         }
         let owner = self.slot.share();
-        let observation = owner.try_clone().map_err(capacity_error)?;
+        let observation = owner.try_clone().map_err(OtelMetricError::Memory)?;
         Ok((owner, observation))
     }
 }
@@ -239,9 +289,9 @@ struct Descriptor {
 }
 
 impl Descriptor {
-    /// Borrow the metric name bytes retained by the descriptor.
-    fn name(&self) -> &[u8] {
-        self.name.get(..self.name_len).unwrap_or_default()
+    /// Borrow the metric name bytes retained by the descriptor if the stored length is valid.
+    fn name(&self) -> Option<&[u8]> {
+        self.name.get(..self.name_len)
     }
 
     /// Write the metric’s name, kind, and unit into the admitted descriptor storage.
@@ -286,9 +336,12 @@ impl Descriptor {
         if let Some(series) = self.series.as_slice().iter().find(|series| {
             series.labels_hash == draft.slot.labels_hash
                 && series.labels.len() == draft.slot.labels.len()
-                && series.labels().eq(draft.slot.labels())
+                && series
+                    .labels()
+                    .zip(draft.slot.labels())
+                    .all(|(left, right)| matches!((left, right), (Some(left), Some(right)) if left == right))
         }) {
-            return series.try_clone().map_err(capacity_error);
+            return series.try_clone().map_err(OtelMetricError::Memory);
         }
         if self.series.len() == self.series.capacity() {
             return Err(OtelMetricError::CapacityReached);
@@ -321,7 +374,7 @@ fn find_descriptor<'a>(
     let bytes = name.as_bytes();
     entries
         .iter()
-        .find(|entry| entry.name_hash == name_hash && entry.name() == bytes)
+        .find(|entry| entry.name_hash == name_hash && entry.name() == Some(bytes))
         .map(std::ops::Deref::deref)
 }
 
@@ -334,7 +387,7 @@ fn find_descriptor_mut<'a>(
     let bytes = name.as_bytes();
     entries
         .iter_mut()
-        .find(|entry| entry.name_hash == name_hash && entry.name() == bytes)
+        .find(|entry| entry.name_hash == name_hash && entry.name() == Some(bytes))
         .map(std::ops::DerefMut::deref_mut)
 }
 
@@ -391,8 +444,8 @@ impl Registry {
 
     /// Reserve an exclusive series record before staging metric label content.
     fn draft(&self) -> Result<SeriesDraft, OtelMetricError> {
-        let admission = self.drafts.checkout().map_err(capacity_error)?;
-        let mut slot = self.series.checkout().map_err(capacity_error)?;
+        let admission = self.drafts.checkout().map_err(OtelMetricError::Memory)?;
+        let mut slot = self.series.checkout().map_err(OtelMetricError::Memory)?;
         slot.text.clear();
         slot.labels.clear();
         slot.attributes.clear();
@@ -467,7 +520,7 @@ impl Registry {
                     .map(|series| {
                         series
                             .try_clone()
-                            .map_err(capacity_error)
+                            .map_err(OtelMetricError::Memory)
                             .map(|observation| (native.clone(), observation))
                     })
             })
@@ -512,7 +565,10 @@ impl Registry {
             return Ok((native, observation));
         }
 
-        let mut entry = self.descriptors.checkout().map_err(capacity_error)?;
+        let mut entry = self
+            .descriptors
+            .checkout()
+            .map_err(OtelMetricError::Memory)?;
         entry.set_identity(key.name, key.name_hash, key.portable, definition)?;
         entries
             .push(entry)
@@ -556,7 +612,7 @@ impl Registry {
         let retired = entries
             .as_slice()
             .iter()
-            .position(|entry| entry.name_hash == name_hash && entry.name() == bytes)
+            .position(|entry| entry.name_hash == name_hash && entry.name() == Some(bytes))
             .and_then(|index| {
                 entries.as_mut_slice().split_at_mut(index).1.rotate_left(1);
                 entries.pop()
@@ -564,9 +620,4 @@ impl Registry {
         drop(entries);
         drop(retired);
     }
-}
-
-/// Translate physical storage refusal into the adapter’s bounded-capacity error.
-pub(super) const fn capacity_error(_: MemoryError) -> OtelMetricError {
-    OtelMetricError::CapacityReached
 }

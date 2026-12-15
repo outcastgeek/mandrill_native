@@ -741,11 +741,9 @@ where
         )
         .with_utc_now(clock.callable())
         .with_authenticator_key_generator(self.generator);
-        if self.password_concurrency.get() != 2 {
-            users = users
-                .with_password_work_limit(self.password_concurrency)
-                .map_err(IdentityError::Native)?;
-        }
+        users = users
+            .with_password_work_limit(self.password_concurrency)
+            .map_err(IdentityError::Native)?;
         if self.is_default_options {
             users
                 .validate_configuration()

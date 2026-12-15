@@ -16,6 +16,7 @@ from effect.core.outcome import (
     Refusal,
     ProviderFailure,
     Defect,
+    LibraryDefect,
     Finalization,
 )
 from effect.runtime.async_run import start_effect
@@ -236,7 +237,7 @@ def exercise(memory: PreparedMemory) raises:
         try:
             _ = value^.take()
         except error:
-            assert_equal(error, 201)
+            assert_equal(error, 200 + LibraryDefect.RunDriverDropped.code())
     else:
         raise Error("missing driver-loss outcome")
     _ = held_driver

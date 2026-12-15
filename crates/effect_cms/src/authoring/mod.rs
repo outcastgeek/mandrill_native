@@ -71,7 +71,7 @@ mod runtime;
 mod translation;
 
 pub use self::contracts::{
-    AuthoringAccessCheck, AuthoringHandlerError, AuthoringLanguageNormalizer,
+    AuthoringAccessCheck, AuthoringConfigError, AuthoringHandlerError, AuthoringLanguageNormalizer,
     AuthoringLanguageNormalizerRef, AuthoringStatusTextFunc, AuthoringTranslationError,
     AuthoringTranslationField, AuthoringTranslationInput, AuthoringTranslationPatchOptions,
     AuthoringTranslationRequest, AuthoringTranslationResult, AuthoringTranslationSignals,
@@ -80,10 +80,9 @@ pub use self::contracts::{
     SignalsForWidgetFunc,
 };
 pub use self::gemini::{
-    DEFAULT_GEMINI_AUTHORING_TRANSLATION_MODEL, GEMINI_API_BASE_URL, GeminiAdmission,
-    GeminiAuthoringResources, GeminiProviderError, GeminiTranslator, GeminiTranslatorError,
-    GeminiWorkingLimits, PreparedGeminiWorkspace, new_gemini_translator,
-    new_gemini_translator_with_model,
+    GeminiAdmission, GeminiAuthoringResources, GeminiProviderError, GeminiTranslator,
+    GeminiTranslatorConfig, GeminiTranslatorError, GeminiWorkingLimits, PreparedGeminiWorkspace,
+    new_gemini_translator,
 };
 pub use self::patch::{
     AuthoringTranslationPatch, TranslationSignalValue, authoring_translation_failure_patch,
@@ -103,10 +102,10 @@ pub use self::runtime::{
     AUTHORING_TRANSLATION_DONE_LABEL_KEY, AUTHORING_TRANSLATION_FAILED_LABEL_KEY,
     AUTHORING_TRANSLATION_READY_LABEL_KEY, AUTHORING_TRANSLATION_UNAVAILABLE_LABEL_KEY,
     AuthoringPatchDelivery, AuthoringService, AuthoringTranslationHandlerOptions,
-    DEFAULT_AUTHORING_TRANSLATION_TIMEOUT, LocalizedAuthoringService,
-    LocalizedAuthoringTranslationHandlerOptions, authoring_write_failure_reply,
-    localized_authoring_translation_patch_options, new_authoring_translation_handler,
-    new_localized_authoring_translation_handler, new_prepared_authoring_translation_handler,
+    LocalizedAuthoringService, LocalizedAuthoringTranslationHandlerOptions,
+    authoring_write_failure_reply, localized_authoring_translation_patch_options,
+    new_authoring_translation_handler, new_localized_authoring_translation_handler,
+    new_prepared_authoring_translation_handler,
 };
 pub use self::translation::{
     AuthoringTranslationScopes, authoring_field_format_map, build_authoring_translation_patch,
@@ -130,8 +129,11 @@ pub use crate::forms::{
     logger = logger,
 )]
 struct WitnessRuntime {
+    /// Test clock provided to the witness environment.
     clock: effect::TestClock,
+    /// Witness task spawner refusing all task submissions.
     tasks: WitnessSpawner,
+    /// Logger provided to the witness environment.
     logger: effect::Logger,
 }
 
@@ -166,10 +168,12 @@ type AuthoringPatchBuilderSignature<T, R> =
     ) -> Effect<AuthoringTranslationPatch, AuthoringTranslationError<T>, R>;
 
 /// Signature of the authoring-handler factory compile-time witness.
-type AuthoringHandlerFactorySignature<A, T, R> =
-    fn(
-        AuthoringTranslationHandlerOptions<A, T, R>,
-    ) -> crate::routing::RouteHandler<AuthoringHandlerError<A, T>, R>;
+type AuthoringHandlerFactorySignature<A, T, R> = fn(
+    AuthoringTranslationHandlerOptions<A, T, R>,
+) -> Result<
+    crate::routing::RouteHandler<AuthoringHandlerError<A, T>, R>,
+    AuthoringConfigError,
+>;
 
 /// Compile-time witness that the owner's public contracts keep their declared
 /// effect, error and environment shapes.

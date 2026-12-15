@@ -18,6 +18,10 @@ impl effect::prepared_provider::ProviderWorkerContext for TokioNativeContext {
     fn enter(&self) -> Self::Guard<'_> {
         self.0.enter()
     }
+    /// Retain another worker-local handle to the selected Tokio runtime.
+    fn try_clone(&self) -> Result<Self, effect::memory::MemoryError> {
+        Ok(self.clone())
+    }
 }
 
 /// Provider-stored native unit future, polled and destroyed in its selected
@@ -138,6 +142,7 @@ impl Drop for UnpublishedOwners {
     }
 }
 
+use crate::partition_demand::{PartitionDemand, fixed_vector_demand, slot_pool_demand};
 use crate::prepared_connection_retention::ConnectionHandle;
 use effect::memory::{
     Bytes, FixedVector, FramePool, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
@@ -253,6 +258,18 @@ impl<E: Send + 'static, R: Send + Sync + 'static, D: ProviderWorkingSet>
             .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<TaskRecord<E, R, D>>::storage_bytes(capacity)?
             .checked_add(Bytes::new(index.size()))
+    }
+    /// Exact fresh-partition demand (including allocator headers & alignment) for preparing
+    /// this native-task receipt pool inside a `RegionAllocator` partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout if the selected capacity cannot be represented.
+    pub fn partition_demand(capacity: usize) -> Result<PartitionDemand, MemoryError> {
+        let _ = Self::storage_bytes(capacity)?;
+        slot_pool_demand::<TaskRecord<E, R, D>>(capacity)?.checked_add(fixed_vector_demand::<
+            SharedSlot<'static, TaskRecord<E, R, D>>,
+        >(capacity)?)
     }
     /// Retain the caller's already prepared provider, frame pool and budget factory.
     ///

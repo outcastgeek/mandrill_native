@@ -7,7 +7,7 @@
 //! Read: `curl -N http://127.0.0.1:8080/orders/104/events`. The final argument
 //! selects one writer (`inline`, `extracted`, or `body`) for the same route.
 //! The composition root funds a bounded recipe pool. Its descriptor does not provide
-//! an execution RunFrames budget for stored Effects; execution storage remains an
+//! an execution `RunFrames` budget for stored Effects; execution storage remains an
 //! explicit requirement of the selected host/interpreter path.
 //! The timeline is input data; this example does not prepare physical drinks.
 //! Frame/cursor bytes, active spans, metric descriptors, series and drain/shutdown
@@ -16,6 +16,10 @@
 //! Optional traceparent/baggage headers carry the caller's distributed context.
 
 #[path = "../../effect/examples/support/program_memory.rs"]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Shared example helper module included across workspace crates"
+)]
 /// Shared example program-memory setup and bootstrap allocation accounting.
 mod program_memory;
 
@@ -38,6 +42,7 @@ use effect_server::{
     BodyPolicy, BodyWriter, Endpoint, HostPolicy, HttpProtocols, SsePolicy, SseRecord, endpoint,
     reply, router, server,
 };
+use std::io::Write;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{
     Arc,
@@ -47,7 +52,7 @@ use std::time::Duration;
 
 /// This example's composition root retains its caller-funded recipe pool while
 /// preserving the shared café services and request cancellation projection.
-#[derive(Clone, effect_server::EffectEnvironment)]
+#[derive(effect_server::EffectEnvironment)]
 #[effect_environment(
     tokio = self.providers.runtime.handle(),
     server_error(error = CafeError, map = CafeError::Server),
@@ -79,6 +84,14 @@ impl Environment {
             CafeEnvironment::new(runtime, providers, capacity, memory, region, &recipes)?;
         Ok(Self { providers, recipes })
     }
+
+    /// Fallibly clone the example environment handles.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            providers: self.providers.try_clone()?,
+            recipes: Arc::clone(&self.recipes),
+        })
+    }
 }
 impl std::ops::Deref for Environment {
     /// Underlying resource exposed through this ownership wrapper.
@@ -95,7 +108,7 @@ impl std::ops::DerefMut for Environment {
     }
 }
 /// Map prepared storage refusal into the cafe example’s domain error.
-fn storage_error(error: MemoryError) -> CafeError {
+const fn storage_error(error: MemoryError) -> CafeError {
     CafeError::Server(effect_server::ServerError::Memory(error))
 }
 
@@ -144,7 +157,7 @@ fn order_updates(
             let clock_storage = clock_storage.clone();
             let mut previous = Duration::ZERO;
             for record in timeline.iter() {
-                effect! { sleep; storage: clock_storage.as_ref(), duration: record.elapsed - previous, }?;
+                effect! { sleep; storage: clock_storage.as_ref(), duration: record.elapsed.saturating_sub(previous), }?;
                 previous = record.elapsed;
                 let status = record.status;
                 let update = otel! { name: "cafe.order.recorded-status", effect: publish_status(status.label(), status.event()) }?;
@@ -152,18 +165,28 @@ fn order_updates(
             }
             },
         };
-        let source_scope = scope.clone();
+        let source_scope = Arc::new(scope);
         effect! {
-            let source_scope = source_scope.clone();
+            let source_scope = Arc::clone(&source_scope);
             let acquired = acquired.clone();
             let source = source.clone();
+            let acquire_scope = effect_from_result! {
+                once;
+                result: source_scope.try_clone(),
+                on_error: storage_error,
+            }?;
             effect_scope_acquire! {
-                scope: source_scope.clone(), acquire: acquired,
+                scope: acquire_scope, acquire: acquired,
                 release: |registered: Arc<AtomicUsize>| effect_sync! {
                     once; body: move || { registered.fetch_sub(1, Ordering::AcqRel); },
                 },
             }?;
-            stream! { open_in; stream: source, scope: source_scope, }?
+            let open_scope = effect_from_result! {
+                once;
+                result: source_scope.try_clone(),
+                on_error: storage_error,
+            }?;
+            stream! { open_in; stream: source, scope: open_scope, }?
         }
     }, }
 }
@@ -247,7 +270,7 @@ fn watch_notifications(
 }
 
 /// Body form runs the same scoped source; the Effect owns each awaited write/flush.
-/// Core run_for_each releases the subscription on exhaustion or interruption.
+/// Core `run_for_each` releases the subscription on exhaustion or interruption.
 fn watch_progress(
     construction: Arc<EffectConstruction<Environment, CafeError>>,
     memory: Arc<UpdateMemory>,
@@ -302,7 +325,7 @@ enum Status {
 }
 impl Status {
     /// Customer-facing status value in the SSE record.
-    fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
             Self::Preparing => "preparing",
@@ -310,7 +333,7 @@ impl Status {
         }
     }
     /// Native span event describes the supplied recorded phase.
-    fn event(self) -> &'static str {
+    const fn event(self) -> &'static str {
         match self {
             Self::Accepted => "order.accepted",
             Self::Preparing => "barista.started",
@@ -344,7 +367,20 @@ fn read_history(path: &str) -> Result<Arc<[StatusRecord]>, Box<dyn std::error::E
     }
     Ok(history.into())
 }
+/// Byte allowance selected for the example’s prepared construction region.
+const RECIPE_REGION_BYTES: usize = 8 * 1024 * 1024;
+/// Number of construction frames available to one example workflow.
+const RECIPE_FRAME_SLOTS: usize = 128;
+/// Maximum byte payload of one prepared construction frame.
+const RECIPE_FRAME_BYTES: usize = 8192;
+/// Required alignment of the example’s prepared construction frames.
+const RECIPE_FRAME_ALIGNMENT: usize = 64;
+
 /// A finite native host remains owned until Ctrl-C, then joins requests and SDK cleanup.
+#[allow(
+    clippy::too_many_lines,
+    reason = "End-to-end composition root example kept inline for readability"
+)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backing = program_memory::initialize(64 * 1024 * 1024)?;
     let mut args = std::env::args().skip(1);
@@ -389,14 +425,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().is_some() {
         return Err("unexpected argument".into());
     }
-    /// Byte allowance selected for the example’s prepared construction region.
-    const RECIPE_REGION_BYTES: usize = 8 * 1024 * 1024;
-    /// Number of construction frames available to one example workflow.
-    const RECIPE_FRAME_SLOTS: usize = 128;
-    /// Maximum byte payload of one prepared construction frame.
-    const RECIPE_FRAME_BYTES: usize = 8192;
-    /// Required alignment of the example’s prepared construction frames.
-    const RECIPE_FRAME_ALIGNMENT: usize = 64;
     let region = RegionId::named("watch-order-progress-recipes");
     let region_bytes = Bytes::new(RECIPE_REGION_BYTES);
     let memory = Arc::new(
@@ -460,10 +488,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let traces = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let logs = opentelemetry_sdk::logs::InMemoryLogExporter::default();
     let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-    let trace_hook = traces.clone();
-    let log_hook = logs.clone();
     let factories = ProviderFactories::new(
-        move |builder| Ok(builder.with_simple_exporter(trace_hook.clone()).build()),
+        effect::AdmissionCapacity::Unbounded,
+        move |builder| Ok(builder.with_simple_exporter(traces.clone()).build()),
         move |builder| {
             Ok(builder
                 .with_reader(
@@ -471,7 +498,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .build())
         },
-        move |builder| Ok(builder.with_simple_exporter(log_hook.clone()).build()),
+        move |builder| Ok(builder.with_simple_exporter(logs.clone()).build()),
     );
     // Initial host services are borrowed originals. Owned providers are acquired
     // below before serving; this bootstrap does not shut down any host service.
@@ -480,7 +507,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bootstrap_logs = opentelemetry_sdk::logs::SdkLoggerProvider::builder().build();
     let root = Arc::new(Environment::new(
         runtime.clone(),
-        effect_otel::BorrowedProviders::new(&bootstrap_traces, &bootstrap_metrics, &bootstrap_logs),
+        effect_otel::BorrowedProviders::new(
+            &bootstrap_traces,
+            &bootstrap_metrics,
+            &bootstrap_logs,
+        )?,
         capacity,
         recipes.clone(),
         &memory,
@@ -501,6 +532,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let recipes = recipes.clone();
             let watched = watched.clone();
             let history = history.clone();
+            let scope = Arc::new(scope);
             effect! {
             let update_memory = update_memory.clone();
             let native_control = native_control.clone();
@@ -509,14 +541,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let provider_runtime = provider_runtime.clone();
             let recipes = recipes.clone();
             let watched = watched.clone(); let history = history.clone();
-            let scope = scope.clone();
+            let acquire_scope = effect_from_result! {
+                once;
+                result: scope.try_clone(),
+                on_error: storage_error,
+            }?;
             let owned = otel! {
-                acquire; scope: scope, factories: factories, shutdown: shutdown, on_error: CafeError::Lifecycle,
+                acquire; scope: acquire_scope, factories: factories, shutdown: shutdown, on_error: CafeError::Lifecycle,
             }?;
             let providers = effect_try_sync! {
                 once;
-                on_error |error| { CafeError::Otel(effect_otel::NativeError::Native(error)) },
-                body { owned.with(|owner| owner.borrowed()) },
+                on_error |error| { CafeError::Otel(error) },
+                body {
+                    owned
+                        .with(effect_otel::OwnedProviders::borrowed)
+                        .map_err(effect_otel::NativeError::Native)?
+                        .map_err(effect_otel::NativeError::Memory)
+                },
             }?;
             let environment = effect_from_result! {
                 once;
@@ -552,9 +593,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 result: server! {
                         policy: policy,
                         environment: move |request: effect_server::Request| {
-                            let mut projected = selected.as_ref().clone();
-                            projected.cancellation = request.cancellation().clone();
-                            effect_sync! { body: move || Arc::new(projected.clone()), }
+                            let projected = selected.try_clone().and_then(|mut projected| {
+                                projected.cancellation = request.cancellation().try_clone()?;
+                                Ok(Arc::new(projected))
+                            });
+                            effect_from_result! {
+                                once;
+                                result: projected,
+                                on_error: storage_error,
+                            }
                         },
                         listen: address,
                         protocols: HttpProtocols::Http1,
@@ -578,10 +625,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             effect_future! {
                 exit_with_context;
                 body: move |_, context| {
-                    let server = server.clone();
+                    let server = server.try_clone();
                     let environment = environment.clone();
                     let native_control = native_control.clone();
                     async move {
+                        let server = match server {
+                            Ok(server) => server,
+                            Err(error) => return Exit::Fail(storage_error(error)),
+                        };
                         let host = server! {
                             with_host; source: server, storage: &native_control.storage, execution: &native_control.execution,
                             body: |_| effect_try_future! {
@@ -598,15 +649,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     let exit = runtime.block_on(program.run_with_frames(root.clone(), control.frames.try_clone()?));
-    runtime.block_on(root.tasks.stop().wait())?;
-    runtime.block_on(root.blocking.stop().wait())?;
+    runtime.block_on(root.tasks.stop()?.wait())?;
+    runtime.block_on(root.blocking.stop()?.wait())?;
     bootstrap_logs.shutdown()?;
     bootstrap_traces.shutdown()?;
     bootstrap_metrics.shutdown()?;
     match exit {
         Exit::Success(()) => {
             assert_eq!(subscriptions.load(Ordering::Acquire), 0);
-            use std::io::Write;
             writeln!(
                 std::io::stdout().lock(),
                 "Order timeline host closed; all subscriptions released."

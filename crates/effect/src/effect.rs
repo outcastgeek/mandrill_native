@@ -423,6 +423,10 @@ impl<R, E> EffectConstruction<R, E> {
     pub fn capacity_error(&self, error: MemoryError) -> E {
         (self.on_capacity)(error)
     }
+    /// Expose the configured refusal-mapping function pointer for internal prepared recipes.
+    pub(crate) const fn on_capacity_fn(&self) -> fn(MemoryError) -> E {
+        self.on_capacity
+    }
     /// Capture one immutable callback/value in this descriptor's selected recipe
     /// storage. Refusal returns before initialization, without alternate backing.
     ///
@@ -4890,6 +4894,23 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Effect<A, E
         })
     }
 
+    /// Exact frame layout of the driver future reserved in `RunFrames::work` by
+    /// `try_owned_run_with_frames` and `try_owned_run_cancellable_with_frames`.
+    #[must_use]
+    pub const fn owned_run_frame_layout() -> std::alloc::Layout {
+        runtime::OwnedRunFramesFuture::<A, E, R>::layout()
+    }
+
+    /// Exact `RunFrames::work` layouts reserved at admission by `try_owned_run_with_frames`
+    /// and `try_owned_run_cancellable_with_frames`: `[driver_future, completion_cell]`.
+    #[must_use]
+    pub const fn owned_run_work_layouts() -> [std::alloc::Layout; 2] {
+        [
+            Self::owned_run_frame_layout(),
+            crate::owned_run::completion_layout::<A, E>(),
+        ]
+    }
+
     /// Admits independently owned driver and observer handles using selected run frames.
     fn owned_run_on_frames(
         &self,
@@ -4901,17 +4922,10 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Effect<A, E
         let mapper = self.capacity_mapper().unwrap_or(on_capacity);
         let program = self.try_clone_preserving_refusal()?;
         let work = frames.work.try_clone()?;
-        crate::owned_run::owned_in(&work, async move {
-            if let Some(error) = program.construction_error() {
-                return runtime::capacity_failure(mapper, error);
-            }
-            let cancellation = match catch_unwind(AssertUnwindSafe(|| select_cancellation(&env))) {
-                Ok(Ok(cancellation)) => cancellation,
-                Ok(Err(error)) => return runtime::capacity_failure(mapper, error),
-                Err(panic) => return Exit::Die(Defect::from_panic(panic)),
-            };
-            runtime::evaluate_region_frames(program, env, frames, cancellation, mapper).await
-        })
+        crate::owned_run::owned_in(
+            &work,
+            runtime::OwnedRunFramesFuture::new(program, env, frames, mapper, select_cancellation),
+        )
     }
 }
 

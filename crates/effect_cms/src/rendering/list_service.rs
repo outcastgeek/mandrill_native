@@ -9,6 +9,7 @@
 //! definition lookup, SEO effect and validator all stay lazy inside the returned
 //! [`Effect`]; defects, interruption and cleanup failures retain their own channels.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use effect::{Effect, effect_try_sync};
@@ -22,9 +23,9 @@ use crate::definitions::{
     UnknownResourceKind,
 };
 use crate::queries::{
-    DEFAULT_MAX_FILTER_VALUES, FilterValueOptions, QueryValues, ResourceListQuery,
-    append_encoded_query, filter_query_param, first_non_blank, normalize_filter_values,
-    request_query_map, resource_filter_mode,
+    FilterValueOptions, QueryError, QueryValues, ResourceListQuery, append_encoded_query,
+    filter_query_param, first_non_blank, normalize_filter_values, request_query_map,
+    resource_filter_mode,
 };
 use crate::routing::has_route_set;
 use crate::seo::Service as SEOService;
@@ -40,8 +41,11 @@ pub struct ListService<E>
 where
     E: Send + 'static,
 {
+    /// Definition registry used to look up list resource schemas.
     resources: Arc<dyn Registry + Send + Sync>,
+    /// SEO service computing page metadata for list surfaces.
     seo: SEOService<E>,
+    /// Consumer callbacks, filter bounds, and page validator for list pages.
     options: ListPageOptions<E>,
 }
 
@@ -155,7 +159,8 @@ fn build_list_page_sync<E: Send + 'static>(
     }
     let base_list_path = stage_list_path(request, definition, options);
     let filter_options =
-        build_filter_options(request, definition, &query, &base_list_path, options);
+        build_filter_options(request, definition, &query, &base_list_path, options)
+            .map_err(RenderingError::Query)?;
     let mut page = ResourceListPageVM {
         kind: kind.clone(),
         mode: mode.clone(),
@@ -247,53 +252,61 @@ fn build_filter_options<E: Send + 'static>(
     query: &ResourceListQuery,
     base_list_path: &str,
     options: &ListPageOptions<E>,
-) -> Vec<ResourceFilterOptionVM> {
+) -> Result<Vec<ResourceFilterOptionVM>, QueryError> {
     if definition.filters.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut values = Vec::new();
     let mut parsed_query: Option<QueryValues> = None;
-    definition.filters.with(|filters| {
-        for filter in filters {
-            if filter.options.is_empty() {
-                continue;
-            }
-            let active_value = filter_active_value(filter, query);
-            let param = filter_query_param(filter);
-            let multi_all = resource_filter_mode(filter).as_str() == RESOURCE_FILTER_MODE_MULTI_ALL;
-            let base_query = parsed_query.get_or_insert_with(|| request_query_map(request));
-            filter.options.with(|declared_options| {
-                for option in declared_options {
-                    let option_value = option.value.as_str().to_owned();
-                    let href = filter_option_href(
-                        base_query,
-                        &param,
-                        multi_all,
-                        &option_value,
-                        base_list_path,
-                    );
-                    values.push(ResourceFilterOptionVM {
-                        key: filter.key.clone(),
-                        active: filter_option_active(
-                            query,
-                            filter,
-                            multi_all,
-                            &option_value,
-                            &active_value,
-                        ),
-                        value: option_value,
-                        href,
-                        label: translate_key(
-                            request,
-                            options.translate_key.as_ref(),
-                            &option.label_key,
-                        ),
-                    });
+    definition
+        .filters
+        .with(|filters| -> Result<(), QueryError> {
+            for filter in filters {
+                if filter.options.is_empty() {
+                    continue;
                 }
-            });
-        }
-    });
-    values
+                let active_value = filter_active_value(filter, query);
+                let param = filter_query_param(filter);
+                let multi_all =
+                    resource_filter_mode(filter).as_str() == RESOURCE_FILTER_MODE_MULTI_ALL;
+                let base_query = parsed_query.get_or_insert_with(|| request_query_map(request));
+                filter
+                    .options
+                    .with(|declared_options| -> Result<(), QueryError> {
+                        for option in declared_options {
+                            let option_value = option.value.as_str().to_owned();
+                            let href = filter_option_href(
+                                base_query,
+                                &param,
+                                multi_all,
+                                &option_value,
+                                base_list_path,
+                                options.max_filter_values,
+                            )?;
+                            values.push(ResourceFilterOptionVM {
+                                key: filter.key.clone(),
+                                active: filter_option_active(
+                                    query,
+                                    filter,
+                                    multi_all,
+                                    &option_value,
+                                    &active_value,
+                                ),
+                                value: option_value,
+                                href,
+                                label: translate_key(
+                                    request,
+                                    options.translate_key.as_ref(),
+                                    &option.label_key,
+                                ),
+                            });
+                        }
+                        Ok(())
+                    })?;
+            }
+            Ok(())
+        })?;
+    Ok(values)
 }
 
 /// Resolve the active filter value used by single-value options.
@@ -325,7 +338,8 @@ fn filter_option_href(
     multi_all: bool,
     option_value: &str,
     base_list_path: &str,
-) -> String {
+    max_filter_values: Option<NonZeroUsize>,
+) -> Result<String, QueryError> {
     let mut query = base_query.clone();
     if multi_all {
         if option_value.is_empty() {
@@ -338,9 +352,9 @@ fn filter_option_href(
                 &FilterValueOptions {
                     sort: true,
                     lowercase: false,
-                    max_values: DEFAULT_MAX_FILTER_VALUES,
+                    max_values: max_filter_values,
                 },
-            );
+            )?;
             query.insert(param.into(), normalized);
         }
     } else if option_value.is_empty() {
@@ -350,9 +364,9 @@ fn filter_option_href(
     }
     query.insert(crate::queries::PAGE_QUERY_PARAM.into(), vec!["1".into()]);
     if query.is_empty() {
-        base_list_path.to_owned()
+        Ok(base_list_path.to_owned())
     } else {
-        append_encoded_query(base_list_path, &query)
+        Ok(append_encoded_query(base_list_path, &query))
     }
 }
 

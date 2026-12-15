@@ -154,15 +154,21 @@ impl std::error::Error for SitemapWriteError {
     }
 }
 
+/// Borrowed sitemap entry serialized directly into a prepared buffer.
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct SitemapEntryRef<'a> {
+    /// Contributing resource kind identifier.
     kind: &'a str,
+    /// Declared sitemap route name.
     route_name: &'a str,
+    /// Declared change frequency token.
     change_frequency: &'a str,
+    /// Declared sitemap priority.
     priority: f64,
 }
 
+/// Serialize one contributing definition's sitemap entry into `output`.
 fn append_sitemap_entry(
     output: &mut Buffer<'_>,
     definition: &ResourceDefinition,

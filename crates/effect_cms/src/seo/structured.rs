@@ -95,6 +95,7 @@ pub struct SchemaObjectJSONLDInput {
     pub trim_string: bool,
 }
 
+/// Row-to-entry builder callback returning `(entry, include)` for each indexed input row.
 type ItemListEntryBuilder<'a, Row> = dyn Fn(usize, &Row) -> (ItemListEntry, bool) + 'a;
 
 /// Build item-list entries, preserving each row's original one-based position.
@@ -118,8 +119,10 @@ pub fn build_item_list_entries<Row>(
         if !ok {
             continue;
         }
-        if entry.position <= 0 {
-            entry.position = i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1);
+        if entry.position <= 0
+            && let Some(one_based) = index.checked_add(1).and_then(|pos| i64::try_from(pos).ok())
+        {
+            entry.position = one_based;
         }
         entries.push(entry);
     }
@@ -375,11 +378,12 @@ pub fn json_ld(data: &Map<String, Value>) -> String {
     json_ld_serializable(data)
 }
 
+/// Serialize any `Serialize` JSON-LD document into an HTML-safe compact JSON string.
 fn json_ld_serializable(document: &impl Serialize) -> String {
     let mut buffer = Vec::new();
     let mut serializer = serde_json::Serializer::with_formatter(&mut buffer, HtmlSafeFormatter);
     match document.serialize(&mut serializer) {
-        Ok(()) => String::from_utf8(buffer).unwrap_or_default(),
+        Ok(()) => String::from_utf8(buffer).unwrap_or_else(|_| String::new()),
         Err(_) => String::new(),
     }
 }
@@ -438,6 +442,7 @@ pub fn write_json_ld(
     write_json_document(data, output)
 }
 
+/// Recursively verify node count and nesting depth bounds on a caller-supplied JSON value.
 fn check_json_value(
     value: &Value,
     levels: u8,
@@ -463,6 +468,7 @@ fn check_json_value(
     Ok(())
 }
 
+/// Serialize a JSON-LD document into a prepared buffer, rolling back on failure.
 fn write_json_document(
     document: &impl Serialize,
     output: &mut Buffer<'_>,
@@ -508,32 +514,49 @@ pub fn write_item_list_json_ld(
     )
 }
 
+/// Borrowed `CollectionPage` JSON-LD serialization view.
 #[derive(Serialize)]
 struct CollectionPageRef<'a> {
+    /// Schema.org context URI.
     #[serde(rename = "@context")]
     context: &'static str,
+    /// Schema.org node type (`CollectionPage`).
     #[serde(rename = "@type")]
     kind: &'static str,
+    /// Trimmed collection description.
     description: &'a str,
+    /// Trimmed collection name.
     name: &'a str,
+    /// Total item count in the collection.
     #[serde(rename = "numberOfItems")]
     number_of_items: i64,
+    /// Trimmed canonical collection URL.
     url: &'a str,
 }
 
+/// Borrowed `ItemList` JSON-LD serialization view.
 #[derive(Serialize)]
 struct ItemListRef<'a> {
+    /// Schema.org context URI.
     #[serde(rename = "@context")]
     context: &'static str,
+    /// Schema.org node type (`ItemList`).
     #[serde(rename = "@type")]
     kind: &'static str,
+    /// Streaming sequence of non-blank `ListItem` entries.
     #[serde(rename = "itemListElement")]
     items: ItemsRef<'a>,
+    /// Trimmed item-list name.
     name: &'a str,
+    /// Trimmed item-list URL.
     url: &'a str,
 }
 
-struct ItemsRef<'a>(&'a [ItemListEntry]);
+/// Borrowed slice wrapper serializing filtered `ItemListEntry` values without allocating a vector.
+struct ItemsRef<'a>(
+    /// Candidate item-list entries streamed in order.
+    &'a [ItemListEntry],
+);
 
 impl Serialize for ItemsRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -562,12 +585,17 @@ impl Serialize for ItemsRef<'_> {
     }
 }
 
+/// Borrowed `ListItem` JSON-LD serialization view.
 #[derive(Serialize)]
 struct ItemRef<'a> {
+    /// Schema.org item type (`ListItem`).
     #[serde(rename = "@type")]
     kind: &'static str,
+    /// Trimmed item name.
     name: &'a str,
+    /// Positive 1-based list position.
     position: i64,
+    /// Trimmed item URL.
     url: &'a str,
 }
 
@@ -596,10 +624,15 @@ impl Formatter for HtmlSafeFormatter {
             let Some(escaped) = escaped else {
                 continue;
             };
-            writer.write_all(fragment.get(start..index).unwrap_or_default().as_bytes())?;
+            if let Some(slice) = fragment.get(start..index) {
+                writer.write_all(slice.as_bytes())?;
+            }
             writer.write_all(escaped.as_bytes())?;
             start = index + character.len_utf8();
         }
-        writer.write_all(fragment.get(start..).unwrap_or_default().as_bytes())
+        if let Some(slice) = fragment.get(start..) {
+            writer.write_all(slice.as_bytes())?;
+        }
+        Ok(())
     }
 }

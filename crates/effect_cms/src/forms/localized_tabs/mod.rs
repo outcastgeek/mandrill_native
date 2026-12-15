@@ -52,6 +52,7 @@ mod label_format;
 mod render;
 use label_format::format_with_language_name;
 
+pub(super) use self::authoring::quoted_js_bytes;
 pub use self::authoring::{
     LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME, LocalizedAuthoringSignals,
     LocalizedTabsAuthoringOptions, LocalizedTabsAuthoringProps,
@@ -60,7 +61,7 @@ pub use self::authoring::{
     localized_field_signal_name, localized_form_error_alert_class, localized_format_attributes,
     localized_format_signal_name, localized_has_content_signal_name, localized_normalize_language,
     localized_submit_control_attributes, new_localized_tabs_authoring_props,
-    normalize_localized_signal_part, set_localized_authoring_availability,
+    normalize_localized_signal_part,
 };
 pub use self::render::{
     localized_form_error_alert, localized_format_select, localized_live_submit_alerts,
@@ -551,10 +552,10 @@ fn localized_text_tabs_options(
     request: &Request,
     options: &LocalizedTextTabSetOptions,
 ) -> LocalizedTextTabsOptions {
-    let panel = options
-        .panel
-        .clone()
-        .unwrap_or_else(|| Arc::new(localized_text_area_panel));
+    let panel = match options.panel.clone() {
+        Some(panel) => panel,
+        None => Arc::new(localized_text_area_panel),
+    };
     LocalizedTextTabsOptions {
         field_key: options.field_key.clone(),
         widget_key: options.widget_key.clone(),
@@ -642,7 +643,9 @@ fn localized_tab_label_func(
                 if label.is_empty() {
                     name()
                 } else {
-                    format_with_language_name(label.as_str(), name().as_str())
+                    let formatted =
+                        format_with_language_name(label.as_str(), name().as_str(), usize::MAX);
+                    formatted.unwrap_or(label)
                 }
             }
             _ => name(),

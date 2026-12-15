@@ -165,14 +165,14 @@ struct Policy(FailurePolicy):
 
 
 def run_case(mode: Int, expected: Int) raises:
-    var records = PreparedMemory(2)
+    var records = PreparedMemory(2, 512)
     var seen = probe(records)
     var gate = (
         records.reserve[Gate]()
         .initialize(Gate(Atomic[Int64](0), Atomic[Int64](0), Atomic[Int64](0)))
         .share()
     )
-    var payloads = PreparedMemory(1)
+    var payloads = PreparedMemory(1, 512)
     var env = Env(
         PreparedMemory(16, 1024),
         payloads.try_clone(),
@@ -248,14 +248,14 @@ def yielding(mode: Int, mut env: Env) -> Exit[YieldSource, Int]:
 
 
 def run_early() raises:
-    var records = PreparedMemory(2)
+    var records = PreparedMemory(2, 512)
     var seen = probe(records)
     var gate = (
         records.reserve[Gate]()
         .initialize(Gate(Atomic[Int64](0), Atomic[Int64](0), Atomic[Int64](0)))
         .share()
     )
-    var payloads = PreparedMemory(1)
+    var payloads = PreparedMemory(1, 512)
     var env = Env(
         PreparedMemory(16, 1024),
         payloads.try_clone(),
@@ -287,14 +287,14 @@ def run_early() raises:
 
 
 def run_precancel() raises:
-    var records = PreparedMemory(2)
+    var records = PreparedMemory(2, 512)
     var seen = probe(records)
     var gate = (
         records.reserve[Gate]()
         .initialize(Gate(Atomic[Int64](0), Atomic[Int64](0), Atomic[Int64](0)))
         .share()
     )
-    var payloads = PreparedMemory(1)
+    var payloads = PreparedMemory(1, 512)
     var env = Env(
         PreparedMemory(16, 1024),
         payloads.try_clone(),

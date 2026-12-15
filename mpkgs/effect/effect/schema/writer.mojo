@@ -332,28 +332,23 @@ def write_json[
     """
     var start = len(output)
     var owner: type_of(value._unsafe_owner)
-    var scratch: BufferLease
     var retained: PreparedMemory
     try:
-        scratch = memory.allocate_bytes(
-            _checked_mul(4, size_of[_WriteFrame]()), align_of[_WriteFrame]()
-        )
         owner = value._unsafe_owner.try_clone()
         retained = memory.try_clone()
     except error:
         raise SchemaIssue.backing(error)
-    var pointer = Pointer[_WriteFrame, MutUntrackedOrigin](
-        unsafe_from_address=scratch.address()
-    )
     var writer = _Writer(
         Pointer[_Document, MutUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=owner.value().value()))
         ),
-        pointer,
-        4,
+        Pointer[_WriteFrame, MutUntrackedOrigin](
+            unsafe_from_address=align_of[_WriteFrame]()
+        ),
+        0,
         start,
         retained^,
-        scratch^,
+        None,
     )
     var selected = _OrdinaryWriteContext(maximum)
     try:
@@ -466,10 +461,22 @@ struct _Writer(Movable):
             var grown = needed
             if self._capacity <= Int.max // 2:
                 grown = max(grown, self._capacity * 2)
-            var replacement = self._growing.value().allocate_bytes(
-                _checked_mul(grown, size_of[_WriteFrame]()),
-                align_of[_WriteFrame](),
-            )
+            var replacement: BufferLease
+            var allocated = grown
+            try:
+                replacement = self._growing.value().allocate_bytes(
+                    _checked_mul(grown, size_of[_WriteFrame]()),
+                    align_of[_WriteFrame](),
+                )
+            except error:
+                if grown > needed:
+                    allocated = needed
+                    replacement = self._growing.value().allocate_bytes(
+                        _checked_mul(needed, size_of[_WriteFrame]()),
+                        align_of[_WriteFrame](),
+                    )
+                else:
+                    raise error^
             var target = Pointer[_WriteFrame, MutUntrackedOrigin](
                 unsafe_from_address=replacement.address()
             )
@@ -482,7 +489,7 @@ struct _Writer(Movable):
             _ = replacement
             self._unsafe_frames = target
             self._frames_owner = replacement^
-            self._capacity = grown
+            self._capacity = allocated
         except error:
             raise SchemaIssue.backing(error)
 

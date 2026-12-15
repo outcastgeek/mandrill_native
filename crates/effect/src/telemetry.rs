@@ -703,7 +703,11 @@ impl Logger {
             minimum: self.minimum,
             backend,
             diagnostics: self.diagnostics.clone(),
-            prepared_diagnostics: self.prepared_diagnostics.clone(),
+            prepared_diagnostics: self
+                .prepared_diagnostics
+                .as_ref()
+                .map(PreparedDiagnostics::try_clone)
+                .transpose()?,
         })
     }
 
@@ -1050,7 +1054,11 @@ impl Tracer {
             start: self.start.try_clone()?,
             finish: self.finish.try_clone()?,
             diagnostics: self.diagnostics.clone(),
-            prepared_diagnostics: self.prepared_diagnostics.clone(),
+            prepared_diagnostics: self
+                .prepared_diagnostics
+                .as_ref()
+                .map(PreparedDiagnostics::try_clone)
+                .transpose()?,
         })
     }
 

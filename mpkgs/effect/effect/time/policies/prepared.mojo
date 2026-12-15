@@ -13,6 +13,7 @@ from ...core.outcome import (
     _Failure,
 )
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     Partition,
     PreparedMemory,
@@ -112,12 +113,15 @@ struct PreparedSchedule[
         var states = PreparedMemory.storage_bytes(
             series,
             size_of[Optional[Self.S]](),
-            max(64, align_of[Optional[Self.S]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[Optional[Self.S]]()),
         )
         var policy = PreparedMemory.storage_bytes(
             1,
             size_of[_Data[Self.S, Self.I, Self.O, Self.T]](),
-            max(64, align_of[_Data[Self.S, Self.I, Self.O, Self.T]]()),
+            max(
+                CACHE_LINE_ALIGNMENT,
+                align_of[_Data[Self.S, Self.I, Self.O, Self.T]](),
+            ),
         )
         if states > Int.max - policy:
             raise MemoryError(MemoryError.ArithmeticOverflow)
@@ -133,7 +137,9 @@ struct PreparedSchedule[
             Partition[_States[Self.S]](
                 series,
                 size_of[Optional[Self.S]](),
-                alignment=max(64, align_of[Optional[Self.S]]()),
+                alignment=max(
+                    CACHE_LINE_ALIGNMENT, align_of[Optional[Self.S]]()
+                ),
             )
         )
 
@@ -146,7 +152,8 @@ struct PreparedSchedule[
                 1,
                 size_of[_Data[Self.S, Self.I, Self.O, Self.T]](),
                 alignment=max(
-                    64, align_of[_Data[Self.S, Self.I, Self.O, Self.T]]()
+                    CACHE_LINE_ALIGNMENT,
+                    align_of[_Data[Self.S, Self.I, Self.O, Self.T]](),
                 ),
             )
         )

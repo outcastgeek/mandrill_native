@@ -21,7 +21,7 @@ from ...encoding.bytes import PreparedBytes
 from ...memory.storage import PreparedMemory, MemoryError
 from ...memory.buffer import PreparedValues
 from std.builtin.rebind import rebind_var, rebind
-from ._context import child_at, retain_context, unbounded_policy, json_policy
+from ._context import child_at, retain_context, json_policy
 
 
 def at_index(
@@ -191,8 +191,8 @@ struct JsonArrayCodec[
         var target: Self.Target,
         output: PreparedJsonParserPool,
         memory: PreparedMemory,
+        policy: ParsePolicy,
         maximum: Optional[Int] = None,
-        policy: Optional[ParsePolicy] = None,
     ) raises SchemaIssue:
         var selected: Optional[PreparedJsonParserPool] = None
         comptime if Self.Target.prepared:
@@ -207,8 +207,8 @@ struct JsonArrayCodec[
         var element: Self.C,
         var target: Self.Target,
         memory: PreparedMemory,
+        policy: ParsePolicy,
         maximum: Optional[Int] = None,
-        policy: Optional[ParsePolicy] = None,
     ) raises SchemaIssue:
         comptime assert (
             not Self.Target.prepared
@@ -222,7 +222,7 @@ struct JsonArrayCodec[
         var output: Optional[PreparedJsonParserPool],
         memory: PreparedMemory,
         maximum: Optional[Int],
-        policy: Optional[ParsePolicy],
+        policy: ParsePolicy,
     ) raises SchemaIssue -> Self:
         Self.check_roles()
         if maximum and maximum.value() <= 0:
@@ -236,14 +236,13 @@ struct JsonArrayCodec[
             raise SchemaIssue.backing(error)
         var shape = SchemaShape.sequence(child_ast^, maximum, memory)
         var ast = SchemaAst.new(shape^, memory)
-        var fallback = policy.value() if policy else unbounded_policy()
         return Self(
             element=element^,
             target=target^,
             output=output^,
             memory=selected^,
             maximum=maximum,
-            policy=fallback,
+            policy=policy,
             ast=ast^,
         )
 
@@ -554,11 +553,11 @@ def json_array[
     var element: C,
     output: PreparedJsonParserPool,
     memory: PreparedMemory,
+    policy: ParsePolicy,
     maximum: Optional[Int] = None,
-    policy: Optional[ParsePolicy] = None,
 ) raises SchemaIssue -> JsonArrayCodec[C]:
     return JsonArrayCodec[C](
-        element^, OrdinaryArrayTarget[C.A](), output, memory, maximum, policy
+        element^, OrdinaryArrayTarget[C.A](), output, memory, policy, maximum
     )
 
 
@@ -569,16 +568,16 @@ def json_prepared_array[
     var arrays: PreparedJsonArrayPool[C.A],
     output: PreparedJsonParserPool,
     memory: PreparedMemory,
+    policy: ParsePolicy,
     maximum: Optional[Int] = None,
-    policy: Optional[ParsePolicy] = None,
 ) raises SchemaIssue -> JsonArrayCodec[C, ManagedArrayTarget[C.A]]:
     return JsonArrayCodec[C, ManagedArrayTarget[C.A]](
         element^,
         ManagedArrayTarget[C.A](arrays^),
         output,
         memory,
-        maximum,
         policy,
+        maximum,
     )
 
 
@@ -586,8 +585,11 @@ def json_prepared_array[
 def json_array[
     C: ReusablePureCodec & HasSchemaAst
 ](
-    var element: C, memory: PreparedMemory, maximum: Optional[Int] = None
+    var element: C,
+    memory: PreparedMemory,
+    policy: ParsePolicy,
+    maximum: Optional[Int] = None,
 ) raises SchemaIssue -> JsonArrayCodec[C]:
     return JsonArrayCodec[C](
-        element^, OrdinaryArrayTarget[C.A](), memory, maximum
+        element^, OrdinaryArrayTarget[C.A](), memory, policy, maximum
     )

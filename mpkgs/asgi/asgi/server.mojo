@@ -148,28 +148,14 @@ struct AsgiServer[
     def with_extensions(deinit self, var extensions: AsgiExtensions) -> Self:
         """Attach Rust `AsgiExtensionHook`s without modifying `mpkgs/asgi` or `crates/*`.
         """
-        return Self(
-            self.bind_address.copy(),
-            self.capacities,
-            self.policy,
-            self.application^,
-            extensions^,
-            self.root_path.copy(),
-            self.fast_sync_addr,
-        )
+        self.extensions = extensions^
+        return self^
 
     def with_root_path(deinit self, root_path: String) -> Self:
         """Configure ASGI 3.0 `scope["root_path"]` projected into every HTTP/WebSocket scope.
         """
-        return Self(
-            self.bind_address.copy(),
-            self.capacities,
-            self.policy,
-            self.application^,
-            self.extensions^,
-            root_path.copy(),
-            self.fast_sync_addr,
-        )
+        self.root_path = root_path.copy()
+        return self^
 
     def with_fast_sync[
         fast_sync_fn: def(
@@ -182,15 +168,10 @@ struct AsgiServer[
         with zero `BlockingSpinLock` acquisitions and zero bridge heap allocations; returning `ASGI_PENDING`
         falls through seamlessly into the full `Effect[NoneType, E, R]` application.
         """
-        return Self(
-            self.bind_address.copy(),
-            self.capacities,
-            self.policy,
-            self.application^,
-            self.extensions^,
-            self.root_path.copy(),
-            make_fast_sync_addr[Self.E, Self.R, fast_sync_fn](),
-        )
+        self.fast_sync_addr = make_fast_sync_addr[
+            Self.E, Self.R, fast_sync_fn
+        ]()
+        return self^
 
     def with_host[
         A: Movable & Deinitable,
@@ -210,22 +191,25 @@ struct AsgiServer[
         and full `R` segment reclamation on success, expected failure, defect, or cancellation.
         """
         var native_error = self.policy.native_error
+        var capacities = self.capacities
+        var policy = self.policy
+        var fast_sync_addr = self.fast_sync_addr
         var acquire = Effect[
             _LiveHostLease[Self.E, Self.R], Self.E, Self.R
-        ].pending_reason_with_storage[
+        ].pending_once_reason_with_storage[
             _HostStartCapture[Self.E, Self.R],
             _HostStartOp[Self.E, Self.R],
             _make_host_start_op[Self.E, Self.R],
         ](
             construction,
             _HostStartCapture[Self.E, Self.R](
-                self.bind_address.copy(),
-                self.root_path.copy(),
-                self.capacities,
-                self.policy,
+                self.bind_address^,
+                self.root_path^,
+                capacities,
+                policy,
                 self.application^,
                 self.extensions^,
-                self.fast_sync_addr,
+                fast_sync_addr,
                 on_memory,
             ),
         )

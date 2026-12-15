@@ -1,4 +1,5 @@
 //! Explicit startup controls for the existing public response-header handle.
+use crate::partition_demand::{PartitionDemand, fixed_vector_demand, slot_pool_demand};
 use effect::memory::{
     Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
 };
@@ -52,6 +53,18 @@ impl PreparedResponseHeadersPool {
             caller_pool_arc_controls: 1,
             caller_pool_arc_payload_bytes: Bytes::new(std::mem::size_of::<Self>()),
         })
+    }
+
+    /// Exact fresh-partition demand (including allocator headers & alignment) for preparing
+    /// this response-header registry inside a `RegionAllocator` partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout when the selected registry
+    /// capacity cannot be represented.
+    pub fn partition_demand(controls: usize) -> Result<PartitionDemand, MemoryError> {
+        let _ = Self::demand(controls)?;
+        fixed_vector_demand::<Cell>(controls)?.checked_add(slot_pool_demand::<Registry>(1)?)
     }
 
     /// Prepare the fixed region registry and its startup native Arc controls.
@@ -175,7 +188,7 @@ mod tests {
         let headers = pool.reserve()?.0;
         headers
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert("x-fixed", HeaderValue::from_static("previous"));
         let weak = Arc::downgrade(&headers);
         drop(headers);
@@ -184,7 +197,12 @@ mod tests {
         assert!(matches!(pool.reserve(), Err(MemoryError::NoSlot)));
         drop(weak);
         let reused = pool.reserve()?.0;
-        assert!(reused.lock().unwrap().is_empty());
+        assert!(
+            reused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
         Ok(())
     }
 }

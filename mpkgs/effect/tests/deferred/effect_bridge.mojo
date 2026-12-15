@@ -71,7 +71,7 @@ struct Env(HasDeferred):
         out self, var completion: Deferred[Int, Int], listeners: Int = 1
     ) raises MemoryError:
         self.backing = PreparedMemory(16, 1024)
-        self.listeners = PreparedMemory(listeners)
+        self.listeners = PreparedMemory(listeners, 512)
         self.completion = completion^
 
     def memory(ref self) -> ref[self] PreparedMemory:
@@ -112,7 +112,7 @@ def observed_reason(reason: FailureReason[Int]) -> Int:
 
 
 def main() raises:
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var construction = PreparedMemory(8, 512)
     var deferred = Deferred[Int, Int].prepare(memory)
     var recipe = await_shared_effect[Env, Errors, on_memory](construction)

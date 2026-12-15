@@ -10,6 +10,7 @@ from ..pub_sub import (
 from ..pub_sub_value import PubSubValue
 from ..queue import BoundedQueueCapacity
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -52,11 +53,11 @@ struct PubSubSubscriptionMemory[T: Movable & Deinitable](
             size_of[_Subscriber[Self.T]](), size_of[_Registry[Self.T]]()
         )
         var alignment = max(
-            64,
+            CACHE_LINE_ALIGNMENT,
             max(align_of[_Subscriber[Self.T]](), align_of[_Registry[Self.T]]()),
         )
         var bytes = PreparedMemory.storage_bytes(count, width, alignment)
-        var link_alignment = max(64, align_of[Value]())
+        var link_alignment = max(CACHE_LINE_ALIGNMENT, align_of[Value]())
         var links = PreparedMemory.storage_bytes(
             subscriptions,
             _checked_mul(capacity.value(), size_of[Value]()),
@@ -79,7 +80,7 @@ struct PubSubSubscriptionMemory[T: Movable & Deinitable](
             size_of[_Subscriber[Self.T]](), size_of[_Registry[Self.T]]()
         )
         var alignment = max(
-            64,
+            CACHE_LINE_ALIGNMENT,
             max(align_of[_Subscriber[Self.T]](), align_of[_Registry[Self.T]]()),
         )
         var subscribers = plan.partition(
@@ -89,7 +90,7 @@ struct PubSubSubscriptionMemory[T: Movable & Deinitable](
             Partition[_DeliveryCells](
                 subscriptions,
                 _checked_mul(capacity.value(), size_of[Value]()),
-                max(64, align_of[Value]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[Value]()),
             )
         )._seal_backing()
         return Self(subscribers^, links^)

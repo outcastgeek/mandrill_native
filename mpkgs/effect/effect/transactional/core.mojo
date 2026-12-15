@@ -4,6 +4,7 @@ from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.outcome import Outcome
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     SharedSlot,
@@ -176,7 +177,9 @@ def _prepare_cell_memory(
     memory: PreparedMemory, count: Int
 ) raises MemoryError -> PreparedMemory:
     var shape = Partition[_CellRows](
-        count, size_of[_Cell[NoneType]](), max(64, align_of[_Cell[NoneType]]())
+        count,
+        size_of[_Cell[NoneType]](),
+        max(CACHE_LINE_ALIGNMENT, align_of[_Cell[NoneType]]()),
     )
     var plan = MemoryPlan(
         _checked_add(PreparedMemory.storage_bytes(0, 0), shape.storage_bytes()),
@@ -190,7 +193,9 @@ def _prepare_retry_memory(
     memory: PreparedMemory, count: Int
 ) raises MemoryError -> PreparedMemory:
     var shape = Partition[_RetryRows](
-        count, size_of[_RetryRecord](), max(64, align_of[_RetryRecord]())
+        count,
+        size_of[_RetryRecord](),
+        max(CACHE_LINE_ALIGNMENT, align_of[_RetryRecord]()),
     )
     var plan = MemoryPlan(
         _checked_add(PreparedMemory.storage_bytes(0, 0), shape.storage_bytes()),
@@ -205,12 +210,17 @@ def _journal_backing_bytes(
 ) raises MemoryError -> Int:
     var root = PreparedMemory.storage_bytes(0, 0)
     var rows = Partition[_JournalRows](
-        count, size_of[_JournalBacking](), max(64, align_of[_JournalBacking]())
+        count,
+        size_of[_JournalBacking](),
+        max(CACHE_LINE_ALIGNMENT, align_of[_JournalBacking]()),
     )
     var records = Partition[_JournalRecords](
         _checked_mul(capacity.reads, 2),
         max(size_of[_Entry](), size_of[_Visit[NoneType]]()),
-        max(64, max(align_of[_Entry](), align_of[_Visit[NoneType]]())),
+        max(
+            CACHE_LINE_ALIGNMENT,
+            max(align_of[_Entry](), align_of[_Visit[NoneType]]()),
+        ),
     )
     return _checked_add(
         _checked_add(root, rows.storage_bytes()),
@@ -232,7 +242,7 @@ def _prepare_journal_backings(
     var rows = Partition[_JournalRows](
         instances,
         size_of[_JournalBacking](),
-        max(64, align_of[_JournalBacking]()),
+        max(CACHE_LINE_ALIGNMENT, align_of[_JournalBacking]()),
     )
     var plan = MemoryPlan(
         _checked_add(PreparedMemory.storage_bytes(0, 0), rows.storage_bytes()),
@@ -242,7 +252,8 @@ def _prepare_journal_backings(
     var slots = _checked_mul(capacity.reads, 2)
     var width = max(size_of[_Entry](), size_of[_Visit[NoneType]]())
     var alignment = max(
-        64, max(align_of[_Entry](), align_of[_Visit[NoneType]]())
+        CACHE_LINE_ALIGNMENT,
+        max(align_of[_Entry](), align_of[_Visit[NoneType]]()),
     )
 
     def initialize(
@@ -314,20 +325,22 @@ struct TransactionDomain(Movable, UnsafeAuditedCapture):
         var cells = Partition[_CellRows](
             capacity.cells,
             size_of[_Cell[NoneType]](),
-            max(64, align_of[_Cell[NoneType]]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[_Cell[NoneType]]()),
         )
         var cleanup = Partition[_CleanupRows](
             capacity.journals,
             size_of[_ReleaseControl](),
-            max(64, align_of[_ReleaseControl]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[_ReleaseControl]()),
         )
         var retry = Partition[_RetryRows](
             capacity.retry_waiters,
             size_of[_RetryRecord](),
-            max(64, align_of[_RetryRecord]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[_RetryRecord]()),
         )
         var total = PreparedMemory.storage_bytes(
-            1, size_of[_Domain](), max(64, align_of[_Domain]())
+            1,
+            size_of[_Domain](),
+            max(CACHE_LINE_ALIGNMENT, align_of[_Domain]()),
         )
         total = _checked_add(total, _checked_add(root, cells.storage_bytes()))
         total = _checked_add(
@@ -517,40 +530,50 @@ struct PreparedTxValuePool[T: Movable & Deinitable](
 
     @staticmethod
     def storage_bytes(
-        values: Int, alignment: Int = 64
+        values: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         from std.sys import size_of, align_of
-        from ..memory.storage import Partition, _checked_add
+        from ..memory.storage import (
+            Partition,
+            _checked_add,
+            _validate_alignment,
+        )
 
         if values <= 0:
             raise MemoryError(MemoryError.InvalidRange, values, 0)
+        _validate_alignment(alignment, align_of[Self.T]())
         var shape = Partition[_PreparedPayloads[Self.T]](
-            values, size_of[Self.T](), max(alignment, align_of[Self.T]())
+            values, size_of[Self.T](), alignment
         )
         return _checked_add(
-            PreparedMemory.storage_bytes(
-                0, 0, max(alignment, align_of[Self.T]())
-            ),
+            PreparedMemory.storage_bytes(0, 0, alignment),
             shape.storage_bytes(),
         )
 
     @staticmethod
     def prepare(
-        memory: PreparedMemory, values: Int, alignment: Int = 64
+        memory: PreparedMemory,
+        values: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
         from std.sys import size_of, align_of
-        from ..memory.storage import MemoryPlan, Partition, RegionKey
+        from ..memory.storage import (
+            MemoryPlan,
+            Partition,
+            RegionKey,
+            _validate_alignment,
+        )
 
         require_tx_value[Self.T]()
-        var actual_alignment = max(alignment, align_of[Self.T]())
+        _validate_alignment(alignment, align_of[Self.T]())
         var plan = MemoryPlan(
-            Self.storage_bytes(values, actual_alignment),
-            alignment=actual_alignment,
+            Self.storage_bytes(values, alignment),
+            alignment=alignment,
             backing=memory,
         )
         var region = plan.partition(
             Partition[_PreparedPayloads[Self.T]](
-                values, size_of[Self.T](), actual_alignment
+                values, size_of[Self.T](), alignment
             )
         )
         return Self(
@@ -1376,7 +1399,9 @@ def _prepare_cleanup_controls(
     memory: PreparedMemory, count: Int
 ) raises MemoryError -> SlotPool[_ReleaseControl]:
     var shape = Partition[_CleanupRows](
-        count, size_of[_ReleaseControl](), max(64, align_of[_ReleaseControl]())
+        count,
+        size_of[_ReleaseControl](),
+        max(CACHE_LINE_ALIGNMENT, align_of[_ReleaseControl]()),
     )
     var plan = MemoryPlan(
         _checked_add(PreparedMemory.storage_bytes(0, 0), shape.storage_bytes()),

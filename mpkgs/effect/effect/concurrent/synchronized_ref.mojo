@@ -5,6 +5,7 @@ from std.builtin._coroutine import AnyCoroutine
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.outcome import Outcome
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     SharedSlot,
@@ -123,7 +124,10 @@ struct SynchronizedRefMemory[T: Movable & Deinitable](
 
     @staticmethod
     def storage_bytes(
-        instances: Int, versions: Int, waiters: Int, alignment: Int = 64
+        instances: Int,
+        versions: Int,
+        waiters: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Int:
         return _checked_add(
             PreparedMemory.storage_bytes(0, 0, alignment),
@@ -148,7 +152,7 @@ struct SynchronizedRefMemory[T: Movable & Deinitable](
         instances: Int,
         versions: Int,
         waiters: Int,
-        alignment: Int = 64,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises SynchronizedRefError -> Self:
         var instance_memory: PreparedMemory
         var version_memory: PreparedMemory

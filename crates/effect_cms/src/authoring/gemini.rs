@@ -52,11 +52,18 @@ use super::translation::{
     PreparedFieldParseError, parse_authoring_translation_fields_prepared, write_normalized_fields,
 };
 
-/// The source's default Gemini authoring translation model.
-pub const DEFAULT_GEMINI_AUTHORING_TRANSLATION_MODEL: &str = "gemini-3.1-flash-lite";
-
-/// The Gemini Developer API base URL used by the reference client.
-pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/";
+/// Consumer-supplied configuration for the Gemini authoring translator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeminiTranslatorConfig {
+    /// Secret credential sent in the Gemini API key header.
+    pub api_key: String,
+    /// Provider model used in the generation endpoint URL.
+    pub model: String,
+    /// Provider API base URL without the `v1beta/models/...` suffix.
+    pub endpoint_base_url: String,
+    /// Finite non-negative sampling temperature sent in `generationConfig`.
+    pub temperature: f32,
+}
 
 /// The Gemini authoring translator, retaining its caller-selected bounded workspace.
 #[derive(Clone)]
@@ -65,6 +72,10 @@ pub struct GeminiTranslator {
     api_key: Arc<str>,
     /// Provider model used in the generation endpoint URL.
     model: Arc<str>,
+    /// Normalized provider API base URL without a trailing slash.
+    endpoint_base_url: Arc<str>,
+    /// Sampling temperature sent with the generation request.
+    temperature: f32,
     /// Shared caller-prepared workspace for concurrent translation requests.
     workspace: Arc<PreparedGeminiWorkspace>,
 }
@@ -105,12 +116,57 @@ pub struct GeminiAdmission<'a, R> {
     pub execution: &'a effect::PreparedScopedExecution<GeminiTranslatorError>,
 }
 
+impl<R> GeminiAuthoringResources<R> {
+    /// Borrow all retained resources as one admission bundle.
+    const fn as_admission(&self) -> GeminiAdmission<'_, R> {
+        GeminiAdmission {
+            storage: &self.storage,
+            cleanup: &self.cleanup,
+            response_failures: &self.response_failures,
+            response_memory: &self.response_memory,
+            header_memory: &self.header_memory,
+            request_memory: &self.request_memory,
+            execution: &self.execution,
+        }
+    }
+
+    /// Fallibly clone every retained resource handle for another translation attempt.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            storage: self.storage.try_clone()?,
+            cleanup: self.cleanup.try_clone()?,
+            response_failures: self.response_failures.try_clone()?,
+            response_memory: self.response_memory.try_clone()?,
+            header_memory: self.header_memory.try_clone()?,
+            request_memory: self.request_memory.try_clone()?,
+            execution: self.execution.try_clone()?,
+        })
+    }
+}
+
+impl<R> GeminiAdmission<'_, R> {
+    /// Fallibly clone all borrowed admission handles into owned resources.
+    fn clone_resources(&self) -> Result<GeminiAuthoringResources<R>, MemoryError> {
+        Ok(GeminiAuthoringResources {
+            storage: self.storage.try_clone()?,
+            cleanup: self.cleanup.try_clone()?,
+            response_failures: self.response_failures.try_clone()?,
+            response_memory: self.response_memory.try_clone()?,
+            header_memory: self.header_memory.try_clone()?,
+            request_memory: self.request_memory.try_clone()?,
+            execution: self.execution.try_clone()?,
+        })
+    }
+}
+
 impl std::fmt::Debug for GeminiTranslator {
-    /// Display the model while redacting the API key.
+    /// Display the model, endpoint base URL, and temperature while redacting the API key.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("GeminiTranslator")
             .field("model", &self.model)
+            .field("endpoint_base_url", &self.endpoint_base_url)
+            .field("temperature", &self.temperature)
             .field("api_key", &"<redacted>")
             .finish_non_exhaustive()
     }
@@ -121,6 +177,12 @@ impl std::fmt::Debug for GeminiTranslator {
 pub enum GeminiTranslatorError {
     /// The consumer-supplied credential was blank.
     MissingApiKey,
+    /// The consumer-supplied model identifier was blank.
+    MissingModel,
+    /// The consumer-supplied endpoint base URL was blank.
+    MissingEndpointUrl,
+    /// The consumer-supplied sampling temperature was non-finite or negative.
+    InvalidTemperature,
     /// The source and target languages are required.
     SourceAndTargetRequired,
     /// The normalized fields could not be encoded as JSON.
@@ -168,6 +230,13 @@ impl std::fmt::Display for GeminiTranslatorError {
         match self {
             Self::MissingApiKey => {
                 formatter.write_str("GEMINI_API_KEY environment variable not set")
+            }
+            Self::MissingModel => formatter.write_str("Gemini translation model is required"),
+            Self::MissingEndpointUrl => {
+                formatter.write_str("Gemini API endpoint base URL is required")
+            }
+            Self::InvalidTemperature => {
+                formatter.write_str("Gemini generation temperature must be finite and non-negative")
             }
             Self::SourceAndTargetRequired => {
                 formatter.write_str("source and target languages are required")
@@ -331,47 +400,39 @@ impl std::fmt::Display for GeminiProviderError {
 
 impl std::error::Error for GeminiProviderError {}
 
-/// Construct the translator with the source's default model and a caller-prepared workspace.
+/// Construct the translator with explicit consumer configuration and a caller-prepared workspace.
 ///
 /// # Errors
 ///
-/// Returns [`GeminiTranslatorError::MissingApiKey`] when the supplied credential is
-/// blank.
+/// Returns [`GeminiTranslatorError::MissingApiKey`] when `config.api_key` is blank,
+/// [`GeminiTranslatorError::MissingModel`] when `config.model` is blank,
+/// [`GeminiTranslatorError::MissingEndpointUrl`] when `config.endpoint_base_url` is blank, or
+/// [`GeminiTranslatorError::InvalidTemperature`] when `config.temperature` is non-finite or negative.
+#[allow(clippy::needless_pass_by_value)]
 pub fn new_gemini_translator(
-    api_key: impl Into<String>,
+    config: GeminiTranslatorConfig,
     workspace: Arc<PreparedGeminiWorkspace>,
 ) -> Result<GeminiTranslator, GeminiTranslatorError> {
-    new_gemini_translator_with_model(api_key, "", workspace)
-}
-
-/// Construct the translator with an explicit model and caller-prepared workspace.
-///
-/// A blank model selects [`DEFAULT_GEMINI_AUTHORING_TRANSLATION_MODEL`].
-///
-/// # Errors
-///
-/// Returns [`GeminiTranslatorError::MissingApiKey`] when the supplied credential is
-/// blank.
-pub fn new_gemini_translator_with_model(
-    api_key: impl Into<String>,
-    model: impl Into<String>,
-    workspace: Arc<PreparedGeminiWorkspace>,
-) -> Result<GeminiTranslator, GeminiTranslatorError> {
-    let api_key = api_key.into();
-    let api_key = api_key.trim();
+    let api_key = config.api_key.trim();
     if api_key.is_empty() {
         return Err(GeminiTranslatorError::MissingApiKey);
     }
-    let model = model.into();
-    let model = model.trim();
-    let model = if model.is_empty() {
-        DEFAULT_GEMINI_AUTHORING_TRANSLATION_MODEL.to_owned()
-    } else {
-        model.to_owned()
-    };
+    let model = config.model.trim();
+    if model.is_empty() {
+        return Err(GeminiTranslatorError::MissingModel);
+    }
+    let endpoint_base_url = config.endpoint_base_url.trim().trim_end_matches('/');
+    if endpoint_base_url.is_empty() {
+        return Err(GeminiTranslatorError::MissingEndpointUrl);
+    }
+    if !config.temperature.is_finite() || config.temperature < 0.0 {
+        return Err(GeminiTranslatorError::InvalidTemperature);
+    }
     Ok(GeminiTranslator {
         api_key: Arc::from(api_key),
         model: Arc::from(model),
+        endpoint_base_url: Arc::from(endpoint_base_url),
+        temperature: config.temperature,
         workspace,
     })
 }
@@ -470,8 +531,8 @@ impl GeminiTranslator {
             }
         }
         let url = requests.url_parts(&[
-            GEMINI_API_BASE_URL,
-            "v1beta/models/",
+            &self.endpoint_base_url,
+            "/v1beta/models/",
             &self.model,
             ":generateContent",
         ])?;
@@ -493,53 +554,9 @@ impl GeminiTranslator {
         input: AuthoringTranslationInput,
         workspace: Arc<PreparedGeminiWorkspace>,
     ) -> Effect<AuthoringTranslationResult, GeminiTranslatorError, R> {
-        let GeminiAdmission {
-            storage,
-            cleanup,
-            response_failures,
-            response_memory,
-            header_memory,
-            request_memory,
-            execution,
-        } = *admission;
-        let selected = match storage.try_clone() {
-            Ok(selected) => selected,
-            Err(error) => {
-                return effect_fail! { storage: storage, error: GeminiTranslatorError::Memory(error), };
-            }
-        };
-        let cleanup = match cleanup.try_clone() {
-            Ok(cleanup) => cleanup,
-            Err(error) => {
-                return effect_fail! { storage: storage, error: GeminiTranslatorError::Memory(error), };
-            }
-        };
-        let response_failures = match response_failures.try_clone() {
-            Ok(failures) => failures,
-            Err(error) => {
-                return effect_fail! { storage: storage, error: GeminiTranslatorError::Memory(error), };
-            }
-        };
-        let response_memory = match response_memory.try_clone() {
-            Ok(memory) => memory,
-            Err(error) => {
-                return effect_fail! { storage: storage, error: GeminiTranslatorError::Memory(error), };
-            }
-        };
-        let header_memory = match header_memory.try_clone() {
-            Ok(memory) => memory,
-            Err(error) => {
-                return effect_fail! {storage:storage,error:GeminiTranslatorError::Memory(error),};
-            }
-        };
-        let request_memory = match request_memory.try_clone() {
-            Ok(memory) => memory,
-            Err(error) => {
-                return effect_fail! {storage:storage,error:GeminiTranslatorError::Memory(error),};
-            }
-        };
-        let execution = match execution.try_clone() {
-            Ok(execution) => execution,
+        let storage = admission.storage;
+        let owned = match admission.clone_resources() {
+            Ok(owned) => owned,
             Err(error) => {
                 return effect_fail! { storage: storage, error: GeminiTranslatorError::Memory(error), };
             }
@@ -549,42 +566,27 @@ impl GeminiTranslator {
         effect_future! {
             exit_with_context; storage: storage,
             body: move |env: Arc<R>, context| {
-                let selected = selected.try_clone();
-                let cleanup = cleanup.try_clone();
-                let response_failures = response_failures.try_clone();
-                let response_memory = response_memory.try_clone();
-                let header_memory = header_memory.try_clone();
-                let request_memory = request_memory.try_clone();
-                let execution = execution.try_clone();
+                let resources = owned.try_clone();
                 let input = input.clone();
                 let workspace = workspace.clone();
                 let translator = translator.clone();
-                        async move {
-                            let selected = match selected { Ok(selected) => selected, Err(error) => return Exit::Fail(GeminiTranslatorError::Memory(error)), };
-                            let cleanup = match cleanup { Ok(cleanup) => cleanup, Err(error) => return Exit::Fail(GeminiTranslatorError::Memory(error)), };
-                            let response_failures = match response_failures { Ok(failures) => failures, Err(error) => return Exit::Fail(GeminiTranslatorError::Memory(error)), };
-                            let response_memory = match response_memory { Ok(memory) => memory, Err(error) => return Exit::Fail(GeminiTranslatorError::Memory(error)), };
-                            let header_memory = match header_memory {Ok(memory)=>memory,Err(error)=>return Exit::Fail(GeminiTranslatorError::Memory(error)),};
-                            let request_memory = match request_memory {Ok(memory)=>memory,Err(error)=>return Exit::Fail(GeminiTranslatorError::Memory(error)),};
-                            let execution = match execution { Ok(execution) => execution, Err(error) => return Exit::Fail(GeminiTranslatorError::Memory(error)), };
-                            translate_generation(
-                                &translator,
-                                &GeminiAdmission {
-                                    storage: &selected,
-                                    cleanup: &cleanup,
-                                    response_failures: &response_failures,
-                                    response_memory: &response_memory,
-                                    header_memory: &header_memory,
-                                    request_memory: &request_memory,
-                                    execution: &execution,
-                                },
-                                timeout,
-                                input,
-                                &workspace,
-                                env,
-                                &context,
-                            ).await
-                        }
+                async move {
+                    let resources = match resources {
+                        Ok(resources) => resources,
+                        Err(error) => return Exit::Fail(GeminiTranslatorError::Memory(error)),
+                    };
+                    let admission = resources.as_admission();
+                    translate_generation(
+                        &translator,
+                        &admission,
+                        timeout,
+                        input,
+                        &workspace,
+                        env,
+                        &context,
+                    )
+                    .await
+                }
             },
         }
     }
@@ -620,7 +622,7 @@ async fn translate_generation<R: HasHttpTransport + Send + Sync + 'static>(
     } {
         return Exit::Interrupted;
     }
-    let result = prepare_generation(workspace, &input);
+    let result = prepare_generation(workspace, &input, translator.temperature);
     drop(input);
     let (body, fields, target) = match result {
         Ok(PreparedGeneration::Empty(target_language)) => {
@@ -745,30 +747,12 @@ const fn check_bytes(length: usize, limit: NonZeroUsize) -> Result<(), GeminiTra
     }
 }
 
-/// Normalize and bound inputs, then encode a request only when fields need translation.
-fn prepare_generation(
+/// Validate input byte/slot bounds and write normalized non-blank fields into the checked-out vector.
+fn admit_normalized_fields(
     workspace: &PreparedGeminiWorkspace,
     input: &AuthoringTranslationInput,
-) -> Result<PreparedGeneration, GeminiTranslatorError> {
-    let mut body = workspace
-        .requests
-        .checkout()
-        .map_err(GeminiTranslatorError::Memory)?;
-    let mut field_json = workspace
-        .field_json
-        .checkout()
-        .map_err(GeminiTranslatorError::Memory)?;
-    let mut prompt = workspace
-        .prompts
-        .checkout()
-        .map_err(GeminiTranslatorError::Memory)?;
-    let mut fields = NormalizedFields(
-        workspace
-            .fields
-            .checkout()
-            .map_err(GeminiTranslatorError::Memory)?,
-    );
-
+    fields: &mut NormalizedFields,
+) -> Result<(), GeminiTranslatorError> {
     let base_bytes = input
         .scope
         .len()
@@ -799,7 +783,35 @@ fn prepare_generation(
                 .push(field)
                 .map_err(|_| GeminiTranslatorError::Memory(MemoryError::NoSlot))
         })
-    })?;
+    })
+}
+
+/// Normalize and bound inputs, then encode a request only when fields need translation.
+fn prepare_generation(
+    workspace: &PreparedGeminiWorkspace,
+    input: &AuthoringTranslationInput,
+    temperature: f32,
+) -> Result<PreparedGeneration, GeminiTranslatorError> {
+    let mut body = workspace
+        .requests
+        .checkout()
+        .map_err(GeminiTranslatorError::Memory)?;
+    let mut field_json = workspace
+        .field_json
+        .checkout()
+        .map_err(GeminiTranslatorError::Memory)?;
+    let mut prompt = workspace
+        .prompts
+        .checkout()
+        .map_err(GeminiTranslatorError::Memory)?;
+    let mut fields = NormalizedFields(
+        workspace
+            .fields
+            .checkout()
+            .map_err(GeminiTranslatorError::Memory)?,
+    );
+
+    admit_normalized_fields(workspace, input, &mut fields)?;
     let target = input.target_language.trim();
     if fields.0.is_empty() {
         return Ok(PreparedGeneration::Empty(target));
@@ -820,17 +832,12 @@ fn prepare_generation(
     let field_text = std::str::from_utf8(field_json.as_slice())
         .map_err(|error| GeminiTranslatorError::FieldsEncode(error.to_string()))?;
     let scope = input.scope.trim();
-    let scope = if scope.is_empty() {
-        b"content"
-    } else {
-        scope.as_bytes()
-    };
     prompt.clear();
     let mut prompt_writer = BufferWriter::new(&mut prompt);
     if write_translation_prompt(
         &crate::byte_text::encoding_text(source.as_bytes()),
         &crate::byte_text::encoding_text(target.as_bytes()),
-        &crate::byte_text::encoding_text(scope),
+        &crate::byte_text::encoding_text(scope.as_bytes()),
         field_text,
         &mut prompt_writer,
     )
@@ -845,7 +852,7 @@ fn prepare_generation(
     let prompt = std::str::from_utf8(prompt.as_slice())
         .map_err(|error| GeminiTranslatorError::RequestEncode(error.to_string()))?;
     body.clear();
-    encode_generation_body(prompt, &mut body)?;
+    encode_generation_body(prompt, temperature, &mut body)?;
     Ok(PreparedGeneration::Ready {
         body,
         fields,
@@ -856,6 +863,7 @@ fn prepare_generation(
 /// Serialize the single-message provider request directly into the prepared buffer.
 fn encode_generation_body(
     prompt: &str,
+    temperature: f32,
     buffer: &mut Buffer<'_>,
 ) -> Result<(), GeminiTranslatorError> {
     #[derive(serde::Serialize)]
@@ -898,7 +906,7 @@ fn encode_generation_body(
         }],
         generation_config: Configuration {
             response_mime_type: "application/json",
-            temperature: 0.2,
+            temperature,
         },
     };
     let mut writer = BufferWriter::new(buffer);

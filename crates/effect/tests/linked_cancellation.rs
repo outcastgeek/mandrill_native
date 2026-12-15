@@ -34,7 +34,7 @@ fn descendants_preserve_forwarding_after_intermediate_handle_is_dropped()
     assert!(!leaf.is_requested());
     assert!(parent.request());
     assert!(leaf.is_requested());
-    block_on(leaf.cancelled());
+    block_on(leaf.cancelled())?;
     Ok(())
 }
 
@@ -69,7 +69,7 @@ fn registration_racing_parent_request_cannot_leave_an_unrequested_descendant()
     const PARTICIPANTS: usize = 2;
     for _ in 0..RACE_ATTEMPTS {
         let parent = Cancellation::try_new()?;
-        let registering = parent.clone();
+        let registering = parent.try_clone()?;
         let barrier = Arc::new(Barrier::new(PARTICIPANTS));
         let gate = Arc::clone(&barrier);
         let worker = std::thread::spawn(move || -> Result<_, effect::memory::MemoryError> {

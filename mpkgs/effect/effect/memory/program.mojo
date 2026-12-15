@@ -98,7 +98,7 @@ struct ProgramAllocator(Movable):
 
     @staticmethod
     def with_process_root(
-        total_bytes: Int, slot_bytes: Int = 256, alignment: Int = 4096
+        total_bytes: Int, slot_bytes: Int, alignment: Int
     ) raises MemoryError -> Self:
         """Prepare one bounded root before constructing the application's R.
 

@@ -41,9 +41,10 @@ pub fn resource_page_breadcrumb(
 ) -> Markup {
     html! {@if enabled&&!breadcrumb.dashboard_route.is_empty(){@if let Some(render)=render {(render(&ResourcePageBreadcrumbProps{request:c.request,dashboard_route:breadcrumb.dashboard_route.clone(),dashboard_label:breadcrumb.dashboard_label.clone(),current:resource_page_title(title,breadcrumb),..Default::default()}))}}}
 }
+/// Compose a resource form page container with breadcrumbs, header, cancel link, and form body.
 ///
 /// # Errors
-/// Returns a missing typed-editor error from the rendered form body.
+/// Returns [`super::ResourceRenderError`] from any rendered form section.
 pub fn resource_form_page_content(
     c: ResourceRenderContext<'_>,
     p: &ResourceFormPageVM,
@@ -66,9 +67,10 @@ pub fn resource_form_page_content(
         }},
     ))
 }
+/// Render validation alerts, CSRF-protected form sections, submit actions, and media modal roots.
 ///
 /// # Errors
-/// Returns a missing typed-editor error from any rendered form section.
+/// Returns [`super::ResourceRenderError`] from any rendered form section.
 pub fn resource_form_page_body(
     c: ResourceRenderContext<'_>,
     p: &ResourceFormPageVM,
@@ -87,9 +89,10 @@ pub fn resource_form_page_body(
         @if let Some(roots)=&o.media_modal_roots {@for section in &p.sections {@for field in &section.fields {@if let Some(manager)=&field.media_manager {(roots(&manager.mounts))}}}}
     })
 }
+/// Render the two-column media workbench form together with its live preview sidebar.
 ///
 /// # Errors
-/// Returns a missing typed-editor error from any rendered media form section.
+/// Returns [`super::ResourceRenderError`] from any rendered media form section.
 pub fn media_resource_form_workbench(
     c: ResourceRenderContext<'_>,
     p: &ResourceFormPageVM,

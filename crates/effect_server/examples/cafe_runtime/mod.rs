@@ -18,11 +18,11 @@ use std::{num::NonZeroUsize, sync::Arc};
     tracer = effect::HasTracer::tracer(&self.telemetry),
     otel = effect_otel::HasOtel::otel(&self.telemetry),
 )]
-pub(crate) struct Cafe {
+pub struct Cafe {
     /// Explicit backing selected by the test-imported café's native fixtures.
-    pub(crate) recipes: Arc<effect::memory::FramePool<'static>>,
-    pub(crate) host_execution: Arc<effect::PreparedScopedExecution<CafeError>>,
-    pub(crate) host_frames: Arc<effect::memory::RunFrames>,
+    pub recipes: Arc<effect::memory::FramePool<'static>>,
+    pub host_execution: Arc<effect::PreparedScopedExecution<CafeError>>,
+    pub host_frames: Arc<effect::memory::RunFrames>,
     /// Existing café provider composition, shared by root and request projections.
     pub(super) telemetry: cafe_telemetry::Environment,
     /// Caller-supplied JSON budget and explicit record parse policy.
@@ -36,7 +36,8 @@ pub(crate) struct Cafe {
 }
 /// Root capability state uses caller-owned providers and explicit telemetry/JSON storage bounds.
 #[cfg(test)]
-pub(crate) fn environment(
+#[allow(clippy::redundant_closure_for_method_calls)]
+pub fn environment(
     runtime: Arc<tokio::runtime::Runtime>,
     providers: BorrowedProviders,
     json: ParsePolicy,
@@ -45,7 +46,7 @@ pub(crate) fn environment(
     environment_with(runtime, providers, json, capacity, |plan| plan.prepare())
 }
 
-pub(crate) fn environment_with(
+pub fn environment_with(
     runtime: Arc<tokio::runtime::Runtime>,
     providers: BorrowedProviders,
     json: ParsePolicy,
@@ -131,14 +132,17 @@ pub(crate) fn environment_with(
         json,
         request: Request::from_native(
             http::Request::new(axum::body::Body::empty()),
-            cancellation.clone(),
-        ),
+            cancellation
+                .try_clone()
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
         cancellation,
         customer: None,
     }))
 }
 /// The caller selects JSON bytes; structural bounds describe this record's three scalar fields.
-pub(crate) fn order_policy(bytes: NonZeroUsize) -> ParsePolicy {
+pub const fn order_policy(bytes: NonZeroUsize) -> ParsePolicy {
     ParsePolicy {
         limits: effect::ParseLimits {
             bytes,
@@ -153,9 +157,9 @@ pub(crate) fn order_policy(bytes: NonZeroUsize) -> ParsePolicy {
     }
 }
 /// Drain the reused scheduling providers before the caller shuts down its native SDK originals.
-pub(crate) async fn drain_providers(root: &Cafe) -> Result<(), effect::memory::MemoryError> {
-    let tasks = root.telemetry.tasks.stop();
-    let blocking = root.telemetry.blocking.stop();
+pub async fn drain_providers(root: &Cafe) -> Result<(), effect::memory::MemoryError> {
+    let tasks = root.telemetry.tasks.stop()?;
+    let blocking = root.telemetry.blocking.stop()?;
     let tasks = tasks.wait().await;
     let blocking = blocking.wait().await;
     tasks.and(blocking)

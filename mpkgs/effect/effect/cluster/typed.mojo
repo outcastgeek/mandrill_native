@@ -98,15 +98,15 @@ struct ClusterAddress(Movable):
 
     def _erase(deinit self) -> _Address[_ErasedIdentity]:
         return _Address(
-            _ErasedIdentity.from_text[ClusterEntityType.RoleType, 21](
-                self.entity_type^
-            ),
-            _ErasedIdentity.from_stable[ClusterEntityId.RoleType, 22](
-                self.entity^
-            ),
-            _ErasedIdentity.from_stable[ClusterShardId.RoleType, 23](
-                self.shard^
-            ),
+            _ErasedIdentity.from_text[
+                ClusterEntityType.RoleType, ClusterEntityType.RoleType.ROLE_TAG
+            ](self.entity_type^),
+            _ErasedIdentity.from_stable[
+                ClusterEntityId.RoleType, ClusterEntityId.RoleType.ROLE_TAG
+            ](self.entity^),
+            _ErasedIdentity.from_stable[
+                ClusterShardId.RoleType, ClusterShardId.RoleType.ROLE_TAG
+            ](self.shard^),
         )
 
     @staticmethod
@@ -115,11 +115,25 @@ struct ClusterAddress(Movable):
     ) raises ClusterError -> Self:
         var kind, entity, shard = value^.into_parts()
         try:
-            var typed_kind = kind^.into_text[ClusterEntityType.RoleType, 21]()
-            var typed_entity = (
-                entity^.into_stable[ClusterEntityId.RoleType, 22]()
+            var typed_kind = (
+                kind
+                ^.into_text[
+                    ClusterEntityType.RoleType,
+                    ClusterEntityType.RoleType.ROLE_TAG,
+                ]()
             )
-            var typed_shard = shard^.into_stable[ClusterShardId.RoleType, 23]()
+            var typed_entity = (
+                entity
+                ^.into_stable[
+                    ClusterEntityId.RoleType, ClusterEntityId.RoleType.ROLE_TAG
+                ]()
+            )
+            var typed_shard = (
+                shard
+                ^.into_stable[
+                    ClusterShardId.RoleType, ClusterShardId.RoleType.ROLE_TAG
+                ]()
+            )
             return Self(typed_kind^, typed_entity^, typed_shard^)
         except error:
             raise ClusterError(ClusterError.WrongOwner)
@@ -142,9 +156,9 @@ struct ClusterOwner(Movable):
         var generation = self.generation.value()
         return _Owner(
             self.address^._erase(),
-            _ErasedIdentity.from_stable[ActivationId.RoleType, 26](
-                self.activation^
-            ),
+            _ErasedIdentity.from_stable[
+                ActivationId.RoleType, ActivationId.RoleType.ROLE_TAG
+            ](self.activation^),
             generation,
         )
 
@@ -157,7 +171,10 @@ struct ClusterOwner(Movable):
         var typed_generation = OwnershipGeneration(generation)
         try:
             var typed_activation = (
-                activation^.into_stable[ActivationId.RoleType, 26]()
+                activation
+                ^.into_stable[
+                    ActivationId.RoleType, ActivationId.RoleType.ROLE_TAG
+                ]()
             )
             return Self(typed_address^, typed_activation^, typed_generation)
         except error:
@@ -216,9 +233,9 @@ struct AcceptedRequest[B: EncodedValue](Movable):
         var policy = self.policy
         return _Request(
             self.address^._erase(),
-            _ErasedIdentity.from_stable[ClusterRequestId.RoleType, 24](
-                self.id^
-            ),
+            _ErasedIdentity.from_stable[
+                ClusterRequestId.RoleType, ClusterRequestId.RoleType.ROLE_TAG
+            ](self.id^),
             self.payload^,
             self.idempotency_key^,
             instant,
@@ -253,9 +270,9 @@ struct ClaimToken(Movable):
         var until = Int(self.lease_until.value())
         return _Token(
             self.address^._erase(),
-            _ErasedIdentity.from_stable[ClusterRequestId.RoleType, 24](
-                self.request^
-            ),
+            _ErasedIdentity.from_stable[
+                ClusterRequestId.RoleType, ClusterRequestId.RoleType.ROLE_TAG
+            ](self.request^),
             self.owner^._erase(),
             generation,
             attempt,
@@ -275,7 +292,11 @@ struct ClaimToken(Movable):
         var typed_owner = ClusterOwner._from_raw(owner^)
         try:
             var typed_request = (
-                request^.into_stable[ClusterRequestId.RoleType, 24]()
+                request
+                ^.into_stable[
+                    ClusterRequestId.RoleType,
+                    ClusterRequestId.RoleType.ROLE_TAG,
+                ]()
             )
             return Self(
                 typed_address^,
@@ -446,7 +467,9 @@ def activate[
     # SAFETY: the constructor proves every erased address/activation role.
     var raw_address = rebind_var[_Address[R.Store.Key]](address^._erase())
     var raw_activation = rebind_var[R.Store.Key](
-        _ErasedIdentity.from_stable[ActivationId.RoleType, 26](activation^)
+        _ErasedIdentity.from_stable[
+            ActivationId.RoleType, ActivationId.RoleType.ROLE_TAG
+        ](activation^)
     )
     var raw = _operations.activate[R, on_memory](
         raw_address^,

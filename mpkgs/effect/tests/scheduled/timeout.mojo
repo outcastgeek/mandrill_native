@@ -6,6 +6,7 @@ from effect.core.outcome import (
     Outcome,
     FailureReason,
     Defect,
+    LibraryDefect,
     CleanupRecord,
     CleanupFailure,
     ReadyCleanup,
@@ -239,7 +240,10 @@ def main() raises:
     var abandoned = _GraphState[Int, Int, Environment]()
     assert_false(Bool(abandoned._unsafe_poll(abandoned_timeout, env, context)))
     var loss = abandoned._unsafe_settle_driver_loss(abandoned_timeout, env)
-    assert_equal(classify[Policy](loss.take(), Policy()), 10009)
+    assert_equal(
+        classify[Policy](loss.take(), Policy()),
+        LibraryDefect.RunDriverDropped.code() * 10000 + 9,
+    )
     assert_equal(clock.pending(), 0)
     _ = abandoned^
 

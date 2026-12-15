@@ -50,7 +50,7 @@ struct _TakeRequestOperation[
     def driver_lost(self) -> Self.E:
         return rebind_var[Self.E](
             FailureReason[RequestResolverError[Self.Domain]].defected(
-                Defect.library(LibraryDefect.RunDriverDropped, code=1)
+                Defect.library(LibraryDefect.RunDriverDropped)
             )
         )
 

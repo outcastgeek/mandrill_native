@@ -2,10 +2,10 @@
 
 use super::LiveSpan;
 use effect::memory::{
-    Buffer, Bytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease,
-    SlotPool,
+    Buffer, Bytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId, SharedSlot,
+    SlotLease, SlotPool,
 };
-use effect::{Annotations, Defect, LibraryDefect, SpanId, SpanStart};
+use effect::{Annotations, Defect, SpanId, SpanStart};
 use std::alloc::Layout;
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -28,6 +28,27 @@ pub struct PreparedTracingCapacity {
     pub annotation_bytes: Bytes,
 }
 
+/// Exact checked regional demand for preparing [`crate::TracingStorage`] or [`crate::TracingBackend`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreparedTracingDemand {
+    /// Exact payload bytes in the span region, excluding region allocator headers and rounding.
+    pub storage_bytes: Bytes,
+    /// Exact partition capacity in a fresh aligned span region, including region allocator
+    /// headers and block rounding for every internal allocation.
+    pub partition_bytes: Bytes,
+    /// Exact count of non-zero regional allocations made inside the span region.
+    pub allocations: usize,
+    /// Exact control-frame layout reserved from `controls` for span storage.
+    pub control_frame_layout: Layout,
+}
+
+/// Exact slab layout allocated in the span region by `SlotPool::<SpanRecord>`.
+fn record_pool_layout(spans: usize) -> Result<Layout, MemoryError> {
+    let size = SlotPool::<SpanRecord>::storage_bytes(spans)?.get();
+    let align = std::mem::align_of::<SpanRecord>().max(std::mem::align_of::<usize>());
+    Layout::from_size_align(size, align).map_err(|_| MemoryError::InvalidLayout)
+}
+
 impl PreparedTracingCapacity {
     /// Calculate checked per-span storage for the name and packed annotation payload.
     fn record_bytes(self) -> Result<Bytes, MemoryError> {
@@ -47,6 +68,55 @@ impl PreparedTracingCapacity {
         SlotPool::<SpanRecord>::storage_bytes(spans)?
             .checked_add(Bytes::new(index.size()))?
             .checked_add(self.record_bytes()?.checked_mul(spans)?)
+    }
+
+    /// Exact partition capacity in a fresh aligned region, including region allocator headers
+    /// and block rounding for every internal span-region allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a layout or arithmetic error if the selected capacities cannot be represented.
+    pub fn partition_bytes(self) -> Result<Bytes, MemoryError> {
+        Ok(self.partition_demand()?.partition_bytes)
+    }
+
+    /// Complete regional demand (payload bytes, exact partition bytes, allocation count, and
+    /// control-frame layout) for preparing this capacity in a dedicated fresh aligned region.
+    ///
+    /// # Errors
+    ///
+    /// Returns a layout or arithmetic error if the selected capacities cannot be represented.
+    pub fn partition_demand(self) -> Result<PreparedTracingDemand, MemoryError> {
+        let spans = self.spans.get();
+        let record_bytes = self.record_bytes()?;
+        let pool_layout = record_pool_layout(spans)?;
+        let index_layout =
+            Layout::array::<SpanOwner>(spans).map_err(|_| MemoryError::InvalidLayout)?;
+        let metadata_layout =
+            Layout::array::<u8>(record_bytes.get()).map_err(|_| MemoryError::InvalidLayout)?;
+        let storage_bytes = Bytes::new(pool_layout.size())
+            .checked_add(Bytes::new(index_layout.size()))?
+            .checked_add(record_bytes.checked_mul(spans)?)?;
+        let partition_bytes = RegionAllocator::fresh_partition_capacity(pool_layout)?
+            .checked_add(RegionAllocator::fresh_partition_capacity(index_layout)?)?
+            .checked_add(
+                RegionAllocator::fresh_partition_capacity(metadata_layout)?.checked_mul(spans)?,
+            )?;
+        let metadata_allocations = if metadata_layout.size() == 0 {
+            0
+        } else {
+            spans
+        };
+        let allocations = usize::from(pool_layout.size() > 0)
+            .checked_add(usize::from(index_layout.size() > 0))
+            .and_then(|count| count.checked_add(metadata_allocations))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        Ok(PreparedTracingDemand {
+            storage_bytes,
+            partition_bytes,
+            allocations,
+            control_frame_layout: super::TracingStorage::control_frame_layout(),
+        })
     }
 }
 
@@ -123,23 +193,39 @@ impl SpanVacancy {
         info: &SpanStart,
         redact: impl FnOnce(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<T, Defect>,
     ) -> Result<T, Defect> {
-        self.annotation_count = 0;
         validate_source(info, self.capacity).map_err(capacity_defect)?;
-        let name = info.name.as_bytes();
+        self.write_borrowed(&info.name, |output| redact(&info.annotations, output))
+    }
+
+    /// Validate a borrowed span name and write redacted annotations directly into the reserved record.
+    pub(super) fn write_borrowed<T>(
+        &mut self,
+        name: &str,
+        redact: impl FnOnce(&mut PreparedSpanAnnotations<'_>) -> Result<T, Defect>,
+    ) -> Result<T, Defect> {
+        self.annotation_count = 0;
+        let requested = Bytes::new(name.len());
+        if requested > self.capacity.name_bytes {
+            return Err(capacity_defect(MemoryError::ValueTooLarge {
+                requested,
+                capacity: self.capacity.name_bytes,
+            }));
+        }
+        let name_bytes = name.as_bytes();
         self.record.metadata.clear();
         self.record
             .metadata
-            .extend_from_slice(name)
+            .extend_from_slice(name_bytes)
             .map_err(capacity_defect)?;
         let mut output = PreparedSpanAnnotations {
             buffer: &mut self.record.metadata,
-            name: name.len(),
+            name: name_bytes.len(),
             limit: self.capacity.annotation_bytes.get(),
             maximum: self.capacity.annotations,
             count: 0,
             failure: None,
         };
-        let result = redact(&info.annotations, &mut output)?;
+        let result = redact(&mut output)?;
         let count = output.count;
         let failure = output.failure;
         if let Some(error) = failure {
@@ -150,20 +236,33 @@ impl SpanVacancy {
     }
 
     /// Borrow the staged redacted metadata together with the source parent and start time.
-    pub(super) fn info<'a>(&'a self, info: &'a SpanStart) -> PreparedSpanStart<'a> {
+    pub(super) fn info<'a>(
+        &'a self,
+        info: &'a SpanStart,
+    ) -> Result<PreparedSpanStart<'a>, MemoryError> {
+        self.info_borrowed(&info.name, info.parent.as_ref(), info.time)
+    }
+
+    /// Borrow the staged redacted metadata together with explicit borrowed span start fields.
+    pub(super) fn info_borrowed<'a>(
+        &'a self,
+        name: &'a str,
+        parent: Option<&'a SpanId>,
+        time: Duration,
+    ) -> Result<PreparedSpanStart<'a>, MemoryError> {
         let annotations = self
             .record
             .metadata
             .as_slice()
-            .get(info.name.len()..)
-            .unwrap_or_default();
-        PreparedSpanStart {
-            name: &info.name,
-            parent: info.parent.as_ref(),
-            time: info.time,
+            .get(name.len()..)
+            .ok_or(MemoryError::InvalidLayout)?;
+        Ok(PreparedSpanStart {
+            name,
+            parent,
+            time,
             annotations,
             annotation_count: self.annotation_count,
-        }
+        })
     }
 
     /// Initialize the reserved record and transfer it to its retained shared owner.
@@ -184,21 +283,24 @@ struct SpanIndex {
 
 impl SpanIndex {
     /// Locate the bucket holding `key`, if present.
-    fn find_slot(&self, key: NonZeroU64) -> Option<usize> {
+    fn find_slot(&self, key: NonZeroU64) -> Result<Option<usize>, MemoryError> {
         if self.active == 0 {
-            return None;
+            return Ok(None);
         }
         let buckets = self.buckets.as_slice();
-        let len = buckets.len();
-        let mut index = bucket_for(key, len);
-        for _ in 0..len {
-            let candidate = buckets.get(index)?.raw_id()?;
+        let len = NonZeroUsize::new(buckets.len()).ok_or(MemoryError::InvalidLayout)?;
+        let mut index = bucket_for(key, len)?;
+        for _ in 0..len.get() {
+            let slot = buckets.get(index).ok_or(MemoryError::InvalidLayout)?;
+            let Some(candidate) = slot.raw_id() else {
+                return Ok(None);
+            };
             if candidate == key {
-                return Some(index);
+                return Ok(Some(index));
             }
-            index = next_bucket(index, len);
+            index = next_bucket(index, len.get());
         }
-        None
+        Ok(None)
     }
 
     /// Insert or replace `entry` under `key`, returning any displaced owner for out-of-lock drop.
@@ -206,13 +308,18 @@ impl SpanIndex {
         &mut self,
         key: NonZeroU64,
         entry: SpanOwner,
-    ) -> Result<Option<SpanOwner>, SpanOwner> {
+    ) -> Result<Option<SpanOwner>, (MemoryError, SpanOwner)> {
         let buckets = self.buckets.as_mut_slice();
-        let len = buckets.len();
-        let mut index = bucket_for(key, len);
-        for _ in 0..len {
+        let Some(len) = NonZeroUsize::new(buckets.len()) else {
+            return Err((MemoryError::InvalidLayout, entry));
+        };
+        let mut index = match bucket_for(key, len) {
+            Ok(index) => index,
+            Err(error) => return Err((error, entry)),
+        };
+        for _ in 0..len.get() {
             let Some(slot) = buckets.get_mut(index) else {
-                return Err(entry);
+                return Err((MemoryError::InvalidLayout, entry));
             };
             match slot.raw_id() {
                 None => {
@@ -225,48 +332,53 @@ impl SpanIndex {
                     return Ok(Some(previous));
                 }
                 Some(_) => {
-                    index = next_bucket(index, len);
+                    index = next_bucket(index, len.get());
                 }
             }
         }
-        Err(entry)
+        Err((MemoryError::NoSlot, entry))
     }
 
     /// Remove `key` using tombstone-free backward-shift deletion and return its owner.
-    fn remove(&mut self, key: NonZeroU64) -> Option<SpanOwner> {
+    fn remove(&mut self, key: NonZeroU64) -> Result<Option<SpanOwner>, MemoryError> {
         if self.active == 0 {
-            return None;
+            return Ok(None);
         }
         let buckets = self.buckets.as_mut_slice();
-        let len = buckets.len();
-        let mut hole = bucket_for(key, len);
+        let len = NonZeroUsize::new(buckets.len()).ok_or(MemoryError::InvalidLayout)?;
+        let mut hole = bucket_for(key, len)?;
         let mut found = false;
-        for _ in 0..len {
-            let candidate = buckets.get(hole)?.raw_id()?;
+        for _ in 0..len.get() {
+            let slot = buckets.get(hole).ok_or(MemoryError::InvalidLayout)?;
+            let Some(candidate) = slot.raw_id() else {
+                return Ok(None);
+            };
             if candidate == key {
                 found = true;
                 break;
             }
-            hole = next_bucket(hole, len);
+            hole = next_bucket(hole, len.get());
         }
         if !found {
-            return None;
+            return Ok(None);
         }
-        let removed = buckets
-            .get_mut(hole)
-            .map(|slot| std::mem::replace(slot, SpanOwner::empty()))?;
+        let removed = std::mem::replace(
+            buckets.get_mut(hole).ok_or(MemoryError::InvalidLayout)?,
+            SpanOwner::empty(),
+        );
         self.active -= 1;
 
-        let mut cursor = next_bucket(hole, len);
+        let mut cursor = next_bucket(hole, len.get());
         while let Some(candidate) = buckets.get(cursor).and_then(SpanOwner::raw_id) {
-            let natural = bucket_for(candidate, len);
-            if probe_distance(natural, hole, len) < probe_distance(natural, cursor, len) {
+            let natural = bucket_for(candidate, len)?;
+            if probe_distance(natural, hole, len.get()) < probe_distance(natural, cursor, len.get())
+            {
                 buckets.swap(hole, cursor);
                 hole = cursor;
             }
-            cursor = next_bucket(cursor, len);
+            cursor = next_bucket(cursor, len.get());
         }
-        Some(removed)
+        Ok(Some(removed))
     }
 }
 
@@ -342,7 +454,7 @@ impl PreparedSpans {
         };
         let index = self.read_index();
         index
-            .find_slot(key)
+            .find_slot(key)?
             .and_then(|slot| index.buckets.as_slice().get(slot))
             .map(SpanOwner::try_clone)
             .transpose()
@@ -356,16 +468,18 @@ impl PreparedSpans {
                 drop(previous);
                 Ok(())
             }
-            Err(rejected) => {
+            Err((error, rejected)) => {
                 drop(rejected);
-                Err(capacity_defect(MemoryError::NoSlot))
+                Err(capacity_defect(error))
             }
         }
     }
 
     /// Remove the indexed span owner for this identifier, allowing existing poll loans to finish.
-    pub(super) fn remove(&self, id: &SpanId) -> Option<SpanOwner> {
-        let key = parse_span_id(id.as_str().as_bytes())?;
+    pub(super) fn remove(&self, id: &SpanId) -> Result<Option<SpanOwner>, MemoryError> {
+        let Some(key) = parse_span_id(id.as_str().as_bytes()) else {
+            return Ok(None);
+        };
         self.write_index().remove(key)
     }
 }
@@ -398,13 +512,16 @@ const fn mix_span_id(id: NonZeroU64) -> u64 {
 }
 
 /// Map a span identifier to its home bucket in an open-addressed table of non-zero length `len`.
-fn bucket_for(id: NonZeroU64, len: usize) -> usize {
+fn bucket_for(id: NonZeroU64, len: NonZeroUsize) -> Result<usize, MemoryError> {
     let mixed = mix_span_id(id);
-    u64::try_from(len)
-        .ok()
-        .and_then(NonZeroU64::new)
-        .and_then(|modulus| usize::try_from(mixed % modulus).ok())
-        .unwrap_or(0)
+    let remainder = match u64::try_from(len.get()) {
+        Ok(value) => {
+            let modulus = NonZeroU64::new(value).ok_or(MemoryError::InvalidLayout)?;
+            mixed % modulus
+        }
+        Err(_) => mixed,
+    };
+    usize::try_from(remainder).map_err(|_| MemoryError::ArithmeticOverflow)
 }
 
 /// Advance one bucket clockwise in the circular open-addressed table.
@@ -459,9 +576,10 @@ fn pair_bytes(key: &str, value: &str) -> Result<Bytes, MemoryError> {
         .checked_add(Bytes::new(value.len()))
 }
 
-/// Map prepared tracing storage refusal to the instrumentation-capacity defect.
-pub fn capacity_defect(_: MemoryError) -> Defect {
-    Defect::from(LibraryDefect::ProviderCapacityFull)
+/// Map prepared tracing storage refusal to a typed defect preserving the exact `MemoryError` cause.
+#[must_use]
+pub fn capacity_defect(error: MemoryError) -> Defect {
+    Defect::from(error)
 }
 
 /// Checked destination for a redactor to write metadata before native span entry.
@@ -503,8 +621,12 @@ impl PreparedSpanAnnotations<'_> {
         if self.count == self.maximum {
             return Err(MemoryError::CollectionReservationFailed);
         }
-        let requested =
-            Bytes::new(self.buffer.len() - self.name).checked_add(pair_bytes(key, value)?)?;
+        let annotation_len = self
+            .buffer
+            .len()
+            .checked_sub(self.name)
+            .ok_or(MemoryError::InvalidLayout)?;
+        let requested = Bytes::new(annotation_len).checked_add(pair_bytes(key, value)?)?;
         let capacity = Bytes::new(self.limit);
         if requested > capacity {
             return Err(MemoryError::ValueTooLarge {

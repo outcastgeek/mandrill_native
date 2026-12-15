@@ -150,7 +150,7 @@ impl Environment {
         Self {
             cpu: Arc::clone(&self.cpu),
             blocking: Arc::clone(&self.blocking),
-            cancellation: self.cancellation.clone(),
+            cancellation: self.cancellation.try_clone().expect("test clone"),
         }
     }
 }
@@ -461,7 +461,7 @@ fn running_cancellation_waits_for_callback_and_finalization_before_publication()
 -> Result<(), Box<dyn std::error::Error>> {
     let env = Arc::new(Environment::new(Mode::Threads)?);
     let entered = Cancellation::try_new()?;
-    let reached = entered.clone();
+    let reached = entered.try_clone().expect("test clone");
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
     let finished = Arc::new(AtomicUsize::new(0));
@@ -665,8 +665,8 @@ fn scope_closure_cancels_and_joins_a_running_cpu_job_through_its_child()
     storage: &storage, execution: &memory.execution,
     body: move |scope| {
             let blocked = Arc::clone(&blocked);
-            let reached = entered.clone();
-            let entered = entered.clone();
+            let reached = entered.try_clone().expect("test clone");
+            let entered = entered.try_clone().expect("test clone");
             let recorded = Arc::clone(&recorded);
             effect! {
      bind;
@@ -674,18 +674,18 @@ fn scope_closure_cancels_and_joins_a_running_cpu_job_through_its_child()
                 .fork(effect_cpu! { once; body: move |cancel| {
                     *recorded
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel.clone());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel.try_clone().expect("test clone"));
                     let _ = reached.request();
                     blocked.wait();
                     assert!(cancel.is_requested());
                     Data(Cell::new(5))
                 }, }),
      body: move |_| {
-                    let entered = entered.clone();
+                    let entered = entered.try_clone().expect("test clone");
                     effect_future! { body: move |_| {
-                        let entered = entered.clone();
+                        let entered = entered.try_clone().expect("test clone");
                         async move {
-                            entered.cancelled().await;
+                            let _ = entered.cancelled().await;
                         }
                     }, }
                 },
@@ -719,7 +719,7 @@ fn accepted_running_work_retains_environment_after_its_waiter_is_abandoned()
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
     let entered = Cancellation::try_new()?;
-    let reached = entered.clone();
+    let reached = entered.try_clone().expect("test clone");
     let program: Effect<Data, Data, Environment> = effect_cpu! { once; body: move |cancel| {
         let _ = reached.request();
         blocked.wait();
@@ -747,7 +747,7 @@ fn an_unobserved_result_destructor_unwind_is_returned_to_the_provider_without_es
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
     let entered = Cancellation::try_new().map_err(|error| error.to_string())?;
-    let reached = entered.clone();
+    let reached = entered.try_clone().expect("test clone");
     let program: Effect<PanicDrop, (), Environment> = effect_cpu! { once; body: move |_| {
         let _ = reached.request();
         blocked.wait();
@@ -758,7 +758,7 @@ fn an_unobserved_result_destructor_unwind_is_returned_to_the_provider_without_es
     let job = env.cpu.take()?;
     let worker = std::thread::spawn(move || job.run());
     // The explicit entry signal proves the callback started before abandonment.
-    block_on(entered.cancelled());
+    let _ = block_on(entered.cancelled());
     drop(future);
     gate.open();
     assert!(

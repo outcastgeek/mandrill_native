@@ -263,7 +263,7 @@ where
 {
     fn resolvers(&self) -> Vec<Arc<dyn ShortcodeResolver<E, R>>> {
         let mut resolvers: Vec<Arc<dyn ShortcodeResolver<E, R>>> =
-            Vec::with_capacity(self.options.links.len() + 2);
+            Vec::with_capacity(self.options.links.len());
         for link in &self.options.links {
             if link.name.trim().is_empty() || link.resolve.is_none() {
                 continue;
@@ -608,12 +608,13 @@ fn select_localized_row<'rows, T>(
 
 /// The generic cache key of a resolved link.
 fn generic_cache_key(name: &str, value: &str, options: &ContentRenderOptions) -> String {
-    let mut key = String::with_capacity(name.len() + value.len() + options.lang.len() + 2);
+    let lang = options.lang.trim();
+    let mut key = String::with_capacity(name.len() + value.len() + lang.len() + 2);
     key.push_str(name);
     key.push('|');
     key.push_str(value);
     key.push('|');
-    key.push_str(options.lang.trim());
+    key.push_str(lang);
     key
 }
 

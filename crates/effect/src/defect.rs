@@ -112,6 +112,8 @@ pub enum LibraryDefect {
     NativeCompletionPanicked,
     /// The pool has closed admission for new work.
     PoolClosed,
+    /// The requested pool population target exceeds the configured capacity bound.
+    PoolCapacityExceeded,
     /// Computing pool count exceeded its supported range.
     PoolCountOverflow,
     /// The leased pool resource is no longer valid.
@@ -210,6 +212,7 @@ impl LibraryDefect {
             Self::ProviderWorkersInsufficient => "Provider has insufficient independent workers",
             Self::NativeCompletionPanicked => "Native completion callback panicked",
             Self::PoolClosed => "Pool is closed",
+            Self::PoolCapacityExceeded => "Pool target exceeds configured capacity bound",
             Self::PoolCountOverflow => "Pool resource count overflowed",
             Self::PoolLeaseEnded => "Pool lease has ended",
             Self::PoolResourceDropped => "Pool resource dropped without awaited disposal",

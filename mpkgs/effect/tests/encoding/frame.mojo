@@ -74,7 +74,7 @@ def main() raises:
     var decoder = PreparedFrameDecoder(policy, pool)
     var results = PreparedMemory(3, 1024)
     # Exhausted result admission must consume no input and must not poison.
-    var no_results = decoder.push[3](encoded.as_span(), PreparedMemory(0))
+    var no_results = decoder.push[3](encoded.as_span(), PreparedMemory(0, 512))
     var refusal = 0
     try:
         _ = no_results^.take()

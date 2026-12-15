@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use effect_server::BodyStatus;
+use effect_server::{BodyStatus, ServerError};
 use http::StatusCode;
 
 use crate::definitions::ResourceKind;
@@ -104,28 +104,35 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Default for ManagementAccessPo
 
 /// The management access policy.
 pub struct ManagementAccessPolicy<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Per-resource-kind access rules built from configured role lists.
     resource_rules: BTreeMap<ResourceKind, PrincipalAccessRule>,
+    /// Empty-role fallback rule admitting no principal for unconfigured kinds.
     default_resource_rule: PrincipalAccessRule,
+    /// Rule deciding media management access.
     can_manage_media: PrincipalAccessRule,
+    /// Rule deciding authoring AI access.
     can_use_authoring_ai: PrincipalAccessRule,
+    /// Reusable guard protecting media management surfaces.
     require_media_manager: PrincipalAccessGuard<E, R>,
+    /// Reusable requirement protecting authoring translation endpoints.
     require_authoring_translation_access: PrincipalAccessRequirement<E, R>,
+    /// Reusable guard protecting managed CMS surfaces.
     require_managed_surface_access: ManagedSurfaceAccessGuard<E, R>,
 }
 
 /// The validated redirect status for the fallback reply.
-fn redirect_status() -> BodyStatus {
-    BodyStatus::new(StatusCode::FOUND).unwrap_or(BodyStatus::Ok)
+fn redirect_status() -> Result<BodyStatus, ServerError> {
+    BodyStatus::new(StatusCode::FOUND)
 }
 
 /// The validated unauthorized status.
-fn unauthorized_status() -> BodyStatus {
-    BodyStatus::new(StatusCode::UNAUTHORIZED).unwrap_or(BodyStatus::Ok)
+fn unauthorized_status() -> Result<BodyStatus, ServerError> {
+    BodyStatus::new(StatusCode::UNAUTHORIZED)
 }
 
 /// The validated forbidden status.
-fn forbidden_status() -> BodyStatus {
-    BodyStatus::new(StatusCode::FORBIDDEN).unwrap_or(BodyStatus::Ok)
+fn forbidden_status() -> Result<BodyStatus, ServerError> {
+    BodyStatus::new(StatusCode::FORBIDDEN)
 }
 
 /// Build the per-kind role rules, skipping an empty kind.
@@ -143,11 +150,13 @@ fn resource_access_rules(
 }
 
 /// Construct the management access policy.
-#[must_use]
+///
+/// # Errors
+/// Returns a [`ServerError`] if any required redirect, unauthorized, or forbidden HTTP body status fails validation.
 pub fn new_management_access_policy<E, R>(
     options: ManagementAccessPolicyOptions<E, R>,
     resolver: PrincipalResolver<E, R>,
-) -> ManagementAccessPolicy<E, R>
+) -> Result<ManagementAccessPolicy<E, R>, ServerError>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
@@ -168,24 +177,26 @@ where
     ]);
     let forbidden_key = first_non_blank(&[forbidden_key, DEFAULT_FORBIDDEN_MESSAGE_KEY.to_owned()]);
 
+    let redirect_code = redirect_status()?;
+    let unauthorized_code = unauthorized_status()?;
+    let forbidden_code = forbidden_status()?;
     let redirect_to_language_login =
-        new_redirect_access_response(language_login_path, redirect_status());
-    let redirect_to_request_login =
-        new_redirect_access_response(request_login_path, redirect_status());
+        new_redirect_access_response(language_login_path, redirect_code);
+    let redirect_to_request_login = new_redirect_access_response(request_login_path, redirect_code);
     let render_unauthorized_message = new_translated_status_access_response(
-        unauthorized_status(),
+        unauthorized_code,
         unauthorized_key,
         translate_key.clone(),
         render_error.clone(),
     );
     let render_forbidden_message = new_translated_status_access_response(
-        forbidden_status(),
+        forbidden_code,
         forbidden_key.clone(),
         translate_key,
         render_error,
     );
     let render_forbidden_key =
-        new_status_key_access_response(forbidden_status(), forbidden_key, render_error_key);
+        new_status_key_access_response(forbidden_code, forbidden_key, render_error_key);
 
     let resource_rules = resource_access_rules(&roles.resources);
     let can_manage_media = principal_has_any_role(&roles.media);
@@ -199,7 +210,7 @@ where
             render_forbidden: Some(render_forbidden_message.clone()),
         },
         resolver.clone(),
-    );
+    )?;
     let require_authoring_translation_access = new_principal_access_requirement(
         PrincipalAccessGuardOptions {
             can_access: Some(can_use_authoring_ai.clone()),
@@ -209,7 +220,7 @@ where
         },
         true,
         resolver.clone(),
-    );
+    )?;
     let require_managed_surface_access = new_managed_surface_access_guard(
         ManagedSurfaceAccessGuardOptions {
             redirect_unauthenticated: Some(redirect_to_language_login),
@@ -217,9 +228,9 @@ where
             render_forbidden_key: Some(render_forbidden_key),
         },
         resolver,
-    );
+    )?;
 
-    ManagementAccessPolicy {
+    Ok(ManagementAccessPolicy {
         resource_rules,
         default_resource_rule: principal_has_any_role(&[]),
         can_manage_media,
@@ -227,7 +238,7 @@ where
         require_media_manager,
         require_authoring_translation_access,
         require_managed_surface_access,
-    }
+    })
 }
 
 impl<E: Send + 'static, R: Send + Sync + 'static> ManagementAccessPolicy<E, R> {

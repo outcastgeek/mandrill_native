@@ -62,11 +62,11 @@ pub use column::TursoColumn;
 pub use connection::{TursoConnection, TursoNativeTransaction};
 pub use database::Turso;
 pub use error::{TursoAdapterError, TursoDatabaseError};
-pub use executor::PreparedTursoCursorError;
+pub use executor::{PreparedTursoCursorError, PreparedTursoCursorStream};
 pub use macros::{TursoDescribeExt, TursoTypeChecking};
 pub use options::{
     TursoConnectOptions, TursoDatabaseTarget, TursoEncryptionOptions, TursoExperimentalFeature,
-    TursoExperimentalFeatures, TursoIo, TursoSyncOptions,
+    TursoExperimentalFeatures, TursoIo, TursoMemoryId, TursoSyncOptions,
 };
 pub use pool::{TursoExecutor, TursoPool, TursoPoolOptions};
 pub use prepared_rows::{

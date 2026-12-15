@@ -10,10 +10,10 @@ use super::{
     SavedMessage, SavedMessageState, StoreCompletion, StoreMutation, StoreObservation,
 };
 use crate::effect_try_sync;
-use crate::memory::Bytes;
+use crate::memory::{Bytes, MemoryError, SharedSlot};
 use crate::{Effect, UtcMillis};
 use std::num::{NonZeroU32, NonZeroU64};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 mod prepared;
 use prepared::{
@@ -70,27 +70,75 @@ struct MemoryState {
     next_claim_generation: Option<NonZeroU64>,
 }
 
-/// Volatile in-process implementation of the stronger `ClusterMessageStore`
-/// contract. It promises atomicity only inside this handle, never durability
-/// or multi-process ownership coordination.
-pub struct MemoryClusterMessageStore {
-    state: Arc<Mutex<MemoryState>>,
-    capacity: MessageStoreCapacity,
+/// Regional store state handle preserving cloning refusals as typed `MemoryError`s.
+enum StoreState {
+    Live(SharedSlot<'static, Mutex<MemoryState>>),
+    Refused(MemoryError),
 }
 
-impl Clone for MemoryClusterMessageStore {
-    ///
-    /// # Returns
-    /// Type: `Self`.
-    fn clone(&self) -> Self {
-        Self {
-            state: Arc::clone(&self.state),
-            capacity: self.capacity,
+impl StoreState {
+    fn try_clone(&self) -> Result<SharedSlot<'static, Mutex<MemoryState>>, MemoryError> {
+        match self {
+            Self::Live(state) => state.try_clone(),
+            Self::Refused(error) => Err(*error),
+        }
+    }
+
+    const fn live(&self) -> Result<&SharedSlot<'static, Mutex<MemoryState>>, MemoryError> {
+        match self {
+            Self::Live(state) => Ok(state),
+            Self::Refused(error) => Err(*error),
         }
     }
 }
 
+impl Clone for StoreState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Live(state) => state.try_clone().map_or_else(Self::Refused, Self::Live),
+            Self::Refused(error) => Self::Refused(*error),
+        }
+    }
+}
+
+/// Volatile in-process implementation of the stronger `ClusterMessageStore`
+/// contract. It promises atomicity only inside this handle, never durability
+/// or multi-process ownership coordination.
+#[derive(Clone)]
+pub struct MemoryClusterMessageStore {
+    state: StoreState,
+    capacity: MessageStoreCapacity,
+}
+
+/// Maps regional store-ownership refusal into the operation's error or defect channel.
+trait StoreMemoryError: From<ClusterStoreError> + Send + 'static {
+    fn memory_refusal<O: Send + 'static>(error: MemoryError) -> Effect<O, Self>;
+}
+
+impl StoreMemoryError for PreparedClusterStoreError {
+    fn memory_refusal<O: Send + 'static>(error: MemoryError) -> Effect<O, Self> {
+        crate::effect_fail! { error: Self::Memory(error), }
+    }
+}
+
+impl StoreMemoryError for ClusterStoreError {
+    fn memory_refusal<O: Send + 'static>(error: MemoryError) -> Effect<O, Self> {
+        crate::effect_die! { defect: crate::Defect::from(error), }
+    }
+}
+
 impl MemoryClusterMessageStore {
+    /// Retain another handle to this cluster store with checked regional ownership.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if the regional state slot cannot retain another handle.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            state: StoreState::Live(self.state.try_clone()?),
+            capacity: self.capacity,
+        })
+    }
+
     ///
     /// # Type parameters
     /// - `I`: Bounds: `Send + 'static`.
@@ -98,21 +146,20 @@ impl MemoryClusterMessageStore {
     ///
     /// # Parameters
     /// - `input` (`I`): Owned input decoded or consumed by this operation.
-    /// - `mutate` (`impl FnOnce(&mut MemoryState, I) -> Result<O, ClusterStoreError> + Send + 'static`): The mutate supplied to this operation.
+    /// - `mutate` (`impl FnOnce(&mut MemoryState, I) -> Result<O, E> + Send + 'static`): The mutate supplied to this operation.
     ///
     /// # Returns
-    /// Type: `Effect<O, ClusterStoreError>`.
+    /// Type: `Effect<O, E>`.
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
-    fn transact<
-        I: Send + 'static,
-        O: Send + 'static,
-        E: From<ClusterStoreError> + Send + 'static,
-    >(
+    fn transact<I: Send + 'static, O: Send + 'static, E: StoreMemoryError>(
         &self,
         input: I,
         mutate: impl FnOnce(&mut MemoryState, I) -> Result<O, E> + Send + 'static,
     ) -> Effect<O, E> {
-        let state = Arc::clone(&self.state);
+        let state = match self.state.try_clone() {
+            Ok(state) => state,
+            Err(error) => return E::memory_refusal(error),
+        };
         let pending = Mutex::new(Some((input, mutate)));
         effect_try_sync! { body: move || {
             let (input, mutate) = pending

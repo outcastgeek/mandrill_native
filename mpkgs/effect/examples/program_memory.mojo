@@ -67,7 +67,7 @@ def main() raises:
     # Eagerly prepare the bounded process authority before constructing R.
     # This budget includes the adapter and root bookkeeping. No custom hook
     # or global callback installation is part of this example.
-    var program = ProgramAllocator.with_process_root(256 * 1024)
+    var program = ProgramAllocator.with_process_root(256 * 1024, 256, 4096)
     guard case .some(var active) = program.active_region() else:
         raise MemoryError(MemoryError.MissingRuntimeStorage)
     guard case .some(alignment) = program.active_alignment() else:

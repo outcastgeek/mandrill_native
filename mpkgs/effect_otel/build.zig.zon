@@ -1,0 +1,10 @@
+.{
+    .name = .mojo_effect_otel_build,
+    .fingerprint = 0x20ab1221df54f689,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "effect_otel", "include", "rust" },
+}

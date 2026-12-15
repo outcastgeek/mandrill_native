@@ -36,6 +36,7 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
+    /// Shared nested map of `(kind -> action -> executor)` bindings.
     entries: SharedMap<ResourceKind, SharedMap<ResourceAction, ResourceCommandExecutor<E, R>>>,
 }
 

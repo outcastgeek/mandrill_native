@@ -15,17 +15,21 @@
 
 use effect::memory::{Bytes, FramePool, MemoryError, PreparedMemory, RegionId, SharedFrameValue};
 use effect::{
-    AdmissionPermit, Annotations, Defect, Diagnostics, Effect, HasClock, HasTracer, LogLevel,
-    Logger, PollInstrumentation, PreparedAdmissionPermit, PreparedDiagnostics, PreparedPollHook,
-    PreparedTraceContext, SharedAnnotations, SpanFinish, SpanId, SpanStart, Tracer,
+    AdmissionPermit, Annotations, Defect, Diagnostics, Effect, EffectConstruction, HasClock,
+    HasTracer, LogEvent, LogLevel, Logger, PollInstrumentation, PreparedAdmissionPermit,
+    PreparedDiagnostics, PreparedLogEvent, PreparedPollHook, PreparedTraceAnnotations,
+    PreparedTraceContext, PreparedTracePool, SpanFinish, SpanId, SpanStart, Tracer,
 };
 /// Prepared native span records and checked metadata redaction backing.
 mod prepared;
 #[cfg(test)]
 /// Allocation and poll-scope restoration tests for tracing storage adapters.
 mod storage_tests;
-pub use prepared::{PreparedSpanAnnotations, PreparedSpanStart, PreparedTracingCapacity};
+pub use prepared::{
+    PreparedSpanAnnotations, PreparedSpanStart, PreparedTracingCapacity, PreparedTracingDemand,
+};
 use prepared::{PreparedSpans, SpanOwner, capacity_defect};
+use std::alloc::Layout;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use tracing::{event, span};
@@ -39,6 +43,8 @@ pub struct TracingBackend {
     dispatch: tracing::Dispatch,
     /// Explicit maximum live span ownership retained by this adapter.
     capacity: NonZeroUsize,
+    /// Explicit native `tracing` level used when creating Effect spans.
+    span_level: tracing::Level,
     /// Best-effort telemetry failures stay separate from business outcomes.
     diagnostics: Diagnostics,
     /// Preadmitted diagnostic storage used by the prepared tracing route.
@@ -68,6 +74,51 @@ pub struct TracingStorage {
     capacity: NonZeroUsize,
 }
 impl TracingStorage {
+    /// Construct the ordinary span-bank capacity corresponding to `TracingStorage::prepare`.
+    const fn ordinary_capacity(capacity: NonZeroUsize) -> PreparedTracingCapacity {
+        PreparedTracingCapacity {
+            spans: capacity,
+            name_bytes: Bytes::new(0),
+            annotations: 0,
+            annotation_bytes: Bytes::new(0),
+        }
+    }
+
+    /// Exact control-frame layout reserved from `controls` for one `TracingStorage` / `TracingBackend`.
+    #[must_use]
+    pub const fn control_frame_layout() -> Layout {
+        Layout::new::<Spans>()
+    }
+
+    /// Exact span-region payload bytes for `TracingStorage::prepare`, excluding allocator overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a layout or arithmetic error if the selected capacity cannot be represented.
+    pub fn storage_bytes(capacity: NonZeroUsize) -> Result<Bytes, MemoryError> {
+        Self::ordinary_capacity(capacity).storage_bytes()
+    }
+
+    /// Exact fresh-partition capacity for `TracingStorage::prepare`, including region allocator
+    /// headers and block rounding for every internal allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a layout or arithmetic error if the selected capacity cannot be represented.
+    pub fn partition_bytes(capacity: NonZeroUsize) -> Result<Bytes, MemoryError> {
+        Self::ordinary_capacity(capacity).partition_bytes()
+    }
+
+    /// Complete regional demand (payload bytes, exact partition bytes, allocation count, and
+    /// control-frame layout) for `TracingStorage::prepare`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a layout or arithmetic error if the selected capacity cannot be represented.
+    pub fn partition_demand(capacity: NonZeroUsize) -> Result<PreparedTracingDemand, MemoryError> {
+        Self::ordinary_capacity(capacity).partition_demand()
+    }
+
     ///
     /// # Errors
     ///
@@ -82,12 +133,7 @@ impl TracingStorage {
             controls,
             memory,
             region,
-            PreparedTracingCapacity {
-                spans: capacity,
-                name_bytes: Bytes::new(0),
-                annotations: 0,
-                annotation_bytes: Bytes::new(0),
-            },
+            Self::ordinary_capacity(capacity),
             false,
         )
     }
@@ -180,11 +226,12 @@ impl SpanLoan {
 }
 
 impl TracingBackend {
-    /// Retain the selected dispatcher and bound the number of tracked spans.
+    /// Retain the selected dispatcher, span level, and bound the number of tracked spans.
     /// # Parameters
     /// - `dispatch` (`tracing::Dispatch`): The dispatch supplied to this operation.
     /// - `storage` (`&TracingStorage`): The caller-selected span storage and control pool.
     /// - `diagnostics` (`Diagnostics`): Separate sink for instrumentation or provider failures.
+    /// - `span_level` (`tracing::Level`): Explicit native `tracing` level used when creating spans.
     ///
     /// # Returns
     /// Type: `Result<Self, MemoryError>`.
@@ -196,12 +243,14 @@ impl TracingBackend {
         dispatch: tracing::Dispatch,
         storage: &TracingStorage,
         diagnostics: Diagnostics,
+        span_level: tracing::Level,
     ) -> Result<Self, MemoryError> {
         let retained = storage.try_clone()?;
         Ok(Self {
             spans: retained.spans,
             controls: retained.controls,
             capacity: retained.capacity,
+            span_level,
             dispatch,
             diagnostics,
             prepared_diagnostics: None,
@@ -212,15 +261,20 @@ impl TracingBackend {
     ///
     /// # Errors
     ///
-    /// Returns an ownership retention error from the regional span record or control pool.
+    /// Returns an ownership retention error from the regional span record, control pool, or prepared diagnostics.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         Ok(Self {
             spans: self.spans.try_clone()?,
             controls: self.controls.try_clone()?,
             dispatch: self.dispatch.clone(),
             capacity: self.capacity,
+            span_level: self.span_level,
             diagnostics: self.diagnostics.clone(),
-            prepared_diagnostics: self.prepared_diagnostics.clone(),
+            prepared_diagnostics: self
+                .prepared_diagnostics
+                .as_ref()
+                .map(PreparedDiagnostics::try_clone)
+                .transpose()?,
         })
     }
 
@@ -237,9 +291,23 @@ impl TracingBackend {
         region: RegionId,
         capacity: PreparedTracingCapacity,
         diagnostics: Diagnostics,
+        span_level: tracing::Level,
     ) -> Result<Self, MemoryError> {
         let storage = TracingStorage::prepare_inner(controls, memory, region, capacity, true)?;
-        Self::new(dispatch, &storage, diagnostics)
+        Self::new(dispatch, &storage, diagnostics, span_level)
+    }
+
+    /// Read the explicit native `tracing` level configured for spans created by this backend.
+    #[must_use]
+    pub const fn span_level(&self) -> tracing::Level {
+        self.span_level
+    }
+
+    /// Override the native `tracing` level used for spans created by this backend handle.
+    #[must_use]
+    pub const fn with_span_level(mut self, span_level: tracing::Level) -> Self {
+        self.span_level = span_level;
+        self
     }
 
     /// Select prepared diagnostics for best-effort instrumentation failures.
@@ -267,62 +335,217 @@ impl TracingBackend {
         }
     }
 
-    /// Build a tracer that redacts annotations before emitting spans.
-    /// # Parameters
-    /// - `redact` (`impl Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static`): The redact supplied to this operation.
+    /// Exact control-frame layout reserved from `controls` by [`TracingBackend::tracer`].
     ///
-    /// # Returns
-    /// Type: `Result<Tracer, MemoryError>`.
+    /// Note that ordinary span creation also temporarily reserves `Layout::new::<Annotations>()`
+    /// from `controls` while redacting annotations.
+    #[must_use]
+    pub const fn tracer_control_frame_layout<R>(_redact: &R) -> Layout
+    where
+        R: Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static,
+    {
+        layout_of_triple_with_two_builders::<R, _, _, _, _>(
+            make_ordinary_tracer_start_no_hooks,
+            make_tracer_finish_no_hook,
+        )
+    }
+
+    /// Exact control-frame layout reserved from `controls` by [`TracingBackend::tracer_prepared`].
+    ///
+    /// Prepared span creation reserves zero additional control frames during execution.
+    #[must_use]
+    pub const fn tracer_prepared_control_frame_layout<R>(_redact: &R) -> Layout
+    where
+        R: Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+    {
+        layout_of_pair_from_builders(make_prepared_tracer_start::<R>, make_tracer_finish_no_hook)
+    }
+
+    /// Exact control-frame layout reserved from `controls` by [`TracingBackend::tracer_with_hooks`].
+    ///
+    /// Note that ordinary span creation also temporarily reserves `Layout::new::<Annotations>()`
+    /// from `controls` while redacting annotations.
+    #[must_use]
+    pub const fn tracer_with_hooks_control_frame_layout<R, S, F>(
+        _redact: &R,
+        _start_native: &S,
+        _finish_native: &F,
+    ) -> Layout
+    where
+        R: Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static,
+        S: Fn(&tracing::Span, &SpanStart) -> Result<(), Defect> + Send + Sync + 'static,
+        F: Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect> + Send + Sync + 'static,
+    {
+        layout_of_triple_with_two_builders::<R, _, _, _, _>(
+            make_ordinary_hooks_start::<S>,
+            make_tracer_finish_with_hook::<F>,
+        )
+    }
+
+    /// Exact control-frame layout reserved from `controls` by [`TracingBackend::tracer_with_retained_hooks`].
+    ///
+    /// Note that ordinary span creation also temporarily reserves `Layout::new::<Annotations>()`
+    /// from `controls` while redacting annotations.
+    #[must_use]
+    pub const fn tracer_with_retained_hooks_control_frame_layout<R, A, S, F>(
+        _redact: &R,
+        _admit: &A,
+        _start_native: &S,
+        _finish_native: &F,
+    ) -> Layout
+    where
+        R: Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static,
+        A: Fn() -> Result<SpanAdmission, Defect> + Send + Sync + 'static,
+        S: Fn(&tracing::Span, &SpanStart) -> Result<(), Defect> + Send + Sync + 'static,
+        F: Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect> + Send + Sync + 'static,
+    {
+        layout_of_triple_with_two_builders::<R, _, _, _, _>(
+            make_ordinary_retained_hooks_start::<A, S>,
+            make_tracer_finish_with_hook::<F>,
+        )
+    }
+
+    /// Exact control-frame layout reserved from `controls` by [`TracingBackend::tracer_with_prepared_hooks`].
+    ///
+    /// Prepared span creation reserves zero additional control frames during execution.
+    #[must_use]
+    pub const fn tracer_with_prepared_hooks_control_frame_layout<T, R, B, S, F>(
+        _redact: &R,
+        _before_start: &B,
+        _start_native: &S,
+        _finish_native: &F,
+    ) -> Layout
+    where
+        R: Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+        B: Fn(&PreparedSpanStart<'_>) -> Result<T, Defect> + Send + Sync + 'static,
+        S: Fn(&tracing::Span, &PreparedSpanStart<'_>, T) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+        F: Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect> + Send + Sync + 'static,
+    {
+        layout_of_pair_from_builders(
+            make_prepared_hooks_start::<T, R, B, S>,
+            make_tracer_finish_with_hook::<F>,
+        )
+    }
+
+    /// Exact control-frame layout reserved from `controls` by [`TracingBackend::tracer_with_prepared_retained_hooks`].
+    ///
+    /// Prepared span creation reserves zero additional control frames during execution.
+    #[must_use]
+    pub const fn tracer_with_prepared_retained_hooks_control_frame_layout<T, R, B, S, F>(
+        _redact: &R,
+        _before_start: &B,
+        _start_native: &S,
+        _finish_native: &F,
+    ) -> Layout
+    where
+        R: Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+        B: Fn(&PreparedSpanStart<'_>) -> Result<(SpanAdmission, T), Defect> + Send + Sync + 'static,
+        S: Fn(&tracing::Span, &PreparedSpanStart<'_>, T) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+        F: Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect> + Send + Sync + 'static,
+    {
+        layout_of_pair_from_builders(
+            make_prepared_retained_hooks_start::<T, R, B, S>,
+            make_tracer_finish_with_hook::<F>,
+        )
+    }
+
+    /// Exact control-frame layout reserved from `controls` by [`TracingBackend::logger`].
+    ///
+    /// Note that ordinary log emission also temporarily reserves `Layout::new::<Annotations>()`
+    /// from `controls` while redacting annotations.
+    #[must_use]
+    pub const fn logger_control_frame_layout<R>(_redact: &R) -> Layout
+    where
+        R: Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static,
+    {
+        layout_of_pair_with_builder::<R, _, _>(make_ordinary_log_writer)
+    }
+
+    /// Exact control-frame layout reserved from `controls` by [`TracingBackend::logger_prepared`].
+    ///
+    /// Prepared log emission reserves zero additional control frames during execution.
+    #[must_use]
+    pub fn logger_prepared_control_frame_layout<R>(redact: &R) -> Layout
+    where
+        R: Fn(&PreparedTraceContext, &mut PreparedTraceAnnotations<'_>) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let write = make_prepared_log_writer(None);
+        Logger::prepared_layout(redact, &write)
+    }
+
+    /// Build an ordinary tracer that redacts annotations into `Annotations` before emitting spans.
+    ///
+    /// Prepared backends (constructed via [`TracingBackend::prepare`]) reject this ordinary
+    /// heap-`Annotations` route with [`MemoryError::UnsupportedRunContract`]; use
+    /// [`TracingBackend::tracer_prepared`] instead.
     ///
     /// # Errors
     ///
-    /// Returns a storage error if backend ownership cannot be retained or the selected frame pool cannot hold the tracer callbacks. Redaction and hook errors are reported later through diagnostics.
+    /// Returns [`MemoryError::UnsupportedRunContract`] on prepared span storage, or a storage
+    /// error if backend ownership, prepared diagnostics, or tracer callbacks cannot be admitted.
     pub fn tracer(
         &self,
         redact: impl Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static,
     ) -> Result<Tracer, MemoryError> {
+        if !matches!(self.spans.value(), Spans::Ordinary(_)) {
+            return Err(MemoryError::UnsupportedRunContract);
+        }
         let start = self.try_clone()?;
         let finish = self.try_clone()?;
-        let tracer = match self.spans.value() {
-            Spans::Ordinary(_) => Tracer::new_with_storage(
-                &self.controls,
-                self.diagnostics.clone(),
-                redact,
-                move |info| start.start(info, &|| Ok(None), &|_, _| Ok(())),
-                move |info| {
-                    finish.finish_without_hook(info);
-                    Ok(())
-                },
-            ),
-            Spans::Prepared(_) => Tracer::new_with_start_with_storage(
-                &self.controls,
-                self.diagnostics.clone(),
-                move |info| {
-                    start.start_prepared(
-                        info,
-                        |annotations, output| {
-                            let redacted = redact(annotations)?;
-                            for (key, value) in &redacted {
-                                output.push(key, value).map_err(capacity_defect)?;
-                            }
-                            Ok(())
-                        },
-                        |_, ()| {
-                            Ok(StartData {
-                                value: (),
-                                retirement: None,
-                            })
-                        },
-                        |_, _, ()| Ok(()),
-                    )
-                },
-                move |info| {
-                    finish.finish_without_hook(info);
-                    Ok(())
-                },
-            ),
-        }?;
-        Ok(self.tracer_diagnostics(tracer))
+        let tracer = Tracer::new_with_storage(
+            &self.controls,
+            self.diagnostics.clone(),
+            redact,
+            make_ordinary_tracer_start_no_hooks(start),
+            make_tracer_finish_no_hook(finish),
+        )?;
+        self.tracer_diagnostics(tracer)
+    }
+
+    /// Build a prepared tracer that redacts directly into preallocated regional span metadata
+    /// with zero heap `Annotations`, zero `Arc<str>` cloning, and zero per-span control frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::UnsupportedRunContract`] on ordinary span storage, or a storage
+    /// error if backend ownership, prepared diagnostics, or tracer callbacks cannot be admitted.
+    pub fn tracer_prepared(
+        &self,
+        redact: impl Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Tracer, MemoryError> {
+        if !matches!(self.spans.value(), Spans::Prepared(_)) {
+            return Err(MemoryError::UnsupportedRunContract);
+        }
+        let start = self.try_clone()?;
+        let finish = self.try_clone()?;
+        let tracer = Tracer::new_with_start_with_storage(
+            &self.controls,
+            self.diagnostics.clone(),
+            make_prepared_tracer_start((start, redact)),
+            make_tracer_finish_no_hook(finish),
+        )?;
+        self.tracer_diagnostics(tracer)
     }
 
     /// Decorate the same native spans used by ordinary `span!`.
@@ -333,9 +556,13 @@ impl TracingBackend {
     /// is released. Hook failures enter diagnostics through the core tracer.
     /// Neither callback may retain ambient guards across asynchronous work.
     ///
+    /// Prepared backends reject this ordinary route with [`MemoryError::UnsupportedRunContract`];
+    /// use [`TracingBackend::tracer_with_prepared_hooks`] instead.
+    ///
     /// # Errors
     ///
-    /// Returns a storage error if backend ownership cannot be retained or the selected frame pool cannot hold the tracer callbacks. Hook errors are reported later through diagnostics.
+    /// Returns [`MemoryError::UnsupportedRunContract`] on prepared span storage, or a storage
+    /// error if backend ownership, prepared diagnostics, or tracer callbacks cannot be admitted.
     pub fn tracer_with_hooks(
         &self,
         redact: impl Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static,
@@ -345,15 +572,31 @@ impl TracingBackend {
         + Sync
         + 'static,
     ) -> Result<Tracer, MemoryError> {
-        self.tracer_with_admission(redact, || Ok(None), start_native, finish_native)
+        if !matches!(self.spans.value(), Spans::Ordinary(_)) {
+            return Err(MemoryError::UnsupportedRunContract);
+        }
+        let start = self.try_clone()?;
+        let finish = self.try_clone()?;
+        let tracer = Tracer::new_with_storage(
+            &self.controls,
+            self.diagnostics.clone(),
+            redact,
+            make_ordinary_hooks_start((start, start_native)),
+            make_tracer_finish_with_hook((finish, finish_native)),
+        )?;
+        self.tracer_diagnostics(tracer)
     }
 
     /// Keep the admitted provider operation live through all tracked native
     /// span borrows, including the actual native close/export submission.
     ///
+    /// Prepared backends reject this ordinary route with [`MemoryError::UnsupportedRunContract`];
+    /// use [`TracingBackend::tracer_with_prepared_retained_hooks`] instead.
+    ///
     /// # Errors
     ///
-    /// Returns a storage error if backend ownership cannot be retained or the selected frame pool cannot hold the tracer callbacks. Provider-admission and hook errors are reported later through diagnostics.
+    /// Returns [`MemoryError::UnsupportedRunContract`] on prepared span storage, or a storage
+    /// error if backend ownership, prepared diagnostics, or tracer callbacks cannot be admitted.
     pub fn tracer_with_retained_hooks(
         &self,
         redact: impl Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static,
@@ -364,69 +607,19 @@ impl TracingBackend {
         + Sync
         + 'static,
     ) -> Result<Tracer, MemoryError> {
-        self.tracer_with_admission(
-            redact,
-            move || admit().map(Some),
-            start_native,
-            finish_native,
-        )
-    }
-
-    /// Build an ordinary tracer using the selected span-admission policy and native dispatch.
-    fn tracer_with_admission(
-        &self,
-        redact: impl Fn(&Annotations) -> Result<Annotations, Defect> + Send + Sync + 'static,
-        admit: impl Fn() -> Result<Option<SpanAdmission>, Defect> + Send + Sync + 'static,
-        start_native: impl Fn(&tracing::Span, &SpanStart) -> Result<(), Defect> + Send + Sync + 'static,
-        finish_native: impl Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Result<Tracer, MemoryError> {
+        if !matches!(self.spans.value(), Spans::Ordinary(_)) {
+            return Err(MemoryError::UnsupportedRunContract);
+        }
         let start = self.try_clone()?;
         let finish = self.try_clone()?;
-        let tracer = match self.spans.value() {
-            Spans::Ordinary(_) => Tracer::new_with_storage(
-                &self.controls,
-                self.diagnostics.clone(),
-                redact,
-                move |info| start.start(info, &admit, &start_native),
-                move |info| finish.finish(info, &finish_native),
-            ),
-            Spans::Prepared(_) => Tracer::new_with_start_with_storage(
-                &self.controls,
-                self.diagnostics.clone(),
-                move |info| {
-                    start.start_prepared(
-                        info,
-                        |annotations, output| {
-                            let reserved = start.controls.reserve().map_err(capacity_defect)?;
-                            let redacted = redact(annotations)?;
-                            for (key, value) in &redacted {
-                                output.push(key, value).map_err(capacity_defect)?;
-                            }
-                            Ok(SpanStart {
-                                name: info.name.clone(),
-                                parent: info.parent.clone(),
-                                annotations: SharedAnnotations::from_prepared_owner(
-                                    reserved.initialize_shared(redacted),
-                                ),
-                                time: info.time,
-                            })
-                        },
-                        |_, redacted| {
-                            Ok(StartData {
-                                value: redacted,
-                                retirement: admit()?,
-                            })
-                        },
-                        |span, _, redacted| start_native(span, &redacted),
-                    )
-                },
-                move |info| finish.finish(info, &finish_native),
-            ),
-        }?;
-        Ok(self.tracer_diagnostics(tracer))
+        let tracer = Tracer::new_with_storage(
+            &self.controls,
+            self.diagnostics.clone(),
+            redact,
+            make_ordinary_retained_hooks_start((start, admit, start_native)),
+            make_tracer_finish_with_hook((finish, finish_native)),
+        )?;
+        self.tracer_diagnostics(tracer)
     }
 
     /// Reserve actual span storage before redaction and separately stage any
@@ -436,7 +629,8 @@ impl TracingBackend {
     ///
     /// # Errors
     ///
-    /// Returns a storage error if backend ownership cannot be retained or the selected frame pool cannot hold the tracer callbacks. Redaction and hook errors are reported later through diagnostics.
+    /// Returns [`MemoryError::UnsupportedRunContract`] on ordinary span storage, or a storage
+    /// error if backend ownership, prepared diagnostics, or tracer callbacks cannot be admitted.
     pub fn tracer_with_prepared_hooks<T>(
         &self,
         redact: impl Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
@@ -453,17 +647,18 @@ impl TracingBackend {
         + Sync
         + 'static,
     ) -> Result<Tracer, MemoryError> {
-        self.tracer_with_prepared_admission(
-            redact,
-            move |info| {
-                Ok(StartData {
-                    value: before_start(info)?,
-                    retirement: None,
-                })
-            },
-            start_native,
-            finish_native,
-        )
+        if !matches!(self.spans.value(), Spans::Prepared(_)) {
+            return Err(MemoryError::UnsupportedRunContract);
+        }
+        let start = self.try_clone()?;
+        let finish = self.try_clone()?;
+        let tracer = Tracer::new_with_start_with_storage(
+            &self.controls,
+            self.diagnostics.clone(),
+            make_prepared_hooks_start((start, redact, before_start, start_native)),
+            make_tracer_finish_with_hook((finish, finish_native)),
+        )?;
+        self.tracer_diagnostics(tracer)
     }
 
     /// Retain the provider permit with the same physical record as the prepared
@@ -471,7 +666,8 @@ impl TracingBackend {
     ///
     /// # Errors
     ///
-    /// Returns a storage error if backend ownership cannot be retained or the selected frame pool cannot hold the tracer callbacks. Provider-admission and hook errors are reported later through diagnostics.
+    /// Returns [`MemoryError::UnsupportedRunContract`] on ordinary span storage, or a storage
+    /// error if backend ownership, prepared diagnostics, or tracer callbacks cannot be admitted.
     pub fn tracer_with_prepared_retained_hooks<T>(
         &self,
         redact: impl Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
@@ -491,58 +687,97 @@ impl TracingBackend {
         + Sync
         + 'static,
     ) -> Result<Tracer, MemoryError> {
-        self.tracer_with_prepared_admission(
-            redact,
-            move |info| {
-                let (permit, value) = before_start(info)?;
-                Ok(StartData {
-                    value,
-                    retirement: Some(permit),
-                })
-            },
-            start_native,
-            finish_native,
-        )
-    }
-
-    /// Build a prepared tracer using caller-selected redaction and admitted span backing.
-    fn tracer_with_prepared_admission<T>(
-        &self,
-        redact: impl Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
-        + Send
-        + Sync
-        + 'static,
-        before_start: impl Fn(&PreparedSpanStart<'_>) -> Result<StartData<T>, Defect>
-        + Send
-        + Sync
-        + 'static,
-        start_native: impl Fn(&tracing::Span, &PreparedSpanStart<'_>, T) -> Result<(), Defect>
-        + Send
-        + Sync
-        + 'static,
-        finish_native: impl Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Result<Tracer, MemoryError> {
+        if !matches!(self.spans.value(), Spans::Prepared(_)) {
+            return Err(MemoryError::UnsupportedRunContract);
+        }
         let start = self.try_clone()?;
         let finish = self.try_clone()?;
-        Ok(self.tracer_diagnostics(Tracer::new_with_start_with_storage(
+        let tracer = Tracer::new_with_start_with_storage(
             &self.controls,
             self.diagnostics.clone(),
-            move |info| {
-                start.start_prepared(info, &redact, |info, ()| before_start(info), &start_native)
-            },
-            move |info| finish.finish(info, &finish_native),
-        )?))
+            make_prepared_retained_hooks_start((start, redact, before_start, start_native)),
+            make_tracer_finish_with_hook((finish, finish_native)),
+        )?;
+        self.tracer_diagnostics(tracer)
     }
 
     /// Attach the backend’s diagnostics sink to the constructed tracer.
-    fn tracer_diagnostics(&self, tracer: Tracer) -> Tracer {
+    fn tracer_diagnostics(&self, tracer: Tracer) -> Result<Tracer, MemoryError> {
         match &self.prepared_diagnostics {
-            Some(diagnostics) => tracer.with_prepared_diagnostics(diagnostics.clone()),
-            None => tracer,
+            Some(diagnostics) => Ok(tracer.with_prepared_diagnostics(diagnostics.try_clone()?)),
+            None => Ok(tracer),
         }
+    }
+
+    /// Attach the backend’s diagnostics sink to the constructed logger.
+    fn logger_diagnostics(&self, logger: Logger) -> Result<Logger, MemoryError> {
+        match &self.prepared_diagnostics {
+            Some(diagnostics) => Ok(logger.with_prepared_diagnostics(diagnostics.try_clone()?)),
+            None => Ok(logger),
+        }
+    }
+
+    /// Start a prepared native span directly from borrowed metadata without constructing
+    /// an ordinary [`SpanStart`], `Arc<str>`, or heap [`Annotations`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed defect preserving the underlying [`MemoryError`] if this backend was not
+    /// prepared via [`TracingBackend::prepare`], if span capacity or metadata bounds are exceeded,
+    /// if parent lookup fails, or if `redact` returns a defect.
+    pub fn start_prepared_span(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        time: std::time::Duration,
+        redact: impl FnOnce(&mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>,
+    ) -> Result<Option<SpanId>, Defect> {
+        let Spans::Prepared(spans) = self.spans.value() else {
+            return Err(capacity_defect(MemoryError::UnsupportedRunContract));
+        };
+        let mut vacancy = spans.reserve()?;
+        vacancy.write_borrowed(name, redact)?;
+        let info = vacancy
+            .info_borrowed(name, None, time)
+            .map_err(capacity_defect)?;
+        let parent_loan = parent
+            .map(|id| self.find(id))
+            .transpose()
+            .map_err(capacity_defect)?
+            .flatten();
+        let native = tracing::dispatcher::with_default(&self.dispatch, || {
+            make_span_in_default(
+                self.span_level,
+                parent_loan.as_ref(),
+                info.name,
+                &info,
+                info.time,
+            )
+        });
+        let Some(native_id) = native.id().and_then(|id| NonZeroU64::new(id.into_u64())) else {
+            return Ok(None);
+        };
+        let id = SpanId::from_u64(native_id.get());
+        spans.insert(
+            native_id,
+            vacancy.publish(
+                native_id,
+                LiveSpan {
+                    native,
+                    _retirement: None,
+                },
+            ),
+        )?;
+        Ok(Some(id))
+    }
+
+    /// Finish and retire a tracked native span without invoking a native finish hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed defect preserving any underlying [`MemoryError`] from span index removal.
+    pub fn finish_span(&self, info: &SpanFinish) -> Result<(), Defect> {
+        self.finish_without_hook(info)
     }
 
     /// Borrow a live native span for one checked synchronous operation.
@@ -601,7 +836,7 @@ impl TracingBackend {
     ///
     /// # Errors
     ///
-    /// Returns a storage error if backend ownership cannot be retained or the selected frame pool cannot hold the logger callbacks. Redaction and emission errors are reported later through diagnostics.
+    /// Returns a storage error if backend ownership, prepared diagnostics, or logger callbacks cannot be retained in the selected frame pool. Redaction and emission errors are reported later through diagnostics.
     pub fn logger(
         &self,
         minimum: LogLevel,
@@ -613,44 +848,92 @@ impl TracingBackend {
             minimum,
             self.diagnostics.clone(),
             redact,
-            move |event| {
-                if !backend.dispatch.enabled(log_event_metadata(event.level)) {
-                    return Ok(());
-                }
-                let parent = event
-                    .context
-                    .span
-                    .as_ref()
-                    .map(|id| backend.find(id.as_str()))
-                    .transpose()
-                    .map_err(capacity_defect)?
-                    .flatten();
-                let parent_id = parent
-                    .as_ref()
-                    .and_then(SpanLoan::native)
-                    .and_then(tracing::Span::id);
-                tracing::dispatcher::with_default(&backend.dispatch, || match event.level {
-                    LogLevel::Debug => {
-                        event!(parent: parent_id, tracing::Level::DEBUG, message = %event.message, annotations = ?event.context.annotations);
-                    }
-                    LogLevel::Info => {
-                        event!(parent: parent_id, tracing::Level::INFO, message = %event.message, annotations = ?event.context.annotations);
-                    }
-                    LogLevel::Warn => {
-                        event!(parent: parent_id, tracing::Level::WARN, message = %event.message, annotations = ?event.context.annotations);
-                    }
-                    LogLevel::Error => {
-                        event!(parent: parent_id, tracing::Level::ERROR, message = %event.message, annotations = ?event.context.annotations);
-                    }
-                });
-                Ok(())
-            },
+            make_ordinary_log_writer(backend),
         )?;
-        Ok(match &self.prepared_diagnostics {
-            Some(diagnostics) => logger.with_prepared_diagnostics(diagnostics.clone()),
-            None => logger,
-        })
+        self.logger_diagnostics(logger)
     }
+
+    /// Build a level-filtered prepared logger backed by `pool` that redacts borrowed
+    /// [`PreparedTraceContext`] annotations into preallocated regional snapshots before emission.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if backend ownership, prepared diagnostics, or the prepared
+    /// logger backend cannot be admitted in the selected frame pool.
+    pub fn logger_prepared(
+        &self,
+        minimum: LogLevel,
+        pool: PreparedTracePool,
+        redact: impl Fn(&PreparedTraceContext, &mut PreparedTraceAnnotations<'_>) -> Result<(), Defect>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Logger, MemoryError> {
+        let backend = self.try_clone()?;
+        let logger = Logger::new_prepared(
+            &self.controls,
+            minimum,
+            self.diagnostics.clone(),
+            pool,
+            redact,
+            make_prepared_log_writer(Some(backend)),
+        )?;
+        self.logger_diagnostics(logger)
+    }
+
+    /// Emit an ordinary redacted `LogEvent` under this backend's selected tracing dispatch.
+    fn emit_ordinary_log_event(&self, event: &LogEvent) -> Result<(), Defect> {
+        if !self.dispatch.enabled(log_event_metadata(event.level)) {
+            return Ok(());
+        }
+        let parent = event
+            .context
+            .span
+            .as_ref()
+            .map(|id| self.find(id.as_str()))
+            .transpose()
+            .map_err(capacity_defect)?
+            .flatten();
+        let parent_id = parent
+            .as_ref()
+            .and_then(SpanLoan::native)
+            .and_then(tracing::Span::id);
+        emit_log_in_dispatch(
+            &self.dispatch,
+            event.level,
+            parent_id,
+            &event.message,
+            &event.context.annotations,
+        );
+        Ok(())
+    }
+
+    /// Emit a prepared redacted `PreparedLogEvent` under this backend's selected tracing dispatch.
+    fn emit_prepared_log_event(&self, event: &PreparedLogEvent<'_>) -> Result<(), Defect> {
+        if !self.dispatch.enabled(log_event_metadata(event.level)) {
+            return Ok(());
+        }
+        let parent = event
+            .context
+            .span()
+            .map(|id| self.find(id))
+            .transpose()
+            .map_err(capacity_defect)?
+            .flatten();
+        let parent_id = parent
+            .as_ref()
+            .and_then(SpanLoan::native)
+            .and_then(tracing::Span::id);
+        emit_log_in_dispatch(
+            &self.dispatch,
+            event.level,
+            parent_id,
+            event.message,
+            event.context,
+        );
+        Ok(())
+    }
+
     ///
     /// # Parameters
     /// - `info` (`&SpanStart`): The info supplied to this operation.
@@ -676,8 +959,13 @@ impl TracingBackend {
             .map_err(capacity_defect)?
             .flatten();
         let native = tracing::dispatcher::with_default(&self.dispatch, || {
-            let native =
-                make_span_in_default(parent.as_ref(), &info.name, &info.annotations, info.time);
+            let native = make_span_in_default(
+                self.span_level,
+                parent.as_ref(),
+                &info.name,
+                &info.annotations,
+                info.time,
+            );
             decorate(&native, info)?;
             Ok::<_, Defect>(native)
         })?;
@@ -711,7 +999,7 @@ impl TracingBackend {
         };
         let mut vacancy = spans.reserve()?;
         let redacted = vacancy.write(info, redact)?;
-        let info = vacancy.info(info);
+        let info = vacancy.info(info).map_err(capacity_defect)?;
         let StartData { value, retirement } = before(&info, redacted)?;
         let parent = info
             .parent
@@ -720,7 +1008,13 @@ impl TracingBackend {
             .map_err(capacity_defect)?
             .flatten();
         let native = tracing::dispatcher::with_default(&self.dispatch, || {
-            let native = make_span_in_default(parent.as_ref(), info.name, &info, info.time);
+            let native = make_span_in_default(
+                self.span_level,
+                parent.as_ref(),
+                info.name,
+                &info,
+                info.time,
+            );
             decorate(&native, &info, value)?;
             Ok::<_, Defect>(native)
         })?;
@@ -742,14 +1036,21 @@ impl TracingBackend {
     }
 
     /// Remove and record a finished native span without invoking a native finish hook.
-    fn finish_without_hook(&self, info: &SpanFinish) {
+    fn finish_without_hook(&self, info: &SpanFinish) -> Result<(), Defect> {
         let owner = match self.spans.value() {
-            Spans::Ordinary(spans) => spans.remove(&info.id).map(SpanLoan::Ordinary),
-            Spans::Prepared(spans) => spans.remove(&info.id).map(SpanLoan::Prepared),
+            Spans::Ordinary(spans) => spans
+                .remove(&info.id)
+                .map_err(capacity_defect)?
+                .map(SpanLoan::Ordinary),
+            Spans::Prepared(spans) => spans
+                .remove(&info.id)
+                .map_err(capacity_defect)?
+                .map(SpanLoan::Prepared),
         };
         if let Some(span) = owner.as_ref().and_then(SpanLoan::native) {
             record_finish(span, info);
         }
+        Ok(())
     }
 
     ///
@@ -764,8 +1065,14 @@ impl TracingBackend {
         decorate: &impl Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect>,
     ) -> Result<(), Defect> {
         let owner = match self.spans.value() {
-            Spans::Ordinary(spans) => spans.remove(&info.id).map(SpanLoan::Ordinary),
-            Spans::Prepared(spans) => spans.remove(&info.id).map(SpanLoan::Prepared),
+            Spans::Ordinary(spans) => spans
+                .remove(&info.id)
+                .map_err(capacity_defect)?
+                .map(SpanLoan::Ordinary),
+            Spans::Prepared(spans) => spans
+                .remove(&info.id)
+                .map_err(capacity_defect)?
+                .map(SpanLoan::Prepared),
         };
         if let Some(span) = owner.as_ref().and_then(SpanLoan::native) {
             record_finish(span, info);
@@ -773,6 +1080,195 @@ impl TracingBackend {
         }
         Ok(())
     }
+}
+
+/// Exact layout of `(A, BOut)` where `BOut` is the concrete return type of a closure builder.
+const fn layout_of_pair_with_builder<A, BArg, BOut>(_builder: fn(BArg) -> BOut) -> Layout {
+    Layout::new::<(A, BOut)>()
+}
+
+/// Exact layout of `(AOut, BOut)` from two concrete closure builders.
+const fn layout_of_pair_from_builders<AArg, AOut, BArg, BOut>(
+    _first: fn(AArg) -> AOut,
+    _second: fn(BArg) -> BOut,
+) -> Layout {
+    Layout::new::<(AOut, BOut)>()
+}
+
+/// Exact layout of `(A, BOut, COut)` from one caller callback and two concrete closure builders.
+const fn layout_of_triple_with_two_builders<A, BArg, BOut, CArg, COut>(
+    _second: fn(BArg) -> BOut,
+    _third: fn(CArg) -> COut,
+) -> Layout {
+    Layout::new::<(A, BOut, COut)>()
+}
+
+/// Concrete ordinary log writer closure shared by `TracingBackend::logger` and its layout query.
+fn make_ordinary_log_writer(
+    backend: TracingBackend,
+) -> impl Fn(&LogEvent) -> Result<(), Defect> + Send + Sync + 'static {
+    move |event| backend.emit_ordinary_log_event(event)
+}
+
+/// Concrete prepared log writer closure shared by `TracingBackend::logger_prepared` and its layout query.
+fn make_prepared_log_writer(
+    backend: Option<TracingBackend>,
+) -> impl Fn(&PreparedLogEvent<'_>) -> Result<(), Defect> + Send + Sync + 'static {
+    move |event| {
+        let Some(backend) = backend.as_ref() else {
+            return Err(capacity_defect(MemoryError::UnsupportedRunContract));
+        };
+        backend.emit_prepared_log_event(event)
+    }
+}
+
+/// Concrete ordinary no-hook start closure shared by `TracingBackend::tracer` and its layout query.
+fn make_ordinary_tracer_start_no_hooks(
+    start: TracingBackend,
+) -> impl Fn(&SpanStart) -> Result<Option<SpanId>, Defect> + Send + Sync + 'static {
+    move |info| start.start(info, &|| Ok(None), &|_, _| Ok(()))
+}
+
+/// Concrete prepared no-hook start closure shared by `TracingBackend::tracer_prepared` and its layout query.
+fn make_prepared_tracer_start<R>(
+    (start, redact): (TracingBackend, R),
+) -> impl Fn(&SpanStart) -> Result<Option<SpanId>, Defect> + Send + Sync + 'static
+where
+    R: Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
+        + Send
+        + Sync
+        + 'static,
+{
+    move |info| {
+        start.start_prepared(
+            info,
+            &redact,
+            |_, ()| {
+                Ok(StartData {
+                    value: (),
+                    retirement: None,
+                })
+            },
+            |_, _, ()| Ok(()),
+        )
+    }
+}
+
+/// Concrete ordinary hooked start closure shared by `TracingBackend::tracer_with_hooks` and its layout query.
+fn make_ordinary_hooks_start<S>(
+    (start, start_native): (TracingBackend, S),
+) -> impl Fn(&SpanStart) -> Result<Option<SpanId>, Defect> + Send + Sync + 'static
+where
+    S: Fn(&tracing::Span, &SpanStart) -> Result<(), Defect> + Send + Sync + 'static,
+{
+    move |info| start.start(info, &|| Ok(None), &start_native)
+}
+
+/// Concrete ordinary retained-hook start closure shared by `TracingBackend::tracer_with_retained_hooks` and its layout query.
+fn make_ordinary_retained_hooks_start<A, S>(
+    (start, admit, start_native): (TracingBackend, A, S),
+) -> impl Fn(&SpanStart) -> Result<Option<SpanId>, Defect> + Send + Sync + 'static
+where
+    A: Fn() -> Result<SpanAdmission, Defect> + Send + Sync + 'static,
+    S: Fn(&tracing::Span, &SpanStart) -> Result<(), Defect> + Send + Sync + 'static,
+{
+    move |info| start.start(info, &|| admit().map(Some), &start_native)
+}
+
+/// Concrete prepared hooked start closure shared by `TracingBackend::tracer_with_prepared_hooks` and its layout query.
+fn make_prepared_hooks_start<T, R, B, S>(
+    (start, redact, before_start, start_native): (TracingBackend, R, B, S),
+) -> impl Fn(&SpanStart) -> Result<Option<SpanId>, Defect> + Send + Sync + 'static
+where
+    R: Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
+        + Send
+        + Sync
+        + 'static,
+    B: Fn(&PreparedSpanStart<'_>) -> Result<T, Defect> + Send + Sync + 'static,
+    S: Fn(&tracing::Span, &PreparedSpanStart<'_>, T) -> Result<(), Defect> + Send + Sync + 'static,
+{
+    move |info| {
+        start.start_prepared(
+            info,
+            &redact,
+            |prepared, ()| {
+                Ok(StartData {
+                    value: before_start(prepared)?,
+                    retirement: None,
+                })
+            },
+            &start_native,
+        )
+    }
+}
+
+/// Concrete prepared retained-hook start closure shared by `TracingBackend::tracer_with_prepared_retained_hooks` and its layout query.
+fn make_prepared_retained_hooks_start<T, R, B, S>(
+    (start, redact, before_start, start_native): (TracingBackend, R, B, S),
+) -> impl Fn(&SpanStart) -> Result<Option<SpanId>, Defect> + Send + Sync + 'static
+where
+    R: Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
+        + Send
+        + Sync
+        + 'static,
+    B: Fn(&PreparedSpanStart<'_>) -> Result<(SpanAdmission, T), Defect> + Send + Sync + 'static,
+    S: Fn(&tracing::Span, &PreparedSpanStart<'_>, T) -> Result<(), Defect> + Send + Sync + 'static,
+{
+    move |info| {
+        start.start_prepared(
+            info,
+            &redact,
+            |prepared, ()| {
+                let (permit, value) = before_start(prepared)?;
+                Ok(StartData {
+                    value,
+                    retirement: Some(permit),
+                })
+            },
+            &start_native,
+        )
+    }
+}
+
+/// Concrete no-hook finish closure shared by plain tracers and their layout queries.
+fn make_tracer_finish_no_hook(
+    finish: TracingBackend,
+) -> impl Fn(&SpanFinish) -> Result<(), Defect> + Send + Sync + 'static {
+    move |info| finish.finish_without_hook(info)
+}
+
+/// Concrete hooked finish closure shared by hooked tracers and their layout queries.
+fn make_tracer_finish_with_hook<F>(
+    (finish, finish_native): (TracingBackend, F),
+) -> impl Fn(&SpanFinish) -> Result<(), Defect> + Send + Sync + 'static
+where
+    F: Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect> + Send + Sync + 'static,
+{
+    move |info| finish.finish(info, &finish_native)
+}
+
+/// Emit one structured tracing event under `dispatch` with explicit parent linkage.
+fn emit_log_in_dispatch(
+    dispatch: &tracing::Dispatch,
+    level: LogLevel,
+    parent_id: Option<tracing::span::Id>,
+    message: &str,
+    annotations: &dyn std::fmt::Debug,
+) {
+    tracing::dispatcher::with_default(dispatch, || match level {
+        LogLevel::Debug => {
+            event!(parent: parent_id, tracing::Level::DEBUG, message = %message, annotations = ?annotations);
+        }
+        LogLevel::Info => {
+            event!(parent: parent_id, tracing::Level::INFO, message = %message, annotations = ?annotations);
+        }
+        LogLevel::Warn => {
+            event!(parent: parent_id, tracing::Level::WARN, message = %message, annotations = ?annotations);
+        }
+        LogLevel::Error => {
+            event!(parent: parent_id, tracing::Level::ERROR, message = %message, annotations = ?annotations);
+        }
+    });
 }
 
 /// Return static event metadata for early `Dispatch::enabled` filtering before span lookup.
@@ -847,8 +1343,28 @@ fn log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'static> {
     }
 }
 
+/// Emit a static-callsite native tracing span at the given compile-time level.
+macro_rules! make_effect_span {
+    ($level:expr, $parent:expr, $name:expr, $annotations:expr, $time:expr) => {
+        span!(
+            parent: $parent,
+            $level,
+            stringify!(EffectSpan),
+            name = %$name,
+            annotations = ?$annotations,
+            started = ?$time,
+            outcome = tracing::field::Empty,
+            cleanup_failed = tracing::field::Empty,
+            finished = tracing::field::Empty,
+            otel.name = tracing::field::Empty,
+            otel.kind = tracing::field::Empty
+        )
+    };
+}
+
 /// Construct the native tracing span under the currently active default dispatch.
 fn make_span_in_default(
+    level: tracing::Level,
     parent: Option<&SpanLoan>,
     name: &str,
     annotations: &dyn std::fmt::Debug,
@@ -857,19 +1373,23 @@ fn make_span_in_default(
     let parent = parent
         .and_then(SpanLoan::native)
         .and_then(tracing::Span::id);
-    span!(
-        parent: parent,
-        tracing::Level::INFO,
-        stringify!(EffectSpan),
-        name = %name,
-        annotations = ?annotations,
-        started = ?time,
-        outcome = tracing::field::Empty,
-        cleanup_failed = tracing::field::Empty,
-        finished = tracing::field::Empty,
-        otel.name = tracing::field::Empty,
-        otel.kind = tracing::field::Empty
-    )
+    match level {
+        tracing::Level::TRACE => {
+            make_effect_span!(tracing::Level::TRACE, parent, name, annotations, time)
+        }
+        tracing::Level::DEBUG => {
+            make_effect_span!(tracing::Level::DEBUG, parent, name, annotations, time)
+        }
+        tracing::Level::INFO => {
+            make_effect_span!(tracing::Level::INFO, parent, name, annotations, time)
+        }
+        tracing::Level::WARN => {
+            make_effect_span!(tracing::Level::WARN, parent, name, annotations, time)
+        }
+        tracing::Level::ERROR => {
+            make_effect_span!(tracing::Level::ERROR, parent, name, annotations, time)
+        }
+    }
 }
 
 /// Record standard Effect span completion fields on the retained native span.
@@ -899,6 +1419,32 @@ where
         program: effect::span! { name: name, effect: program, },
         select: select,
     }
+}
+
+/// Run a typed program inside a named span and a caller-funded prepared poll hook.
+///
+/// Recipe construction and per-run hook installation draw exclusively from `storage`
+/// without allocating global-heap `Effect` or `Arc<dyn PollInstrumentation>` owners.
+/// The environment supplies the tracer and clock, and `select` lazily retains a concrete
+/// [`PreparedPollHook`] (for example, [`TracingBackend::try_clone`]) from `R`.
+pub fn with_span_in<A, E, R, H>(
+    storage: &EffectConstruction<R, E>,
+    name: impl Into<Arc<str>>,
+    program: Effect<A, E, R>,
+    select: impl Fn(&R) -> Result<H, MemoryError> + Send + Sync + 'static,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: HasTracer + HasClock + Send + Sync + 'static,
+    H: PreparedPollHook,
+{
+    effect::span! {
+        storage: storage,
+        name: name,
+        effect: program,
+    }
+    .with_prepared_poll_instrumentation(storage, select)
 }
 
 /// Thread-local native guards retained only for the duration of one poll.

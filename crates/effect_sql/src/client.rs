@@ -2,28 +2,41 @@
 
 use crate::prepared_rows::ReservedNativeRows;
 use crate::{
-    NativeSession, PreparedSqlRows, PreparedSqlRowsBuilder, PreparedSqlRowsPool, RowDecoder,
-    SqlError, SqlKernel, SqlStartupError, SqlStatement,
+    NativeSession, PreparedSqlOperationDemand, PreparedSqlRecipeDemand, PreparedSqlRows,
+    PreparedSqlRowsBuilder, PreparedSqlRowsPool, RowDecoder, SqlError, SqlKernel, SqlStartupError,
+    SqlStatement, demand_math,
 };
 use crate::{PreparedSqlBatch, PreparedSqlBatchItem, PreparedSqlRowLanes};
 use crate::{
     effect_fail, effect_from_result, effect_future, effect_provide_some, effect_resource, sql,
 };
 use effect::__private::prepared_graph::{Description, Environment, FutureContext};
-use effect::memory::{FramePool, MemoryError, MemoryPolicy, MetadataLock, SharedFrameValue};
+use effect::memory::{
+    ErasedSharedFrame, FramePool, MemoryError, MemoryPolicy, MetadataLock, SharedFrameValue,
+};
 use effect::{
-    CleanupFailure, Defect, Effect, Exit, Finalization, NativeContext, PrimaryOutcome, effect,
+    CleanupFailure, Defect, Effect, EffectConstruction, Exit, Finalization, NativeContext,
+    PrimaryOutcome, effect,
 };
 use effect::{sink, stream};
 use futures_util::FutureExt;
 use futures_util::lock::Mutex as InputMutex;
 use sqlx::{Decode, Row, Turso, TursoPool, Type};
 use std::{
+    alloc::Layout,
     borrow::Borrow,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex},
 };
+
+/// Exact panic diagnostic slots preclaimed by a root prepared SQL transaction
+/// (`cursor`, `begin`, `transition`, `close_rollback`, `close_settle`, `close_dispose`).
+pub const ROOT_TRANSACTION_PANIC_SLOTS: usize = 6;
+
+/// Exact panic diagnostic slots preclaimed by a nested prepared SQL savepoint
+/// (`begin_or_body`, `cursor`, `transition`).
+pub const SAVEPOINT_PANIC_SLOTS: usize = 3;
 
 /// Borrowed or owned infallible cancellation probe hoisted before a row loop or connection wait.
 trait SqlCancellationProbe: Send {
@@ -117,6 +130,46 @@ impl PreparedSqlFrameDemand {
         11
     }
 
+    /// Combine two frame demands field-wise into the smallest demand accommodating either.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if any combined layout overflows.
+    pub fn union(self, other: Self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            outer_pending: demand_math::max_layout(self.outer_pending, other.outer_pending)?,
+            outer_completion: demand_math::max_layout(
+                self.outer_completion,
+                other.outer_completion,
+            )?,
+            cursor_pending: demand_math::max_layout(self.cursor_pending, other.cursor_pending)?,
+            cursor_completion: demand_math::max_layout(
+                self.cursor_completion,
+                other.cursor_completion,
+            )?,
+            cursor_output: demand_math::max_layout(self.cursor_output, other.cursor_output)?,
+            cursor_store: demand_math::max_layout(self.cursor_store, other.cursor_store)?,
+            cursor_entry: demand_math::max_layout(self.cursor_entry, other.cursor_entry)?,
+            cursor_instrumentation: effect::memory::PreparedContextualDemand {
+                entry_tag: demand_math::max_layout(
+                    self.cursor_instrumentation.entry_tag,
+                    other.cursor_instrumentation.entry_tag,
+                )?,
+                restore: demand_math::max_layout(
+                    self.cursor_instrumentation.restore,
+                    other.cursor_instrumentation.restore,
+                )?,
+                invoke: demand_math::max_layout(
+                    self.cursor_instrumentation.invoke,
+                    other.cursor_instrumentation.invoke,
+                )?,
+                restore_tag: demand_math::max_layout(
+                    self.cursor_instrumentation.restore_tag,
+                    other.cursor_instrumentation.restore_tag,
+                )?,
+            },
+        })
+    }
+
     /// Smallest uniform frame layout that accommodates each reported frame.
     /// Transitive pointees and native provider allocations are separate.
     ///
@@ -159,58 +212,12 @@ pub type PreparedSqlBatchEffect<A, R> = (
     PreparedSqlFrameDemand,
 );
 
-/// Build a contextual SQL future and report its work-frame layouts for the selected mode.
-fn contextual_sql<A, R, F, P>(
-    factory: F,
-    prepared: bool,
-) -> (
-    Effect<A, SqlError, R>,
-    (std::alloc::Layout, std::alloc::Layout),
-)
-where
-    A: Send + 'static,
-    R: Send + Sync + 'static,
-    F: Fn(Arc<R>, NativeContext) -> P + Send + Sync + 'static,
-    P: Future<Output = Exit<A, SqlError>> + Send + 'static,
-{
-    contextual_sql_with_refusal(factory, prepared, None)
-}
-
-/// Build the contextual recipe or retain a prior admission refusal in caller-selected backing.
-fn contextual_sql_with_refusal<A, R, F, P>(
-    factory: F,
-    prepared: bool,
-    refusal: Option<(&FramePool<'static>, MemoryError)>,
-) -> (
-    Effect<A, SqlError, R>,
-    (std::alloc::Layout, std::alloc::Layout),
-)
-where
-    A: Send + 'static,
-    R: Send + Sync + 'static,
-    F: Fn(Arc<R>, NativeContext) -> P + Send + Sync + 'static,
-    P: Future<Output = Exit<A, SqlError>> + Send + 'static,
-{
-    let layouts = Effect::<A, SqlError, R>::prepared_exit_future_with_context_layouts(&factory);
-    let program = if let Some((recipes, error)) = refusal {
-        effect_fail! { pool: recipes, error: error, on_capacity: SqlError::Memory, }
-    } else if prepared {
-        effect_future! { exit_with_context; body: factory, on_capacity: SqlError::Memory, }
-    } else {
-        effect_future! { exit_with_context; body: factory, }
-    };
-    (program, layouts)
-}
-
 /// Compute the stored future layouts and use the supplied frames to retain the recipe or its admission refusal.
 fn contextual_sql_in<A, R, F, P>(
     recipes: &FramePool<'static>,
     factory: F,
     refusal: Option<MemoryError>,
-) -> (
-    Effect<A, SqlError, R>,
-    (std::alloc::Layout, std::alloc::Layout),
-)
+) -> (Effect<A, SqlError, R>, (Layout, Layout))
 where
     A: Send + 'static,
     R: Send + Sync + 'static,
@@ -229,6 +236,64 @@ where
     (program, layouts)
 }
 
+/// Compute the stored future layouts and use caller-selected `EffectConstruction` to retain the recipe or refusal.
+fn contextual_sql_with_storage<A, R, F, P>(
+    storage: &EffectConstruction<R, SqlError>,
+    factory: F,
+    refusal: Option<MemoryError>,
+) -> (Effect<A, SqlError, R>, (Layout, Layout))
+where
+    A: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Fn(Arc<R>, NativeContext) -> P + Send + Sync + 'static,
+    P: Future<Output = Exit<A, SqlError>> + Send + 'static,
+{
+    let layouts = Effect::<A, SqlError, R>::stored_exit_future_with_context_layouts(&factory);
+    let program = refusal.map_or_else(
+        || effect_future! { exit_with_context; storage: storage, body: factory, },
+        |error| Effect::construction_refused(storage, error),
+    );
+    (program, layouts)
+}
+
+/// Exact upfront recipe demand (2 frames: captured payload + contextual future recipe).
+fn recipe_demand_with_capture<F>(
+    factory: &F,
+    capture_layout: Layout,
+) -> Result<PreparedSqlRecipeDemand, MemoryError> {
+    let recipe_layout = demand_math::context_future_recipe_layout::<_, SqlError>(factory);
+    Ok(PreparedSqlRecipeDemand::new(
+        2,
+        demand_math::max_layout(capture_layout, recipe_layout)?,
+    ))
+}
+
+/// Exact upfront work-frame and recipe-frame demand (2 recipe frames: capture + contextual future recipe).
+fn operation_demand_with_capture<A, R, F, P>(
+    factory: &F,
+    capture_layout: Layout,
+) -> Result<PreparedSqlOperationDemand, MemoryError>
+where
+    A: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Fn(Arc<R>, NativeContext) -> P + Send + Sync + 'static,
+    P: Future<Output = Exit<A, SqlError>> + Send + 'static,
+{
+    let (outer_pending, outer_completion) =
+        Effect::<A, SqlError, R>::stored_exit_future_with_context_layouts(factory);
+    let recipe = recipe_demand_with_capture(factory, capture_layout)?;
+    Ok(PreparedSqlOperationDemand {
+        outer_pending,
+        outer_completion,
+        recipe,
+    })
+}
+
+/// Extract the exact `Layout` of a function's return type without calling it.
+const fn layout_of_return<Arg, Out>(_: &impl FnOnce(Arg) -> Out) -> Layout {
+    Layout::new::<Out>()
+}
+
 /// Synchronized one-use ownership of a prepared batch; taking it prevents replay.
 type BatchInput = MetadataLock<Option<PreparedSqlBatch>>;
 
@@ -240,48 +305,665 @@ fn reserve_sql_capture<T: Send + Sync + 'static>(
     Ok(frames.reserve()?.initialize_shared(input))
 }
 
-/// Store the batch transfer cell inline or in caller-selected prepared capture backing.
-enum AtomicBatchInput {
-    /// Retain the one-shot batch transfer cell inside the recipe.
-    Ordinary(
-        /// The pending input consumed by the batch.
-        BatchInput,
-    ),
-    /// Retain the transfer cell through an admitted prepared frame.
-    Selected(
-        /// A shared handle to the one-shot cell in caller-selected backing.
-        SharedFrameValue<BatchInput>,
-    ),
+/// Erased regional capture of any `StatementSource` factory (zero global-heap `Arc`, closure-independent outer future).
+struct CapturedStatementFactory {
+    /// Regional frame retaining the concrete statement factory.
+    owner: ErasedSharedFrame,
+    /// Invoke the retained factory to construct a fresh `SqlStatement`.
+    invoke: fn(&ErasedSharedFrame) -> Result<SqlStatement, SqlError>,
 }
-impl AtomicBatchInput {
-    /// Store the one-shot batch cell inline or share it in a prepared frame before retaining it in the recipe.
-    fn new(
-        batch: PreparedSqlBatch,
-        frames: Option<&FramePool<'static>>,
+
+impl CapturedStatementFactory {
+    /// Invoke the erased concrete statement factory stored in `owner`.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn invoke_erased<F>(owner: &ErasedSharedFrame) -> Result<SqlStatement, SqlError>
+    where
+        F: Fn() -> Result<SqlStatement, SqlError> + Send + Sync + 'static,
+    {
+        let factory = owner
+            .downcast_ref::<F>()
+            .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+        factory()
+    }
+
+    /// Capture a concrete statement factory inside `recipes`.
+    fn capture_in_pool<M>(
+        recipes: &FramePool<'static>,
+        statement: impl StatementSource<M>,
     ) -> Result<Self, MemoryError> {
-        let input = BatchInput::new(Some(batch));
-        match frames {
-            Some(frames) => reserve_sql_capture(input, frames).map(Self::Selected),
-            None => Ok(Self::Ordinary(input)),
+        let factory = statement.into_factory();
+        Self::capture_factory_in_pool(recipes, factory)
+    }
+
+    /// Capture an already-lowered statement factory closure inside `recipes`.
+    fn capture_factory_in_pool<F>(
+        recipes: &FramePool<'static>,
+        factory: F,
+    ) -> Result<Self, MemoryError>
+    where
+        F: Fn() -> Result<SqlStatement, SqlError> + Send + Sync + 'static,
+    {
+        let owner = reserve_sql_capture(factory, recipes)?.into_erased();
+        Ok(Self {
+            owner,
+            invoke: Self::invoke_erased::<F>,
+        })
+    }
+
+    /// Capture a concrete statement factory inside `storage`.
+    fn capture<M, R>(
+        storage: &EffectConstruction<R, SqlError>,
+        statement: impl StatementSource<M>,
+    ) -> Result<Self, MemoryError> {
+        let factory = statement.into_factory();
+        Self::capture_factory(storage, factory)
+    }
+
+    /// Capture an already-lowered statement factory closure inside `storage`.
+    fn capture_factory<R, F>(
+        storage: &EffectConstruction<R, SqlError>,
+        factory: F,
+    ) -> Result<Self, MemoryError>
+    where
+        F: Fn() -> Result<SqlStatement, SqlError> + Send + Sync + 'static,
+    {
+        let owner = storage.capture(factory)?.into_erased();
+        Ok(Self {
+            owner,
+            invoke: Self::invoke_erased::<F>,
+        })
+    }
+
+    /// Retain another counted owner of this captured factory.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            invoke: self.invoke,
+        })
+    }
+
+    /// Execute the captured factory.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn call(&self) -> Result<SqlStatement, SqlError> {
+        (self.invoke)(&self.owner)
+    }
+}
+
+/// Erased regional capture of a batch statement factory (zero global-heap `Arc`).
+struct CapturedBatchStatements {
+    /// Regional frame owning the concrete statement-vector factory.
+    owner: ErasedSharedFrame,
+    /// Invoke the concrete factory stored in `owner`.
+    invoke: fn(&ErasedSharedFrame) -> Result<Vec<SqlStatement>, SqlError>,
+}
+
+impl CapturedBatchStatements {
+    /// Invoke the erased concrete batch factory.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn invoke_erased<F>(owner: &ErasedSharedFrame) -> Result<Vec<SqlStatement>, SqlError>
+    where
+        F: Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static,
+    {
+        let statements = owner
+            .downcast_ref::<F>()
+            .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+        statements()
+    }
+
+    /// Capture the batch statements factory in `recipes`.
+    fn capture_in_pool<F>(recipes: &FramePool<'static>, statements: F) -> Result<Self, MemoryError>
+    where
+        F: Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static,
+    {
+        let owner = reserve_sql_capture(statements, recipes)?.into_erased();
+        Ok(Self {
+            owner,
+            invoke: Self::invoke_erased::<F>,
+        })
+    }
+
+    /// Capture the batch statements factory in `storage`.
+    fn capture<R, F>(
+        storage: &EffectConstruction<R, SqlError>,
+        statements: F,
+    ) -> Result<Self, MemoryError>
+    where
+        F: Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static,
+    {
+        let owner = storage.capture(statements)?.into_erased();
+        Ok(Self {
+            owner,
+            invoke: Self::invoke_erased::<F>,
+        })
+    }
+
+    /// Retain another counted owner of this batch statements capture.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            invoke: self.invoke,
+        })
+    }
+
+    /// Invoke the captured batch statements factory.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn call(&self) -> Result<Vec<SqlStatement>, SqlError> {
+        (self.invoke)(&self.owner)
+    }
+}
+
+/// Erased function pointer invoking a captured transaction or savepoint body closure.
+type TransactionBodyInvokeFn<A, R> =
+    fn(&ErasedSharedFrame, SqlTransaction) -> Result<Effect<A, SqlError, R>, SqlError>;
+
+/// Erased regional capture of a reusable transaction or savepoint body callback.
+struct CapturedTransactionBody<A: Send + 'static, R: Send + Sync + 'static> {
+    /// Regional frame owning the concrete body closure.
+    owner: ErasedSharedFrame,
+    /// Invoke the concrete closure stored in `owner`.
+    invoke: TransactionBodyInvokeFn<A, R>,
+}
+
+impl<A: Send + 'static, R: Send + Sync + 'static> CapturedTransactionBody<A, R> {
+    /// Invoke the erased transaction body closure.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn invoke_erased<F>(
+        owner: &ErasedSharedFrame,
+        tx: SqlTransaction,
+    ) -> Result<Effect<A, SqlError, R>, SqlError>
+    where
+        F: Fn(SqlTransaction) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    {
+        let body = owner
+            .downcast_ref::<F>()
+            .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+        Ok(body(tx))
+    }
+
+    /// Capture the transaction body in `recipes`.
+    fn capture_in_pool<F>(recipes: &FramePool<'static>, body: F) -> Result<Self, MemoryError>
+    where
+        F: Fn(SqlTransaction) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    {
+        let owner = reserve_sql_capture(body, recipes)?.into_erased();
+        Ok(Self {
+            owner,
+            invoke: Self::invoke_erased::<F>,
+        })
+    }
+
+    /// Capture the savepoint body in `storage`.
+    fn capture<F>(storage: &EffectConstruction<R, SqlError>, body: F) -> Result<Self, MemoryError>
+    where
+        F: Fn(SqlTransaction) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    {
+        let owner = storage.capture(body)?.into_erased();
+        Ok(Self {
+            owner,
+            invoke: Self::invoke_erased::<F>,
+        })
+    }
+
+    /// Retain another owner of this captured body.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            invoke: self.invoke,
+        })
+    }
+
+    /// Invoke the captured body for `tx`.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn call(&self, tx: SqlTransaction) -> Result<Effect<A, SqlError, R>, SqlError> {
+        (self.invoke)(&self.owner, tx)
+    }
+}
+
+/// One-shot transfer state for `transaction_once` and `savepoint_once`.
+struct OnceSlot<F> {
+    /// Whether an execution has already claimed ownership of `body`.
+    claimed: bool,
+    /// Pending one-shot callback moved out when invoked.
+    body: Option<F>,
+}
+
+/// Erased regional capture of a one-shot transaction or savepoint body callback.
+struct CapturedTransactionOnceBody<A: Send + 'static, R: Send + Sync + 'static> {
+    /// Regional frame owning `Mutex<OnceSlot<F>>`.
+    owner: ErasedSharedFrame,
+    /// Check without blocking whether the slot is already claimed or consumed.
+    is_consumed_prepared: fn(&ErasedSharedFrame) -> Result<bool, MemoryError>,
+    /// Claim one-shot ownership before transaction/savepoint begin; returns `Ok(false)` if already consumed.
+    claim: fn(&ErasedSharedFrame, bool) -> Result<bool, MemoryError>,
+    /// Take and invoke the claimed callback after releasing the slot lock.
+    invoke_claimed: TransactionBodyInvokeFn<A, R>,
+}
+
+impl<A: Send + 'static, R: Send + Sync + 'static> CapturedTransactionOnceBody<A, R> {
+    /// Exact regional capture layout for a one-shot body closure `F`.
+    const fn capture_layout<F>() -> Layout {
+        Layout::new::<Mutex<OnceSlot<F>>>()
+    }
+
+    /// Non-blocking consumption check for prepared checkout/savepoint admission.
+    fn is_consumed_prepared_erased<F: Send + 'static>(
+        owner: &ErasedSharedFrame,
+    ) -> Result<bool, MemoryError> {
+        let slot = owner
+            .downcast_ref::<Mutex<OnceSlot<F>>>()
+            .ok_or(MemoryError::InvalidLayout)?;
+        let guard = crate::try_prepared_lock(slot)?;
+        Ok(guard.claimed || guard.body.is_none())
+    }
+
+    /// Claim exclusive one-shot execution ownership before entering native transaction begin.
+    fn claim_erased<F: Send + 'static>(
+        owner: &ErasedSharedFrame,
+        prepared: bool,
+    ) -> Result<bool, MemoryError> {
+        let slot = owner
+            .downcast_ref::<Mutex<OnceSlot<F>>>()
+            .ok_or(MemoryError::InvalidLayout)?;
+        let mut guard = if prepared {
+            crate::try_prepared_lock(slot)?
+        } else {
+            match slot.lock() {
+                Ok(guard) => guard,
+                Err(error) => error.into_inner(),
+            }
+        };
+        let available = !(guard.claimed || guard.body.is_none());
+        if available {
+            guard.claimed = true;
+        }
+        drop(guard);
+        Ok(available)
+    }
+
+    /// Move out the claimed closure outside the lock and invoke it for `tx`.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn invoke_claimed_erased<F>(
+        owner: &ErasedSharedFrame,
+        tx: SqlTransaction,
+    ) -> Result<Effect<A, SqlError, R>, SqlError>
+    where
+        F: FnOnce(SqlTransaction) -> Effect<A, SqlError, R> + Send + 'static,
+    {
+        let slot = owner
+            .downcast_ref::<Mutex<OnceSlot<F>>>()
+            .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+        let body = {
+            let mut guard = match slot.lock() {
+                Ok(guard) => guard,
+                Err(error) => error.into_inner(),
+            };
+            guard.body.take()
+        };
+        let body = body.ok_or(SqlError::Consumed)?;
+        Ok(body(tx))
+    }
+
+    /// Capture a one-shot transaction body in `recipes`.
+    fn capture_in_pool<F>(recipes: &FramePool<'static>, body: F) -> Result<Self, MemoryError>
+    where
+        F: FnOnce(SqlTransaction) -> Effect<A, SqlError, R> + Send + 'static,
+    {
+        let owner = reserve_sql_capture(
+            Mutex::new(OnceSlot {
+                claimed: false,
+                body: Some(body),
+            }),
+            recipes,
+        )?
+        .into_erased();
+        Ok(Self {
+            owner,
+            is_consumed_prepared: Self::is_consumed_prepared_erased::<F>,
+            claim: Self::claim_erased::<F>,
+            invoke_claimed: Self::invoke_claimed_erased::<F>,
+        })
+    }
+
+    /// Capture a one-shot savepoint body in `storage`.
+    fn capture<F>(storage: &EffectConstruction<R, SqlError>, body: F) -> Result<Self, MemoryError>
+    where
+        F: FnOnce(SqlTransaction) -> Effect<A, SqlError, R> + Send + 'static,
+    {
+        let owner = storage
+            .capture(Mutex::new(OnceSlot {
+                claimed: false,
+                body: Some(body),
+            }))?
+            .into_erased();
+        Ok(Self {
+            owner,
+            is_consumed_prepared: Self::is_consumed_prepared_erased::<F>,
+            claim: Self::claim_erased::<F>,
+            invoke_claimed: Self::invoke_claimed_erased::<F>,
+        })
+    }
+
+    /// Retain another owner of this one-shot capture.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            is_consumed_prepared: self.is_consumed_prepared,
+            claim: self.claim,
+            invoke_claimed: self.invoke_claimed,
+        })
+    }
+
+    /// Non-blocking pre-check for prepared admission paths.
+    fn is_consumed_prepared(&self) -> Result<bool, MemoryError> {
+        (self.is_consumed_prepared)(&self.owner)
+    }
+
+    /// Claim ownership before native transaction/savepoint start.
+    fn claim(&self, prepared: bool) -> Result<bool, MemoryError> {
+        (self.claim)(&self.owner, prepared)
+    }
+
+    /// Invoke the previously claimed closure.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn call_claimed(&self, tx: SqlTransaction) -> Result<Effect<A, SqlError, R>, SqlError> {
+        (self.invoke_claimed)(&self.owner, tx)
+    }
+}
+
+/// Erased function pointer invoking a captured scoped session body closure.
+type SessionBodyInvokeFn<A, R> =
+    fn(&ErasedSharedFrame, SqlSession) -> Result<Effect<A, SqlError, R>, SqlError>;
+
+/// Erased regional capture of a scoped session body callback.
+struct CapturedSessionBody<A: Send + 'static, R: Send + Sync + 'static> {
+    /// Regional frame owning the concrete session body closure.
+    owner: ErasedSharedFrame,
+    /// Invoke the concrete closure stored in `owner`.
+    invoke: SessionBodyInvokeFn<A, R>,
+}
+
+impl<A: Send + 'static, R: Send + Sync + 'static> CapturedSessionBody<A, R> {
+    /// Invoke the erased session body closure.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn invoke_erased<F>(
+        owner: &ErasedSharedFrame,
+        session: SqlSession,
+    ) -> Result<Effect<A, SqlError, R>, SqlError>
+    where
+        F: Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    {
+        let body = owner
+            .downcast_ref::<F>()
+            .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+        Ok(body(session))
+    }
+
+    /// Capture the session body in `recipes`.
+    fn capture_in_pool<F>(recipes: &FramePool<'static>, body: F) -> Result<Self, MemoryError>
+    where
+        F: Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    {
+        let owner = reserve_sql_capture(body, recipes)?.into_erased();
+        Ok(Self {
+            owner,
+            invoke: Self::invoke_erased::<F>,
+        })
+    }
+
+    /// Retain another owner of this session body capture.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            invoke: self.invoke,
+        })
+    }
+
+    /// Invoke the captured session body.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn call(&self, session: SqlSession) -> Result<Effect<A, SqlError, R>, SqlError> {
+        (self.invoke)(&self.owner, session)
+    }
+}
+
+/// Erased regional capture of `(acquire, body)` for [`SqlClient::with_owned_session`].
+struct CapturedOwnedSession<A: Send + 'static, R: Send + Sync + 'static> {
+    /// Regional frame owning `(Acquire, Body)`.
+    owner: ErasedSharedFrame,
+    /// Invoke the synchronous connection acquisition closure.
+    acquire: fn(&ErasedSharedFrame) -> Result<sqlx::TursoConnection, SqlError>,
+    /// Invoke the scoped session body closure.
+    body: SessionBodyInvokeFn<A, R>,
+}
+
+impl<A: Send + 'static, R: Send + Sync + 'static> CapturedOwnedSession<A, R> {
+    /// Invoke the erased acquisition closure.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn acquire_erased<Acquire, Body>(
+        owner: &ErasedSharedFrame,
+    ) -> Result<sqlx::TursoConnection, SqlError>
+    where
+        Acquire: Fn() -> Result<sqlx::TursoConnection, SqlError> + Send + Sync + 'static,
+        Body: Send + Sync + 'static,
+    {
+        let (acquire, _) = owner
+            .downcast_ref::<(Acquire, Body)>()
+            .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+        acquire()
+    }
+
+    /// Invoke the erased body closure.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn body_erased<Acquire, Body>(
+        owner: &ErasedSharedFrame,
+        session: SqlSession,
+    ) -> Result<Effect<A, SqlError, R>, SqlError>
+    where
+        Acquire: Send + Sync + 'static,
+        Body: Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    {
+        let (_, body) = owner
+            .downcast_ref::<(Acquire, Body)>()
+            .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+        Ok(body(session))
+    }
+
+    /// Capture `(acquire, body)` in a single regional frame from `recipes`.
+    fn capture_in_pool<Acquire, Body>(
+        recipes: &FramePool<'static>,
+        acquire: Acquire,
+        body: Body,
+    ) -> Result<Self, MemoryError>
+    where
+        Acquire: Fn() -> Result<sqlx::TursoConnection, SqlError> + Send + Sync + 'static,
+        Body: Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    {
+        let owner = reserve_sql_capture((acquire, body), recipes)?.into_erased();
+        Ok(Self {
+            owner,
+            acquire: Self::acquire_erased::<Acquire, Body>,
+            body: Self::body_erased::<Acquire, Body>,
+        })
+    }
+
+    /// Retain another owner of the captured `(acquire, body)` pair.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            acquire: self.acquire,
+            body: self.body,
+        })
+    }
+}
+
+/// Erased regional capture of `(acquire, body)` for [`SqlClient::with_native_session`].
+struct CapturedNativeSession<A: Send + 'static, R: Send + Sync + 'static, F> {
+    /// Regional frame owning `(Acquire, Body)`.
+    owner: ErasedSharedFrame,
+    /// Invoke the async connection acquisition closure to obtain `F`.
+    acquire: fn(&ErasedSharedFrame) -> Result<F, SqlError>,
+    /// Invoke the scoped session body closure.
+    body: SessionBodyInvokeFn<A, R>,
+}
+
+impl<A: Send + 'static, R: Send + Sync + 'static, F> CapturedNativeSession<A, R, F>
+where
+    F: Future<Output = Result<sqlx::TursoConnection, SqlError>> + Send + 'static,
+{
+    /// Invoke the erased async acquisition closure.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn acquire_erased<Acquire, Body>(owner: &ErasedSharedFrame) -> Result<F, SqlError>
+    where
+        Acquire: Fn() -> F + Send + Sync + 'static,
+        Body: Send + Sync + 'static,
+    {
+        let (acquire, _) = owner
+            .downcast_ref::<(Acquire, Body)>()
+            .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+        Ok(acquire())
+    }
+
+    /// Invoke the erased body closure.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    fn body_erased<Acquire, Body>(
+        owner: &ErasedSharedFrame,
+        session: SqlSession,
+    ) -> Result<Effect<A, SqlError, R>, SqlError>
+    where
+        Acquire: Send + Sync + 'static,
+        Body: Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    {
+        let (_, body) = owner
+            .downcast_ref::<(Acquire, Body)>()
+            .ok_or(SqlError::Memory(MemoryError::InvalidLayout))?;
+        Ok(body(session))
+    }
+
+    /// Capture `(acquire, body)` in a single regional frame from `recipes`.
+    fn capture_in_pool<Acquire, Body>(
+        recipes: &FramePool<'static>,
+        acquire: Acquire,
+        body: Body,
+    ) -> Result<Self, MemoryError>
+    where
+        Acquire: Fn() -> F + Send + Sync + 'static,
+        Body: Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    {
+        let owner = reserve_sql_capture((acquire, body), recipes)?.into_erased();
+        Ok(Self {
+            owner,
+            acquire: Self::acquire_erased::<Acquire, Body>,
+            body: Self::body_erased::<Acquire, Body>,
+        })
+    }
+
+    /// Retain another owner of the captured `(acquire, body)` pair.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            acquire: self.acquire,
+            body: self.body,
+        })
+    }
+}
+
+/// Erased regional capture of a lifetime-bound native connection callback (zero global-heap `Arc`).
+struct CapturedNativeCallback<A: Send + 'static> {
+    /// Regional frame owning the concrete native callback.
+    owner: ErasedSharedFrame,
+    /// Invoke the concrete callback with a lifetime-bound connection borrow.
+    invoke:
+        for<'a> fn(&ErasedSharedFrame, &'a mut sqlx::TursoConnection) -> crate::NativeFuture<'a, A>,
+}
+
+impl<A: Send + 'static> CapturedNativeCallback<A> {
+    /// Invoke the erased native callback closure.
+    fn invoke_erased<'a, F>(
+        owner: &ErasedSharedFrame,
+        connection: &'a mut sqlx::TursoConnection,
+    ) -> crate::NativeFuture<'a, A>
+    where
+        F: for<'b> Fn(&'b mut sqlx::TursoConnection) -> crate::NativeFuture<'b, A>
+            + Send
+            + Sync
+            + 'static,
+    {
+        match owner.downcast_ref::<F>() {
+            Some(body) => body(connection),
+            None => Box::pin(async { Err(SqlError::Memory(MemoryError::InvalidLayout)) }),
         }
     }
-    /// Borrow the batch cell while keeping its original backing live.
-    fn get(&self) -> &BatchInput {
-        match self {
-            Self::Ordinary(input) => input,
-            Self::Selected(input) => input.value(),
-        }
+
+    /// Capture the native callback inside `storage`.
+    fn capture<R, F>(
+        storage: &EffectConstruction<R, SqlError>,
+        body: F,
+    ) -> Result<Self, MemoryError>
+    where
+        F: for<'a> Fn(&'a mut sqlx::TursoConnection) -> crate::NativeFuture<'a, A>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let owner = storage.capture(body)?.into_erased();
+        Ok(Self {
+            owner,
+            invoke: Self::invoke_erased::<F>,
+        })
     }
-    /// Report whether the batch transfer cell resides in caller-selected backing.
-    const fn is_selected(&self) -> bool {
-        matches!(self, Self::Selected(_))
+
+    /// Retain another owner of this captured native callback.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            invoke: self.invoke,
+        })
     }
-    /// Retain another owner of the selected frame when execution needs to outlive this recipe handle.
-    fn selected(&self) -> Result<Option<SharedFrameValue<BatchInput>>, MemoryError> {
-        match self {
-            Self::Selected(input) => input.try_clone().map(Some),
-            Self::Ordinary(_) => Ok(None),
-        }
+
+    /// Invoke the native callback with a borrowed connection.
+    fn call<'a>(&self, connection: &'a mut sqlx::TursoConnection) -> crate::NativeFuture<'a, A> {
+        (self.invoke)(&self.owner, connection)
     }
 }
 
@@ -290,6 +972,10 @@ impl AtomicBatchInput {
 /// This boundary never clones bindings or application payloads. Its first validation
 /// failure remains the original SQL error, and later attempts report consumption.
 pub trait StatementSource<Kind>: Send + 'static {
+    /// Exact `Layout` of the concrete factory produced by [`StatementSource::into_factory`].
+    #[must_use]
+    fn factory_layout() -> Layout;
+
     /// Prepare a lazy factory without executing SQL or evaluating a caller factory.
     #[must_use = "the returned factory is inert until a SQL operation invokes it"]
     fn into_factory(self) -> impl Fn() -> Result<SqlStatement, SqlError> + Send + Sync + 'static;
@@ -298,36 +984,58 @@ impl<F> StatementSource<FreshStatement> for F
 where
     F: Fn() -> Result<SqlStatement, SqlError> + Send + Sync + 'static,
 {
+    fn factory_layout() -> Layout {
+        Layout::new::<F>()
+    }
+
     /// Retain a reusable factory; it supplies a fresh native argument owner per execution.
     fn into_factory(self) -> impl Fn() -> Result<SqlStatement, SqlError> + Send + Sync + 'static {
         self
     }
 }
 impl StatementSource<OwnedStatement> for SqlStatement {
+    fn factory_layout() -> Layout {
+        layout_of_return(&one_statement)
+    }
+
     /// Retain one moved statement behind checked one-use ownership.
     fn into_factory(self) -> impl Fn() -> Result<Self, SqlError> + Send + Sync + 'static {
         one_statement(self)
     }
 }
+#[expect(
+    clippy::result_large_err,
+    reason = "retains the owned SQL error representation without an extra heap allocation"
+)]
+/// Wrap an owned `Result<SqlStatement, SqlError>` in a one-shot factory so `factory_layout` matches exactly.
+fn result_statement_factory(
+    input: Result<SqlStatement, SqlError>,
+) -> impl Fn() -> Result<SqlStatement, SqlError> + Send + Sync + 'static {
+    let input = InputMutex::new(Some(input));
+    move || {
+        // No user callback runs under this gate. Its first successful claim
+        // owns the only input; concurrent losing calls are already consumed.
+        input
+            .try_lock()
+            .and_then(|mut input| input.take())
+            .ok_or(SqlError::Consumed)?
+    }
+}
 impl StatementSource<OwnedStatement> for Result<SqlStatement, SqlError> {
+    fn factory_layout() -> Layout {
+        layout_of_return(&result_statement_factory)
+    }
+
     /// Retain either one moved statement or its original inert validation failure.
-    #[expect(
-        clippy::result_large_err,
-        reason = "retains the owned SQL error representation without an extra heap allocation"
-    )]
     fn into_factory(self) -> impl Fn() -> Self + Send + Sync + 'static {
-        let input = InputMutex::new(Some(self));
-        move || {
-            // No user callback runs under this gate. Its first successful claim
-            // owns the only input; concurrent losing calls are already consumed.
-            input
-                .try_lock()
-                .and_then(|mut input| input.take())
-                .ok_or(SqlError::Consumed)?
-        }
+        result_statement_factory(self)
     }
 }
 impl StatementSource<OwnedStatement> for crate::PreparedSqlStatement {
+    fn factory_layout() -> Layout {
+        layout_of_return(&prepared_statement_factory)
+    }
+
     /// Transfer the prepared statement into a factory that materializes it on first use.
     fn into_factory(self) -> impl Fn() -> Result<SqlStatement, SqlError> + Send + Sync + 'static {
         prepared_statement_factory(Ok(self))
@@ -336,6 +1044,10 @@ impl StatementSource<OwnedStatement> for crate::PreparedSqlStatement {
 impl StatementSource<OwnedStatement>
     for Result<crate::PreparedSqlStatement, crate::PreparedSqlStatementError>
 {
+    fn factory_layout() -> Layout {
+        layout_of_return(&prepared_statement_factory)
+    }
+
     /// Transfer either the prepared statement or its original construction failure into the one-shot factory.
     fn into_factory(self) -> impl Fn() -> Result<SqlStatement, SqlError> + Send + Sync + 'static {
         prepared_statement_factory(self)
@@ -375,25 +1087,117 @@ fn prepared_statement_factory(
     }
 }
 
+/// Regional recipe frame pool owned inline by [`SqlClient`] without a global `Arc`.
+enum ClientRecipes {
+    /// Live caller-selected recipe frame pool.
+    Ready(FramePool<'static>),
+    /// Deferred ownership refusal when infallible `Clone` could not retain another handle.
+    Refused(MemoryError),
+}
+
 /// Immutable SQL service configuration; each run acquires a fresh native execution owner.
-#[derive(Clone, crate::EffectEnvironment)]
+#[derive(crate::EffectEnvironment)]
 #[effect_environment(sql_client = self)]
 #[must_use]
 pub struct SqlClient {
     /// Shared native kernel; cloned clients share configuration, not leases.
     kernel: SqlKernel,
-    /// Shares the kernel's existing identity allocation; authority is mandatory by type.
-    recipes: Arc<effect::memory::FramePool<'static>>,
+    /// Caller-selected recipe frame pool stored directly without a global `Arc`.
+    recipes: ClientRecipes,
+}
+impl Clone for SqlClient {
+    fn clone(&self) -> Self {
+        Self {
+            kernel: self.kernel.clone(),
+            recipes: match &self.recipes {
+                ClientRecipes::Ready(recipes) => match recipes.try_clone() {
+                    Ok(recipes) => ClientRecipes::Ready(recipes),
+                    Err(error) => ClientRecipes::Refused(error),
+                },
+                ClientRecipes::Refused(error) => ClientRecipes::Refused(*error),
+            },
+        }
+    }
 }
 impl SqlClient {
     /// Select a caller-owned local `SQLx` pool and regional recipe authority.
     /// Construction is inert and never creates a runtime. Execute programs also
     /// require caller `RunFrames` supplied by their execution context.
-    pub fn new(pool: TursoPool, recipes: effect::memory::FramePool<'static>) -> Self {
-        let recipes = Arc::new(recipes);
+    pub fn new(pool: TursoPool, recipes: FramePool<'static>) -> Self {
         Self {
-            kernel: SqlKernel::with_identity(pool, recipes.clone()),
-            recipes,
+            kernel: SqlKernel::new(pool),
+            recipes: ClientRecipes::Ready(recipes),
+        }
+    }
+    /// Retain another handle to this SQL client and its regional recipe pool with checked refusal.
+    ///
+    /// # Errors
+    /// Returns a regional ownership refusal if the recipe frame pool cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        let recipes = match &self.recipes {
+            ClientRecipes::Ready(recipes) => recipes.try_clone()?,
+            ClientRecipes::Refused(error) => return Err(*error),
+        };
+        Ok(Self {
+            kernel: self.kernel.clone(),
+            recipes: ClientRecipes::Ready(recipes),
+        })
+    }
+    /// Borrow the client's caller-selected recipe frame pool.
+    ///
+    /// # Errors
+    /// Returns a regional ownership refusal if an earlier infallible clone could not retain the pool.
+    pub const fn recipes(&self) -> Result<&FramePool<'static>, MemoryError> {
+        match &self.recipes {
+            ClientRecipes::Ready(recipes) => Ok(recipes),
+            ClientRecipes::Refused(error) => Err(*error),
+        }
+    }
+    /// Construct a typed `EffectConstruction` capability backed by this client's recipe pool.
+    ///
+    /// # Errors
+    /// Returns a regional ownership refusal if the recipe pool cannot be retained.
+    pub fn construction<R: Send + Sync + 'static>(
+        &self,
+    ) -> Result<EffectConstruction<R, SqlError>, MemoryError> {
+        let recipes = self.recipes()?;
+        effect! { construction; pool: recipes, on_capacity: SqlError::Memory, }
+    }
+    /// Build a framed contextual SQL effect inside this client's regional recipe pool.
+    fn contextual_in<A, R, F, P>(
+        &self,
+        factory: F,
+        refusal: Option<MemoryError>,
+    ) -> (Effect<A, SqlError, R>, (Layout, Layout))
+    where
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+        F: Fn(Arc<R>, NativeContext) -> P + Send + Sync + 'static,
+        P: Future<Output = Exit<A, SqlError>> + Send + 'static,
+    {
+        match &self.recipes {
+            ClientRecipes::Ready(recipes) => contextual_sql_in(recipes, factory, refusal),
+            ClientRecipes::Refused(error) => {
+                let layouts =
+                    Effect::<A, SqlError, R>::stored_exit_future_with_context_layouts(&factory);
+                let error = refusal.unwrap_or(*error);
+                (effect_fail! { error: SqlError::Memory(error), }, layouts)
+            }
+        }
+    }
+    /// Return a deferred construction refusal against this client's recipe pool.
+    fn construction_refused<A: Send + 'static, R: Send + Sync + 'static>(
+        &self,
+        error: MemoryError,
+    ) -> Effect<A, SqlError, R> {
+        match &self.recipes {
+            ClientRecipes::Ready(recipes) => {
+                effect_fail! { pool: recipes, error: error, on_capacity: SqlError::Memory, }
+            }
+            ClientRecipes::Refused(earlier) => {
+                let error = *earlier;
+                effect_fail! { error: SqlError::Memory(error), }
+            }
         }
     }
     /// Validate the `SQLx`/Turso native domain before acquiring a pool.
@@ -460,7 +1264,7 @@ impl SqlClient {
             close_rollback,
             close_settle,
             close_dispose,
-        ] = pool.try_reserve_group()?;
+        ] = pool.try_reserve_group::<ROOT_TRANSACTION_PANIC_SLOTS>()?;
         Ok(Some(crate::kernel::TransactionPanicReservations {
             cursor,
             begin,
@@ -544,6 +1348,49 @@ impl SqlClient {
         } } }
     }
 
+    /// Exact upfront outer and cursor work-frame demand for [`SqlClient::query_into_rows_atomic_with_frames`].
+    #[must_use]
+    pub fn query_into_rows_atomic_frame_demand<A: Send + 'static, R: Send + Sync + 'static>()
+    -> PreparedSqlFrameDemand {
+        let factory = build_client_query_rows_with_frames_factory::<A, R>(None);
+        let outer_layouts =
+            Effect::<PreparedSqlRows<A>, SqlError, R>::stored_exit_future_with_context_layouts(
+                &factory,
+            );
+        let cursor_layouts = query_cursor_layouts(query_cursor::<R, RowsDestination<A, R>>);
+        PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts)
+    }
+
+    /// Exact upfront recipe-pool demand for [`SqlClient::query_into_rows_atomic_with_frames`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_into_rows_atomic_recipe_demand<M, S, A, R>()
+    -> Result<PreparedSqlRecipeDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_query_rows_with_frames_factory::<A, R>(None);
+        recipe_demand_with_capture(&factory, S::factory_layout())
+    }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::query_into_rows_atomic`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_into_rows_atomic_demand<M, S, A, R>()
+    -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_query_rows_selected_factory::<A, R>(None);
+        operation_demand_with_capture::<PreparedSqlRows<A>, R, _, _>(&factory, S::factory_layout())
+    }
+
     /// Construct the atomic query with outer and cursor futures in selected
     /// run frames, returning their exact layouts.
     pub fn query_into_rows_atomic_with_frames<M, A: Send + 'static, R: Send + Sync + 'static>(
@@ -555,97 +1402,16 @@ impl SqlClient {
         Effect<PreparedSqlRows<A>, SqlError, R>,
         PreparedSqlFrameDemand,
     ) {
-        let client = self.clone();
-        let recipes = self.recipes.as_ref();
-        let statement = reserve_sql_capture(statement.into_factory(), recipes);
-        let refusal = statement.as_ref().err().map(|error| (recipes, *error));
-        let cursor_layouts = query_cursor_layouts(query_cursor::<R, RowsDestination<A, R>>);
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let client = client.clone();
-            let statement = statement
-                .as_ref()
-                .map_err(|error| *error)
-                .and_then(SharedFrameValue::try_clone);
-            let decoder = decoder.try_clone();
-            let rows = rows.clone();
-            async move {
-                match AssertUnwindSafe(async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let statement = match statement {
-                        Ok(statement) => statement,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let decoder = match decoder {
-                        Ok(decoder) => decoder,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if !decoder.has_borrowed_decoder_with_env() {
-                        return Exit::Fail(SqlError::Decode(
-                            crate::RowError::MissingBorrowedDecoder,
-                        ));
-                    }
-                    let connection =
-                        match acquire_transaction_connection(&client.kernel, cancellation).await {
-                            Ok(value) => value,
-                            Err(exit) => return exit,
-                        };
-                    let first = match client.kernel.reserve_optional_rows() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let cursor_frames = match reserve_query_cursor(
-                        &context,
-                        query_cursor::<R, RowsDestination<A, R>>,
-                    ) {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let builder = match rows.reserve() {
-                        Ok(builder) => builder,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let reservation = match client.kernel.reserve_optional_callback_session() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let cleanup = match client.kernel.reserve_optional_cleanup() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let statement = match statement.value()() {
-                        Ok(statement) => statement,
-                        Err(error) => return error.into_exit(),
-                    };
-                    run_transaction_async(
-                        client.kernel,
-                        reservation,
-                        Some(connection),
-                        cleanup,
-                        env,
-                        context,
-                        move |tx, env, _| async move {
-                            let input =
-                                rows_cursor_input(tx.session, statement, builder, decoder, first);
-                            cursor_frames.run(input, env, query_cursor::<R, _>).await
-                        },
-                    )
-                    .await
-                })
-                .catch_unwind()
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                }
-            }
+        let statement = self
+            .recipes()
+            .and_then(|recipes| CapturedStatementFactory::capture_in_pool(recipes, statement));
+        let (state, refusal) = match statement {
+            Ok(statement) => (Some((self.kernel.clone(), statement, decoder, rows)), None),
+            Err(error) => (None, Some(error)),
         };
-        let (program, outer_layouts) = contextual_sql_with_refusal(factory, true, refusal);
+        let cursor_layouts = query_cursor_layouts(query_cursor::<R, RowsDestination<A, R>>);
+        let factory = build_client_query_rows_with_frames_factory::<A, R>(state);
+        let (program, outer_layouts) = self.contextual_in(factory, refusal);
         (
             program,
             PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts),
@@ -659,90 +1425,20 @@ impl SqlClient {
         decoder: RowDecoder<A, R>,
         rows: Arc<PreparedSqlRowsPool<A>>,
     ) -> Effect<PreparedSqlRows<A>, SqlError, R> {
-        let client = self.clone();
-        let recipes = self.recipes.as_ref();
-        let statement = match reserve_sql_capture(statement.into_factory(), recipes) {
+        let statement = match self
+            .recipes()
+            .and_then(|recipes| CapturedStatementFactory::capture_in_pool(recipes, statement))
+        {
             Ok(statement) => statement,
-            Err(error) => {
-                return effect_fail! { pool: recipes, error: error, on_capacity: SqlError::Memory, };
-            }
+            Err(error) => return self.construction_refused(error),
         };
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let client = client.clone();
-            let statement = statement.try_clone();
-            let decoder = decoder.try_clone();
-            let rows = rows.clone();
-            async move {
-                match AssertUnwindSafe(async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let statement = match statement {
-                        Ok(statement) => statement,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let decoder = match decoder {
-                        Ok(decoder) => decoder,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if !decoder.has_borrowed_decoder_with_env() {
-                        return Exit::Fail(SqlError::Decode(
-                            crate::RowError::MissingBorrowedDecoder,
-                        ));
-                    }
-                    let connection =
-                        match acquire_prepared_connection(&client.kernel, cancellation).await {
-                            Ok(value) => value,
-                            Err(exit) => return exit,
-                        };
-                    let builder = match rows.reserve() {
-                        Ok(builder) => builder,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let reservation = match client.kernel.reserve_optional_callback_session() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let first = match client.kernel.reserve_optional_rows() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let cleanup = match client.kernel.reserve_optional_cleanup() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let statement = match statement.value()() {
-                        Ok(statement) => statement,
-                        Err(error) => return error.into_exit(),
-                    };
-                    run_transaction_async(
-                        client.kernel,
-                        reservation,
-                        connection,
-                        cleanup,
-                        env,
-                        context,
-                        move |tx, env, context| {
-                            let input =
-                                rows_cursor_input(tx.session, statement, builder, decoder, first);
-                            query_cursor(input, env, context)
-                        },
-                    )
-                    .await
-                })
-                .catch_unwind()
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                }
-            }
-        };
-        contextual_sql(factory, false).0
+        let factory = build_client_query_rows_selected_factory::<A, R>(Some((
+            self.kernel.clone(),
+            statement,
+            decoder,
+            rows,
+        )));
+        self.contextual_in(factory, None).0
     }
     /// Execute atomically and retain one prepared buffer per decoded text/blob row.
     /// All destinations are claimed before statement construction or transaction begin.
@@ -790,6 +1486,53 @@ impl SqlClient {
         } } }
     }
 
+    /// Exact upfront outer and cursor work-frame demand for [`SqlClient::query_bytes_into_rows_atomic_with_frames`].
+    #[must_use]
+    pub fn query_bytes_into_rows_atomic_frame_demand<R: Send + Sync + 'static>()
+    -> PreparedSqlFrameDemand {
+        let factory = build_client_query_bytes_with_frames_factory::<R>(None);
+        let outer_layouts = Effect::<
+            PreparedSqlRows<effect::memory::BufferLease<'static>>,
+            SqlError,
+            R,
+        >::stored_exit_future_with_context_layouts(&factory);
+        let cursor_layouts = query_cursor_layouts(query_cursor::<R, BytesDestination>);
+        PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts)
+    }
+
+    /// Exact upfront recipe-pool demand for [`SqlClient::query_bytes_into_rows_atomic_with_frames`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_bytes_into_rows_atomic_recipe_demand<M, S, R>()
+    -> Result<PreparedSqlRecipeDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_query_bytes_with_frames_factory::<R>(None);
+        recipe_demand_with_capture(&factory, S::factory_layout())
+    }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::query_bytes_into_rows_atomic`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_bytes_into_rows_atomic_demand<M, S, R>()
+    -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_query_bytes_selected_factory::<R>(None);
+        operation_demand_with_capture::<
+            PreparedSqlRows<effect::memory::BufferLease<'static>>,
+            R,
+            _,
+            _,
+        >(&factory, S::factory_layout())
+    }
+
     /// Construct the atomic text/blob query with both outer and cursor future
     /// frames selected explicitly. Native provider and interpreter allocations
     /// beyond those frames remain separate.
@@ -804,99 +1547,19 @@ impl SqlClient {
         Effect<PreparedSqlRows<effect::memory::BufferLease<'static>>, SqlError, R>,
         PreparedSqlFrameDemand,
     ) {
-        let client = self.clone();
-        let recipes = self.recipes.as_ref();
-        let statement = reserve_sql_capture(statement.into_factory(), recipes);
-        let refusal = statement.as_ref().err().map(|error| (recipes, *error));
-        let cursor_layouts = query_cursor_layouts(query_cursor::<R, BytesDestination>);
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let client = client.clone();
-            let statement = statement
-                .as_ref()
-                .map_err(|error| *error)
-                .and_then(SharedFrameValue::try_clone);
-            let column = column.try_clone();
-            let rows = rows.clone();
-            let buffers = buffers.clone();
-            async move {
-                let column = match column {
-                    Ok(column) => column,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                match AssertUnwindSafe(async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let statement = match statement {
-                        Ok(statement) => statement,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let connection =
-                        match acquire_transaction_connection(&client.kernel, cancellation).await {
-                            Ok(value) => value,
-                            Err(exit) => return exit,
-                        };
-                    let first = match client.kernel.reserve_optional_rows() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let cursor_frames =
-                        match reserve_query_cursor(&context, query_cursor::<R, BytesDestination>) {
-                            Ok(value) => value,
-                            Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                        };
-                    let destinations = match PreparedBytesDestinations::reserve(&rows, &buffers) {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let reservation = match client.kernel.reserve_optional_callback_session() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let cleanup = match client.kernel.reserve_optional_cleanup() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let statement = match statement.value()() {
-                        Ok(statement) => statement,
-                        Err(error) => return error.into_exit(),
-                    };
-                    run_transaction_async(
-                        client.kernel,
-                        reservation,
-                        Some(connection),
-                        cleanup,
-                        env,
-                        context,
-                        move |tx, env, _| async move {
-                            let input = QueryCursorInput {
-                                session: tx.session,
-                                statement,
-                                destinations: BytesDestination {
-                                    destinations,
-                                    column,
-                                    kind,
-                                },
-                                first,
-                            };
-                            cursor_frames.run(input, env, query_cursor::<R, _>).await
-                        },
-                    )
-                    .await
-                })
-                .catch_unwind()
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                }
-            }
+        let statement = self
+            .recipes()
+            .and_then(|recipes| CapturedStatementFactory::capture_in_pool(recipes, statement));
+        let (state, refusal) = match statement {
+            Ok(statement) => (
+                Some((self.kernel.clone(), statement, column, kind, rows, buffers)),
+                None,
+            ),
+            Err(error) => (None, Some(error)),
         };
-        let (program, outer_layouts) = contextual_sql_with_refusal(factory, true, refusal);
+        let cursor_layouts = query_cursor_layouts(query_cursor::<R, BytesDestination>);
+        let factory = build_client_query_bytes_with_frames_factory::<R>(state);
+        let (program, outer_layouts) = self.contextual_in(factory, refusal);
         (
             program,
             PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts),
@@ -912,94 +1575,22 @@ impl SqlClient {
         rows: Arc<PreparedSqlRowsPool<effect::memory::BufferLease<'static>>>,
         buffers: Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
     ) -> Effect<PreparedSqlRows<effect::memory::BufferLease<'static>>, SqlError, R> {
-        let client = self.clone();
-        let recipes = self.recipes.as_ref();
-        let statement = match reserve_sql_capture(statement.into_factory(), recipes) {
+        let statement = match self
+            .recipes()
+            .and_then(|recipes| CapturedStatementFactory::capture_in_pool(recipes, statement))
+        {
             Ok(statement) => statement,
-            Err(error) => {
-                return effect_fail! { pool: recipes, error: error, on_capacity: SqlError::Memory, };
-            }
+            Err(error) => return self.construction_refused(error),
         };
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let client = client.clone();
-            let statement = statement.try_clone();
-            let column = column.try_clone();
-            let rows = rows.clone();
-            let buffers = buffers.clone();
-            async move {
-                let column = match column {
-                    Ok(column) => column,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                match AssertUnwindSafe(async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let statement = match statement {
-                        Ok(statement) => statement,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let connection =
-                        match acquire_prepared_connection(&client.kernel, cancellation).await {
-                            Ok(value) => value,
-                            Err(exit) => return exit,
-                        };
-                    let destinations = match PreparedBytesDestinations::reserve(&rows, &buffers) {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let reservation = match client.kernel.reserve_optional_callback_session() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let first = match client.kernel.reserve_optional_rows() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let cleanup = match client.kernel.reserve_optional_cleanup() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let statement = match statement.value()() {
-                        Ok(statement) => statement,
-                        Err(error) => return error.into_exit(),
-                    };
-                    run_transaction_async(
-                        client.kernel,
-                        reservation,
-                        connection,
-                        cleanup,
-                        env,
-                        context,
-                        move |tx, env, context| {
-                            let input = QueryCursorInput {
-                                session: tx.session,
-                                statement,
-                                destinations: BytesDestination {
-                                    destinations,
-                                    column,
-                                    kind,
-                                },
-                                first,
-                            };
-                            query_cursor(input, env, context)
-                        },
-                    )
-                    .await
-                })
-                .catch_unwind()
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                }
-            }
-        };
-        contextual_sql(factory, false).0
+        let factory = build_client_query_bytes_selected_factory::<R>(Some((
+            self.kernel.clone(),
+            statement,
+            column,
+            kind,
+            rows,
+            buffers,
+        )));
+        self.contextual_in(factory, None).0
     }
     /// Run an owned batch in one explicit transaction. The output capacity
     /// counts both decoded rows and statement-result metadata items.
@@ -1043,6 +1634,43 @@ impl SqlClient {
         } } }
     }
 
+    /// Exact upfront outer and cursor work-frame demand for [`SqlClient::batch_into_rows_atomic_with_frames`].
+    #[must_use]
+    pub fn batch_into_rows_atomic_frame_demand<A: Send + 'static, R: Send + Sync + 'static>()
+    -> PreparedSqlFrameDemand {
+        let factory = build_client_batch_rows_with_frames_factory::<A, R>(None);
+        let outer_layouts = Effect::<
+            PreparedSqlRows<PreparedSqlBatchItem<A>>,
+            SqlError,
+            R,
+        >::stored_exit_future_with_context_layouts(&factory);
+        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchRowsDestination<A, R>>);
+        PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts)
+    }
+
+    /// Exact upfront recipe-pool demand for [`SqlClient::batch_into_rows_atomic_with_frames`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn batch_into_rows_atomic_recipe_demand<A: Send + 'static, R: Send + Sync + 'static>()
+    -> Result<PreparedSqlRecipeDemand, MemoryError> {
+        let factory = build_client_batch_rows_with_frames_factory::<A, R>(None);
+        recipe_demand_with_capture(&factory, Layout::new::<BatchInput>())
+    }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::batch_into_rows_atomic`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn batch_into_rows_atomic_demand<A: Send + 'static, R: Send + Sync + 'static>()
+    -> Result<PreparedSqlOperationDemand, MemoryError> {
+        let factory = build_client_batch_rows_selected_factory::<A, R>(None);
+        operation_demand_with_capture::<PreparedSqlRows<PreparedSqlBatchItem<A>>, R, _, _>(
+            &factory,
+            Layout::new::<BatchInput>(),
+        )
+    }
+
     /// Construct the atomic batch with its outer future and completion in
     /// selected run frames, returning their exact layouts.
     pub fn batch_into_rows_atomic_with_frames<A: Send + 'static, R: Send + Sync + 'static>(
@@ -1051,92 +1679,16 @@ impl SqlClient {
         decoder: RowDecoder<A, R>,
         rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<A>>>,
     ) -> PreparedSqlBatchEffect<A, R> {
-        let client = self.clone();
-        let recipes = self.recipes.as_ref();
-        let batch = reserve_sql_capture(BatchInput::new(Some(batch)), recipes);
-        let refusal = batch.as_ref().err().copied();
-        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchRowsDestination<A, R>>);
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let client = client.clone();
-            let decoder = decoder.try_clone();
-            let batch = batch
-                .as_ref()
-                .map_err(|error| *error)
-                .and_then(SharedFrameValue::try_clone);
-            let rows = rows.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let batch = match batch {
-                    Ok(batch) => batch,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                let batch = batch.value();
-                let decoder = match decoder {
-                    Ok(decoder) => decoder,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if !decoder.has_borrowed_decoder_with_env() {
-                    return Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder));
-                }
-                let needs_row = match batch_needs_row(batch) {
-                    Ok(needs_row) => needs_row,
-                    Err(error) => return error.into_exit(),
-                };
-                let connection =
-                    match acquire_transaction_connection(&client.kernel, cancellation).await {
-                        Ok(connection) => connection,
-                        Err(exit) => return exit,
-                    };
-                #[expect(
-                    clippy::result_large_err,
-                    reason = "retains owned SQL diagnostics without an extra heap allocation"
-                )]
-                let input = (|| {
-                    let first = reserve_batch_first_row(batch, &client.kernel, Some(needs_row))?;
-                    let frames = reserve_batch_cursor(
-                        &context,
-                        batch_cursor::<R, BatchRowsDestination<A, R>>,
-                    )
-                    .map_err(SqlError::Memory)?;
-                    let builder = rows.reserve().map_err(SqlError::Memory)?;
-                    let reservation = client
-                        .kernel
-                        .reserve_optional_callback_session()
-                        .map_err(SqlError::Memory)?;
-                    let cleanup = client
-                        .kernel
-                        .reserve_optional_cleanup()
-                        .map_err(SqlError::Memory)?;
-                    let (batch, builder) = take_batch_input(batch, builder)?;
-                    Ok::<_, SqlError>((frames, batch, builder, reservation, first, cleanup))
-                })();
-                let (frames, batch, builder, reservation, first, cleanup) = match input {
-                    Ok(input) => input,
-                    Err(error) => return error.into_exit(),
-                };
-                let destination = BatchRowsDestination {
-                    rows: builder,
-                    decoder,
-                };
-                run_framed_batch_transaction(
-                    client.kernel,
-                    connection,
-                    frames,
-                    (batch, destination, reservation, first, cleanup),
-                    env,
-                    context,
-                    batch_cursor::<R, _>,
-                )
-                .await
-            }
+        let batch = self
+            .recipes()
+            .and_then(|recipes| reserve_sql_capture(BatchInput::new(Some(batch)), recipes));
+        let (state, refusal) = match batch {
+            Ok(batch) => (Some((self.kernel.clone(), batch, decoder, rows)), None),
+            Err(error) => (None, Some(error)),
         };
-        let (program, outer_layouts) = contextual_sql_in(recipes, factory, refusal);
+        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchRowsDestination<A, R>>);
+        let factory = build_client_batch_rows_with_frames_factory::<A, R>(state);
+        let (program, outer_layouts) = self.contextual_in(factory, refusal);
         (
             program,
             PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts),
@@ -1150,13 +1702,20 @@ impl SqlClient {
         decoder: RowDecoder<A, R>,
         rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<A>>>,
     ) -> Effect<PreparedSqlRows<PreparedSqlBatchItem<A>>, SqlError, R> {
-        batch_rows_atomic_selected_in(
+        let batch = match self
+            .recipes()
+            .and_then(|recipes| reserve_sql_capture(BatchInput::new(Some(batch)), recipes))
+        {
+            Ok(batch) => batch,
+            Err(error) => return self.construction_refused(error),
+        };
+        let factory = build_client_batch_rows_selected_factory::<A, R>(Some((
             self.kernel.clone(),
-            self.recipes.as_ref(),
             batch,
             decoder,
             rows,
-        )
+        )));
+        self.contextual_in(factory, None).0
     }
     /// Atomically execute a batch with preadmitted text/blob row buffers.
     /// Result metadata consumes an output position and releases its unused buffer.
@@ -1206,12 +1765,47 @@ impl SqlClient {
         } } }
     }
 
+    /// Exact upfront outer and cursor work-frame demand for [`SqlClient::batch_bytes_into_rows_atomic_with_frames`].
+    #[must_use]
+    pub fn batch_bytes_into_rows_atomic_frame_demand<R: Send + Sync + 'static>()
+    -> PreparedSqlFrameDemand {
+        let factory = build_client_batch_bytes_with_frames_factory::<R>(None);
+        let outer_layouts = Effect::<
+            PreparedSqlRows<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>,
+            SqlError,
+            R,
+        >::stored_exit_future_with_context_layouts(&factory);
+        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchBytesDestination>);
+        PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts)
+    }
+
+    /// Exact upfront recipe-pool demand for [`SqlClient::batch_bytes_into_rows_atomic_with_frames`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn batch_bytes_into_rows_atomic_recipe_demand<R: Send + Sync + 'static>()
+    -> Result<PreparedSqlRecipeDemand, MemoryError> {
+        let factory = build_client_batch_bytes_with_frames_factory::<R>(None);
+        recipe_demand_with_capture(&factory, Layout::new::<BatchInput>())
+    }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::batch_bytes_into_rows_atomic`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn batch_bytes_into_rows_atomic_demand<R: Send + Sync + 'static>()
+    -> Result<PreparedSqlOperationDemand, MemoryError> {
+        let factory = build_client_batch_bytes_selected_factory::<R>(None);
+        operation_demand_with_capture::<
+            PreparedSqlRows<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>,
+            R,
+            _,
+            _,
+        >(&factory, Layout::new::<BatchInput>())
+    }
+
     /// Construct the atomic text/blob batch with its outer future and
     /// completion in selected run frames, returning their exact layouts.
-    #[expect(
-        clippy::result_large_err,
-        reason = "retains owned SQL diagnostics without an extra heap allocation"
-    )]
     pub fn batch_bytes_into_rows_atomic_with_frames<R: Send + Sync + 'static>(
         &self,
         batch: PreparedSqlBatch,
@@ -1220,81 +1814,19 @@ impl SqlClient {
         rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>>,
         buffers: Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
     ) -> PreparedSqlBatchEffect<effect::memory::BufferLease<'static>, R> {
-        let client = self.clone();
-        let recipes = self.recipes.as_ref();
-        let batch = reserve_sql_capture(BatchInput::new(Some(batch)), recipes);
-        let refusal = batch.as_ref().err().copied();
-        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchBytesDestination>);
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let client = client.clone();
-            let batch = batch
-                .as_ref()
-                .map_err(|error| *error)
-                .and_then(SharedFrameValue::try_clone);
-            let rows = rows.clone();
-            let buffers = buffers.clone();
-            let column = column.try_clone();
-            async move {
-                let column = match column {
-                    Ok(column) => column,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let batch = match batch {
-                    Ok(batch) => batch,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                let batch = batch.value();
-                let needs_row = match batch_needs_row(batch) {
-                    Ok(needs_row) => needs_row,
-                    Err(error) => return error.into_exit(),
-                };
-                let connection =
-                    match acquire_transaction_connection(&client.kernel, cancellation).await {
-                        Ok(connection) => connection,
-                        Err(exit) => return exit,
-                    };
-                let input = (|| {
-                    let first = reserve_batch_first_row(batch, &client.kernel, Some(needs_row))?;
-                    let frames =
-                        reserve_batch_cursor(&context, batch_cursor::<R, BatchBytesDestination>)
-                            .map_err(SqlError::Memory)?;
-                    let destination = BatchBytesDestination::reserve(&rows, &buffers, column, kind)
-                        .map_err(SqlError::Memory)?;
-                    let reservation = client
-                        .kernel
-                        .reserve_optional_callback_session()
-                        .map_err(SqlError::Memory)?;
-                    let cleanup = client
-                        .kernel
-                        .reserve_optional_cleanup()
-                        .map_err(SqlError::Memory)?;
-                    let (batch, destination) = take_bytes_batch(batch, destination)?;
-                    Ok((frames, batch, destination, reservation, first, cleanup))
-                })();
-                let (frames, batch, destination, reservation, first, cleanup) = match input {
-                    Ok(input) => input,
-                    Err(error) => return Exit::Fail(error),
-                };
-                run_framed_batch_transaction(
-                    client.kernel,
-                    connection,
-                    frames,
-                    (batch, destination, reservation, first, cleanup),
-                    env,
-                    context,
-                    batch_cursor::<R, _>,
-                )
-                .await
-            }
+        let batch = self
+            .recipes()
+            .and_then(|recipes| reserve_sql_capture(BatchInput::new(Some(batch)), recipes));
+        let (state, refusal) = match batch {
+            Ok(batch) => (
+                Some((self.kernel.clone(), batch, column, kind, rows, buffers)),
+                None,
+            ),
+            Err(error) => (None, Some(error)),
         };
-        let (program, outer_layouts) = contextual_sql_in(recipes, factory, refusal);
+        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchBytesDestination>);
+        let factory = build_client_batch_bytes_with_frames_factory::<R>(state);
+        let (program, outer_layouts) = self.contextual_in(factory, refusal);
         (
             program,
             PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts),
@@ -1314,55 +1846,71 @@ impl SqlClient {
         SqlError,
         R,
     > {
-        batch_bytes_atomic_selected_in(
+        let batch = match self
+            .recipes()
+            .and_then(|recipes| reserve_sql_capture(BatchInput::new(Some(batch)), recipes))
+        {
+            Ok(batch) => batch,
+            Err(error) => return self.construction_refused(error),
+        };
+        let factory = build_client_batch_bytes_selected_factory::<R>(Some((
             self.kernel.clone(),
-            self.recipes.as_ref(),
             batch,
             column,
             kind,
             rows,
             buffers,
-        )
+        )));
+        self.contextual_in(factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::execute`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn execute_demand<M, S, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_execute_factory::<R>(None);
+        operation_demand_with_capture::<u64, R, _, _>(&factory, S::factory_layout())
+    }
+
     /// Execute a fresh statement factory per run, or transfer one owned statement/Result once.
     /// The service retains recipe storage; run this program with caller `RunFrames`.
     pub fn execute<M, R>(&self, statement: impl StatementSource<M>) -> Effect<u64, SqlError, R>
     where
         R: Send + Sync + 'static,
     {
-        let recipes = self.recipes.as_ref();
-        let storage = match effect! {construction;pool:recipes,on_capacity:SqlError::Memory,} {
-            Ok(storage) => storage,
-            Err(error) => {
-                return effect_fail! {pool:recipes,error:error,on_capacity:SqlError::Memory,};
-            }
+        let statement = match self
+            .recipes()
+            .and_then(|recipes| CapturedStatementFactory::capture_in_pool(recipes, statement))
+        {
+            Ok(statement) => statement,
+            Err(error) => return self.construction_refused(error),
         };
-        let factory = match storage.capture(statement.into_factory()) {
-            Ok(factory) => factory,
-            Err(error) => return Effect::construction_refused(&storage, error),
-        };
-        let kernel = self.kernel.clone();
-        effect_future! {
-            exit_with_context; storage:&storage, body: move |_, context| {
-                let kernel = kernel.clone();
-                let factory = factory.try_clone();
-                async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let factory = match factory {
-                        Ok(factory) => factory,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    run_client_execute(&kernel, factory.value(), cancellation).await
-                }
-            },
-        }
+        let factory = build_client_execute_factory::<R>(Some((self.kernel.clone(), statement)));
+        self.contextual_in(factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::query`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_demand<M, S, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_query_factory::<A, R>(None);
+        operation_demand_with_capture::<crate::PreparedSqlQueryRows<A>, R, _, _>(
+            &factory,
+            S::factory_layout(),
+        )
+    }
+
     /// Stage every native result before decoding into explicitly funded output.
     /// Both row quotas and all adapter diagnostics are admitted before provider work.
     pub fn query<M, A, R>(
@@ -1375,38 +1923,40 @@ impl SqlClient {
         A: Send + 'static,
         R: Send + Sync + 'static,
     {
-        let recipes = self.recipes.as_ref();
-        let storage = match effect! {construction;pool:recipes,on_capacity:SqlError::Memory,} {
-            Ok(storage) => storage,
-            Err(error) => {
-                return effect_fail! {pool:recipes,error:error,on_capacity:SqlError::Memory,};
-            }
-        };
-        let factory = match storage.capture(statement.into_factory()) {
-            Ok(factory) => factory,
-            Err(error) => return Effect::construction_refused(&storage, error),
+        let statement = match self
+            .recipes()
+            .and_then(|recipes| CapturedStatementFactory::capture_in_pool(recipes, statement))
+        {
+            Ok(statement) => statement,
+            Err(error) => return self.construction_refused(error),
         };
         let memory = match memory.try_clone() {
             Ok(memory) => memory,
-            Err(error) => return Effect::construction_refused(&storage, error),
+            Err(error) => return self.construction_refused(error),
         };
-        let kernel = self.kernel.clone();
-        effect_future! { exit_with_context; storage:&storage, body:move |environment,context| {
-            let kernel = kernel.clone();
-            let factory = factory.try_clone();
-            let decoder = decoder.try_clone();
-            let admission = memory.admit();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() { return Exit::Interrupted; }
-                let (factory,decoder,admission) = match (factory,decoder,admission) {
-                    (Ok(factory),Ok(decoder),Ok(admission)) => (factory,decoder,admission),
-                    (Err(error),_,_) | (_,Err(error),_) | (_,_,Err(error)) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                crate::query::run(crate::query::QueryLease::Acquire(&kernel),factory.value(),&decoder,environment,context,admission).await
-            }
-        }, }
+        let factory = build_client_query_factory::<A, R>(Some((
+            self.kernel.clone(),
+            statement,
+            decoder,
+            memory,
+        )));
+        self.contextual_in(factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::first`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn first_demand<M, S, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_first_factory::<A, R>(None);
+        operation_demand_with_capture::<Option<A>, R, _, _>(&factory, S::factory_layout())
+    }
+
     /// Decode only the first optional row; a present invalid row is never translated to `None`.
     /// Recipes use the service pool; execution requires caller-provided `RunFrames`.
     pub fn first<M, A, R>(
@@ -1418,44 +1968,33 @@ impl SqlClient {
         A: Send + 'static,
         R: Send + Sync + 'static,
     {
-        let recipes = self.recipes.as_ref();
-        let storage = match effect! {construction;pool:recipes,on_capacity:SqlError::Memory,} {
-            Ok(storage) => storage,
-            Err(error) => {
-                return effect_fail! {pool:recipes,error:error,on_capacity:SqlError::Memory,};
-            }
+        let statement = match self
+            .recipes()
+            .and_then(|recipes| CapturedStatementFactory::capture_in_pool(recipes, statement))
+        {
+            Ok(statement) => statement,
+            Err(error) => return self.construction_refused(error),
         };
-        let factory = match storage.capture(statement.into_factory()) {
-            Ok(factory) => factory,
-            Err(error) => return Effect::construction_refused(&storage, error),
-        };
-        let kernel = self.kernel.clone();
-        effect_future! {
-            exit_with_context; storage:&storage, body: move |env, context| {
-                let kernel = kernel.clone();
-                let factory = factory.try_clone();
-                let decoder = decoder.try_clone();
-                async move {
-                    {
-                        let cancellation = match context.cancellation() {
-                            Ok(cancellation) => cancellation,
-                            Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                        };
-                        if cancellation.is_requested() {
-                            return Exit::Interrupted;
-                        }
-                    }
-                    let (factory, decoder) = match (factory, decoder) {
-                        (Ok(factory), Ok(decoder)) => (factory, decoder),
-                        (Err(error), _) | (_, Err(error)) => {
-                            return Exit::Fail(SqlError::Memory(error));
-                        }
-                    };
-                    run_client_first(&kernel, factory.value(), &decoder, env, context).await
-                }
-            },
-        }
+        let factory =
+            build_client_first_factory::<A, R>(Some((self.kernel.clone(), statement, decoder)));
+        self.contextual_in(factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::first_prepared_read`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn first_prepared_read_demand<M, S, A, R>()
+    -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_first_prepared_read_factory::<A, R>(None);
+        operation_demand_with_capture::<Option<A>, R, _, _>(&factory, S::factory_layout())
+    }
+
     /// Read the first row of an explicitly selected read-only statement through
     /// a prepared cursor and synchronous borrowed projection. The cursor is
     /// retired at the first row. Use `first` for the native fetch-optional contract.
@@ -1468,77 +2007,33 @@ impl SqlClient {
         A: Send + 'static,
         R: Send + Sync + 'static,
     {
-        let kernel = self.kernel.clone();
-        let statement = Arc::new(statement.into_factory());
-        effect_future! {
-            exit_with_context; body: move |env: Arc<R>, context| {
-                let kernel = kernel.clone();
-                let statement = statement.clone();
-                let decoder = decoder.try_clone();
-                async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let decoder = match decoder { Ok(decoder) => decoder, Err(error) => return Exit::Fail(SqlError::Memory(error)), };
-                    if !decoder.has_borrowed_decoder_with_env() {
-                        return Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder));
-                    }
-                    let first = match kernel.reserve_optional_rows() {
-                        Ok(Some(reservation)) => Some(reservation),
-                        Ok(None) => return Exit::Fail(SqlError::Memory(MemoryError::UnsupportedRunContract)),
-                        Err(error) => return error.into_exit(),
-                    };
-                    let cleanup = match kernel.reserve_optional_cleanup() {
-                        Ok(Some(cleanup)) => Some(cleanup),
-                        Ok(None) => return Exit::Fail(SqlError::Memory(MemoryError::UnsupportedRunContract)),
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let reservation = match kernel.reserve_optional_session() {
-                        Ok(Some(reservation)) => reservation,
-                        Ok(None) => return Exit::Fail(SqlError::Memory(MemoryError::UnsupportedRunContract)),
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let session = match reservation.open().await {
-                        Ok(session) => session,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let work = AssertUnwindSafe(async {
+        let statement = match self
+            .recipes()
+            .and_then(|recipes| CapturedStatementFactory::capture_in_pool(recipes, statement))
+        {
+            Ok(statement) => statement,
+            Err(error) => return self.construction_refused(error),
+        };
+        let factory = build_client_first_prepared_read_factory::<A, R>(Some((
+            self.kernel.clone(),
+            statement,
+            decoder,
+        )));
+        self.contextual_in(factory, None).0
+    }
 
-                        if cancellation.is_requested() {
-                            return Exit::Interrupted;
-                        }
-                        let outcome = async {
-                            let statement = match statement() {
-                                Ok(statement) => statement,
-                                Err(error) => return error.into_exit(),
-                            };
-                            let mut cursor = match session.incremental_cursor_reserved(statement, first).await {
-                                Ok(cursor) => cursor,
-                                Err(error) => return error.into_exit(),
-                            };
-                            match cursor.next_row().await {
-                                Ok(None) => Exit::Success(None),
-                                Ok(Some(row)) => match decoder.decode_ref_with_env(&row, &env) {
-                                    Ok(value) => Exit::Success(Some(value)),
-                                    Err(error) => Exit::Fail(SqlError::Decode(error)),
-                                },
-                                Err(error) => error.into_exit(),
-                            }
-                        }.await;
-                        if matches!(&outcome, Exit::Success(_)) && cancellation.is_requested() {
-                            Exit::Interrupted
-                        } else {
-                            outcome
-                        }
-                    })
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
-                    finish_transaction_cleanup(work, None, cleanup, &session, None).await
-                }
-            },
-        }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::scalar`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn scalar_demand<M, S, T, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_scalar_factory::<T, R>(None);
+        operation_demand_with_capture::<T, R, _, _>(&factory, S::factory_layout())
     }
 
     /// Read a required scalar from ordinal zero through `SQLx` native Type/Decode.
@@ -1547,39 +2042,30 @@ impl SqlClient {
         T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
         R: Send + Sync + 'static,
     {
-        let recipes = self.recipes.as_ref();
-        let storage = match effect! {construction;pool:recipes,on_capacity:SqlError::Memory,} {
-            Ok(storage) => storage,
-            Err(error) => {
-                return effect_fail! {pool:recipes,error:error,on_capacity:SqlError::Memory,};
-            }
+        let statement = match self
+            .recipes()
+            .and_then(|recipes| CapturedStatementFactory::capture_in_pool(recipes, statement))
+        {
+            Ok(statement) => statement,
+            Err(error) => return self.construction_refused(error),
         };
-        let factory = match storage.capture(statement.into_factory()) {
-            Ok(factory) => factory,
-            Err(error) => return Effect::construction_refused(&storage, error),
-        };
-        let kernel = self.kernel.clone();
-        effect_future! {
-            exit_with_context; storage:&storage, body: move |_, context| {
-                let kernel = kernel.clone();
-                let factory = factory.try_clone();
-                async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let factory = match factory {
-                        Ok(factory) => factory,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    run_client_scalar(&kernel, factory.value(), cancellation).await
-                }
-            },
-        }
+        let factory = build_client_scalar_factory::<T, R>(Some((self.kernel.clone(), statement)));
+        self.contextual_in(factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::batch`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn batch_demand<F, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        F: Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_batch_factory::<R>(None);
+        operation_demand_with_capture::<Vec<BatchResult>, R, _, _>(&factory, Layout::new::<F>())
+    }
+
     /// Execute an ordered batch of bound statements on one lease; it is not implicitly transactional.
     /// Each statement retains its own row/result sequence, including provider-supported multi-results.
     pub fn batch<R>(
@@ -1589,38 +2075,15 @@ impl SqlClient {
     where
         R: Send + Sync + 'static,
     {
-        let kernel = self.kernel.clone();
-        let statements = Arc::new(statements);
-        effect_future! {
-            exit_with_context; body: move |_, context| {
-                let kernel = kernel.clone();
-                let statements = statements.clone();
-                async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let session = match kernel.session().await {
-                        Ok(session) => session,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let outcome = AssertUnwindSafe(run_session_batch(
-                        &session,
-                        statements.as_ref(),
-                        cancellation,
-                    ))
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
-                    let outcome = append_session_close(outcome, &session).await;
-                    drop(session);
-                    outcome
-                }
-            },
-        }
+        let statements = match self
+            .recipes()
+            .and_then(|recipes| CapturedBatchStatements::capture_in_pool(recipes, statements))
+        {
+            Ok(statements) => statements,
+            Err(error) => return self.construction_refused(error),
+        };
+        let factory = build_client_batch_factory::<R>(Some((self.kernel.clone(), statements)));
+        self.contextual_in(factory, None).0
     }
     /// Incrementally fold rows under a live private cursor; accumulator and row payloads move.
     pub fn fold_rows<M, A, S, R>(
@@ -1637,6 +2100,10 @@ impl SqlClient {
         S: Send + 'static,
         R: Send + Sync + 'static,
     {
+        let step_storage = match storage.try_clone() {
+            Ok(step_storage) => step_storage,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
         sql! {
             fold_effect;
             storage: storage, execution: execution,
@@ -1644,7 +2111,7 @@ impl SqlClient {
             statement: statement,
             decoder: decoder,
             initial: initial,
-            step: move |state, value| effect_from_result! { once; result: step(state, value), },
+            step: move |state, value| effect_from_result! { once; storage: &step_storage, result: step(state, value), },
         }
     }
     /// Fold decoded rows with Effects through the existing core Stream/Sink scope machinery.
@@ -1716,6 +2183,20 @@ impl SqlClient {
         fold_from_cursor(storage, execution, acquire, decoder, initial, step)
     }
 
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::transaction`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn transaction_demand<F, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        F: Fn(SqlTransaction) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_transaction_factory::<A, R>(None);
+        operation_demand_with_capture::<A, R, _, _>(&factory, Layout::new::<F>())
+    }
+
     /// Run a scoped transaction Effect on one exclusive native owner, preserving complete outcomes.
     /// Begin/commit/rollback and state publication are awaited without a cancellation race.
     pub fn transaction<A, R>(
@@ -1726,25 +2207,34 @@ impl SqlClient {
         A: Send + 'static,
         R: Send + Sync + 'static,
     {
-        let kernel = self.kernel.clone();
-        let body = Arc::new(body);
-        effect_future! {
-            exit_with_context; body: move |env, context| {
-            let kernel = kernel.clone();
-            let body = body.clone();
-            async move {
-                let connection = match acquire_prepared_connection_in(&kernel, &context).await {
-                    Ok(value) => value,
-                    Err(exit) => return exit,
-                };
-                let reservation = if connection.is_some() {
-                    match kernel.reserve_optional_callback_session() { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) }
-                } else { None };
-                let cleanup = match kernel.reserve_optional_cleanup() { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                run_transaction(kernel, reservation, connection, cleanup, env, context, move |transaction| body(transaction)).await
-            }
-        }, }
+        let body = match self
+            .recipes()
+            .and_then(|recipes| CapturedTransactionBody::capture_in_pool(recipes, body))
+        {
+            Ok(body) => body,
+            Err(error) => return self.construction_refused(error),
+        };
+        let factory = build_client_transaction_factory::<A, R>(Some((self.kernel.clone(), body)));
+        self.contextual_in(factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::transaction_once`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn transaction_once_demand<F, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        F: FnOnce(SqlTransaction) -> Effect<A, SqlError, R> + Send + 'static,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_transaction_once_factory::<A, R>(None);
+        operation_demand_with_capture::<A, R, _, _>(
+            &factory,
+            CapturedTransactionOnceBody::<A, R>::capture_layout::<F>(),
+        )
+    }
+
     /// Transfer one transaction callback and its non-Clone captures into this execution.
     /// Reuse reports consumption before acquiring a connection; reusable transaction
     /// descriptions use `transaction` with a fresh body factory.
@@ -1752,38 +2242,34 @@ impl SqlClient {
         &self,
         body: impl FnOnce(SqlTransaction) -> Effect<A, SqlError, R> + Send + 'static,
     ) -> Effect<A, SqlError, R> {
-        let client = self.clone();
-        let body = Arc::new(Mutex::new(Some(body)));
-        effect_future! {
-            exit_with_context; body: move |env, context| {
-            let client = client.clone();
-            let body = body.clone();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                if client.kernel.early_checkout_configured() {
-                    let input = match crate::try_prepared_lock(&body) { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                    if input.is_none() { return Exit::Fail(SqlError::Consumed); }
-                }
-                let connection = match acquire_prepared_connection(&client.kernel, cancellation).await { Ok(value) => value, Err(exit) => return exit };
-                let reservation = if connection.is_some() {
-                    match client.kernel.reserve_optional_callback_session() { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) }
-                } else { None };
-                let cleanup = match client.kernel.reserve_optional_cleanup() { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                let body = if connection.is_some() {
-                    match crate::try_prepared_lock(&body) { Ok(mut value) => value.take(), Err(error) => return Exit::Fail(SqlError::Memory(error)) }
-                } else {
-                    body.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-                };
-                let Some(body) = body else {
-                    return Exit::Fail(SqlError::Consumed);
-                };
-                run_transaction(client.kernel, reservation, connection, cleanup, env, context, body).await
-            }
-        }, }
+        let body = match self
+            .recipes()
+            .and_then(|recipes| CapturedTransactionOnceBody::capture_in_pool(recipes, body))
+        {
+            Ok(body) => body,
+            Err(error) => return self.construction_refused(error),
+        };
+        let factory =
+            build_client_transaction_once_factory::<A, R>(Some((self.kernel.clone(), body)));
+        self.contextual_in(factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::with_owned_session`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn with_owned_session_demand<Acquire, Body, A, R>()
+    -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        Acquire: Fn() -> Result<sqlx::TursoConnection, SqlError> + Send + Sync + 'static,
+        Body: Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_owned_session_factory::<A, R>(None);
+        operation_demand_with_capture::<A, R, _, _>(&factory, Layout::new::<(Acquire, Body)>())
+    }
+
     /// Scope a transferred `SQLx`/native connection. Borrowed native transactions use `SqlKernel::with_borrowed`.
     /// Repeated runs require a fresh owner factory; transferred owners are finalized exactly once.
     pub fn with_owned_session<A, R>(
@@ -1795,32 +2281,15 @@ impl SqlClient {
         A: Send + 'static,
         R: Send + Sync + 'static,
     {
-        let acquire = Arc::new(acquire);
-        let body = Arc::new(body);
-        effect_future! {
-            exit_with_context; body: move |env, context| {
-            let acquire = acquire.clone();
-            let body = body.clone();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let session = match acquire() {
-                    Ok(connection) => NativeSession::adopt(connection),
-                    Err(error) => return error.into_exit(),
-                };
-                let outcome = match catch_unwind(AssertUnwindSafe(|| {
-                    body(SqlSession {
-                        session: session.clone(),
-                    })
-                })) {
-                    Ok(program) => effect::effect! { run_in_context; context: context, program: program, environment: env, }.await,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                };
-                append_session_close(outcome, &session).await
-            }
-        }, }
+        let captured = match self
+            .recipes()
+            .and_then(|recipes| CapturedOwnedSession::capture_in_pool(recipes, acquire, body))
+        {
+            Ok(captured) => captured,
+            Err(error) => return self.construction_refused(error),
+        };
+        let factory = build_client_owned_session_factory::<A, R>(Some(captured));
+        self.contextual_in(factory, None).0
     }
 }
 
@@ -1880,6 +2349,19 @@ pub struct SqlTransaction {
     session: NativeSession,
 }
 impl SqlSession {
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlSession::execute`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn execute_demand<M, S, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_session_execute_factory::<R>(None);
+        operation_demand_with_capture::<u64, R, _, _>(&factory, S::factory_layout())
+    }
+
     /// Execute a fresh native statement through this scoped owner.
     pub fn execute<M, R: Send + Sync + 'static>(
         &self,
@@ -1893,6 +2375,18 @@ impl SqlTransaction {
     /// Internal construction for a migration assessment already owning a native transaction.
     pub(crate) const fn from_native(session: NativeSession) -> Self {
         Self { session }
+    }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlTransaction::execute`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn execute_demand<M, S, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_session_execute_factory::<R>(None);
+        operation_demand_with_capture::<u64, R, _, _>(&factory, S::factory_layout())
     }
     /// Execute on this transaction frame, without reacquiring the pool.
     pub fn execute<M, R: Send + Sync + 'static>(
@@ -1910,6 +2404,22 @@ impl SqlTransaction {
     ) -> Effect<u64, SqlError, R> {
         sql! { execute; client: self, storage: storage, statement: one_statement(statement), }
     }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlTransaction::query`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_demand<M, S, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_session_query_factory::<A, R>(None);
+        operation_demand_with_capture::<crate::PreparedSqlQueryRows<A>, R, _, _>(
+            &factory,
+            S::factory_layout(),
+        )
+    }
     /// Query decoded rows on the current frame with the original environment for validations.
     pub fn query<M, A: Send + 'static, R: Send + Sync + 'static>(
         &self,
@@ -1923,11 +2433,12 @@ impl SqlTransaction {
     /// Execute on a nested savepoint with an independently admitted output.
     pub fn query_into_rows_atomic<M, A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         statement: impl StatementSource<M>,
         decoder: RowDecoder<A, R>,
         rows: Arc<PreparedSqlRowsPool<A>>,
     ) -> Effect<PreparedSqlRows<A>, SqlError, R> {
-        self.query_into_rows_atomic_selected(statement, decoder, rows)
+        self.query_into_rows_atomic_selected(storage, statement, decoder, rows)
     }
 
     /// Transfer an existing transaction handle into a one-use prepared savepoint query.
@@ -1955,10 +2466,54 @@ impl SqlTransaction {
         } }
     }
 
+    /// Exact upfront outer and cursor work-frame demand for [`SqlTransaction::query_into_rows_atomic_with_frames`].
+    #[must_use]
+    pub fn query_into_rows_atomic_frame_demand<A: Send + 'static, R: Send + Sync + 'static>()
+    -> PreparedSqlFrameDemand {
+        let factory = build_tx_query_rows_with_frames_factory::<A, R>(None);
+        let outer_layouts =
+            Effect::<PreparedSqlRows<A>, SqlError, R>::stored_exit_future_with_context_layouts(
+                &factory,
+            );
+        let cursor_layouts = query_cursor_layouts(query_cursor::<R, RowsDestination<A, R>>);
+        PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts)
+    }
+
+    /// Exact upfront recipe-pool demand for [`SqlTransaction::query_into_rows_atomic_with_frames`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_into_rows_atomic_recipe_demand<M, S, A, R>()
+    -> Result<PreparedSqlRecipeDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_tx_query_rows_with_frames_factory::<A, R>(None);
+        recipe_demand_with_capture(&factory, S::factory_layout())
+    }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlTransaction::query_into_rows_atomic`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_into_rows_atomic_demand<M, S, A, R>()
+    -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_tx_query_rows_selected_factory::<A, R>(None);
+        operation_demand_with_capture::<PreparedSqlRows<A>, R, _, _>(&factory, S::factory_layout())
+    }
+
     /// Construct the nested query with outer and cursor futures in selected
     /// run frames, returning their exact layouts.
     pub fn query_into_rows_atomic_with_frames<M, A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         statement: impl StatementSource<M>,
         decoder: RowDecoder<A, R>,
         rows: Arc<PreparedSqlRowsPool<A>>,
@@ -1966,97 +2521,14 @@ impl SqlTransaction {
         Effect<PreparedSqlRows<A>, SqlError, R>,
         PreparedSqlFrameDemand,
     ) {
-        let transaction = self.clone();
-        let statement = Arc::new(statement.into_factory());
-        let cursor_layouts = query_cursor_layouts(query_cursor::<R, RowsDestination<A, R>>);
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let selected_session = match context.cancellation() {
-                Ok(cancellation) => {
-                    if transaction.session.is_prepared() {
-                        (!cancellation.is_requested() && decoder.has_borrowed_decoder_with_env())
-                            .then(|| transaction.session.try_clone_prepared())
-                    } else {
-                        Some(Ok(transaction.session.clone()))
-                    }
-                }
-                Err(error) => Some(Err(error)),
-            };
-            let statement = statement.clone();
-            let decoder = decoder.try_clone();
-            let rows = rows.clone();
-            async move {
-                match AssertUnwindSafe(async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let decoder = match decoder {
-                        Ok(decoder) => decoder,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if !decoder.has_borrowed_decoder_with_env() {
-                        return Exit::Fail(SqlError::Decode(
-                            crate::RowError::MissingBorrowedDecoder,
-                        ));
-                    }
-                    let session = match selected_session {
-                        Some(Ok(session)) => session,
-                        Some(Err(error)) => return Exit::Fail(SqlError::Memory(error)),
-                        None => return Exit::Interrupted,
-                    };
-                    let first = match session.reserve_optional_rows() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let cursor_frames = match reserve_query_cursor(
-                        &context,
-                        query_cursor::<R, RowsDestination<A, R>>,
-                    ) {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let builder = match rows.reserve() {
-                        Ok(builder) => builder,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let cleanup = match session.reserve_optional_cleanup() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let reservation = match session.reserve_savepoint() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let statement = match statement() {
-                        Ok(statement) => statement,
-                        Err(error) => return error.into_exit(),
-                    };
-                    run_savepoint_async(
-                        session,
-                        reservation,
-                        cleanup,
-                        env,
-                        context,
-                        move |tx, env, _| async move {
-                            let input =
-                                rows_cursor_input(tx.session, statement, builder, decoder, first);
-                            cursor_frames.run(input, env, query_cursor::<R, _>).await
-                        },
-                    )
-                    .await
-                })
-                .catch_unwind()
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                }
-            }
+        let statement = CapturedStatementFactory::capture(storage, statement);
+        let (state, refusal) = match statement {
+            Ok(statement) => (Some((self.clone(), statement, decoder, rows)), None),
+            Err(error) => (None, Some(error)),
         };
-        let (program, outer_layouts) = contextual_sql(factory, true);
+        let cursor_layouts = query_cursor_layouts(query_cursor::<R, RowsDestination<A, R>>);
+        let factory = build_tx_query_rows_with_frames_factory::<A, R>(state);
+        let (program, outer_layouts) = contextual_sql_with_storage(storage, factory, refusal);
         (
             program,
             PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts),
@@ -2066,104 +2538,34 @@ impl SqlTransaction {
     /// Assemble a typed query inside the existing transaction with its prepared cursor admission.
     fn query_into_rows_atomic_selected<M, A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         statement: impl StatementSource<M>,
         decoder: RowDecoder<A, R>,
         rows: Arc<PreparedSqlRowsPool<A>>,
     ) -> Effect<PreparedSqlRows<A>, SqlError, R> {
-        let transaction = self.clone();
-        let statement = Arc::new(statement.into_factory());
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let selected_session = match context.cancellation() {
-                Ok(cancellation) => {
-                    if transaction.session.is_prepared() {
-                        (!cancellation.is_requested() && decoder.has_borrowed_decoder_with_env())
-                            .then(|| transaction.session.try_clone_prepared())
-                    } else {
-                        Some(Ok(transaction.session.clone()))
-                    }
-                }
-                Err(error) => Some(Err(error)),
-            };
-            let statement = statement.clone();
-            let decoder = decoder.try_clone();
-            let rows = rows.clone();
-            async move {
-                match AssertUnwindSafe(async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let decoder = match decoder {
-                        Ok(decoder) => decoder,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if !decoder.has_borrowed_decoder_with_env() {
-                        return Exit::Fail(SqlError::Decode(
-                            crate::RowError::MissingBorrowedDecoder,
-                        ));
-                    }
-                    let session = match selected_session {
-                        Some(Ok(session)) => session,
-                        Some(Err(error)) => return Exit::Fail(SqlError::Memory(error)),
-                        None => return Exit::Interrupted,
-                    };
-                    let builder = match rows.reserve() {
-                        Ok(builder) => builder,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let first = match session.reserve_optional_rows() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let cleanup = match session.reserve_optional_cleanup() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let reservation = match session.reserve_savepoint() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let statement = match statement() {
-                        Ok(statement) => statement,
-                        Err(error) => return error.into_exit(),
-                    };
-                    run_savepoint_async(
-                        session,
-                        reservation,
-                        cleanup,
-                        env,
-                        context,
-                        move |tx, env, context| {
-                            let input =
-                                rows_cursor_input(tx.session, statement, builder, decoder, first);
-                            query_cursor(input, env, context)
-                        },
-                    )
-                    .await
-                })
-                .catch_unwind()
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                }
-            }
+        let statement = match CapturedStatementFactory::capture(storage, statement) {
+            Ok(statement) => statement,
+            Err(error) => return Effect::construction_refused(storage, error),
         };
-        contextual_sql(factory, false).0
+        let factory = build_tx_query_rows_selected_factory::<A, R>(Some((
+            self.clone(),
+            statement,
+            decoder,
+            rows,
+        )));
+        contextual_sql_with_storage(storage, factory, None).0
     }
     /// Execute on a savepoint with all text/blob destinations preadmitted.
     pub fn query_bytes_into_rows_atomic<M, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         statement: impl StatementSource<M>,
         column: crate::ColumnKey,
         kind: PreparedSqlBytesKind,
         rows: Arc<PreparedSqlRowsPool<effect::memory::BufferLease<'static>>>,
         buffers: Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
     ) -> Effect<PreparedSqlRows<effect::memory::BufferLease<'static>>, SqlError, R> {
-        self.query_bytes_into_rows_atomic_selected(statement, column, kind, rows, buffers)
+        self.query_bytes_into_rows_atomic_selected(storage, statement, column, kind, rows, buffers)
     }
 
     /// Transfer an existing transaction handle into a one-use prepared savepoint
@@ -2194,10 +2596,58 @@ impl SqlTransaction {
         } }
     }
 
+    /// Exact upfront outer and cursor work-frame demand for [`SqlTransaction::query_bytes_into_rows_atomic_with_frames`].
+    #[must_use]
+    pub fn query_bytes_into_rows_atomic_frame_demand<R: Send + Sync + 'static>()
+    -> PreparedSqlFrameDemand {
+        let factory = build_tx_query_bytes_with_frames_factory::<R>(None);
+        let outer_layouts = Effect::<
+            PreparedSqlRows<effect::memory::BufferLease<'static>>,
+            SqlError,
+            R,
+        >::stored_exit_future_with_context_layouts(&factory);
+        let cursor_layouts = query_cursor_layouts(query_cursor::<R, BytesDestination>);
+        PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts)
+    }
+
+    /// Exact upfront recipe-pool demand for [`SqlTransaction::query_bytes_into_rows_atomic_with_frames`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_bytes_into_rows_atomic_recipe_demand<M, S, R>()
+    -> Result<PreparedSqlRecipeDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_tx_query_bytes_with_frames_factory::<R>(None);
+        recipe_demand_with_capture(&factory, S::factory_layout())
+    }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlTransaction::query_bytes_into_rows_atomic`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_bytes_into_rows_atomic_demand<M, S, R>()
+    -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_tx_query_bytes_selected_factory::<R>(None);
+        operation_demand_with_capture::<
+            PreparedSqlRows<effect::memory::BufferLease<'static>>,
+            R,
+            _,
+            _,
+        >(&factory, S::factory_layout())
+    }
+
     /// Construct the nested text/blob query with outer and cursor futures in
     /// selected run frames, returning their exact layouts.
     pub fn query_bytes_into_rows_atomic_with_frames<M, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         statement: impl StatementSource<M>,
         column: crate::ColumnKey,
         kind: PreparedSqlBytesKind,
@@ -2207,99 +2657,17 @@ impl SqlTransaction {
         Effect<PreparedSqlRows<effect::memory::BufferLease<'static>>, SqlError, R>,
         PreparedSqlFrameDemand,
     ) {
-        let transaction = self.clone();
-        let statement = Arc::new(statement.into_factory());
-        let cursor_layouts = query_cursor_layouts(query_cursor::<R, BytesDestination>);
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let selected_session = match context.cancellation() {
-                Ok(cancellation) => {
-                    if transaction.session.is_prepared() {
-                        (!cancellation.is_requested())
-                            .then(|| transaction.session.try_clone_prepared())
-                    } else {
-                        Some(Ok(transaction.session.clone()))
-                    }
-                }
-                Err(error) => Some(Err(error)),
-            };
-            let statement = statement.clone();
-            let column = column.try_clone();
-            let rows = rows.clone();
-            let buffers = buffers.clone();
-            async move {
-                let column = match column {
-                    Ok(column) => column,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                match AssertUnwindSafe(async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let session = match selected_session {
-                        Some(Ok(session)) => session,
-                        Some(Err(error)) => return Exit::Fail(SqlError::Memory(error)),
-                        None => return Exit::Interrupted,
-                    };
-                    let first = match session.reserve_optional_rows() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let cursor_frames =
-                        match reserve_query_cursor(&context, query_cursor::<R, BytesDestination>) {
-                            Ok(value) => value,
-                            Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                        };
-                    let destinations = match PreparedBytesDestinations::reserve(&rows, &buffers) {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let cleanup = match session.reserve_optional_cleanup() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let reservation = match session.reserve_savepoint() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let statement = match statement() {
-                        Ok(statement) => statement,
-                        Err(error) => return error.into_exit(),
-                    };
-                    run_savepoint_async(
-                        session,
-                        reservation,
-                        cleanup,
-                        env,
-                        context,
-                        move |tx, env, _| async move {
-                            let input = QueryCursorInput {
-                                session: tx.session,
-                                statement,
-                                destinations: BytesDestination {
-                                    destinations,
-                                    column,
-                                    kind,
-                                },
-                                first,
-                            };
-                            cursor_frames.run(input, env, query_cursor::<R, _>).await
-                        },
-                    )
-                    .await
-                })
-                .catch_unwind()
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                }
-            }
+        let statement = CapturedStatementFactory::capture(storage, statement);
+        let (state, refusal) = match statement {
+            Ok(statement) => (
+                Some((self.clone(), statement, column, kind, rows, buffers)),
+                None,
+            ),
+            Err(error) => (None, Some(error)),
         };
-        let (program, outer_layouts) = contextual_sql(factory, true);
+        let cursor_layouts = query_cursor_layouts(query_cursor::<R, BytesDestination>);
+        let factory = build_tx_query_bytes_with_frames_factory::<R>(state);
+        let (program, outer_layouts) = contextual_sql_with_storage(storage, factory, refusal);
         (
             program,
             PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts),
@@ -2309,109 +2677,37 @@ impl SqlTransaction {
     /// Assemble a byte query inside the existing transaction, sharing its session through settlement.
     fn query_bytes_into_rows_atomic_selected<M, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         statement: impl StatementSource<M>,
         column: crate::ColumnKey,
         kind: PreparedSqlBytesKind,
         rows: Arc<PreparedSqlRowsPool<effect::memory::BufferLease<'static>>>,
         buffers: Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
     ) -> Effect<PreparedSqlRows<effect::memory::BufferLease<'static>>, SqlError, R> {
-        let transaction = self.clone();
-        let statement = Arc::new(statement.into_factory());
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let selected_session = match context.cancellation() {
-                Ok(cancellation) => {
-                    if transaction.session.is_prepared() {
-                        (!cancellation.is_requested())
-                            .then(|| transaction.session.try_clone_prepared())
-                    } else {
-                        Some(Ok(transaction.session.clone()))
-                    }
-                }
-                Err(error) => Some(Err(error)),
-            };
-            let statement = statement.clone();
-            let column = column.try_clone();
-            let rows = rows.clone();
-            let buffers = buffers.clone();
-            async move {
-                let column = match column {
-                    Ok(column) => column,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                match AssertUnwindSafe(async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let session = match selected_session {
-                        Some(Ok(session)) => session,
-                        Some(Err(error)) => return Exit::Fail(SqlError::Memory(error)),
-                        None => return Exit::Interrupted,
-                    };
-                    let destinations = match PreparedBytesDestinations::reserve(&rows, &buffers) {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let first = match session.reserve_optional_rows() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let cleanup = match session.reserve_optional_cleanup() {
-                        Ok(value) => value,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let reservation = match session.reserve_savepoint() {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let statement = match statement() {
-                        Ok(statement) => statement,
-                        Err(error) => return error.into_exit(),
-                    };
-                    run_savepoint_async(
-                        session,
-                        reservation,
-                        cleanup,
-                        env,
-                        context,
-                        move |tx, env, context| {
-                            let input = QueryCursorInput {
-                                session: tx.session,
-                                statement,
-                                destinations: BytesDestination {
-                                    destinations,
-                                    column,
-                                    kind,
-                                },
-                                first,
-                            };
-                            query_cursor(input, env, context)
-                        },
-                    )
-                    .await
-                })
-                .catch_unwind()
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                }
-            }
+        let statement = match CapturedStatementFactory::capture(storage, statement) {
+            Ok(statement) => statement,
+            Err(error) => return Effect::construction_refused(storage, error),
         };
-        contextual_sql(factory, false).0
+        let factory = build_tx_query_bytes_selected_factory::<R>(Some((
+            self.clone(),
+            statement,
+            column,
+            kind,
+            rows,
+            buffers,
+        )));
+        contextual_sql_with_storage(storage, factory, None).0
     }
     /// Run an owned batch on a nested savepoint; rows and result metadata both
     /// consume output item capacity.
     pub fn batch_into_rows_atomic<A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         batch: PreparedSqlBatch,
         decoder: RowDecoder<A, R>,
         rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<A>>>,
     ) -> Effect<PreparedSqlRows<PreparedSqlBatchItem<A>>, SqlError, R> {
-        self.batch_into_rows_atomic_selected(batch, decoder, rows)
+        self.batch_into_rows_atomic_selected(storage, batch, decoder, rows)
     }
 
     /// Transfer this transaction handle and a batch into a one-use prepared
@@ -2440,102 +2736,60 @@ impl SqlTransaction {
         } }
     }
 
+    /// Exact upfront outer and cursor work-frame demand for [`SqlTransaction::batch_into_rows_atomic_with_frames`].
+    #[must_use]
+    pub fn batch_into_rows_atomic_frame_demand<A: Send + 'static, R: Send + Sync + 'static>()
+    -> PreparedSqlFrameDemand {
+        let factory = build_tx_batch_rows_with_frames_factory::<A, R>(None);
+        let outer_layouts = Effect::<
+            PreparedSqlRows<PreparedSqlBatchItem<A>>,
+            SqlError,
+            R,
+        >::stored_exit_future_with_context_layouts(&factory);
+        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchRowsDestination<A, R>>);
+        PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts)
+    }
+
+    /// Exact upfront recipe-pool demand for [`SqlTransaction::batch_into_rows_atomic_with_frames`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn batch_into_rows_atomic_recipe_demand<A: Send + 'static, R: Send + Sync + 'static>()
+    -> Result<PreparedSqlRecipeDemand, MemoryError> {
+        let factory = build_tx_batch_rows_with_frames_factory::<A, R>(None);
+        recipe_demand_with_capture(&factory, Layout::new::<BatchInput>())
+    }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlTransaction::batch_into_rows_atomic`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn batch_into_rows_atomic_demand<A: Send + 'static, R: Send + Sync + 'static>()
+    -> Result<PreparedSqlOperationDemand, MemoryError> {
+        let factory = build_tx_batch_rows_selected_factory::<A, R>(None);
+        operation_demand_with_capture::<PreparedSqlRows<PreparedSqlBatchItem<A>>, R, _, _>(
+            &factory,
+            Layout::new::<BatchInput>(),
+        )
+    }
+
     /// Construct the nested atomic batch with its outer future and completion
     /// in selected run frames, returning their exact layouts.
     pub fn batch_into_rows_atomic_with_frames<A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         batch: PreparedSqlBatch,
         decoder: RowDecoder<A, R>,
         rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<A>>>,
     ) -> PreparedSqlBatchEffect<A, R> {
-        let transaction = self.clone();
-        let batch = BatchInput::new(Some(batch));
-        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchRowsDestination<A, R>>);
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            #[expect(
-                clippy::result_large_err,
-                reason = "retains owned SQL diagnostics without an extra heap allocation"
-            )]
-            let prepared = context
-                .cancellation()
-                .map_err(|error| Exit::Fail(SqlError::Memory(error)))
-                .and_then(|cancellation| {
-                    if cancellation.is_requested() {
-                        Err(Exit::Interrupted)
-                    } else if !decoder.has_borrowed_decoder_with_env() {
-                        Err(Exit::Fail(SqlError::Decode(
-                            crate::RowError::MissingBorrowedDecoder,
-                        )))
-                    } else {
-                        (|| {
-                            let needs_row = batch_needs_row(&batch).map_err(Exit::Fail)?;
-                            let session = if transaction.session.is_prepared() {
-                                Some(
-                                    transaction
-                                        .session
-                                        .try_clone_prepared()
-                                        .map_err(|error| Exit::Fail(SqlError::Memory(error)))?,
-                                )
-                            } else {
-                                None
-                            };
-                            admit_savepoint_session(session, &transaction.session, |active| {
-                                let first = if needs_row {
-                                    active.reserve_optional_rows()?
-                                } else {
-                                    None
-                                };
-                                let frames = reserve_batch_cursor(
-                                    &context,
-                                    batch_cursor::<R, BatchRowsDestination<A, R>>,
-                                )
-                                .map_err(SqlError::Memory)?;
-                                let builder = rows.reserve().map_err(SqlError::Memory)?;
-                                let cleanup = active
-                                    .reserve_optional_cleanup()
-                                    .map_err(SqlError::Memory)?;
-                                let reservation = active.reserve_savepoint()?;
-                                let (batch, builder) = take_batch_input(&batch, builder)?;
-                                Ok((frames, reservation, batch, builder, first, cleanup))
-                            })
-                            .into_failure()
-                        })()
-                    }
-                });
-            let ordinary_session =
-                (!transaction.session.is_prepared()).then(|| transaction.session.clone());
-            let decoder = decoder.try_clone();
-            async move {
-                let (session, (frames, reservation, batch, builder, first, cleanup)) =
-                    match prepared {
-                        Ok(value) => value,
-                        Err(exit) => return exit,
-                    };
-                let decoder = match decoder {
-                    Ok(decoder) => decoder,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                let Some(session) = session.or(ordinary_session) else {
-                    return Exit::Fail(SqlError::Memory(
-                        effect::memory::MemoryError::InvalidLayout,
-                    ));
-                };
-                let destination = BatchRowsDestination {
-                    rows: builder,
-                    decoder,
-                };
-                run_framed_batch_savepoint(
-                    session,
-                    frames,
-                    (batch, destination, reservation, first, cleanup),
-                    env,
-                    context,
-                    batch_cursor::<R, _>,
-                )
-                .await
-            }
+        let batch = storage.capture(BatchInput::new(Some(batch)));
+        let (state, refusal) = match batch {
+            Ok(batch) => (Some((self.clone(), batch, decoder, rows)), None),
+            Err(error) => (None, Some(error)),
         };
-        let (program, outer_layouts) = contextual_sql(factory, true);
+        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchRowsDestination<A, R>>);
+        let factory = build_tx_batch_rows_with_frames_factory::<A, R>(state);
+        let (program, outer_layouts) = contextual_sql_with_storage(storage, factory, refusal);
         (
             program,
             PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts),
@@ -2545,94 +2799,27 @@ impl SqlTransaction {
     /// Assemble the typed batch under a savepoint on the existing transaction.
     fn batch_into_rows_atomic_selected<A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         batch: PreparedSqlBatch,
         decoder: RowDecoder<A, R>,
         rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<A>>>,
     ) -> Effect<PreparedSqlRows<PreparedSqlBatchItem<A>>, SqlError, R> {
-        let transaction = self.clone();
-        let batch = BatchInput::new(Some(batch));
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            #[expect(
-                clippy::result_large_err,
-                reason = "retains owned SQL diagnostics without an extra heap allocation"
-            )]
-            let prepared = context
-                .cancellation()
-                .map_err(|error| Exit::Fail(SqlError::Memory(error)))
-                .and_then(|cancellation| {
-                    if cancellation.is_requested() {
-                        Err(Exit::Interrupted)
-                    } else if !decoder.has_borrowed_decoder_with_env() {
-                        Err(Exit::Fail(SqlError::Decode(
-                            crate::RowError::MissingBorrowedDecoder,
-                        )))
-                    } else {
-                        (|| {
-                            let (session, needs_row) =
-                                if transaction.session.is_prepared() {
-                                    let needs_row = batch_needs_row(&batch).map_err(Exit::Fail)?;
-                                    (
-                                        Some(transaction.session.try_clone_prepared().map_err(
-                                            |error| Exit::Fail(SqlError::Memory(error)),
-                                        )?),
-                                        Some(needs_row),
-                                    )
-                                } else {
-                                    (None, None)
-                                };
-                            admit_savepoint_session(session, &transaction.session, |active| {
-                                let reservation = active.reserve_savepoint()?;
-                                let input = prepare_batch_input(&batch, &rows, active, needs_row)?;
-                                Ok((reservation, input))
-                            })
-                            .into_failure()
-                        })()
-                    }
-                });
-            let ordinary_session =
-                (!transaction.session.is_prepared()).then(|| transaction.session.clone());
-            let decoder = decoder.try_clone();
-            async move {
-                let (session, (reservation, (batch, builder, first, cleanup))) = match prepared {
-                    Ok(value) => value,
-                    Err(exit) => return exit,
-                };
-                let decoder = match decoder {
-                    Ok(decoder) => decoder,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                let Some(session) = session.or(ordinary_session) else {
-                    return Exit::Fail(SqlError::Memory(
-                        effect::memory::MemoryError::InvalidLayout,
-                    ));
-                };
-                run_savepoint_async(
-                    session,
-                    reservation,
-                    cleanup,
-                    env,
-                    context,
-                    move |tx, env, context| {
-                        let input = BatchCursorInput {
-                            session: tx.session,
-                            batch,
-                            destination: BatchRowsDestination {
-                                rows: builder,
-                                decoder,
-                            },
-                            first,
-                        };
-                        batch_cursor(input, env, context)
-                    },
-                )
-                .await
-            }
+        let batch = match storage.capture(BatchInput::new(Some(batch))) {
+            Ok(batch) => batch,
+            Err(error) => return Effect::construction_refused(storage, error),
         };
-        contextual_sql(factory, false).0
+        let factory = build_tx_batch_rows_selected_factory::<A, R>(Some((
+            self.clone(),
+            batch,
+            decoder,
+            rows,
+        )));
+        contextual_sql_with_storage(storage, factory, None).0
     }
     /// Execute a batch on a savepoint with preadmitted text/blob row buffers.
     pub fn batch_bytes_into_rows_atomic<R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         batch: PreparedSqlBatch,
         column: crate::ColumnKey,
         kind: PreparedSqlBytesKind,
@@ -2643,7 +2830,7 @@ impl SqlTransaction {
         SqlError,
         R,
     > {
-        self.batch_bytes_into_rows_atomic_selected(batch, column, kind, rows, buffers)
+        self.batch_bytes_into_rows_atomic_selected(storage, batch, column, kind, rows, buffers)
     }
 
     /// Transfer this transaction handle and a batch into a one-use prepared
@@ -2673,110 +2860,77 @@ impl SqlTransaction {
         } }
     }
 
+    /// Exact upfront outer and cursor work-frame demand for [`SqlTransaction::batch_bytes_into_rows_atomic_with_frames`].
+    #[must_use]
+    pub fn batch_bytes_into_rows_atomic_frame_demand<R: Send + Sync + 'static>()
+    -> PreparedSqlFrameDemand {
+        let factory = build_tx_batch_bytes_with_frames_factory::<R>(None);
+        let outer_layouts = Effect::<
+            PreparedSqlRows<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>,
+            SqlError,
+            R,
+        >::stored_exit_future_with_context_layouts(&factory);
+        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchBytesDestination>);
+        PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts)
+    }
+
+    /// Exact upfront recipe-pool demand for [`SqlTransaction::batch_bytes_into_rows_atomic_with_frames`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn batch_bytes_into_rows_atomic_recipe_demand<R: Send + Sync + 'static>()
+    -> Result<PreparedSqlRecipeDemand, MemoryError> {
+        let factory = build_tx_batch_bytes_with_frames_factory::<R>(None);
+        recipe_demand_with_capture(&factory, Layout::new::<BatchInput>())
+    }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlTransaction::batch_bytes_into_rows_atomic`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn batch_bytes_into_rows_atomic_demand<R: Send + Sync + 'static>()
+    -> Result<PreparedSqlOperationDemand, MemoryError> {
+        let factory = build_tx_batch_bytes_selected_factory::<R>(None);
+        operation_demand_with_capture::<
+            PreparedSqlRows<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>,
+            R,
+            _,
+            _,
+        >(&factory, Layout::new::<BatchInput>())
+    }
+
     /// Construct the nested text/blob batch with its outer future and
     /// completion in selected run frames, returning their exact layouts.
-    #[expect(
-        clippy::result_large_err,
-        reason = "retains owned SQL diagnostics without an extra heap allocation"
-    )]
     pub fn batch_bytes_into_rows_atomic_with_frames<R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         batch: PreparedSqlBatch,
         column: crate::ColumnKey,
         kind: PreparedSqlBytesKind,
         rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>>,
         buffers: Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
     ) -> PreparedSqlBatchEffect<effect::memory::BufferLease<'static>, R> {
-        let transaction = self.clone();
-        let batch = BatchInput::new(Some(batch));
-        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchBytesDestination>);
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let prepared = context
-                .cancellation()
-                .map_err(|error| Exit::Fail(SqlError::Memory(error)))
-                .and_then(|cancellation| {
-                    if cancellation.is_requested() {
-                        Err(Exit::Interrupted)
-                    } else {
-                        (|| {
-                            let needs_row = batch_needs_row(&batch).map_err(Exit::Fail)?;
-                            let session = if transaction.session.is_prepared() {
-                                Some(
-                                    transaction
-                                        .session
-                                        .try_clone_prepared()
-                                        .map_err(|error| Exit::Fail(SqlError::Memory(error)))?,
-                                )
-                            } else {
-                                None
-                            };
-                            admit_savepoint_session(session, &transaction.session, |active| {
-                                let first = if needs_row {
-                                    active.reserve_optional_rows()?
-                                } else {
-                                    None
-                                };
-                                let frames = reserve_batch_cursor(
-                                    &context,
-                                    batch_cursor::<R, BatchBytesDestination>,
-                                )
-                                .map_err(SqlError::Memory)?;
-                                let reservation = active.reserve_savepoint()?;
-                                let destination = BatchBytesDestination::reserve(
-                                    &rows,
-                                    &buffers,
-                                    column.try_clone().map_err(SqlError::Memory)?,
-                                    kind,
-                                )
-                                .map_err(SqlError::Memory)?;
-                                let cleanup = active
-                                    .reserve_optional_cleanup()
-                                    .map_err(SqlError::Memory)?;
-                                let (batch, destination) = take_bytes_batch(&batch, destination)?;
-                                Ok((frames, reservation, batch, destination, first, cleanup))
-                            })
-                            .into_failure()
-                        })()
-                    }
-                });
-            let ordinary_session =
-                (!transaction.session.is_prepared()).then(|| transaction.session.clone());
-            async move {
-                let (session, (frames, reservation, batch, destination, first, cleanup)) =
-                    match prepared {
-                        Ok(value) => value,
-                        Err(exit) => return exit,
-                    };
-                let Some(session) = session.or(ordinary_session) else {
-                    return Exit::Fail(SqlError::Memory(
-                        effect::memory::MemoryError::InvalidLayout,
-                    ));
-                };
-                run_framed_batch_savepoint(
-                    session,
-                    frames,
-                    (batch, destination, reservation, first, cleanup),
-                    env,
-                    context,
-                    batch_cursor::<R, _>,
-                )
-                .await
-            }
+        let batch = storage.capture(BatchInput::new(Some(batch)));
+        let (state, refusal) = match batch {
+            Ok(batch) => (
+                Some((self.clone(), batch, column, kind, rows, buffers)),
+                None,
+            ),
+            Err(error) => (None, Some(error)),
         };
-        let (program, outer_layouts) = contextual_sql(factory, true);
+        let cursor_layouts = batch_cursor_layouts(batch_cursor::<R, BatchBytesDestination>);
+        let factory = build_tx_batch_bytes_with_frames_factory::<R>(state);
+        let (program, outer_layouts) = contextual_sql_with_storage(storage, factory, refusal);
         (
             program,
             PreparedSqlFrameDemand::new(outer_layouts, cursor_layouts),
         )
     }
 
-    #[expect(
-        clippy::result_large_err,
-        reason = "retains owned SQL diagnostics without an extra heap allocation"
-    )]
     /// Assemble the byte batch under a savepoint with the existing transaction's visibility.
     fn batch_bytes_into_rows_atomic_selected<R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         batch: PreparedSqlBatch,
         column: crate::ColumnKey,
         kind: PreparedSqlBytesKind,
@@ -2787,208 +2941,157 @@ impl SqlTransaction {
         SqlError,
         R,
     > {
-        let transaction = self.clone();
-        let batch = BatchInput::new(Some(batch));
-        let factory = move |env: Arc<R>, context: NativeContext| {
-            let prepared = context
-                .cancellation()
-                .map_err(|error| Exit::Fail(SqlError::Memory(error)))
-                .and_then(|cancellation| {
-                    if cancellation.is_requested() {
-                        Err(Exit::Interrupted)
-                    } else {
-                        (|| {
-                            let (session, needs_row) =
-                                if transaction.session.is_prepared() {
-                                    let needs_row = batch_needs_row(&batch).map_err(Exit::Fail)?;
-                                    (
-                                        Some(transaction.session.try_clone_prepared().map_err(
-                                            |error| Exit::Fail(SqlError::Memory(error)),
-                                        )?),
-                                        Some(needs_row),
-                                    )
-                                } else {
-                                    (None, None)
-                                };
-                            admit_savepoint_session(session, &transaction.session, |active| {
-                                let reservation = active.reserve_savepoint()?;
-                                let destination = BatchBytesDestination::reserve(
-                                    &rows,
-                                    &buffers,
-                                    column.try_clone().map_err(SqlError::Memory)?,
-                                    kind,
-                                )
-                                .map_err(SqlError::Memory)?;
-                                let first =
-                                    if needs_row.map_or_else(|| batch_needs_row(&batch), Ok)? {
-                                        active.reserve_optional_rows()?
-                                    } else {
-                                        None
-                                    };
-                                let cleanup = active
-                                    .reserve_optional_cleanup()
-                                    .map_err(SqlError::Memory)?;
-                                let (batch, destination) = take_bytes_batch(&batch, destination)?;
-                                Ok((reservation, batch, destination, first, cleanup))
-                            })
-                            .into_failure()
-                        })()
-                    }
-                });
-            let ordinary_session =
-                (!transaction.session.is_prepared()).then(|| transaction.session.clone());
-            async move {
-                let (session, (reservation, batch, destination, first, cleanup)) = match prepared {
-                    Ok(value) => value,
-                    Err(exit) => return exit,
-                };
-                let Some(session) = session.or(ordinary_session) else {
-                    return Exit::Fail(SqlError::Memory(
-                        effect::memory::MemoryError::InvalidLayout,
-                    ));
-                };
-                run_savepoint_async(
-                    session,
-                    reservation,
-                    cleanup,
-                    env,
-                    context,
-                    move |tx, env, context| {
-                        let input = BatchCursorInput {
-                            session: tx.session,
-                            batch,
-                            destination,
-                            first,
-                        };
-                        batch_cursor(input, env, context)
-                    },
-                )
-                .await
-            }
+        let batch = match storage.capture(BatchInput::new(Some(batch))) {
+            Ok(batch) => batch,
+            Err(error) => return Effect::construction_refused(storage, error),
         };
-        contextual_sql(factory, false).0
+        let factory = build_tx_batch_bytes_selected_factory::<R>(Some((
+            self.clone(),
+            batch,
+            column,
+            kind,
+            rows,
+            buffers,
+        )));
+        contextual_sql_with_storage(storage, factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlTransaction::savepoint`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn savepoint_demand<F, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        F: Fn(Self) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_tx_savepoint_factory::<A, R>(None);
+        operation_demand_with_capture::<A, R, _, _>(&factory, Layout::new::<F>())
+    }
+
     /// Run a nested savepoint and join rollback/release on any body failure.
     pub fn savepoint<A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         body: impl Fn(Self) -> Effect<A, SqlError, R> + Send + Sync + 'static,
     ) -> Effect<A, SqlError, R> {
-        let session = self.session.clone();
-        let body = Arc::new(body);
-        effect_future! {
-            exit_with_context; body: move |env, context| {
-            let session = session.try_clone_prepared();
-            let body = body.clone();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() { return Exit::Interrupted; }
-                let session = match session {
-                    Ok(session) => session,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                let reservation = if session.is_prepared() {
-                    match session.reserve_savepoint_wait().await { Ok(value) => value, Err(error) => return error.into_exit() }
-                } else { None };
-                if reservation.is_some() && cancellation.is_requested() { return Exit::Interrupted; }
-                let cleanup = match session.reserve_optional_cleanup() { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                run_savepoint(session, reservation, cleanup, env, context, move |tx| body(tx)).await
-            }
-        }, }
+        let body = match CapturedTransactionBody::capture(storage, body) {
+            Ok(body) => body,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let factory = build_tx_savepoint_factory::<A, R>(Some((self.session.clone(), body)));
+        contextual_sql_with_storage(storage, factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlTransaction::savepoint_once`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn savepoint_once_demand<F, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        F: FnOnce(Self) -> Effect<A, SqlError, R> + Send + 'static,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_tx_savepoint_once_factory::<A, R>(None);
+        operation_demand_with_capture::<A, R, _, _>(
+            &factory,
+            CapturedTransactionOnceBody::<A, R>::capture_layout::<F>(),
+        )
+    }
+
     /// Transfer one savepoint callback and its captures without a hidden Clone requirement.
     /// Its one-use ownership delegates the same checked frame and settlement path.
     pub fn savepoint_once<A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         body: impl FnOnce(Self) -> Effect<A, SqlError, R> + Send + 'static,
     ) -> Effect<A, SqlError, R> {
-        let session = self.session.clone();
-        let body = Arc::new(Mutex::new(Some(body)));
-        effect_future! {
-            exit_with_context; body: move |env, context| {
-            let session = match context.cancellation() {
-                Err(error) => Exit::Fail(SqlError::Memory(error)),
-                Ok(cancellation) if session.is_prepared() => {
-                    if cancellation.is_requested() {
-                        Exit::Interrupted
-                    } else {
-                        match crate::try_prepared_lock(&body) {
-                            Ok(input) if input.is_none() => Exit::Fail(SqlError::Consumed),
-                            Ok(_) => match session.try_clone_prepared() {
-                                Ok(session) => Exit::Success(session),
-                                Err(error) => Exit::Fail(SqlError::Memory(error)),
-                            },
-                            Err(error) => Exit::Fail(SqlError::Memory(error)),
-                        }
-                    }
-                }
-                Ok(_) => Exit::Success(session.clone()),
-            };
-            let body = body.clone();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let session = match session.into_failure() { Ok(session) => session, Err(exit) => return exit };
-                let reservation = if session.is_prepared() {
-                    match session.reserve_savepoint_wait().await { Ok(value) => value, Err(error) => return error.into_exit() }
-                } else { None };
-                if reservation.is_some() && cancellation.is_requested() { return Exit::Interrupted; }
-                let cleanup = match session.reserve_optional_cleanup() { Ok(value) => value, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                let body = if session.is_prepared() {
-                    match crate::try_prepared_lock(&body) { Ok(mut value) => value.take(), Err(error) => return Exit::Fail(SqlError::Memory(error)) }
-                } else {
-                    body.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-                };
-                let Some(body) = body else {
-                    return Exit::Fail(SqlError::Consumed);
-                };
-                run_savepoint(session, reservation, cleanup, env, context, body).await
-            }
-        }, }
+        let body = match CapturedTransactionOnceBody::capture(storage, body) {
+            Ok(body) => body,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let factory = build_tx_savepoint_once_factory::<A, R>(Some((self.session.clone(), body)));
+        contextual_sql_with_storage(storage, factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlTransaction::native`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn native_demand<F, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        F: for<'a> Fn(&'a mut sqlx::TursoConnection) -> crate::NativeFuture<'a, A>
+            + Send
+            + Sync
+            + 'static,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_session_native_factory::<A, R>(None);
+        operation_demand_with_capture::<A, R, _, _>(&factory, Layout::new::<F>())
+    }
+
     /// Borrow the native frame only within a checked async callback; no unrestricted handle escapes.
     pub fn native<A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         body: impl for<'a> Fn(&'a mut sqlx::TursoConnection) -> crate::NativeFuture<'a, A>
         + Send
         + Sync
         + 'static,
     ) -> Effect<A, SqlError, R> {
-        session_native(self.session.clone(), body)
+        session_native(self.session.clone(), storage, body)
     }
 }
 
 /// Environment-selected SQL operations used directly inside `sql_with!/effect`! bodies.
 pub struct Sql;
 impl Sql {
+    /// Exact upfront work-frame and recipe-frame demand for [`Sql::execute`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn execute_demand<M, S, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        R: HasSqlClient + Send + Sync + 'static,
+    {
+        let factory = build_sql_execute_factory::<R>(None);
+        operation_demand_with_capture::<u64, R, _, _>(&factory, S::factory_layout())
+    }
+
     /// Execute a factory or transferred statement/Result in the selected client's independent session.
     pub fn execute<M, R: HasSqlClient + Send + Sync + 'static>(
+        storage: &effect::EffectConstruction<R, SqlError>,
         statement: impl StatementSource<M>,
     ) -> Effect<u64, SqlError, R> {
-        let statement = Arc::new(statement.into_factory());
-        effect_future! {
-            exit_with_context; body: move |environment: Arc<R>, context| {
-                let statement = statement.clone();
-                async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let kernel = match catch_unwind(AssertUnwindSafe(|| {
-                        environment.sql_client().kernel.clone()
-                    })) {
-                        Ok(kernel) => kernel,
-                        Err(panic) => return Exit::Die(Defect::from_panic(panic)),
-                    };
-                    run_client_execute(&kernel, statement.as_ref(), cancellation).await
-                }
-            },
-        }
+        let statement = match CapturedStatementFactory::capture(storage, statement) {
+            Ok(statement) => statement,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let factory = build_sql_execute_factory::<R>(Some(statement));
+        contextual_sql_with_storage(storage, factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`Sql::query`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_demand<M, S, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: HasSqlClient + Send + Sync + 'static,
+    {
+        let factory = build_sql_query_factory::<A, R>(None);
+        operation_demand_with_capture::<crate::PreparedSqlQueryRows<A>, R, _, _>(
+            &factory,
+            S::factory_layout(),
+        )
+    }
+
     /// Decode a fresh or transferred statement using the selected client and original R.
     pub fn query<M, A: Send + 'static, R: HasSqlClient + Send + Sync + 'static>(
         statement: impl StatementSource<M>,
@@ -2996,78 +3099,44 @@ impl Sql {
         memory: &crate::PreparedSqlQueryMemory<A>,
         storage: &effect::EffectConstruction<R, SqlError>,
     ) -> Effect<crate::PreparedSqlQueryRows<A>, SqlError, R> {
-        let factory = match storage.capture(statement.into_factory()) {
-            Ok(factory) => factory,
+        let statement = match CapturedStatementFactory::capture(storage, statement) {
+            Ok(statement) => statement,
             Err(error) => return Effect::construction_refused(storage, error),
         };
         let memory = match memory.try_clone() {
             Ok(memory) => memory,
             Err(error) => return Effect::construction_refused(storage, error),
         };
-        effect_future! { exit_with_context; storage:storage, body:move |environment:Arc<R>,context| {
-            let factory = factory.try_clone();
-            let decoder = decoder.try_clone();
-            let admission = memory.admit();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() { return Exit::Interrupted; }
-                let (factory,decoder,admission) = match (factory,decoder,admission) {
-                    (Ok(factory),Ok(decoder),Ok(admission)) => (factory,decoder,admission),
-                    (Err(error),_,_) | (_,Err(error),_) | (_,_,Err(error)) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                let kernel = match catch_unwind(AssertUnwindSafe(|| {
-                    environment.sql_client().kernel.clone()
-                })) {
-                    Ok(kernel) => kernel,
-                    Err(panic) => return Exit::Die(Defect::from_panic(panic)),
-                };
-                crate::query::run(
-                    crate::query::QueryLease::Acquire(&kernel),
-                    factory.value(),
-                    &decoder,
-                    environment,
-                    context,
-                    admission,
-                )
-                .await
-            }
-        }, }
+        let factory = build_sql_query_factory::<A, R>(Some((statement, decoder, memory)));
+        contextual_sql_with_storage(storage, factory, None).0
     }
+
+    /// Exact upfront work-frame and recipe-frame demand for [`Sql::first`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn first_demand<M, S, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: HasSqlClient + Send + Sync + 'static,
+    {
+        let factory = build_sql_first_factory::<A, R>(None);
+        operation_demand_with_capture::<Option<A>, R, _, _>(&factory, S::factory_layout())
+    }
+
     /// Decode one optional row from a factory or owned input; only true absence becomes `None`.
     pub fn first<M, A: Send + 'static, R: HasSqlClient + Send + Sync + 'static>(
+        storage: &effect::EffectConstruction<R, SqlError>,
         statement: impl StatementSource<M>,
         decoder: RowDecoder<A, R>,
     ) -> Effect<Option<A>, SqlError, R> {
-        let statement = Arc::new(statement.into_factory());
-        effect_future! {
-            exit_with_context; body: move |environment: Arc<R>, context| {
-                let statement = statement.clone();
-                let decoder = decoder.try_clone();
-                async move {
-                    {
-                        let cancellation = match context.cancellation() {
-                            Ok(cancellation) => cancellation,
-                            Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                        };
-                        if cancellation.is_requested() {
-                            return Exit::Interrupted;
-                        }
-                    }
-                    let decoder = match decoder {
-                        Ok(decoder) => decoder,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    let kernel = match catch_unwind(AssertUnwindSafe(|| {
-                        environment.sql_client().kernel.clone()
-                    })) {
-                        Ok(kernel) => kernel,
-                        Err(panic) => return Exit::Die(Defect::from_panic(panic)),
-                    };
-                    run_client_first(&kernel, statement.as_ref(), &decoder, environment, context)
-                        .await
-                }
-            },
-        }
+        let statement = match CapturedStatementFactory::capture(storage, statement) {
+            Ok(statement) => statement,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let factory = build_sql_first_factory::<A, R>(Some((statement, decoder)));
+        contextual_sql_with_storage(storage, factory, None).0
     }
 }
 /// Project an extracted SQL Effect into R lazily, preserving every typed failure channel.
@@ -3204,17 +3273,22 @@ fn one_statement(
     }
 }
 /// Adapt an Effect-producing body to the savepoint runner with a guarded invocation.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
 async fn run_savepoint<A: Send + 'static, R: Send + Sync + 'static>(
     session: NativeSession,
     reservation: Option<crate::kernel::SavepointReservation>,
     cleanup: Option<effect::CleanupFailures<SqlError>>,
     env: Arc<R>,
     context: NativeContext,
-    body: impl FnOnce(SqlTransaction) -> Effect<A, SqlError, R>,
+    body: impl FnOnce(SqlTransaction) -> Result<Effect<A, SqlError, R>, SqlError>,
 ) -> Exit<A, SqlError> {
     run_savepoint_async(session, reservation, cleanup, env, context, move |tx, env, context| async move {
         match catch_unwind(AssertUnwindSafe(|| body(tx))) {
-            Ok(program) => effect::effect! { run_in_context; context: context, program: program, environment: env, }.await,
+            Ok(Ok(program)) => effect::effect! { run_in_context; context: context, program: program, environment: env, }.await,
+            Ok(Err(error)) => error.into_exit(),
             Err(panic) => Exit::Die(Defect::from_panic(panic)),
         }
     }).await
@@ -3290,7 +3364,7 @@ fn reserve_savepoint_panics(
     let Some(pool) = session.prepared_panic_diagnostics() else {
         return Ok(SavepointPanics::default());
     };
-    let [begin_or_body, cursor, transition] = pool.try_reserve_group()?;
+    let [begin_or_body, cursor, transition] = pool.try_reserve_group::<SAVEPOINT_PANIC_SLOTS>()?;
     Ok(SavepointPanics {
         begin_or_body,
         cursor,
@@ -3590,6 +3664,10 @@ async fn acquire_transaction_connection<A, C: SqlCancellationProbe>(
 }
 
 /// Adapt an Effect-producing transaction body without losing defects raised during its construction.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
 async fn run_transaction<A: Send + 'static, R: Send + Sync + 'static>(
     kernel: SqlKernel,
     reservation: Option<crate::kernel::PreparedSqlCallbackSessionReservation>,
@@ -3597,11 +3675,12 @@ async fn run_transaction<A: Send + 'static, R: Send + Sync + 'static>(
     cleanup: Option<effect::CleanupFailures<SqlError>>,
     env: Arc<R>,
     context: NativeContext,
-    body: impl FnOnce(SqlTransaction) -> Effect<A, SqlError, R>,
+    body: impl FnOnce(SqlTransaction) -> Result<Effect<A, SqlError, R>, SqlError>,
 ) -> Exit<A, SqlError> {
     run_transaction_async(kernel, reservation, connection, cleanup, env, context, move |tx, env, context| async move {
         match catch_unwind(AssertUnwindSafe(|| body(tx))) {
-            Ok(program) => effect::effect! { run_in_context; context: context, program: program, environment: env, }.await,
+            Ok(Ok(program)) => effect::effect! { run_in_context; context: context, program: program, environment: env, }.await,
+            Ok(Err(error)) => error.into_exit(),
             Err(panic) => Exit::Die(Defect::from_panic(panic)),
         }
     }).await
@@ -4911,54 +4990,18 @@ where
 }
 
 /// Execute one fresh statement on a scoped frame with cooperative cancellation at boundaries.
+/// Execute one statement factory on a scoped session or transaction frame.
 fn session_execute<M, R: Send + Sync + 'static>(
     session: NativeSession,
     storage: &effect::EffectConstruction<R, SqlError>,
     statement: impl StatementSource<M>,
 ) -> Effect<u64, SqlError, R> {
-    // The concrete factory lives in the selected recipe frame. Construction and
-    // abandonment do not invoke it; each actual run evaluates it directly in
-    // this future only after session and nested-frame admission succeed.
-    let factory = match storage.capture(statement.into_factory()) {
+    let factory = match CapturedStatementFactory::capture(storage, statement) {
         Ok(factory) => factory,
         Err(error) => return Effect::construction_refused(storage, error),
     };
-    effect_future! {
-        exit_with_context; storage:storage, body: move |_, context| {
-            let session = session.try_clone_prepared();
-            let factory = factory.try_clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let (session, factory) = match (session, factory) {
-                    (Ok(session), Ok(factory)) => (session, factory),
-                    (Err(error), _) | (_, Err(error)) => {
-                        return Exit::Fail(SqlError::Memory(error));
-                    }
-                };
-                let statement = match catch_unwind(AssertUnwindSafe(factory.value())) {
-                    Ok(Ok(statement)) => statement,
-                    Ok(Err(error)) => return error.into_exit(),
-                    Err(panic) => return Exit::Die(Defect::from_panic(panic)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                match session.execute(statement).await {
-                    Ok(result) if !cancellation.is_requested() => {
-                        Exit::Success(result.rows_affected())
-                    }
-                    Ok(_) => Exit::Interrupted,
-                    Err(error) => error.into_exit(),
-                }
-            }
-        },
-    }
+    let factory = build_session_execute_factory::<R>(Some((session, factory)));
+    contextual_sql_with_storage(storage, factory, None).0
 }
 /// Decode rows on a transaction/session frame without opening another lease.
 fn session_query<M, A: Send + 'static, R: Send + Sync + 'static>(
@@ -4968,38 +5011,22 @@ fn session_query<M, A: Send + 'static, R: Send + Sync + 'static>(
     memory: &crate::PreparedSqlQueryMemory<A>,
     storage: &effect::EffectConstruction<R, SqlError>,
 ) -> Effect<crate::PreparedSqlQueryRows<A>, SqlError, R> {
-    let factory = match storage.capture(statement.into_factory()) {
-        Ok(factory) => factory,
-        Err(error) => return Effect::construction_refused(storage, error),
+    let factory = {
+        let statement = match CapturedStatementFactory::capture(storage, statement) {
+            Ok(statement) => statement,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let memory = match memory.try_clone() {
+            Ok(memory) => memory,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let session = match session.try_clone_prepared() {
+            Ok(session) => session,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        build_session_query_factory::<A, R>(Some((session, statement, decoder, memory)))
     };
-    let memory = match memory.try_clone() {
-        Ok(memory) => memory,
-        Err(error) => return Effect::construction_refused(storage, error),
-    };
-    let session = match session.try_clone_prepared() {
-        Ok(session) => session,
-        Err(error) => return Effect::construction_refused(storage, error),
-    };
-    effect_future! { exit_with_context; storage:storage, body:move |env:Arc<R>,context| {
-        let session = session.try_clone_prepared();
-        let factory = factory.try_clone();
-        let decoder = decoder.try_clone();
-        let admission = memory.admit();
-        async move {
-            let cancellation = match context.cancellation() {
-                Ok(cancellation) => cancellation,
-                Err(error) => return Exit::Fail(SqlError::Memory(error)),
-            };
-            if cancellation.is_requested() {
-                return Exit::Interrupted;
-            }
-            let (session,factory,decoder,admission) = match (session,factory,decoder,admission) {
-                (Ok(session),Ok(factory),Ok(decoder),Ok(admission)) => (session,factory,decoder,admission),
-                (Err(error),_,_,_) | (_,Err(error),_,_) | (_,_,Err(error),_) | (_,_,_,Err(error)) => return Exit::Fail(SqlError::Memory(error)),
-            };
-            crate::query::run(crate::query::QueryLease::Existing(&session),factory.value(),&decoder,env,context,admission).await
-        }
-    }, }
+    contextual_sql_with_storage(storage, factory, None).0
 }
 
 /// Share the core Stream/Sink adapter between independent sessions and transaction frames.
@@ -5016,12 +5043,19 @@ where
     S: Send + 'static,
     R: Send + Sync + 'static,
 {
+    let read_storage = match storage.try_clone() {
+        Ok(read_storage) => read_storage,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
     let source = stream! {
         pull: acquire,
         read: move |resource| {
-            let decoder = match decoder.try_clone() { Ok(decoder) => decoder, Err(error) => return effect_fail! { error: SqlError::Memory(error), }, };
+            let decoder = match decoder.try_clone() {
+                Ok(decoder) => decoder,
+                Err(error) => return Effect::construction_refused(&read_storage, error),
+            };
             effect_future! {
-                exit_with_context; body: move |env, context| {
+                exit_with_context; storage: &read_storage, body: move |env, context| {
                 let owner = resource.with(|owner| owner.cursor.try_clone());
                 let decoder = decoder.try_clone();
                 async move {
@@ -5054,10 +5088,11 @@ where
         },
         release: |owner| {
             effect_resource! {
-                release_exit_future;
+                release_prepared_exit_future;
                 body: move |_| async move {
-                owner.close().await
+                    owner.close().await
                 },
+                on_capacity: SqlError::Memory,
             }
         },
     };
@@ -5073,16 +5108,57 @@ where
 macro_rules! scoped_operations {
     ($handle:ty) => {
         impl $handle {
+            /// Exact upfront work-frame and recipe-frame demand for `first`.
+            ///
+            /// # Errors
+            /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+            pub fn first_demand<M, S, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+            where
+                S: StatementSource<M>,
+                A: Send + 'static,
+                R: Send + Sync + 'static,
+            {
+                let factory = build_session_first_factory::<A, R>(None);
+                operation_demand_with_capture::<Option<A>, R, _, _>(&factory, S::factory_layout())
+            }
             /// Decode only one optional native row under this frame; `NULL`/type failures remain errors.
-            pub fn first<M, A: Send + 'static, R: Send + Sync + 'static>(&self, statement: impl StatementSource<M>, decoder: RowDecoder<A, R>) -> Effect<Option<A>, SqlError, R> { session_first(self.session.clone(), statement, decoder) }
+            pub fn first<M, A: Send + 'static, R: Send + Sync + 'static>(
+                &self,
+                storage: &effect::EffectConstruction<R, SqlError>,
+                statement: impl StatementSource<M>,
+                decoder: RowDecoder<A, R>,
+            ) -> Effect<Option<A>, SqlError, R> {
+                session_first(self.session.clone(), storage, statement, decoder)
+            }
+            /// Exact upfront work-frame and recipe-frame demand for `scalar`.
+            ///
+            /// # Errors
+            /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+            pub fn scalar_demand<M, S, T, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+            where
+                S: StatementSource<M>,
+                T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+                R: Send + Sync + 'static,
+            {
+                let factory = build_session_scalar_factory::<T, R>(None);
+                operation_demand_with_capture::<T, R, _, _>(&factory, S::factory_layout())
+            }
             /// Decode a required native scalar from ordinal zero; absent rows remain `RowAbsent`.
-            pub fn scalar<M, T, R>(&self, statement: impl StatementSource<M>) -> Effect<T, SqlError, R>
+            pub fn scalar<M, T, R>(
+                &self,
+                storage: &effect::EffectConstruction<R, SqlError>,
+                statement: impl StatementSource<M>,
+            ) -> Effect<T, SqlError, R>
             where T: Send + 'static + Type<Turso>, for<'a> T: Decode<'a, Turso>, R: Send + Sync + 'static {
-                session_scalar(self.session.clone(), statement)
+                session_scalar(self.session.clone(), storage, statement)
             }
             /// Incrementally fold native rows without buffering; the enclosing scope retains the lease.
             pub fn fold_rows<M, A, S, R>(&self, storage: &effect::EffectConstruction<R,SqlError>, execution: &effect::PreparedScopedExecution<SqlError>, statement: impl StatementSource<M>, decoder: RowDecoder<A, R>, initial: impl Fn() -> S + Send + Sync + 'static, step: impl Fn(S, A) -> Result<S, SqlError> + Send + Sync + 'static) -> Effect<S, SqlError, R>
             where A: Send + 'static, S: Send + 'static, R: Send + Sync + 'static {
+                let step_storage = match storage.try_clone() {
+                    Ok(step_storage) => step_storage,
+                    Err(error) => return Effect::construction_refused(storage, error),
+                };
                 sql! {
                     fold_effect;
                     storage: storage, execution: execution,
@@ -5090,14 +5166,32 @@ macro_rules! scoped_operations {
                     statement: statement,
                     decoder: decoder,
                     initial: initial,
-                    step: move |state, row| effect_from_result! { once; result: step(state, row), },
+                    step: move |state, row| effect_from_result! { once; storage: &step_storage, result: step(state, row), },
                 }
             }
             /// Fold rows through core Stream/Sink and the selected R; row callbacks cannot reopen this live cursor frame.
             pub fn fold_rows_effect<M, A, S, R>(&self, storage: &effect::EffectConstruction<R,SqlError>, execution: &effect::PreparedScopedExecution<SqlError>, statement: impl StatementSource<M>, decoder: RowDecoder<A, R>, initial: impl Fn() -> S + Send + Sync + 'static, step: impl Fn(S, A) -> Effect<S, SqlError, R> + Send + Sync + 'static) -> Effect<S, SqlError, R>
             where A: Send + 'static, S: Send + 'static, R: Send + Sync + 'static { session_fold(storage,execution,self.session.clone(), statement, decoder, initial, step) }
+            /// Exact upfront work-frame and recipe-frame demand for `batch`.
+            ///
+            /// # Errors
+            /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+            pub fn batch_demand<F, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+            where
+                F: Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static,
+                R: Send + Sync + 'static,
+            {
+                let factory = build_session_batch_factory::<R>(None);
+                operation_demand_with_capture::<Vec<BatchResult>, R, _, _>(&factory, Layout::new::<F>())
+            }
             /// Run ordered native statement/result sets on this frame; atomicity comes only from its enclosing transaction.
-            pub fn batch<R: Send + Sync + 'static>(&self, statements: impl Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static) -> Effect<Vec<BatchResult>, SqlError, R> { session_batch(self.session.clone(), statements) }
+            pub fn batch<R: Send + Sync + 'static>(
+                &self,
+                storage: &effect::EffectConstruction<R, SqlError>,
+                statements: impl Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static,
+            ) -> Effect<Vec<BatchResult>, SqlError, R> {
+                session_batch(self.session.clone(), storage, statements)
+            }
         }
     };
 }
@@ -5105,6 +5199,22 @@ scoped_operations!(SqlSession);
 scoped_operations!(SqlTransaction);
 
 impl SqlSession {
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlSession::query`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn query_demand<M, S, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_session_query_factory::<A, R>(None);
+        operation_demand_with_capture::<crate::PreparedSqlQueryRows<A>, R, _, _>(
+            &factory,
+            S::factory_layout(),
+        )
+    }
     /// Buffer typed native rows within this scoped lease without reacquiring the pool.
     pub fn query<M, A: Send + 'static, R: Send + Sync + 'static>(
         &self,
@@ -5123,49 +5233,78 @@ impl SqlSession {
     ) -> Effect<u64, SqlError, R> {
         sql! { execute; client: self, storage: storage, statement: one_statement(statement), }
     }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlSession::native`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn native_demand<F, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        F: for<'a> Fn(&'a mut sqlx::TursoConnection) -> crate::NativeFuture<'a, A>
+            + Send
+            + Sync
+            + 'static,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_session_native_factory::<A, R>(None);
+        operation_demand_with_capture::<A, R, _, _>(&factory, Layout::new::<F>())
+    }
     /// Execute a checked `SQLx`/native callback under a lifetime-bound exclusive connection borrow.
     pub fn native<A: Send + 'static, R: Send + Sync + 'static>(
         &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
         body: impl for<'a> Fn(&'a mut sqlx::TursoConnection) -> crate::NativeFuture<'a, A>
         + Send
         + Sync
         + 'static,
     ) -> Effect<A, SqlError, R> {
-        session_native(self.session.clone(), body)
+        session_native(self.session.clone(), storage, body)
     }
 }
 impl SqlClient {
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::with_session`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn with_session_demand<F, A, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        F: Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_session_factory::<A, R>(None);
+        operation_demand_with_capture::<A, R, _, _>(&factory, Layout::new::<F>())
+    }
     /// Run an Effect under one fresh ordinary session and await its close on every complete exit.
     pub fn with_session<A: Send + 'static, R: Send + Sync + 'static>(
         &self,
         body: impl Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
     ) -> Effect<A, SqlError, R> {
-        let kernel = self.kernel.clone();
-        let body = Arc::new(body);
-        effect_future! {
-            exit_with_context; body: move |env, context| {
-            let kernel = kernel.clone();
-            let body = body.clone();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let session = match kernel.session().await {
-                    Ok(session) => session,
-                    Err(error) => return error.into_exit(),
-                };
-                let outcome = match catch_unwind(AssertUnwindSafe(|| {
-                    body(SqlSession {
-                        session: session.clone(),
-                    })
-                })) {
-                    Ok(program) => effect::effect! { run_in_context; context: context, program: program, environment: env, }.await,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                };
-                append_session_close(outcome, &session).await
-            }
-        }, }
+        let body = match self
+            .recipes()
+            .and_then(|recipes| CapturedSessionBody::capture_in_pool(recipes, body))
+        {
+            Ok(body) => body,
+            Err(error) => return self.construction_refused(error),
+        };
+        let factory = build_client_session_factory::<A, R>(Some((self.kernel.clone(), body)));
+        self.contextual_in(factory, None).0
+    }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlClient::with_native_session`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn with_native_session_demand<Acquire, F, Body, A, R>()
+    -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        Acquire: Fn() -> F + Send + Sync + 'static,
+        F: Future<Output = Result<sqlx::TursoConnection, SqlError>> + Send + 'static,
+        Body: Fn(SqlSession) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_client_native_session_factory::<A, R, F>(None);
+        operation_demand_with_capture::<A, R, _, _>(&factory, Layout::new::<(Acquire, Body)>())
     }
     /// Transfer a freshly acquired async native `SQLx` owner into a scoped Effect session.
     /// The factory may adopt a native database/connection through `SQLx`'s real ownership APIs.
@@ -5179,63 +5318,46 @@ impl SqlClient {
         R: Send + Sync + 'static,
         F: Future<Output = Result<sqlx::TursoConnection, SqlError>> + Send + 'static,
     {
-        let acquire = Arc::new(acquire);
-        let body = Arc::new(body);
-        effect_future! {
-            exit_with_context; body: move |env, context| {
-            let acquire = acquire.clone();
-            let body = body.clone();
-            async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let session = match acquire().await {
-                    Ok(connection) => NativeSession::adopt(connection),
-                    Err(error) => return error.into_exit(),
-                };
-                let outcome = match catch_unwind(AssertUnwindSafe(|| {
-                    body(SqlSession {
-                        session: session.clone(),
-                    })
-                })) {
-                    Ok(program) => effect::effect! { run_in_context; context: context, program: program, environment: env, }.await,
-                    Err(panic) => Exit::Die(Defect::from_panic(panic)),
-                };
-                append_session_close(outcome, &session).await
-            }
-        }, }
+        let captured = match self
+            .recipes()
+            .and_then(|recipes| CapturedNativeSession::capture_in_pool(recipes, acquire, body))
+        {
+            Ok(captured) => captured,
+            Err(error) => return self.construction_refused(error),
+        };
+        let factory = build_client_native_session_factory::<A, R, F>(Some(captured));
+        self.contextual_in(factory, None).0
     }
 }
 impl Sql {
+    /// Exact upfront work-frame and recipe-frame demand for [`Sql::scalar`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn scalar_demand<M, S, T, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        S: StatementSource<M>,
+        T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+        R: HasSqlClient + Send + Sync + 'static,
+    {
+        let factory = build_sql_scalar_factory::<T, R>(None);
+        operation_demand_with_capture::<T, R, _, _>(&factory, S::factory_layout())
+    }
     /// Read a required scalar from a factory or transferred input through the selected capability.
-    pub fn scalar<M, T, R>(statement: impl StatementSource<M>) -> Effect<T, SqlError, R>
+    pub fn scalar<M, T, R>(
+        storage: &effect::EffectConstruction<R, SqlError>,
+        statement: impl StatementSource<M>,
+    ) -> Effect<T, SqlError, R>
     where
         T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
         R: HasSqlClient + Send + Sync + 'static,
     {
-        let statement = Arc::new(statement.into_factory());
-        effect_future! {
-            exit_with_context; body: move |environment: Arc<R>, context| {
-                let statement = statement.clone();
-                async move {
-                    let cancellation = match context.cancellation() {
-                        Ok(cancellation) => cancellation,
-                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                    };
-                    if cancellation.is_requested() {
-                        return Exit::Interrupted;
-                    }
-                    let kernel = match catch_unwind(AssertUnwindSafe(|| {
-                        environment.sql_client().kernel.clone()
-                    })) {
-                        Ok(kernel) => kernel,
-                        Err(panic) => return Exit::Die(Defect::from_panic(panic)),
-                    };
-                    run_client_scalar(&kernel, statement.as_ref(), cancellation).await
-                }
-            },
-        }
+        let statement = match CapturedStatementFactory::capture(storage, statement) {
+            Ok(statement) => statement,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let factory = build_sql_scalar_factory::<T, R>(Some(statement));
+        contextual_sql_with_storage(storage, factory, None).0
     }
 }
 
@@ -5372,119 +5494,51 @@ where
 /// Run a lifetime-bound native callback on a scoped session or transaction frame.
 fn session_native<A: Send + 'static, R: Send + Sync + 'static>(
     session: NativeSession,
+    storage: &effect::EffectConstruction<R, SqlError>,
     body: impl for<'a> Fn(&'a mut sqlx::TursoConnection) -> crate::NativeFuture<'a, A>
     + Send
     + Sync
     + 'static,
 ) -> Effect<A, SqlError, R> {
-    let body = Arc::new(body);
-    effect_future! {
-        exit_with_context; body: move |_, context| {
-            let session = session.try_clone_prepared();
-            let body = body.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let session = match session {
-                    Ok(session) => session,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                match sql! { session_native; session: session, body: |connection| body(connection), }.await {
-                    Ok(value) => Exit::Success(value),
-                    Err(error) => error.into_exit(),
-                }
-            }
-        },
-    }
+    let body = match CapturedNativeCallback::capture(storage, body) {
+        Ok(body) => body,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    let factory = build_session_native_factory::<A, R>(Some((session, body)));
+    contextual_sql_with_storage(storage, factory, None).0
 }
 
 /// Read one required native scalar on a scoped frame without nested `bind` or `RowDecoder` hops.
 fn session_scalar<M, T, R>(
     session: NativeSession,
+    storage: &effect::EffectConstruction<R, SqlError>,
     statement: impl StatementSource<M>,
 ) -> Effect<T, SqlError, R>
 where
     T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
     R: Send + Sync + 'static,
 {
-    let statement = Arc::new(statement.into_factory());
-    effect_future! {
-        exit_with_context; body: move |_, context| {
-            let session = session.try_clone_prepared();
-            let statement = statement.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let session = match session {
-                    Ok(session) => session,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                let statement = match statement() {
-                    Ok(statement) => statement,
-                    Err(error) => return error.into_exit(),
-                };
-                match session.first(statement).await {
-                    Ok(None) if cancellation.is_requested() => Exit::Interrupted,
-                    Ok(None) => Exit::Fail(SqlError::RowAbsent),
-                    Ok(Some(row)) => decode_scalar_row(&row, cancellation),
-                    Err(error) => error.into_exit(),
-                }
-            }
-        },
-    }
+    let statement = match CapturedStatementFactory::capture(storage, statement) {
+        Ok(statement) => statement,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    let factory = build_session_scalar_factory::<T, R>(Some((session, statement)));
+    contextual_sql_with_storage(storage, factory, None).0
 }
 
 /// Read one optional native row on a scoped frame while preserving original validation context.
 fn session_first<M, A: Send + 'static, R: Send + Sync + 'static>(
     session: NativeSession,
+    storage: &effect::EffectConstruction<R, SqlError>,
     statement: impl StatementSource<M>,
     decoder: RowDecoder<A, R>,
 ) -> Effect<Option<A>, SqlError, R> {
-    let statement = Arc::new(statement.into_factory());
-    effect_future! {
-        exit_with_context; body: move |env, context| {
-        let session = session.try_clone_prepared();
-        let statement = statement.clone();
-        let decoder = decoder.try_clone();
-        async move {
-                let cancellation = match context.cancellation() { Ok(cancellation) => cancellation, Err(error) => return Exit::Fail(SqlError::Memory(error)) };
-            if cancellation.is_requested() {
-                return Exit::Interrupted;
-            }
-            let decoder = match decoder { Ok(decoder) => decoder, Err(error) => return Exit::Fail(SqlError::Memory(error)), };
-            let session = match session {
-                Ok(session) => session,
-                Err(error) => return Exit::Fail(SqlError::Memory(error)),
-            };
-            let statement = match statement() {
-                Ok(statement) => statement,
-                Err(error) => return error.into_exit(),
-            };
-            match session.first(statement).await {
-                Ok(None) if cancellation.is_requested() => Exit::Interrupted,
-                Ok(None) => Exit::Success(None),
-                Ok(Some(row)) => match decoder
-                        .decode(row, env, context)
-                        .await
-                        .map_error(SqlError::Decode)
-                        .into_failure() {
-                    Ok(value) => Exit::Success(Some(value)),
-                    Err(exit) => exit,
-                },
-                Err(error) => error.into_exit(),
-            }
-        }
-    }, }
+    let statement = match CapturedStatementFactory::capture(storage, statement) {
+        Ok(statement) => statement,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    let factory = build_session_first_factory::<A, R>(Some((session, statement, decoder)));
+    contextual_sql_with_storage(storage, factory, None).0
 }
 /// Acquire only a cursor for a retained frame; core Stream cleanup releases it before parent settlement.
 fn session_fold<M, A, S, R>(
@@ -5543,197 +5597,6 @@ where
     }, };
     fold_from_cursor(storage, execution, acquire, decoder, initial, step)
 }
-/// Assemble a typed atomic batch using the selected recipe frames and early native checkout policy.
-fn batch_rows_atomic_selected_in<A: Send + 'static, R: Send + Sync + 'static>(
-    kernel: SqlKernel,
-    recipes: &FramePool<'static>,
-    batch: PreparedSqlBatch,
-    decoder: RowDecoder<A, R>,
-    rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<A>>>,
-) -> Effect<PreparedSqlRows<PreparedSqlBatchItem<A>>, SqlError, R> {
-    let selected = kernel.early_checkout_configured();
-    let batch = match AtomicBatchInput::new(batch, selected.then_some(recipes)) {
-        Ok(batch) => batch,
-        Err(error) => {
-            return effect_fail! { pool: recipes, error: error, on_capacity: SqlError::Memory, };
-        }
-    };
-    let factory = move |env: Arc<R>, context: NativeContext| {
-        let prepared = match context.cancellation() {
-            Err(error) => Exit::Fail(SqlError::Memory(error)),
-            Ok(cancellation) if cancellation.is_requested() => Exit::Interrupted,
-            Ok(_) if !decoder.has_borrowed_decoder_with_env() => {
-                Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder))
-            }
-            Ok(_) if batch.is_selected() => match batch_needs_row(batch.get()) {
-                Ok(needs_row) => Exit::Success(either::Either::Left(needs_row)),
-                Err(error) => Exit::Fail(error),
-            },
-            Ok(_) => match prepare_batch_input_with_session(batch.get(), &rows, &kernel, None) {
-                Ok(input) => Exit::Success(either::Either::Right(input)),
-                Err(error) => Exit::Fail(error),
-            },
-        };
-        let kernel = kernel.clone();
-        let decoder = decoder.try_clone();
-        let selected = batch.selected();
-        let rows = rows.clone();
-        async move {
-            let prepared = match prepared.into_failure() {
-                Ok(value) => value,
-                Err(exit) => return exit,
-            };
-            let decoder = match decoder {
-                Ok(decoder) => decoder,
-                Err(error) => return Exit::Fail(SqlError::Memory(error)),
-            };
-            let selected = match selected {
-                Ok(value) => value,
-                Err(error) => return Exit::Fail(SqlError::Memory(error)),
-            };
-            let (connection, prepared) = match (selected, prepared) {
-                (Some(batch), either::Either::Left(needs_row)) => {
-                    let connection = match acquire_prepared_connection_in(&kernel, &context).await {
-                        Ok(value) => value,
-                        Err(exit) => return exit,
-                    };
-                    let prepared = match prepare_batch_input_with_session(
-                        batch.value(),
-                        &rows,
-                        &kernel,
-                        Some(needs_row),
-                    ) {
-                        Ok(value) => value,
-                        Err(error) => return error.into_exit(),
-                    };
-                    (connection, prepared)
-                }
-                (None, either::Either::Right(prepared)) => (None, prepared),
-                (Some(_), either::Either::Right(_)) | (None, either::Either::Left(_)) => {
-                    return Exit::Fail(SqlError::Memory(
-                        effect::memory::MemoryError::InvalidLayout,
-                    ));
-                }
-            };
-            let (batch, rows, reservation, first, cleanup) = prepared;
-            let destination = BatchRowsDestination { rows, decoder };
-            run_batch_transaction(
-                kernel,
-                connection,
-                (batch, destination, reservation, first, cleanup),
-                env,
-                context,
-            )
-            .await
-        }
-    };
-    if selected {
-        contextual_sql_in(recipes, factory, None).0
-    } else {
-        contextual_sql(factory, false).0
-    }
-}
-
-/// Assemble an atomic byte batch using selected backing for the recipe and its destination.
-fn batch_bytes_atomic_selected_in<R: Send + Sync + 'static>(
-    kernel: SqlKernel,
-    recipes: &FramePool<'static>,
-    batch: PreparedSqlBatch,
-    column: crate::ColumnKey,
-    kind: PreparedSqlBytesKind,
-    rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>>,
-    buffers: Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
-) -> Effect<PreparedSqlRows<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>, SqlError, R>
-{
-    let selected = kernel.early_checkout_configured();
-    let batch = match AtomicBatchInput::new(batch, selected.then_some(recipes)) {
-        Ok(batch) => batch,
-        Err(error) => {
-            return effect_fail! { pool: recipes, error: error, on_capacity: SqlError::Memory, };
-        }
-    };
-    let factory = move |env: Arc<R>, context: NativeContext| {
-        let prepared = match context.cancellation() {
-            Err(error) => Exit::Fail(SqlError::Memory(error)),
-            Ok(cancellation) if cancellation.is_requested() => Exit::Interrupted,
-            Ok(_) if batch.is_selected() => match batch_needs_row(batch.get()) {
-                Ok(needs_row) => Exit::Success(either::Either::Left(needs_row)),
-                Err(error) => Exit::Fail(error),
-            },
-            Ok(_) => match column.try_clone() {
-                Err(error) => Exit::Fail(SqlError::Memory(error)),
-                Ok(column) => match BatchBytesDestination::reserve(&rows, &buffers, column, kind) {
-                    Err(error) => Exit::Fail(SqlError::Memory(error)),
-                    Ok(destination) => {
-                        match finish_bytes_batch_admission(batch.get(), &kernel, destination, None)
-                            .into_failure()
-                        {
-                            Ok(prepared) => Exit::Success(either::Either::Right(prepared)),
-                            Err(exit) => exit,
-                        }
-                    }
-                },
-            },
-        };
-        let kernel = kernel.clone();
-        let selected = batch.selected();
-        let rows = rows.clone();
-        let buffers = buffers.clone();
-        let column = column.try_clone();
-        async move {
-            let column = match column {
-                Ok(column) => column,
-                Err(error) => return Exit::Fail(SqlError::Memory(error)),
-            };
-            let prepared = match prepared.into_failure() {
-                Ok(value) => value,
-                Err(exit) => return exit,
-            };
-            let selected = match selected {
-                Ok(value) => value,
-                Err(error) => return Exit::Fail(SqlError::Memory(error)),
-            };
-            let (connection, prepared) = match (selected, prepared) {
-                (Some(batch), either::Either::Left(needs_row)) => {
-                    let connection = match acquire_prepared_connection_in(&kernel, &context).await {
-                        Ok(value) => value,
-                        Err(exit) => return exit,
-                    };
-                    let destination =
-                        match BatchBytesDestination::reserve(&rows, &buffers, column, kind) {
-                            Ok(destination) => destination,
-                            Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                        };
-                    let prepared = match finish_bytes_batch_admission(
-                        batch.value(),
-                        &kernel,
-                        destination,
-                        Some(needs_row),
-                    )
-                    .into_failure()
-                    {
-                        Ok(value) => value,
-                        Err(exit) => return exit,
-                    };
-                    (connection, prepared)
-                }
-                (None, either::Either::Right(prepared)) => (None, prepared),
-                (Some(_), either::Either::Right(_)) | (None, either::Either::Left(_)) => {
-                    return Exit::Fail(SqlError::Memory(
-                        effect::memory::MemoryError::InvalidLayout,
-                    ));
-                }
-            };
-            run_batch_transaction(kernel, connection, prepared, env, context).await
-        }
-    };
-    if selected {
-        contextual_sql_in(recipes, factory, None).0
-    } else {
-        contextual_sql(factory, false).0
-    }
-}
-
 /// Close the taken cursor when present, preserving its typed close failure.
 async fn close_optional_cursor(cursor: Option<crate::NativeCursor>) -> Exit<(), SqlError> {
     match cursor {
@@ -5834,14 +5697,127 @@ async fn run_session_batch(
 /// Execute ordered batch items without another lease and with cancellation between native result steps.
 fn session_batch<R: Send + Sync + 'static>(
     session: NativeSession,
+    storage: &effect::EffectConstruction<R, SqlError>,
     statements: impl Fn() -> Result<Vec<SqlStatement>, SqlError> + Send + Sync + 'static,
 ) -> Effect<Vec<BatchResult>, SqlError, R> {
-    let statements = Arc::new(statements);
-    effect_future! {
-        exit_with_context; body: move |_, context| {
-            let session = session.try_clone_prepared();
-            let statements = statements.clone();
-            async move {
+    let statements = match CapturedBatchStatements::capture(storage, statements) {
+        Ok(statements) => statements,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    let factory = build_session_batch_factory::<R>(Some((session, statements)));
+    contextual_sql_with_storage(storage, factory, None).0
+}
+
+// ============================================================================
+// Shared factory builders backing runtime SQL Effects and zero-probe demands.
+// ============================================================================
+
+/// Shared parameters for client atomic typed-row query factories.
+type ClientQueryRowsState<A, R> = (
+    SqlKernel,
+    CapturedStatementFactory,
+    RowDecoder<A, R>,
+    Arc<PreparedSqlRowsPool<A>>,
+);
+
+/// Shared parameters for client atomic typed-row batch factories.
+type ClientBatchRowsState<A, R> = (
+    SqlKernel,
+    SharedFrameValue<BatchInput>,
+    RowDecoder<A, R>,
+    Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<A>>>,
+);
+
+/// Shared parameters for client ordinary query factories.
+type ClientQueryState<A, R> = (
+    SqlKernel,
+    CapturedStatementFactory,
+    RowDecoder<A, R>,
+    crate::PreparedSqlQueryMemory<A>,
+);
+
+/// Shared parameters for transaction atomic typed-row query factories.
+type TxQueryRowsState<A, R> = (
+    SqlTransaction,
+    CapturedStatementFactory,
+    RowDecoder<A, R>,
+    Arc<PreparedSqlRowsPool<A>>,
+);
+
+/// Shared parameters for transaction atomic typed-row batch factories.
+type TxBatchRowsState<A, R> = (
+    SqlTransaction,
+    SharedFrameValue<BatchInput>,
+    RowDecoder<A, R>,
+    Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<A>>>,
+);
+
+/// Shared parameters for session ordinary query factories.
+type SessionQueryState<A, R> = (
+    NativeSession,
+    CapturedStatementFactory,
+    RowDecoder<A, R>,
+    crate::PreparedSqlQueryMemory<A>,
+);
+
+/// Shared parameters for client atomic byte-query factories.
+type ClientQueryBytesState = (
+    SqlKernel,
+    CapturedStatementFactory,
+    crate::ColumnKey,
+    PreparedSqlBytesKind,
+    Arc<PreparedSqlRowsPool<effect::memory::BufferLease<'static>>>,
+    Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
+);
+
+/// Shared parameters for client atomic byte-batch factories.
+type ClientBatchBytesState = (
+    SqlKernel,
+    SharedFrameValue<BatchInput>,
+    crate::ColumnKey,
+    PreparedSqlBytesKind,
+    Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>>,
+    Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
+);
+
+/// Shared parameters for transaction atomic byte-query factories.
+type TxQueryBytesState = (
+    SqlTransaction,
+    CapturedStatementFactory,
+    crate::ColumnKey,
+    PreparedSqlBytesKind,
+    Arc<PreparedSqlRowsPool<effect::memory::BufferLease<'static>>>,
+    Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
+);
+
+/// Shared parameters for transaction atomic byte-batch factories.
+type TxBatchBytesState = (
+    SqlTransaction,
+    SharedFrameValue<BatchInput>,
+    crate::ColumnKey,
+    PreparedSqlBytesKind,
+    Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>>,
+    Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
+);
+
+/// Shared factory builder for [`SqlClient::query_into_rows_atomic_with_frames`] and its demand calculators.
+fn build_client_query_rows_with_frames_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<ClientQueryRowsState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<PreparedSqlRows<A>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state.as_ref().map(|(kernel, statement, decoder, rows)| {
+            (
+                kernel.clone(),
+                statement.try_clone(),
+                decoder.try_clone(),
+                rows.clone(),
+            )
+        });
+        async move {
+            let Some((kernel, statement, decoder, rows)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            match AssertUnwindSafe(async move {
                 let cancellation = match context.cancellation() {
                     Ok(cancellation) => cancellation,
                     Err(error) => return Exit::Fail(SqlError::Memory(error)),
@@ -5849,17 +5825,2686 @@ fn session_batch<R: Send + Sync + 'static>(
                 if cancellation.is_requested() {
                     return Exit::Interrupted;
                 }
-                let session = match session {
-                    Ok(session) => session,
+                let statement = match statement {
+                    Ok(statement) => statement,
                     Err(error) => return Exit::Fail(SqlError::Memory(error)),
                 };
-                run_session_batch(&session, statements.as_ref(), cancellation).await
+                let decoder = match decoder {
+                    Ok(decoder) => decoder,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if !decoder.has_borrowed_decoder_with_env() {
+                    return Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder));
+                }
+                let connection = match acquire_transaction_connection(&kernel, cancellation).await {
+                    Ok(value) => value,
+                    Err(exit) => return exit,
+                };
+                let first = match kernel.reserve_optional_rows() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let cursor_frames = match reserve_query_cursor(
+                    &context,
+                    query_cursor::<R, RowsDestination<A, R>>,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let builder = match rows.reserve() {
+                    Ok(builder) => builder,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let reservation = match kernel.reserve_optional_callback_session() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let cleanup = match kernel.reserve_optional_cleanup() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let statement = match statement.call() {
+                    Ok(statement) => statement,
+                    Err(error) => return error.into_exit(),
+                };
+                run_transaction_async(
+                    kernel,
+                    reservation,
+                    Some(connection),
+                    cleanup,
+                    env,
+                    context,
+                    move |tx, env, _| async move {
+                        let input =
+                            rows_cursor_input(tx.session, statement, builder, decoder, first);
+                        cursor_frames.run(input, env, query_cursor::<R, _>).await
+                    },
+                )
+                .await
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
             }
-        },
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::query_into_rows_atomic`] and its demand calculator.
+fn build_client_query_rows_selected_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<ClientQueryRowsState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<PreparedSqlRows<A>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state.as_ref().map(|(kernel, statement, decoder, rows)| {
+            (
+                kernel.clone(),
+                statement.try_clone(),
+                decoder.try_clone(),
+                rows.clone(),
+            )
+        });
+        async move {
+            let Some((kernel, statement, decoder, rows)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            match AssertUnwindSafe(async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let statement = match statement {
+                    Ok(statement) => statement,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let decoder = match decoder {
+                    Ok(decoder) => decoder,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if !decoder.has_borrowed_decoder_with_env() {
+                    return Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder));
+                }
+                let connection = match acquire_prepared_connection(&kernel, cancellation).await {
+                    Ok(value) => value,
+                    Err(exit) => return exit,
+                };
+                let builder = match rows.reserve() {
+                    Ok(builder) => builder,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let reservation = match kernel.reserve_optional_callback_session() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let first = match kernel.reserve_optional_rows() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let cleanup = match kernel.reserve_optional_cleanup() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let statement = match statement.call() {
+                    Ok(statement) => statement,
+                    Err(error) => return error.into_exit(),
+                };
+                run_transaction_async(
+                    kernel,
+                    reservation,
+                    connection,
+                    cleanup,
+                    env,
+                    context,
+                    move |tx, env, context| {
+                        let input =
+                            rows_cursor_input(tx.session, statement, builder, decoder, first);
+                        query_cursor(input, env, context)
+                    },
+                )
+                .await
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::query_bytes_into_rows_atomic_with_frames`] and its demand calculators.
+fn build_client_query_bytes_with_frames_factory<R: Send + Sync + 'static>(
+    state: Option<ClientQueryBytesState>,
+) -> impl demand_math::ContextFutureFactory<
+    PreparedSqlRows<effect::memory::BufferLease<'static>>,
+    SqlError,
+    R,
+> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, statement, column, kind, rows, buffers)| {
+                (
+                    kernel.clone(),
+                    statement.try_clone(),
+                    column.try_clone(),
+                    *kind,
+                    rows.clone(),
+                    buffers.clone(),
+                )
+            });
+        async move {
+            let Some((kernel, statement, column, kind, rows, buffers)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let column = match column {
+                Ok(column) => column,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            match AssertUnwindSafe(async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let statement = match statement {
+                    Ok(statement) => statement,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let connection = match acquire_transaction_connection(&kernel, cancellation).await {
+                    Ok(value) => value,
+                    Err(exit) => return exit,
+                };
+                let first = match kernel.reserve_optional_rows() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let cursor_frames =
+                    match reserve_query_cursor(&context, query_cursor::<R, BytesDestination>) {
+                        Ok(value) => value,
+                        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                    };
+                let destinations = match PreparedBytesDestinations::reserve(&rows, &buffers) {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let reservation = match kernel.reserve_optional_callback_session() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let cleanup = match kernel.reserve_optional_cleanup() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let statement = match statement.call() {
+                    Ok(statement) => statement,
+                    Err(error) => return error.into_exit(),
+                };
+                run_transaction_async(
+                    kernel,
+                    reservation,
+                    Some(connection),
+                    cleanup,
+                    env,
+                    context,
+                    move |tx, env, _| async move {
+                        let input = QueryCursorInput {
+                            session: tx.session,
+                            statement,
+                            destinations: BytesDestination {
+                                destinations,
+                                column,
+                                kind,
+                            },
+                            first,
+                        };
+                        cursor_frames.run(input, env, query_cursor::<R, _>).await
+                    },
+                )
+                .await
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::query_bytes_into_rows_atomic`] and its demand calculator.
+fn build_client_query_bytes_selected_factory<R: Send + Sync + 'static>(
+    state: Option<ClientQueryBytesState>,
+) -> impl demand_math::ContextFutureFactory<
+    PreparedSqlRows<effect::memory::BufferLease<'static>>,
+    SqlError,
+    R,
+> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, statement, column, kind, rows, buffers)| {
+                (
+                    kernel.clone(),
+                    statement.try_clone(),
+                    column.try_clone(),
+                    *kind,
+                    rows.clone(),
+                    buffers.clone(),
+                )
+            });
+        async move {
+            let Some((kernel, statement, column, kind, rows, buffers)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let column = match column {
+                Ok(column) => column,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            match AssertUnwindSafe(async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let statement = match statement {
+                    Ok(statement) => statement,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let connection = match acquire_prepared_connection(&kernel, cancellation).await {
+                    Ok(value) => value,
+                    Err(exit) => return exit,
+                };
+                let destinations = match PreparedBytesDestinations::reserve(&rows, &buffers) {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let reservation = match kernel.reserve_optional_callback_session() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let first = match kernel.reserve_optional_rows() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let cleanup = match kernel.reserve_optional_cleanup() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let statement = match statement.call() {
+                    Ok(statement) => statement,
+                    Err(error) => return error.into_exit(),
+                };
+                run_transaction_async(
+                    kernel,
+                    reservation,
+                    connection,
+                    cleanup,
+                    env,
+                    context,
+                    move |tx, env, context| {
+                        let input = QueryCursorInput {
+                            session: tx.session,
+                            statement,
+                            destinations: BytesDestination {
+                                destinations,
+                                column,
+                                kind,
+                            },
+                            first,
+                        };
+                        query_cursor(input, env, context)
+                    },
+                )
+                .await
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::batch_into_rows_atomic_with_frames`] and its demand calculators.
+fn build_client_batch_rows_with_frames_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<ClientBatchRowsState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<PreparedSqlRows<PreparedSqlBatchItem<A>>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state.as_ref().map(|(kernel, batch, decoder, rows)| {
+            (
+                kernel.clone(),
+                batch.try_clone(),
+                decoder.try_clone(),
+                rows.clone(),
+            )
+        });
+        async move {
+            let Some((kernel, batch, decoder, rows)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let batch = batch.value();
+            let decoder = match decoder {
+                Ok(decoder) => decoder,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if !decoder.has_borrowed_decoder_with_env() {
+                return Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder));
+            }
+            let needs_row = match batch_needs_row(batch) {
+                Ok(needs_row) => needs_row,
+                Err(error) => return error.into_exit(),
+            };
+            let connection = match acquire_transaction_connection(&kernel, cancellation).await {
+                Ok(connection) => connection,
+                Err(exit) => return exit,
+            };
+            #[expect(
+                clippy::result_large_err,
+                reason = "retains owned SQL diagnostics without an extra heap allocation"
+            )]
+            let input = (|| {
+                let first = reserve_batch_first_row(batch, &kernel, Some(needs_row))?;
+                let frames =
+                    reserve_batch_cursor(&context, batch_cursor::<R, BatchRowsDestination<A, R>>)
+                        .map_err(SqlError::Memory)?;
+                let builder = rows.reserve().map_err(SqlError::Memory)?;
+                let reservation = kernel
+                    .reserve_optional_callback_session()
+                    .map_err(SqlError::Memory)?;
+                let cleanup = kernel
+                    .reserve_optional_cleanup()
+                    .map_err(SqlError::Memory)?;
+                let (batch, builder) = take_batch_input(batch, builder)?;
+                Ok::<_, SqlError>((frames, batch, builder, reservation, first, cleanup))
+            })();
+            let (frames, batch, builder, reservation, first, cleanup) = match input {
+                Ok(input) => input,
+                Err(error) => return error.into_exit(),
+            };
+            let destination = BatchRowsDestination {
+                rows: builder,
+                decoder,
+            };
+            run_framed_batch_transaction(
+                kernel,
+                connection,
+                frames,
+                (batch, destination, reservation, first, cleanup),
+                env,
+                context,
+                batch_cursor::<R, _>,
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::batch_into_rows_atomic`] and its demand calculator.
+fn build_client_batch_rows_selected_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<ClientBatchRowsState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<PreparedSqlRows<PreparedSqlBatchItem<A>>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state.as_ref().map(|(kernel, batch, decoder, rows)| {
+            let early = kernel.early_checkout_configured();
+            let admission = match context.cancellation() {
+                Err(error) => Exit::Fail(SqlError::Memory(error)),
+                Ok(cancellation) if cancellation.is_requested() => Exit::Interrupted,
+                Ok(_) if !decoder.has_borrowed_decoder_with_env() => {
+                    Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder))
+                }
+                Ok(_) if early => match batch_needs_row(batch.value()) {
+                    Ok(needs_row) => Exit::Success(either::Either::Left(needs_row)),
+                    Err(error) => Exit::Fail(error),
+                },
+                Ok(_) => {
+                    match prepare_batch_input_with_session(batch.value(), rows, kernel, None) {
+                        Ok(input) => Exit::Success(either::Either::Right(input)),
+                        Err(error) => Exit::Fail(error),
+                    }
+                }
+            };
+            (
+                kernel.clone(),
+                admission,
+                decoder.try_clone(),
+                if early {
+                    batch.try_clone().map(Some)
+                } else {
+                    Ok(None)
+                },
+                rows.clone(),
+            )
+        });
+        async move {
+            let Some((kernel, admission, decoder, selected_batch, rows)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let admission = match admission.into_failure() {
+                Ok(value) => value,
+                Err(exit) => return exit,
+            };
+            let decoder = match decoder {
+                Ok(decoder) => decoder,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let selected_batch = match selected_batch {
+                Ok(value) => value,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let (connection, prepared) = match (selected_batch, admission) {
+                (Some(batch), either::Either::Left(needs_row)) => {
+                    let connection = match acquire_prepared_connection_in(&kernel, &context).await {
+                        Ok(value) => value,
+                        Err(exit) => return exit,
+                    };
+                    let prepared = match prepare_batch_input_with_session(
+                        batch.value(),
+                        &rows,
+                        &kernel,
+                        Some(needs_row),
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => return error.into_exit(),
+                    };
+                    (connection, prepared)
+                }
+                (None, either::Either::Right(prepared)) => (None, prepared),
+                (Some(_), either::Either::Right(_)) | (None, either::Either::Left(_)) => {
+                    return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+                }
+            };
+            let (batch, rows, reservation, first, cleanup) = prepared;
+            let destination = BatchRowsDestination { rows, decoder };
+            run_batch_transaction(
+                kernel,
+                connection,
+                (batch, destination, reservation, first, cleanup),
+                env,
+                context,
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::batch_bytes_into_rows_atomic_with_frames`] and its demand calculators.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_batch_bytes_with_frames_factory<R: Send + Sync + 'static>(
+    state: Option<ClientBatchBytesState>,
+) -> impl demand_math::ContextFutureFactory<
+    PreparedSqlRows<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>,
+    SqlError,
+    R,
+> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, batch, column, kind, rows, buffers)| {
+                (
+                    kernel.clone(),
+                    batch.try_clone(),
+                    column.try_clone(),
+                    *kind,
+                    rows.clone(),
+                    buffers.clone(),
+                )
+            });
+        async move {
+            let Some((kernel, batch, column, kind, rows, buffers)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let column = match column {
+                Ok(column) => column,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let batch = batch.value();
+            let needs_row = match batch_needs_row(batch) {
+                Ok(needs_row) => needs_row,
+                Err(error) => return error.into_exit(),
+            };
+            let connection = match acquire_transaction_connection(&kernel, cancellation).await {
+                Ok(connection) => connection,
+                Err(exit) => return exit,
+            };
+            let input = (|| {
+                let first = reserve_batch_first_row(batch, &kernel, Some(needs_row))?;
+                let frames =
+                    reserve_batch_cursor(&context, batch_cursor::<R, BatchBytesDestination>)
+                        .map_err(SqlError::Memory)?;
+                let destination = BatchBytesDestination::reserve(&rows, &buffers, column, kind)
+                    .map_err(SqlError::Memory)?;
+                let reservation = kernel
+                    .reserve_optional_callback_session()
+                    .map_err(SqlError::Memory)?;
+                let cleanup = kernel
+                    .reserve_optional_cleanup()
+                    .map_err(SqlError::Memory)?;
+                let (batch, destination) = take_bytes_batch(batch, destination)?;
+                Ok((frames, batch, destination, reservation, first, cleanup))
+            })();
+            let (frames, batch, destination, reservation, first, cleanup) = match input {
+                Ok(input) => input,
+                Err(error) => return Exit::Fail(error),
+            };
+            run_framed_batch_transaction(
+                kernel,
+                connection,
+                frames,
+                (batch, destination, reservation, first, cleanup),
+                env,
+                context,
+                batch_cursor::<R, _>,
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::batch_bytes_into_rows_atomic`] and its demand calculator.
+fn build_client_batch_bytes_selected_factory<R: Send + Sync + 'static>(
+    state: Option<ClientBatchBytesState>,
+) -> impl demand_math::ContextFutureFactory<
+    PreparedSqlRows<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>,
+    SqlError,
+    R,
+> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, batch, column, kind, rows, buffers)| {
+                let early = kernel.early_checkout_configured();
+                let admission = match context.cancellation() {
+                    Err(error) => Exit::Fail(SqlError::Memory(error)),
+                    Ok(cancellation) if cancellation.is_requested() => Exit::Interrupted,
+                    Ok(_) if early => match batch_needs_row(batch.value()) {
+                        Ok(needs_row) => Exit::Success(either::Either::Left(needs_row)),
+                        Err(error) => Exit::Fail(error),
+                    },
+                    Ok(_) => match column.try_clone() {
+                        Err(error) => Exit::Fail(SqlError::Memory(error)),
+                        Ok(column) => {
+                            match BatchBytesDestination::reserve(rows, buffers, column, *kind) {
+                                Err(error) => Exit::Fail(SqlError::Memory(error)),
+                                Ok(destination) => match finish_bytes_batch_admission(
+                                    batch.value(),
+                                    kernel,
+                                    destination,
+                                    None,
+                                )
+                                .into_failure()
+                                {
+                                    Ok(prepared) => Exit::Success(either::Either::Right(prepared)),
+                                    Err(exit) => exit,
+                                },
+                            }
+                        }
+                    },
+                };
+                (
+                    kernel.clone(),
+                    admission,
+                    if early {
+                        batch.try_clone().map(Some)
+                    } else {
+                        Ok(None)
+                    },
+                    column.try_clone(),
+                    *kind,
+                    rows.clone(),
+                    buffers.clone(),
+                )
+            });
+        async move {
+            let Some((kernel, admission, selected_batch, column, kind, rows, buffers)) = prepared
+            else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let column = match column {
+                Ok(column) => column,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let admission = match admission.into_failure() {
+                Ok(value) => value,
+                Err(exit) => return exit,
+            };
+            let selected_batch = match selected_batch {
+                Ok(value) => value,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let (connection, prepared) = match (selected_batch, admission) {
+                (Some(batch), either::Either::Left(needs_row)) => {
+                    let connection = match acquire_prepared_connection_in(&kernel, &context).await {
+                        Ok(value) => value,
+                        Err(exit) => return exit,
+                    };
+                    let destination =
+                        match BatchBytesDestination::reserve(&rows, &buffers, column, kind) {
+                            Ok(destination) => destination,
+                            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                        };
+                    let prepared = match finish_bytes_batch_admission(
+                        batch.value(),
+                        &kernel,
+                        destination,
+                        Some(needs_row),
+                    )
+                    .into_failure()
+                    {
+                        Ok(value) => value,
+                        Err(exit) => return exit,
+                    };
+                    (connection, prepared)
+                }
+                (None, either::Either::Right(prepared)) => (None, prepared),
+                (Some(_), either::Either::Right(_)) | (None, either::Either::Left(_)) => {
+                    return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+                }
+            };
+            run_batch_transaction(kernel, connection, prepared, env, context).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::execute`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_execute_factory<R: Send + Sync + 'static>(
+    state: Option<(SqlKernel, CapturedStatementFactory)>,
+) -> impl demand_math::ContextFutureFactory<u64, SqlError, R> {
+    move |_, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, statement)| (kernel.clone(), statement.try_clone()));
+        async move {
+            let Some((kernel, statement)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let statement = match statement {
+                Ok(statement) => statement,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            run_client_execute(&kernel, move || statement.call(), cancellation).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::query`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_query_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<ClientQueryState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<crate::PreparedSqlQueryRows<A>, SqlError, R> {
+    move |environment, context| {
+        let prepared = state.as_ref().map(|(kernel, statement, decoder, memory)| {
+            (
+                kernel.clone(),
+                statement.try_clone(),
+                decoder.try_clone(),
+                memory.admit(),
+            )
+        });
+        async move {
+            let Some((kernel, statement, decoder, admission)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (statement, decoder, admission) = match (statement, decoder, admission) {
+                (Ok(statement), Ok(decoder), Ok(admission)) => (statement, decoder, admission),
+                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                    return Exit::Fail(SqlError::Memory(error));
+                }
+            };
+            crate::query::run(
+                crate::query::QueryLease::Acquire(&kernel),
+                move || statement.call(),
+                &decoder,
+                environment,
+                context,
+                admission,
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::first`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_first_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(SqlKernel, CapturedStatementFactory, RowDecoder<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<Option<A>, SqlError, R> {
+    move |env, context| {
+        let prepared = state.as_ref().map(|(kernel, statement, decoder)| {
+            (kernel.clone(), statement.try_clone(), decoder.try_clone())
+        });
+        async move {
+            let Some((kernel, statement, decoder)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+            }
+            let (statement, decoder) = match (statement, decoder) {
+                (Ok(statement), Ok(decoder)) => (statement, decoder),
+                (Err(error), _) | (_, Err(error)) => {
+                    return Exit::Fail(SqlError::Memory(error));
+                }
+            };
+            run_client_first(&kernel, move || statement.call(), &decoder, env, context).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::first_prepared_read`] and its demand calculator.
+fn build_client_first_prepared_read_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(SqlKernel, CapturedStatementFactory, RowDecoder<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<Option<A>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state.as_ref().map(|(kernel, statement, decoder)| {
+            (kernel.clone(), statement.try_clone(), decoder.try_clone())
+        });
+        async move {
+            let Some((kernel, statement, decoder)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (statement, decoder) = match (statement, decoder) {
+                (Ok(statement), Ok(decoder)) => (statement, decoder),
+                (Err(error), _) | (_, Err(error)) => {
+                    return Exit::Fail(SqlError::Memory(error));
+                }
+            };
+            if !decoder.has_borrowed_decoder_with_env() {
+                return Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder));
+            }
+            let first = match kernel.reserve_optional_rows() {
+                Ok(Some(reservation)) => Some(reservation),
+                Ok(None) => {
+                    return Exit::Fail(SqlError::Memory(MemoryError::UnsupportedRunContract));
+                }
+                Err(error) => return error.into_exit(),
+            };
+            let cleanup = match kernel.reserve_optional_cleanup() {
+                Ok(Some(cleanup)) => Some(cleanup),
+                Ok(None) => {
+                    return Exit::Fail(SqlError::Memory(MemoryError::UnsupportedRunContract));
+                }
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let reservation = match kernel.reserve_optional_session() {
+                Ok(Some(reservation)) => reservation,
+                Ok(None) => {
+                    return Exit::Fail(SqlError::Memory(MemoryError::UnsupportedRunContract));
+                }
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let session = match reservation.open().await {
+                Ok(session) => session,
+                Err(error) => return error.into_exit(),
+            };
+            let work = AssertUnwindSafe(async {
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let outcome = async {
+                    let statement = match statement.call() {
+                        Ok(statement) => statement,
+                        Err(error) => return error.into_exit(),
+                    };
+                    let mut cursor =
+                        match session.incremental_cursor_reserved(statement, first).await {
+                            Ok(cursor) => cursor,
+                            Err(error) => return error.into_exit(),
+                        };
+                    match cursor.next_row().await {
+                        Ok(None) => Exit::Success(None),
+                        Ok(Some(row)) => match decoder.decode_ref_with_env(&row, &env) {
+                            Ok(value) => Exit::Success(Some(value)),
+                            Err(error) => Exit::Fail(SqlError::Decode(error)),
+                        },
+                        Err(error) => error.into_exit(),
+                    }
+                }
+                .await;
+                if matches!(&outcome, Exit::Success(_)) && cancellation.is_requested() {
+                    Exit::Interrupted
+                } else {
+                    outcome
+                }
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
+            finish_transaction_cleanup(work, None, cleanup, &session, None).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::scalar`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_scalar_factory<T, R>(
+    state: Option<(SqlKernel, CapturedStatementFactory)>,
+) -> impl demand_math::ContextFutureFactory<T, SqlError, R>
+where
+    T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+    R: Send + Sync + 'static,
+{
+    move |_, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, statement)| (kernel.clone(), statement.try_clone()));
+        async move {
+            let Some((kernel, statement)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let statement = match statement {
+                Ok(statement) => statement,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            run_client_scalar(&kernel, move || statement.call(), cancellation).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::batch`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_batch_factory<R: Send + Sync + 'static>(
+    state: Option<(SqlKernel, CapturedBatchStatements)>,
+) -> impl demand_math::ContextFutureFactory<Vec<BatchResult>, SqlError, R> {
+    move |_, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, statements)| (kernel.clone(), statements.try_clone()));
+        async move {
+            let Some((kernel, statements)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let statements = match statements {
+                Ok(statements) => statements,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let session = match kernel.session().await {
+                Ok(session) => session,
+                Err(error) => return error.into_exit(),
+            };
+            let outcome = AssertUnwindSafe(run_session_batch(
+                &session,
+                move || statements.call(),
+                cancellation,
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
+            let outcome = append_session_close(outcome, &session).await;
+            drop(session);
+            outcome
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::transaction`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_transaction_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(SqlKernel, CapturedTransactionBody<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
+    move |env, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, body)| (kernel.clone(), body.try_clone()));
+        async move {
+            let Some((kernel, body)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let body = match body {
+                Ok(body) => body,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let connection = match acquire_prepared_connection_in(&kernel, &context).await {
+                Ok(value) => value,
+                Err(exit) => return exit,
+            };
+            let reservation = if connection.is_some() {
+                match kernel.reserve_optional_callback_session() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                }
+            } else {
+                None
+            };
+            let cleanup = match kernel.reserve_optional_cleanup() {
+                Ok(value) => value,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            run_transaction(
+                kernel,
+                reservation,
+                connection,
+                cleanup,
+                env,
+                context,
+                move |transaction| body.call(transaction),
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::transaction_once`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_transaction_once_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(SqlKernel, CapturedTransactionOnceBody<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
+    move |env, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, body)| (kernel.clone(), body.try_clone()));
+        async move {
+            let Some((kernel, body)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let body = match body {
+                Ok(body) => body,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if kernel.early_checkout_configured() {
+                match body.is_consumed_prepared() {
+                    Ok(true) => return Exit::Fail(SqlError::Consumed),
+                    Ok(false) => {}
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                }
+            }
+            let connection = match acquire_prepared_connection(&kernel, cancellation).await {
+                Ok(value) => value,
+                Err(exit) => return exit,
+            };
+            let reservation = if connection.is_some() {
+                match kernel.reserve_optional_callback_session() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                }
+            } else {
+                None
+            };
+            let cleanup = match kernel.reserve_optional_cleanup() {
+                Ok(value) => value,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            match body.claim(connection.is_some()) {
+                Ok(true) => {}
+                Ok(false) => return Exit::Fail(SqlError::Consumed),
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            }
+            run_transaction(
+                kernel,
+                reservation,
+                connection,
+                cleanup,
+                env,
+                context,
+                move |transaction| body.call_claimed(transaction),
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::with_owned_session`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_owned_session_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<CapturedOwnedSession<A, R>>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
+    move |env, context| {
+        let prepared = state.as_ref().map(CapturedOwnedSession::try_clone);
+        async move {
+            let Some(prepared) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let captured = match prepared {
+                Ok(captured) => captured,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let session = match (captured.acquire)(&captured.owner) {
+                Ok(connection) => NativeSession::adopt(connection),
+                Err(error) => return error.into_exit(),
+            };
+            let outcome = match catch_unwind(AssertUnwindSafe(|| {
+                (captured.body)(
+                    &captured.owner,
+                    SqlSession {
+                        session: session.clone(),
+                    },
+                )
+            })) {
+                Ok(Ok(program)) => {
+                    effect::effect! { run_in_context; context: context, program: program, environment: env, }.await
+                }
+                Ok(Err(error)) => error.into_exit(),
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            };
+            append_session_close(outcome, &session).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::with_session`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_session_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(SqlKernel, CapturedSessionBody<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
+    move |env, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(kernel, body)| (kernel.clone(), body.try_clone()));
+        async move {
+            let Some((kernel, body)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let body = match body {
+                Ok(body) => body,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let session = match kernel.session().await {
+                Ok(session) => session,
+                Err(error) => return error.into_exit(),
+            };
+            let outcome = match catch_unwind(AssertUnwindSafe(|| {
+                body.call(SqlSession {
+                    session: session.clone(),
+                })
+            })) {
+                Ok(Ok(program)) => {
+                    effect::effect! { run_in_context; context: context, program: program, environment: env, }.await
+                }
+                Ok(Err(error)) => error.into_exit(),
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            };
+            append_session_close(outcome, &session).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlClient::with_native_session`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_client_native_session_factory<A, R, F>(
+    state: Option<CapturedNativeSession<A, R, F>>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R>
+where
+    A: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Future<Output = Result<sqlx::TursoConnection, SqlError>> + Send + 'static,
+{
+    move |env, context| {
+        let prepared = state.as_ref().map(CapturedNativeSession::try_clone);
+        async move {
+            let Some(prepared) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let captured = match prepared {
+                Ok(captured) => captured,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let acquire_future = match (captured.acquire)(&captured.owner) {
+                Ok(future) => future,
+                Err(error) => return error.into_exit(),
+            };
+            let session = match acquire_future.await {
+                Ok(connection) => NativeSession::adopt(connection),
+                Err(error) => return error.into_exit(),
+            };
+            let outcome = match catch_unwind(AssertUnwindSafe(|| {
+                (captured.body)(
+                    &captured.owner,
+                    SqlSession {
+                        session: session.clone(),
+                    },
+                )
+            })) {
+                Ok(Ok(program)) => {
+                    effect::effect! { run_in_context; context: context, program: program, environment: env, }.await
+                }
+                Ok(Err(error)) => error.into_exit(),
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            };
+            append_session_close(outcome, &session).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::query_into_rows_atomic_with_frames`] and its demand calculators.
+fn build_tx_query_rows_with_frames_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<TxQueryRowsState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<PreparedSqlRows<A>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state
+            .as_ref()
+            .map(|(transaction, statement, decoder, rows)| {
+                let selected_session = match context.cancellation() {
+                    Ok(cancellation) => {
+                        if transaction.session.is_prepared() {
+                            (!cancellation.is_requested()
+                                && decoder.has_borrowed_decoder_with_env())
+                            .then(|| transaction.session.try_clone_prepared())
+                        } else {
+                            Some(Ok(transaction.session.clone()))
+                        }
+                    }
+                    Err(error) => Some(Err(error)),
+                };
+                (
+                    selected_session,
+                    statement.try_clone(),
+                    decoder.try_clone(),
+                    rows.clone(),
+                )
+            });
+        async move {
+            let Some((selected_session, statement, decoder, rows)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            match AssertUnwindSafe(async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let statement = match statement {
+                    Ok(statement) => statement,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let decoder = match decoder {
+                    Ok(decoder) => decoder,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if !decoder.has_borrowed_decoder_with_env() {
+                    return Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder));
+                }
+                let session = match selected_session {
+                    Some(Ok(session)) => session,
+                    Some(Err(error)) => return Exit::Fail(SqlError::Memory(error)),
+                    None => return Exit::Interrupted,
+                };
+                let first = match session.reserve_optional_rows() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let cursor_frames = match reserve_query_cursor(
+                    &context,
+                    query_cursor::<R, RowsDestination<A, R>>,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let builder = match rows.reserve() {
+                    Ok(builder) => builder,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let cleanup = match session.reserve_optional_cleanup() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let reservation = match session.reserve_savepoint() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let statement = match statement.call() {
+                    Ok(statement) => statement,
+                    Err(error) => return error.into_exit(),
+                };
+                run_savepoint_async(
+                    session,
+                    reservation,
+                    cleanup,
+                    env,
+                    context,
+                    move |tx, env, _| async move {
+                        let input =
+                            rows_cursor_input(tx.session, statement, builder, decoder, first);
+                        cursor_frames.run(input, env, query_cursor::<R, _>).await
+                    },
+                )
+                .await
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::query_into_rows_atomic`] and its demand calculator.
+fn build_tx_query_rows_selected_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<TxQueryRowsState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<PreparedSqlRows<A>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state
+            .as_ref()
+            .map(|(transaction, statement, decoder, rows)| {
+                let selected_session = match context.cancellation() {
+                    Ok(cancellation) => {
+                        if transaction.session.is_prepared() {
+                            (!cancellation.is_requested()
+                                && decoder.has_borrowed_decoder_with_env())
+                            .then(|| transaction.session.try_clone_prepared())
+                        } else {
+                            Some(Ok(transaction.session.clone()))
+                        }
+                    }
+                    Err(error) => Some(Err(error)),
+                };
+                (
+                    selected_session,
+                    statement.try_clone(),
+                    decoder.try_clone(),
+                    rows.clone(),
+                )
+            });
+        async move {
+            let Some((selected_session, statement, decoder, rows)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            match AssertUnwindSafe(async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let statement = match statement {
+                    Ok(statement) => statement,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let decoder = match decoder {
+                    Ok(decoder) => decoder,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if !decoder.has_borrowed_decoder_with_env() {
+                    return Exit::Fail(SqlError::Decode(crate::RowError::MissingBorrowedDecoder));
+                }
+                let session = match selected_session {
+                    Some(Ok(session)) => session,
+                    Some(Err(error)) => return Exit::Fail(SqlError::Memory(error)),
+                    None => return Exit::Interrupted,
+                };
+                let builder = match rows.reserve() {
+                    Ok(builder) => builder,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let first = match session.reserve_optional_rows() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let cleanup = match session.reserve_optional_cleanup() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let reservation = match session.reserve_savepoint() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let statement = match statement.call() {
+                    Ok(statement) => statement,
+                    Err(error) => return error.into_exit(),
+                };
+                run_savepoint_async(
+                    session,
+                    reservation,
+                    cleanup,
+                    env,
+                    context,
+                    move |tx, env, context| {
+                        let input =
+                            rows_cursor_input(tx.session, statement, builder, decoder, first);
+                        query_cursor(input, env, context)
+                    },
+                )
+                .await
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            }
+        }
+    }
+}
+
+/// Prepared synchronous state handed to [`run_tx_query_bytes_with_frames`].
+struct PreparedTxQueryBytes {
+    /// Checked transaction session clone selected before polling.
+    selected_session: Option<Result<NativeSession, MemoryError>>,
+    /// Retained statement factory clone.
+    statement: Result<CapturedStatementFactory, MemoryError>,
+    /// Retained target column key clone.
+    column: Result<crate::ColumnKey, MemoryError>,
+    /// Selected UTF-8 or blob byte extraction mode.
+    kind: PreparedSqlBytesKind,
+    /// Preadmitted row output pool.
+    rows: Arc<PreparedSqlRowsPool<effect::memory::BufferLease<'static>>>,
+    /// Preadmitted byte buffer pool.
+    buffers: Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
+}
+
+/// Run one framed byte-row savepoint query after synchronous admission checks.
+async fn run_tx_query_bytes_with_frames<R: Send + Sync + 'static>(
+    prepared: PreparedTxQueryBytes,
+    env: Arc<R>,
+    context: NativeContext,
+) -> Exit<PreparedSqlRows<effect::memory::BufferLease<'static>>, SqlError> {
+    let PreparedTxQueryBytes {
+        selected_session,
+        statement,
+        column,
+        kind,
+        rows,
+        buffers,
+    } = prepared;
+    let column = match column {
+        Ok(column) => column,
+        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+    };
+    match AssertUnwindSafe(async move {
+        let cancellation = match context.cancellation() {
+            Ok(cancellation) => cancellation,
+            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+        };
+        if cancellation.is_requested() {
+            return Exit::Interrupted;
+        }
+        let statement = match statement {
+            Ok(statement) => statement,
+            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+        };
+        let session = match selected_session {
+            Some(Ok(session)) => session,
+            Some(Err(error)) => return Exit::Fail(SqlError::Memory(error)),
+            None => return Exit::Interrupted,
+        };
+        let first = match session.reserve_optional_rows() {
+            Ok(value) => value,
+            Err(error) => return error.into_exit(),
+        };
+        let cursor_frames =
+            match reserve_query_cursor(&context, query_cursor::<R, BytesDestination>) {
+                Ok(value) => value,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+        let destinations = match PreparedBytesDestinations::reserve(&rows, &buffers) {
+            Ok(value) => value,
+            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+        };
+        let cleanup = match session.reserve_optional_cleanup() {
+            Ok(value) => value,
+            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+        };
+        let reservation = match session.reserve_savepoint() {
+            Ok(value) => value,
+            Err(error) => return error.into_exit(),
+        };
+        let statement = match statement.call() {
+            Ok(statement) => statement,
+            Err(error) => return error.into_exit(),
+        };
+        run_savepoint_async(
+            session,
+            reservation,
+            cleanup,
+            env,
+            context,
+            move |tx, env, _| async move {
+                let input = QueryCursorInput {
+                    session: tx.session,
+                    statement,
+                    destinations: BytesDestination {
+                        destinations,
+                        column,
+                        kind,
+                    },
+                    first,
+                };
+                cursor_frames.run(input, env, query_cursor::<R, _>).await
+            },
+        )
+        .await
+    })
+    .catch_unwind()
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(panic) => Exit::Die(Defect::from_panic(panic)),
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::query_bytes_into_rows_atomic_with_frames`] and its demand calculators.
+fn build_tx_query_bytes_with_frames_factory<R: Send + Sync + 'static>(
+    state: Option<TxQueryBytesState>,
+) -> impl demand_math::ContextFutureFactory<
+    PreparedSqlRows<effect::memory::BufferLease<'static>>,
+    SqlError,
+    R,
+> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared =
+            state
+                .as_ref()
+                .map(|(transaction, statement, column, kind, rows, buffers)| {
+                    let selected_session = match context.cancellation() {
+                        Ok(cancellation) => {
+                            if transaction.session.is_prepared() {
+                                (!cancellation.is_requested())
+                                    .then(|| transaction.session.try_clone_prepared())
+                            } else {
+                                Some(Ok(transaction.session.clone()))
+                            }
+                        }
+                        Err(error) => Some(Err(error)),
+                    };
+                    PreparedTxQueryBytes {
+                        selected_session,
+                        statement: statement.try_clone(),
+                        column: column.try_clone(),
+                        kind: *kind,
+                        rows: rows.clone(),
+                        buffers: buffers.clone(),
+                    }
+                });
+        async move {
+            let Some(prepared) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            run_tx_query_bytes_with_frames(prepared, env, context).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::query_bytes_into_rows_atomic`] and its demand calculator.
+fn build_tx_query_bytes_selected_factory<R: Send + Sync + 'static>(
+    state: Option<TxQueryBytesState>,
+) -> impl demand_math::ContextFutureFactory<
+    PreparedSqlRows<effect::memory::BufferLease<'static>>,
+    SqlError,
+    R,
+> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared =
+            state
+                .as_ref()
+                .map(|(transaction, statement, column, kind, rows, buffers)| {
+                    let selected_session = match context.cancellation() {
+                        Ok(cancellation) => {
+                            if transaction.session.is_prepared() {
+                                (!cancellation.is_requested())
+                                    .then(|| transaction.session.try_clone_prepared())
+                            } else {
+                                Some(Ok(transaction.session.clone()))
+                            }
+                        }
+                        Err(error) => Some(Err(error)),
+                    };
+                    (
+                        selected_session,
+                        statement.try_clone(),
+                        column.try_clone(),
+                        *kind,
+                        rows.clone(),
+                        buffers.clone(),
+                    )
+                });
+        async move {
+            let Some((selected_session, statement, column, kind, rows, buffers)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let column = match column {
+                Ok(column) => column,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            match AssertUnwindSafe(async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                let statement = match statement {
+                    Ok(statement) => statement,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let session = match selected_session {
+                    Some(Ok(session)) => session,
+                    Some(Err(error)) => return Exit::Fail(SqlError::Memory(error)),
+                    None => return Exit::Interrupted,
+                };
+                let destinations = match PreparedBytesDestinations::reserve(&rows, &buffers) {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let first = match session.reserve_optional_rows() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let cleanup = match session.reserve_optional_cleanup() {
+                    Ok(value) => value,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                let reservation = match session.reserve_savepoint() {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                };
+                let statement = match statement.call() {
+                    Ok(statement) => statement,
+                    Err(error) => return error.into_exit(),
+                };
+                run_savepoint_async(
+                    session,
+                    reservation,
+                    cleanup,
+                    env,
+                    context,
+                    move |tx, env, context| {
+                        let input = QueryCursorInput {
+                            session: tx.session,
+                            statement,
+                            destinations: BytesDestination {
+                                destinations,
+                                column,
+                                kind,
+                            },
+                            first,
+                        };
+                        query_cursor(input, env, context)
+                    },
+                )
+                .await
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::batch_into_rows_atomic_with_frames`] and its demand calculators.
+fn build_tx_batch_rows_with_frames_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<TxBatchRowsState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<PreparedSqlRows<PreparedSqlBatchItem<A>>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state.as_ref().map(|(transaction, batch, decoder, rows)| {
+            #[expect(
+                clippy::result_large_err,
+                reason = "retains owned SQL diagnostics without an extra heap allocation"
+            )]
+            let admission = context
+                .cancellation()
+                .map_err(|error| Exit::Fail(SqlError::Memory(error)))
+                .and_then(|cancellation| {
+                    if cancellation.is_requested() {
+                        Err(Exit::Interrupted)
+                    } else if !decoder.has_borrowed_decoder_with_env() {
+                        Err(Exit::Fail(SqlError::Decode(
+                            crate::RowError::MissingBorrowedDecoder,
+                        )))
+                    } else {
+                        (|| {
+                            let needs_row = batch_needs_row(batch.value()).map_err(Exit::Fail)?;
+                            let session = if transaction.session.is_prepared() {
+                                Some(
+                                    transaction
+                                        .session
+                                        .try_clone_prepared()
+                                        .map_err(|error| Exit::Fail(SqlError::Memory(error)))?,
+                                )
+                            } else {
+                                None
+                            };
+                            admit_savepoint_session(session, &transaction.session, |active| {
+                                let first = if needs_row {
+                                    active.reserve_optional_rows()?
+                                } else {
+                                    None
+                                };
+                                let frames = reserve_batch_cursor(
+                                    &context,
+                                    batch_cursor::<R, BatchRowsDestination<A, R>>,
+                                )
+                                .map_err(SqlError::Memory)?;
+                                let builder = rows.reserve().map_err(SqlError::Memory)?;
+                                let cleanup = active
+                                    .reserve_optional_cleanup()
+                                    .map_err(SqlError::Memory)?;
+                                let reservation = active.reserve_savepoint()?;
+                                let (batch, builder) = take_batch_input(batch.value(), builder)?;
+                                Ok((frames, reservation, batch, builder, first, cleanup))
+                            })
+                            .into_failure()
+                        })()
+                    }
+                });
+            let ordinary_session =
+                (!transaction.session.is_prepared()).then(|| transaction.session.clone());
+            (admission, ordinary_session, decoder.try_clone())
+        });
+        async move {
+            let Some((admission, ordinary_session, decoder)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let (session, (frames, reservation, batch, builder, first, cleanup)) = match admission {
+                Ok(value) => value,
+                Err(exit) => return exit,
+            };
+            let decoder = match decoder {
+                Ok(decoder) => decoder,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let Some(session) = session.or(ordinary_session) else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let destination = BatchRowsDestination {
+                rows: builder,
+                decoder,
+            };
+            run_framed_batch_savepoint(
+                session,
+                frames,
+                (batch, destination, reservation, first, cleanup),
+                env,
+                context,
+                batch_cursor::<R, _>,
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::batch_into_rows_atomic`] and its demand calculator.
+fn build_tx_batch_rows_selected_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<TxBatchRowsState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<PreparedSqlRows<PreparedSqlBatchItem<A>>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state.as_ref().map(|(transaction, batch, decoder, rows)| {
+            #[expect(
+                clippy::result_large_err,
+                reason = "retains owned SQL diagnostics without an extra heap allocation"
+            )]
+            let admission = context
+                .cancellation()
+                .map_err(|error| Exit::Fail(SqlError::Memory(error)))
+                .and_then(|cancellation| {
+                    if cancellation.is_requested() {
+                        Err(Exit::Interrupted)
+                    } else if !decoder.has_borrowed_decoder_with_env() {
+                        Err(Exit::Fail(SqlError::Decode(
+                            crate::RowError::MissingBorrowedDecoder,
+                        )))
+                    } else {
+                        (|| {
+                            let (session, needs_row) =
+                                if transaction.session.is_prepared() {
+                                    let needs_row =
+                                        batch_needs_row(batch.value()).map_err(Exit::Fail)?;
+                                    (
+                                        Some(transaction.session.try_clone_prepared().map_err(
+                                            |error| Exit::Fail(SqlError::Memory(error)),
+                                        )?),
+                                        Some(needs_row),
+                                    )
+                                } else {
+                                    (None, None)
+                                };
+                            admit_savepoint_session(session, &transaction.session, |active| {
+                                let reservation = active.reserve_savepoint()?;
+                                let input =
+                                    prepare_batch_input(batch.value(), rows, active, needs_row)?;
+                                Ok((reservation, input))
+                            })
+                            .into_failure()
+                        })()
+                    }
+                });
+            let ordinary_session =
+                (!transaction.session.is_prepared()).then(|| transaction.session.clone());
+            (admission, ordinary_session, decoder.try_clone())
+        });
+        async move {
+            let Some((admission, ordinary_session, decoder)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let (session, (reservation, (batch, builder, first, cleanup))) = match admission {
+                Ok(value) => value,
+                Err(exit) => return exit,
+            };
+            let decoder = match decoder {
+                Ok(decoder) => decoder,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let Some(session) = session.or(ordinary_session) else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            run_savepoint_async(
+                session,
+                reservation,
+                cleanup,
+                env,
+                context,
+                move |tx, env, context| {
+                    let input = BatchCursorInput {
+                        session: tx.session,
+                        batch,
+                        destination: BatchRowsDestination {
+                            rows: builder,
+                            decoder,
+                        },
+                        first,
+                    };
+                    batch_cursor(input, env, context)
+                },
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::batch_bytes_into_rows_atomic_with_frames`] and its demand calculators.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_tx_batch_bytes_with_frames_factory<R: Send + Sync + 'static>(
+    state: Option<TxBatchBytesState>,
+) -> impl demand_math::ContextFutureFactory<
+    PreparedSqlRows<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>,
+    SqlError,
+    R,
+> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state
+            .as_ref()
+            .map(|(transaction, batch, column, kind, rows, buffers)| {
+                let admission = context
+                    .cancellation()
+                    .map_err(|error| Exit::Fail(SqlError::Memory(error)))
+                    .and_then(|cancellation| {
+                        if cancellation.is_requested() {
+                            Err(Exit::Interrupted)
+                        } else {
+                            (|| {
+                                let needs_row =
+                                    batch_needs_row(batch.value()).map_err(Exit::Fail)?;
+                                let session = if transaction.session.is_prepared() {
+                                    Some(
+                                        transaction
+                                            .session
+                                            .try_clone_prepared()
+                                            .map_err(|error| Exit::Fail(SqlError::Memory(error)))?,
+                                    )
+                                } else {
+                                    None
+                                };
+                                admit_savepoint_session(session, &transaction.session, |active| {
+                                    let first = if needs_row {
+                                        active.reserve_optional_rows()?
+                                    } else {
+                                        None
+                                    };
+                                    let frames = reserve_batch_cursor(
+                                        &context,
+                                        batch_cursor::<R, BatchBytesDestination>,
+                                    )
+                                    .map_err(SqlError::Memory)?;
+                                    let reservation = active.reserve_savepoint()?;
+                                    let destination = BatchBytesDestination::reserve(
+                                        rows,
+                                        buffers,
+                                        column.try_clone().map_err(SqlError::Memory)?,
+                                        *kind,
+                                    )
+                                    .map_err(SqlError::Memory)?;
+                                    let cleanup = active
+                                        .reserve_optional_cleanup()
+                                        .map_err(SqlError::Memory)?;
+                                    let (batch, destination) =
+                                        take_bytes_batch(batch.value(), destination)?;
+                                    Ok((frames, reservation, batch, destination, first, cleanup))
+                                })
+                                .into_failure()
+                            })()
+                        }
+                    });
+                let ordinary_session =
+                    (!transaction.session.is_prepared()).then(|| transaction.session.clone());
+                (admission, ordinary_session)
+            });
+        async move {
+            let Some((admission, ordinary_session)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let (session, (frames, reservation, batch, destination, first, cleanup)) =
+                match admission {
+                    Ok(value) => value,
+                    Err(exit) => return exit,
+                };
+            let Some(session) = session.or(ordinary_session) else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            run_framed_batch_savepoint(
+                session,
+                frames,
+                (batch, destination, reservation, first, cleanup),
+                env,
+                context,
+                batch_cursor::<R, _>,
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::batch_bytes_into_rows_atomic`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_tx_batch_bytes_selected_factory<R: Send + Sync + 'static>(
+    state: Option<TxBatchBytesState>,
+) -> impl demand_math::ContextFutureFactory<
+    PreparedSqlRows<PreparedSqlBatchItem<effect::memory::BufferLease<'static>>>,
+    SqlError,
+    R,
+> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state
+            .as_ref()
+            .map(|(transaction, batch, column, kind, rows, buffers)| {
+                let admission = context
+                    .cancellation()
+                    .map_err(|error| Exit::Fail(SqlError::Memory(error)))
+                    .and_then(|cancellation| {
+                        if cancellation.is_requested() {
+                            Err(Exit::Interrupted)
+                        } else {
+                            (|| {
+                                let (session, needs_row) = if transaction.session.is_prepared() {
+                                    let needs_row =
+                                        batch_needs_row(batch.value()).map_err(Exit::Fail)?;
+                                    (
+                                        Some(transaction.session.try_clone_prepared().map_err(
+                                            |error| Exit::Fail(SqlError::Memory(error)),
+                                        )?),
+                                        Some(needs_row),
+                                    )
+                                } else {
+                                    (None, None)
+                                };
+                                admit_savepoint_session(session, &transaction.session, |active| {
+                                    let reservation = active.reserve_savepoint()?;
+                                    let destination = BatchBytesDestination::reserve(
+                                        rows,
+                                        buffers,
+                                        column.try_clone().map_err(SqlError::Memory)?,
+                                        *kind,
+                                    )
+                                    .map_err(SqlError::Memory)?;
+                                    let first = if needs_row
+                                        .map_or_else(|| batch_needs_row(batch.value()), Ok)?
+                                    {
+                                        active.reserve_optional_rows()?
+                                    } else {
+                                        None
+                                    };
+                                    let cleanup = active
+                                        .reserve_optional_cleanup()
+                                        .map_err(SqlError::Memory)?;
+                                    let (batch, destination) =
+                                        take_bytes_batch(batch.value(), destination)?;
+                                    Ok((reservation, batch, destination, first, cleanup))
+                                })
+                                .into_failure()
+                            })()
+                        }
+                    });
+                let ordinary_session =
+                    (!transaction.session.is_prepared()).then(|| transaction.session.clone());
+                (admission, ordinary_session)
+            });
+        async move {
+            let Some((admission, ordinary_session)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let (session, (reservation, batch, destination, first, cleanup)) = match admission {
+                Ok(value) => value,
+                Err(exit) => return exit,
+            };
+            let Some(session) = session.or(ordinary_session) else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            run_savepoint_async(
+                session,
+                reservation,
+                cleanup,
+                env,
+                context,
+                move |tx, env, context| {
+                    let input = BatchCursorInput {
+                        session: tx.session,
+                        batch,
+                        destination,
+                        first,
+                    };
+                    batch_cursor(input, env, context)
+                },
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::savepoint`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_tx_savepoint_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(NativeSession, CapturedTransactionBody<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
+    move |env, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(session, body)| (session.try_clone_prepared(), body.try_clone()));
+        async move {
+            let Some((session, body)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (session, body) = match (session, body) {
+                (Ok(session), Ok(body)) => (session, body),
+                (Err(error), _) | (_, Err(error)) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let reservation = if session.is_prepared() {
+                match session.reserve_savepoint_wait().await {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                }
+            } else {
+                None
+            };
+            if reservation.is_some() && cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let cleanup = match session.reserve_optional_cleanup() {
+                Ok(value) => value,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            run_savepoint(session, reservation, cleanup, env, context, move |tx| {
+                body.call(tx)
+            })
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlTransaction::savepoint_once`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_tx_savepoint_once_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(NativeSession, CapturedTransactionOnceBody<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
+    move |env, context| {
+        let prepared = state.as_ref().map(|(session, body)| {
+            let selected_session = match context.cancellation() {
+                Err(error) => Exit::Fail(SqlError::Memory(error)),
+                Ok(cancellation) if session.is_prepared() => {
+                    if cancellation.is_requested() {
+                        Exit::Interrupted
+                    } else {
+                        match body.is_consumed_prepared() {
+                            Ok(true) => Exit::Fail(SqlError::Consumed),
+                            Ok(false) => match session.try_clone_prepared() {
+                                Ok(session) => Exit::Success(session),
+                                Err(error) => Exit::Fail(SqlError::Memory(error)),
+                            },
+                            Err(error) => Exit::Fail(SqlError::Memory(error)),
+                        }
+                    }
+                }
+                Ok(_) => Exit::Success(session.clone()),
+            };
+            (selected_session, body.try_clone())
+        });
+        async move {
+            let Some((selected_session, body)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let session = match selected_session.into_failure() {
+                Ok(session) => session,
+                Err(exit) => return exit,
+            };
+            let body = match body {
+                Ok(body) => body,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let reservation = if session.is_prepared() {
+                match session.reserve_savepoint_wait().await {
+                    Ok(value) => value,
+                    Err(error) => return error.into_exit(),
+                }
+            } else {
+                None
+            };
+            if reservation.is_some() && cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let cleanup = match session.reserve_optional_cleanup() {
+                Ok(value) => value,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            match body.claim(session.is_prepared()) {
+                Ok(true) => {}
+                Ok(false) => return Exit::Fail(SqlError::Consumed),
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            }
+            run_savepoint(session, reservation, cleanup, env, context, move |tx| {
+                body.call_claimed(tx)
+            })
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlSession::execute`] / [`SqlTransaction::execute`] and their demand calculators.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_session_execute_factory<R: Send + Sync + 'static>(
+    state: Option<(NativeSession, CapturedStatementFactory)>,
+) -> impl demand_math::ContextFutureFactory<u64, SqlError, R> {
+    move |_, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(session, factory)| (session.try_clone_prepared(), factory.try_clone()));
+        async move {
+            let Some((session, factory)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (session, factory) = match (session, factory) {
+                (Ok(session), Ok(factory)) => (session, factory),
+                (Err(error), _) | (_, Err(error)) => {
+                    return Exit::Fail(SqlError::Memory(error));
+                }
+            };
+            let statement = match catch_unwind(AssertUnwindSafe(|| factory.call())) {
+                Ok(Ok(statement)) => statement,
+                Ok(Err(error)) => return error.into_exit(),
+                Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            match session.execute(statement).await {
+                Ok(result) if !cancellation.is_requested() => Exit::Success(result.rows_affected()),
+                Ok(_) => Exit::Interrupted,
+                Err(error) => error.into_exit(),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlSession::query`] / [`SqlTransaction::query`] and their demand calculators.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_session_query_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<SessionQueryState<A, R>>,
+) -> impl demand_math::ContextFutureFactory<crate::PreparedSqlQueryRows<A>, SqlError, R> {
+    move |env: Arc<R>, context: NativeContext| {
+        let prepared = state.as_ref().map(|(session, factory, decoder, memory)| {
+            (
+                session.try_clone_prepared(),
+                factory.try_clone(),
+                decoder.try_clone(),
+                memory.admit(),
+            )
+        });
+        async move {
+            let Some((session, factory, decoder, admission)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (session, factory, decoder, admission) =
+                match (session, factory, decoder, admission) {
+                    (Ok(session), Ok(factory), Ok(decoder), Ok(admission)) => {
+                        (session, factory, decoder, admission)
+                    }
+                    (Err(error), _, _, _)
+                    | (_, Err(error), _, _)
+                    | (_, _, Err(error), _)
+                    | (_, _, _, Err(error)) => return Exit::Fail(SqlError::Memory(error)),
+                };
+            crate::query::run(
+                crate::query::QueryLease::Existing(&session),
+                move || factory.call(),
+                &decoder,
+                env,
+                context,
+                admission,
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlSession::first`] / [`SqlTransaction::first`] and their demand calculators.
+fn build_session_first_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(NativeSession, CapturedStatementFactory, RowDecoder<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<Option<A>, SqlError, R> {
+    move |env, context| {
+        let prepared = state.as_ref().map(|(session, statement, decoder)| {
+            (
+                session.try_clone_prepared(),
+                statement.try_clone(),
+                decoder.try_clone(),
+            )
+        });
+        async move {
+            let Some((session, statement, decoder)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (session, statement, decoder) = match (session, statement, decoder) {
+                (Ok(session), Ok(statement), Ok(decoder)) => (session, statement, decoder),
+                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                    return Exit::Fail(SqlError::Memory(error));
+                }
+            };
+            let statement = match statement.call() {
+                Ok(statement) => statement,
+                Err(error) => return error.into_exit(),
+            };
+            match session.first(statement).await {
+                Ok(None) if cancellation.is_requested() => Exit::Interrupted,
+                Ok(None) => Exit::Success(None),
+                Ok(Some(row)) => match decoder
+                    .decode(row, env, context)
+                    .await
+                    .map_error(SqlError::Decode)
+                    .into_failure()
+                {
+                    Ok(value) => Exit::Success(Some(value)),
+                    Err(exit) => exit,
+                },
+                Err(error) => error.into_exit(),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlSession::scalar`] / [`SqlTransaction::scalar`] and their demand calculators.
+fn build_session_scalar_factory<T, R>(
+    state: Option<(NativeSession, CapturedStatementFactory)>,
+) -> impl demand_math::ContextFutureFactory<T, SqlError, R>
+where
+    T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+    R: Send + Sync + 'static,
+{
+    move |_, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(session, statement)| (session.try_clone_prepared(), statement.try_clone()));
+        async move {
+            let Some((session, statement)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (session, statement) = match (session, statement) {
+                (Ok(session), Ok(statement)) => (session, statement),
+                (Err(error), _) | (_, Err(error)) => {
+                    return Exit::Fail(SqlError::Memory(error));
+                }
+            };
+            let statement = match statement.call() {
+                Ok(statement) => statement,
+                Err(error) => return error.into_exit(),
+            };
+            match session.first(statement).await {
+                Ok(None) if cancellation.is_requested() => Exit::Interrupted,
+                Ok(None) => Exit::Fail(SqlError::RowAbsent),
+                Ok(Some(row)) => decode_scalar_row(&row, cancellation),
+                Err(error) => error.into_exit(),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlSession::batch`] / [`SqlTransaction::batch`] and their demand calculators.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_session_batch_factory<R: Send + Sync + 'static>(
+    state: Option<(NativeSession, CapturedBatchStatements)>,
+) -> impl demand_math::ContextFutureFactory<Vec<BatchResult>, SqlError, R> {
+    move |_, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(session, statements)| (session.try_clone_prepared(), statements.try_clone()));
+        async move {
+            let Some((session, statements)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (session, statements) = match (session, statements) {
+                (Ok(session), Ok(statements)) => (session, statements),
+                (Err(error), _) | (_, Err(error)) => {
+                    return Exit::Fail(SqlError::Memory(error));
+                }
+            };
+            run_session_batch(&session, move || statements.call(), cancellation).await
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlSession::native`] / [`SqlTransaction::native`] and their demand calculators.
+fn build_session_native_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(NativeSession, CapturedNativeCallback<A>)>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
+    move |_, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(session, body)| (session.try_clone_prepared(), body.try_clone()));
+        async move {
+            let Some((session, body)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (session, body) = match (session, body) {
+                (Ok(session), Ok(body)) => (session, body),
+                (Err(error), _) | (_, Err(error)) => {
+                    return Exit::Fail(SqlError::Memory(error));
+                }
+            };
+            match sql! { session_native; session: session, body: |connection| body.call(connection), }.await
+            {
+                Ok(value) => Exit::Success(value),
+                Err(error) => error.into_exit(),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`Sql::execute`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_sql_execute_factory<R: HasSqlClient + Send + Sync + 'static>(
+    state: Option<CapturedStatementFactory>,
+) -> impl demand_math::ContextFutureFactory<u64, SqlError, R> {
+    move |environment: Arc<R>, context: NativeContext| {
+        let statement = state.as_ref().map(CapturedStatementFactory::try_clone);
+        async move {
+            let Some(statement) = statement else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let statement = match statement {
+                Ok(statement) => statement,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let kernel =
+                match catch_unwind(AssertUnwindSafe(|| environment.sql_client().kernel.clone())) {
+                    Ok(kernel) => kernel,
+                    Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+                };
+            run_client_execute(&kernel, move || statement.call(), cancellation).await
+        }
+    }
+}
+
+/// Shared factory builder for [`Sql::query`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_sql_query_factory<A: Send + 'static, R: HasSqlClient + Send + Sync + 'static>(
+    state: Option<(
+        CapturedStatementFactory,
+        RowDecoder<A, R>,
+        crate::PreparedSqlQueryMemory<A>,
+    )>,
+) -> impl demand_math::ContextFutureFactory<crate::PreparedSqlQueryRows<A>, SqlError, R> {
+    move |environment: Arc<R>, context: NativeContext| {
+        let prepared = state.as_ref().map(|(statement, decoder, memory)| {
+            (statement.try_clone(), decoder.try_clone(), memory.admit())
+        });
+        async move {
+            let Some((statement, decoder, admission)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let (statement, decoder, admission) = match (statement, decoder, admission) {
+                (Ok(statement), Ok(decoder), Ok(admission)) => (statement, decoder, admission),
+                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                    return Exit::Fail(SqlError::Memory(error));
+                }
+            };
+            let kernel =
+                match catch_unwind(AssertUnwindSafe(|| environment.sql_client().kernel.clone())) {
+                    Ok(kernel) => kernel,
+                    Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+                };
+            crate::query::run(
+                crate::query::QueryLease::Acquire(&kernel),
+                move || statement.call(),
+                &decoder,
+                environment,
+                context,
+                admission,
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`Sql::first`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_sql_first_factory<A: Send + 'static, R: HasSqlClient + Send + Sync + 'static>(
+    state: Option<(CapturedStatementFactory, RowDecoder<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<Option<A>, SqlError, R> {
+    move |environment: Arc<R>, context: NativeContext| {
+        let prepared = state
+            .as_ref()
+            .map(|(statement, decoder)| (statement.try_clone(), decoder.try_clone()));
+        async move {
+            let Some((statement, decoder)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+            }
+            let (statement, decoder) = match (statement, decoder) {
+                (Ok(statement), Ok(decoder)) => (statement, decoder),
+                (Err(error), _) | (_, Err(error)) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let kernel =
+                match catch_unwind(AssertUnwindSafe(|| environment.sql_client().kernel.clone())) {
+                    Ok(kernel) => kernel,
+                    Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+                };
+            run_client_first(
+                &kernel,
+                move || statement.call(),
+                &decoder,
+                environment,
+                context,
+            )
+            .await
+        }
+    }
+}
+
+/// Shared factory builder for [`Sql::scalar`] and its demand calculator.
+#[expect(
+    clippy::result_large_err,
+    reason = "retains owned SQL diagnostics without an extra heap allocation"
+)]
+fn build_sql_scalar_factory<T, R>(
+    state: Option<CapturedStatementFactory>,
+) -> impl demand_math::ContextFutureFactory<T, SqlError, R>
+where
+    T: Send + 'static + Type<Turso> + for<'a> Decode<'a, Turso>,
+    R: HasSqlClient + Send + Sync + 'static,
+{
+    move |environment: Arc<R>, context: NativeContext| {
+        let statement = state.as_ref().map(CapturedStatementFactory::try_clone);
+        async move {
+            let Some(statement) = statement else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let statement = match statement {
+                Ok(statement) => statement,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let kernel =
+                match catch_unwind(AssertUnwindSafe(|| environment.sql_client().kernel.clone())) {
+                    Ok(kernel) => kernel,
+                    Err(panic) => return Exit::Die(Defect::from_panic(panic)),
+                };
+            run_client_scalar(&kernel, move || statement.call(), cancellation).await
+        }
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::result_large_err,
+    reason = "tests retain unboxed native SqlError and RowError"
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "test fixtures retain prepared handles until assertions finish"
+)]
 /// Exercise transfer, abandonment and admission ordering for retained statement factories.
 mod owned_statement_factory_tests {
     use super::*;
@@ -5897,10 +8542,10 @@ mod owned_statement_factory_tests {
         let rejected = sql! { prepared_batch; pool: batches, }?;
 
         let (result, allocations) = crate::row::carrier_tests::counted(|| {
-            let input = AtomicBatchInput::new(batch, Some(&frames))?;
-            let alias = input.selected()?.ok_or(MemoryError::Closed)?;
+            let input = reserve_sql_capture(BatchInput::new(Some(batch)), &frames)?;
+            let alias = input.try_clone()?;
             assert!(matches!(
-                AtomicBatchInput::new(rejected, Some(&frames)),
+                reserve_sql_capture(BatchInput::new(Some(rejected)), &frames),
                 Err(MemoryError::NoSlot)
             ));
             drop(input);
@@ -5917,6 +8562,10 @@ mod owned_statement_factory_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies cold execute, first, and query admission/abandonment contracts together"
+    )]
     /// Verify that constructing or abandoning a client command leaves the provider and factory untouched.
     async fn normal_client_execute_construction_and_abandonment_are_cold_and_inert()
     -> Result<(), SqlError> {
@@ -5932,7 +8581,7 @@ mod owned_statement_factory_tests {
             }],
         )
         .and_then(|plan| plan.metadata(region))
-        .and_then(|plan| plan.prepare())
+        .and_then(MemoryPlan::prepare)
         .map_err(SqlError::Memory)?;
         let layout = std::alloc::Layout::from_size_align(4096, 8)
             .map_err(|_| SqlError::Memory(MemoryError::InvalidLayout))?;
@@ -5940,9 +8589,10 @@ mod owned_statement_factory_tests {
         let native =
             sqlx::TursoPoolOptions::new().connect_lazy_with(sqlx::TursoConnectOptions::new());
         let client = SqlClient::new(native, recipes);
+        let client_recipes = client.recipes().map_err(SqlError::Memory)?;
         let calls = Arc::new(AtomicUsize::new(0));
         let selected = calls.clone();
-        let (_, allocations) = crate::row::carrier_tests::counted(|| {
+        let ((), allocations) = crate::row::carrier_tests::counted(|| {
             let program: Effect<u64, SqlError, ()> = sql! {execute;client:client,statement:move || {
                 selected.fetch_add(1,Ordering::SeqCst);
                 sql!{text:"SELECT 1",}
@@ -5951,11 +8601,11 @@ mod owned_statement_factory_tests {
         });
         assert_eq!(allocations, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(client.recipes.active(), 0);
+        assert_eq!(client_recipes.active(), 0);
         // Occupy one of the two physical cells: the factory recipe can be
         // retained, but the outer execute recipe cannot be admitted. No native
         // session or factory may be invoked by this construction refusal.
-        let held = client.recipes.reserve::<u8>().map_err(SqlError::Memory)?;
+        let held = client_recipes.reserve::<u8>().map_err(SqlError::Memory)?;
         let selected = calls.clone();
         let (program, allocations) = crate::row::carrier_tests::counted(|| {
             let program: Effect<u64, SqlError, ()> = sql! {execute;client:client,statement:move || {
@@ -5971,12 +8621,12 @@ mod owned_statement_factory_tests {
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         drop(held);
-        assert_eq!(client.recipes.active(), 0);
+        assert_eq!(client_recipes.active(), 0);
         // This noncapturing caller decoder is an inline function pointer. Its
         // construction is separate from the operation-wrapper measurement.
         let decoder: RowDecoder<(), ()> = row! {project:|_|Ok::<(),crate::RowError>(()),};
         let selected = calls.clone();
-        let (_, allocations) = crate::row::carrier_tests::counted(|| {
+        let ((), allocations) = crate::row::carrier_tests::counted(|| {
             let program: Effect<Option<()>, SqlError, ()> = sql! {first;client:client,
                 statement:move || {selected.fetch_add(1,Ordering::SeqCst);sql!{text:"SELECT 1",}},
                 decoder:decoder,
@@ -5985,9 +8635,9 @@ mod owned_statement_factory_tests {
         });
         assert_eq!(allocations, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(client.recipes.active(), 0);
+        assert_eq!(client_recipes.active(), 0);
         let decoder: RowDecoder<(), ()> = row! {project:|_|Ok::<(),crate::RowError>(()),};
-        let held = client.recipes.reserve::<u8>().map_err(SqlError::Memory)?;
+        let held = client_recipes.reserve::<u8>().map_err(SqlError::Memory)?;
         let selected = calls.clone();
         let (program, allocations) = crate::row::carrier_tests::counted(|| {
             let program: Effect<Option<()>, SqlError, ()> = sql! {first;client:client,
@@ -6008,7 +8658,7 @@ mod owned_statement_factory_tests {
             "refused operations must not open a native connection"
         );
         drop(held);
-        assert_eq!(client.recipes.active(), 0);
+        assert_eq!(client_recipes.active(), 0);
 
         let cleanup = effect::PreparedCleanupConfig::new(
             effect::PreparedCleanupPool::<SqlError>::prepare(&memory, region, 2, 4)
@@ -6045,7 +8695,7 @@ mod owned_statement_factory_tests {
         .map_err(SqlError::Memory)?;
         let decoder: RowDecoder<(), ()> = row! {project:|_|Ok::<(),crate::RowError>(()),};
         let selected = calls.clone();
-        let (_, allocations) = crate::row::carrier_tests::counted(|| {
+        let ((), allocations) = crate::row::carrier_tests::counted(|| {
             let program: Effect<crate::PreparedSqlQueryRows<()>, SqlError, ()> = sql! {query;client:client,
                 memory:&query_memory,statement:move||{selected.fetch_add(1,Ordering::SeqCst);sql!{text:"SELECT 1",}},decoder:decoder,
             };
@@ -6053,8 +8703,8 @@ mod owned_statement_factory_tests {
         });
         assert_eq!(allocations, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(client.recipes.active(), 0);
-        let held = client.recipes.reserve::<u8>().map_err(SqlError::Memory)?;
+        assert_eq!(client_recipes.active(), 0);
+        let held = client_recipes.reserve::<u8>().map_err(SqlError::Memory)?;
         let decoder: RowDecoder<(), ()> = row! {project:|_|Ok::<(),crate::RowError>(()),};
         let selected = calls.clone();
         let (program, allocations) = crate::row::carrier_tests::counted(|| {
@@ -6071,11 +8721,15 @@ mod owned_statement_factory_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(client.kernel.pool().size(), 0);
         drop(held);
-        assert_eq!(client.recipes.active(), 0);
+        assert_eq!(client_recipes.active(), 0);
 
         Ok(())
     }
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies refusal ordering and transaction/session lease query visibility"
+    )]
     /// Verify construction refusal precedes factory invocation and that lease queries retain transaction visibility.
     async fn service_construction_refuses_before_factory_and_lease_queries_keep_transaction_visibility()
     -> Result<(), SqlError> {
@@ -6103,7 +8757,7 @@ mod owned_statement_factory_tests {
         )
         .and_then(|plan| plan.metadata(region))
         .and_then(|plan| plan.alignment(64))
-        .and_then(|plan| plan.prepare())
+        .and_then(MemoryPlan::prepare)
         .map_err(SqlError::Memory)?;
         let layout = std::alloc::Layout::from_size_align(8192, 64)
             .map_err(|_| SqlError::Memory(MemoryError::InvalidLayout))?;
@@ -6201,7 +8855,10 @@ mod owned_statement_factory_tests {
             .await
         {
             Exit::Success(rows) => assert_eq!(rows.len(), 1),
-            other => {
+            other @ (Exit::Fail(_)
+            | Exit::Die(_)
+            | Exit::Interrupted
+            | Exit::FinalizationFailed(_)) => {
                 return Err(SqlError::NativeInvocation(Box::new(
                     other.into_failure::<()>().err().ok_or(SqlError::Consumed)?,
                 )));
@@ -6229,7 +8886,10 @@ mod owned_statement_factory_tests {
             .await
         {
             Exit::Success(rows) => assert_eq!(rows.len(), 1),
-            other => {
+            other @ (Exit::Fail(_)
+            | Exit::Die(_)
+            | Exit::Interrupted
+            | Exit::FinalizationFailed(_)) => {
                 return Err(SqlError::NativeInvocation(Box::new(
                     other.into_failure::<()>().err().ok_or(SqlError::Consumed)?,
                 )));
@@ -6243,7 +8903,10 @@ mod owned_statement_factory_tests {
             .await
         {
             Exit::Success(rows) => assert_eq!(rows.len(), 1),
-            other => {
+            other @ (Exit::Fail(_)
+            | Exit::Die(_)
+            | Exit::Interrupted
+            | Exit::FinalizationFailed(_)) => {
                 return Err(SqlError::NativeInvocation(Box::new(
                     other.into_failure::<()>().err().ok_or(SqlError::Consumed)?,
                 )));
@@ -6293,5 +8956,308 @@ mod owned_statement_factory_tests {
         let (again, allocations) = crate::row::carrier_tests::counted(factory);
         assert_eq!(allocations, 0);
         assert!(matches!(again, Err(SqlError::Consumed)));
+    }
+
+    /// Prepare a two-partition region with an exact payload budget for demand verification tests.
+    fn prepare_exact_payload(
+        meta: effect::memory::RegionId,
+        data: effect::memory::RegionId,
+        payload: effect::memory::Bytes,
+    ) -> Result<effect::memory::PreparedMemory<'static>, MemoryError> {
+        use effect::memory::{Bytes, MemoryPlan, Partition};
+        let meta_cap = Bytes::new(64 * 1024);
+        let total = meta_cap.checked_add(payload)?;
+        MemoryPlan::new(
+            total,
+            &[
+                Partition {
+                    id: meta,
+                    capacity: meta_cap,
+                },
+                Partition {
+                    id: data,
+                    capacity: payload,
+                },
+            ],
+        )?
+        .metadata(meta)?
+        .prepare()
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies exact partition demands across every prepared SQL pool type"
+    )]
+    /// Verify upfront `partition_demand` calculators tightly size exact `PreparedMemory` partitions.
+    fn upfront_pool_partition_demands_fit_exact_partitions() -> Result<(), SqlError> {
+        use effect::memory::{Bytes, RegionId};
+        let meta = RegionId(0);
+        let data = RegionId(1);
+
+        let rows_cap = crate::PreparedSqlRowsCapacity {
+            outputs: 3,
+            rows_per_output: 5,
+        };
+        let rows_bytes = crate::PreparedSqlRowsPool::<u64>::partition_demand(rows_cap)
+            .map_err(SqlError::Memory)?;
+        let mem = prepare_exact_payload(meta, data, rows_bytes).map_err(SqlError::Memory)?;
+        let _rows: PreparedSqlRowsPool<u64> = sql! {
+            prepared_rows; memory: mem, region: data, capacity: rows_cap,
+        }
+        .map_err(SqlError::Memory)?;
+
+        let stmt_cap = crate::PreparedSqlStatementCapacity {
+            statements: 2,
+            sql_bytes: 128,
+            bindings: 4,
+            binding_bytes: 64,
+        };
+        let stmt_bytes = crate::PreparedSqlStatementPool::partition_demand(stmt_cap)
+            .map_err(SqlError::Memory)?;
+        let mem = prepare_exact_payload(meta, data, stmt_bytes).map_err(SqlError::Memory)?;
+        let _stmts = sql! {
+            prepared_statement_pool; memory: mem, region: data, capacity: stmt_cap,
+        }
+        .map_err(SqlError::Memory)?;
+
+        let batch_cap = crate::PreparedSqlBatchCapacity {
+            batches: 2,
+            statements_per_batch: 3,
+        };
+        let batch_bytes =
+            crate::PreparedSqlBatchPool::partition_demand(batch_cap).map_err(SqlError::Memory)?;
+        let mem = prepare_exact_payload(meta, data, batch_bytes).map_err(SqlError::Memory)?;
+        let _batches = sql! {
+            prepared_batch_pool; memory: mem, region: data, capacity: batch_cap,
+        }
+        .map_err(SqlError::Memory)?;
+
+        let lane_cap = sqlx::PreparedTursoRowsCapacity {
+            rows: 2,
+            max_columns: 4,
+            bytes_per_row: 64,
+            column_name_bytes: 32,
+            column_type_bytes: 32,
+        };
+        let lane_bytes = crate::PreparedSqlRowLanes::partition_demand(2, lane_cap)
+            .map_err(|_| SqlError::Memory(MemoryError::InvalidLayout))?;
+        let mem = prepare_exact_payload(meta, data, lane_bytes).map_err(SqlError::Memory)?;
+        let _lanes = sql! {
+            prepared_native_rows; memory: mem, region: data, capacity: lane_cap, lanes: 2,
+        }
+        .map_err(|_| SqlError::Memory(MemoryError::InvalidLayout))?;
+
+        let query_cap = crate::PreparedSqlQueryCapacity {
+            runs: 2,
+            native_rows: 4,
+            decoded_rows: 4,
+        };
+        let query_demand = query_cap.demand::<u64>().map_err(SqlError::Memory)?;
+        assert_eq!(
+            query_demand.panic_slots_per_run,
+            crate::QUERY_PANIC_SLOTS_PER_RUN
+        );
+        assert_eq!(
+            query_demand.total_panic_slots,
+            2 * crate::QUERY_PANIC_SLOTS_PER_RUN
+        );
+        assert_eq!(
+            query_demand.cleanup_buffers_per_run,
+            crate::QUERY_CLEANUP_BUFFERS_PER_RUN
+        );
+        assert_eq!(
+            query_demand.total_cleanup_buffers,
+            2 * crate::QUERY_CLEANUP_BUFFERS_PER_RUN
+        );
+        let mem = prepare_exact_payload(meta, data, query_demand.partition_bytes)
+            .map_err(SqlError::Memory)?;
+        let cleanup = effect::PreparedCleanupConfig::new(
+            effect::PreparedCleanupPool::<SqlError>::prepare(
+                &mem,
+                meta,
+                query_demand.total_cleanup_buffers,
+                2,
+            )
+            .map_err(SqlError::Memory)?,
+            mem.frames(
+                meta,
+                query_demand.total_cleanup_buffers,
+                effect::PreparedCleanupPool::<SqlError>::frame_layout(),
+            )
+            .map_err(SqlError::Memory)?,
+        );
+        let panics = effect::PreparedPanicPool::prepare(
+            &mem,
+            meta,
+            effect::PreparedPanicConfig {
+                slots: query_demand.total_panic_slots,
+                bytes_per_message: Bytes::new(64),
+                overflow: effect::PanicMessageOverflow::Utf8Prefix,
+            },
+        )
+        .map_err(SqlError::Memory)?;
+        let _query_mem =
+            crate::PreparedSqlQueryMemory::<u64>::prepare(&mem, data, query_cap, &panics, &cleanup)
+                .map_err(SqlError::Memory)?;
+
+        let captured_value = 7_u64;
+        let captured_fn = move |_: &sqlx::TursoRow| Ok::<u64, crate::RowError>(captured_value);
+        let decoder_demand =
+            RowDecoder::<u64, ()>::pure_in_demand_for(&captured_fn).map_err(SqlError::Memory)?;
+        let mem = prepare_exact_payload(meta, data, decoder_demand.partition_bytes)
+            .map_err(SqlError::Memory)?;
+        let _decoder: RowDecoder<u64, ()> = row! {
+            project: captured_fn,
+            memory: mem,
+            region: data,
+        }
+        .map_err(SqlError::Memory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies upfront frame and recipe demands match runtime query and batch values"
+    )]
+    /// Verify upfront zero-probe `SqlClient` frame and recipe demands match runtime layouts and frame counts.
+    async fn upfront_client_frame_and_recipe_demands_match_runtime() -> Result<(), SqlError> {
+        use effect::memory::RegionId;
+        let meta = RegionId(0);
+        let data = RegionId(1);
+
+        let query_frame_demand = SqlClient::query_into_rows_atomic_frame_demand::<u64, ()>();
+        let query_recipe_demand = SqlClient::query_into_rows_atomic_recipe_demand::<
+            _,
+            crate::PreparedSqlStatement,
+            u64,
+            (),
+        >()
+        .map_err(SqlError::Memory)?;
+        let batch_frame_demand = SqlClient::batch_into_rows_atomic_frame_demand::<u64, ()>();
+        let batch_recipe_demand = SqlClient::batch_into_rows_atomic_recipe_demand::<u64, ()>()
+            .map_err(SqlError::Memory)?;
+        let combined_recipe = query_recipe_demand
+            .union(batch_recipe_demand)
+            .map_err(SqlError::Memory)?;
+
+        let recipe_bytes = combined_recipe
+            .partition_bytes(1)
+            .map_err(SqlError::Memory)?;
+        let mem = prepare_exact_payload(meta, data, recipe_bytes).map_err(SqlError::Memory)?;
+        let recipes = mem
+            .frames(
+                data,
+                combined_recipe.frame_count,
+                combined_recipe.frame_layout,
+            )
+            .map_err(SqlError::Memory)?;
+        let observer = recipes.try_clone().map_err(SqlError::Memory)?;
+        let native =
+            sqlx::TursoPoolOptions::new().connect_lazy_with(sqlx::TursoConnectOptions::new());
+        let client = SqlClient::new(native, recipes);
+
+        let stmts = sql! {
+            prepared_statement_pool;
+            memory: mem,
+            region: meta,
+            capacity: crate::PreparedSqlStatementCapacity {
+                statements: 1,
+                sql_bytes: 32,
+                bindings: 1,
+                binding_bytes: 16,
+            },
+        }
+        .map_err(SqlError::Memory)?;
+        let batches = sql! {
+            prepared_batch_pool;
+            memory: mem,
+            region: meta,
+            capacity: crate::PreparedSqlBatchCapacity {
+                batches: 1,
+                statements_per_batch: 1,
+            },
+        }
+        .map_err(SqlError::Memory)?;
+
+        let stmt = sql! { prepared_statement; pool: stmts, text("SELECT 1"); }
+            .map_err(SqlError::PreparedStatement)?;
+        let rows_pool: Arc<PreparedSqlRowsPool<u64>> = Arc::new(
+            sql! {
+                prepared_rows;
+                memory: mem,
+                region: meta,
+                capacity: crate::PreparedSqlRowsCapacity {
+                    outputs: 1,
+                    rows_per_output: 1,
+                },
+            }
+            .map_err(SqlError::Memory)?,
+        );
+        let decoder: RowDecoder<u64, ()> = row! { project: |_| Ok::<u64, crate::RowError>(1), };
+        let (query_effect, runtime_query_demand) =
+            client.query_into_rows_atomic_with_frames(stmt, decoder, rows_pool);
+        assert_eq!(observer.active(), query_recipe_demand.frame_count);
+        assert_eq!(
+            runtime_query_demand.outer_pending,
+            query_frame_demand.outer_pending
+        );
+        assert_eq!(
+            runtime_query_demand.outer_completion,
+            query_frame_demand.outer_completion
+        );
+        assert_eq!(
+            runtime_query_demand.cursor_pending,
+            query_frame_demand.cursor_pending
+        );
+        assert_eq!(
+            runtime_query_demand
+                .maximum_layout()
+                .map_err(SqlError::Memory)?,
+            query_frame_demand
+                .maximum_layout()
+                .map_err(SqlError::Memory)?
+        );
+        drop(query_effect);
+        assert_eq!(observer.active(), 0);
+
+        let batch = sql! { prepared_batch; pool: batches, }.map_err(SqlError::PreparedStatement)?;
+        let batch_rows: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<u64>>> = Arc::new(
+            sql! {
+                prepared_rows;
+                memory: mem,
+                region: meta,
+                capacity: crate::PreparedSqlRowsCapacity {
+                    outputs: 1,
+                    rows_per_output: 1,
+                },
+            }
+            .map_err(SqlError::Memory)?,
+        );
+        let decoder: RowDecoder<u64, ()> = row! { project: |_| Ok::<u64, crate::RowError>(1), };
+        let (batch_effect, runtime_batch_demand) =
+            client.batch_into_rows_atomic_with_frames(batch, decoder, batch_rows);
+        assert_eq!(observer.active(), batch_recipe_demand.frame_count);
+        assert_eq!(
+            runtime_batch_demand.outer_pending,
+            batch_frame_demand.outer_pending
+        );
+        assert_eq!(
+            runtime_batch_demand.outer_completion,
+            batch_frame_demand.outer_completion
+        );
+        assert_eq!(
+            runtime_batch_demand
+                .maximum_layout()
+                .map_err(SqlError::Memory)?,
+            batch_frame_demand
+                .maximum_layout()
+                .map_err(SqlError::Memory)?
+        );
+        drop(batch_effect);
+        assert_eq!(observer.active(), 0);
+
+        Ok(())
     }
 }

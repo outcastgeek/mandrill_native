@@ -1,16 +1,20 @@
 //! Physical typed attribute records held through their native handoff.
 
 use super::NativeError;
-use effect::memory::{Buffer, BufferLease, Bytes, MemoryError, PreparedMemory, RegionId, SlotPool};
-use effect::{Annotations, Defect, LibraryDefect};
+use crate::demand::{PartitionDemand, buffer_pool_demand};
+use effect::memory::{
+    Buffer, BufferLease, Bytes, ErasedSharedFrame, FramePool, MemoryError, PreparedMemory,
+    RegionId, SharedBuffer, SlotPool,
+};
+use effect::{Annotations, Defect};
 use effect_tracing::{PreparedSpanAnnotations, PreparedTracingCapacity};
 use opentelemetry::{Array, KeyValue, StringValue, Value};
 use std::alloc::Layout;
+use std::mem::{align_of, size_of};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 
 /// Native-word byte width used for packed metadata length prefixes.
-const WORD: usize = std::mem::size_of::<usize>();
+const WORD: usize = size_of::<usize>();
 /// Packed signal type tag distinguishing this native scalar or array representation.
 const BOOL: u8 = 0;
 /// Packed signal type tag distinguishing this native scalar or array representation.
@@ -34,6 +38,9 @@ type AnnotationRedactor =
 /// Application callback redacting native attributes into checked prepared signal storage.
 type AttributeRedactor =
     dyn Fn(&[KeyValue], &mut PreparedAttributeWriter<'_>) -> Result<(), Defect> + Send + Sync;
+/// Type-erased accessor borrowing both redaction callbacks from a retained regional frame.
+type RedactionDispatch =
+    fn(&ErasedSharedFrame) -> Option<(&AnnotationRedactor, &AttributeRedactor)>;
 
 /// Explicit prepared span and transient native-signal staging limits.
 #[derive(Clone, Copy, Debug)]
@@ -68,33 +75,194 @@ impl PreparedOtelSignalCapacity {
             )?)?
             .checked_add(Bytes::new(layout.size()).checked_mul(self.records.get())?)
     }
+
+    /// Exact fresh-partition demand for [`crate::OtelBackend::with_prepared_signals`]
+    /// inside the signal region, including region allocator headers, block rounding,
+    /// and worst-case sequential alignment padding for both tracing span records and
+    /// packed `OTel` signal staging buffers.
+    ///
+    /// Control frames reserved from `controls` (`TracingStorage::control_frame_layout()`
+    /// and `OtelBackend::prepared_signals_control_frame_layout()`) are accounted for
+    /// separately via those control-frame layout APIs.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if tracing or
+    /// packed signal backing cannot be represented.
+    pub fn partition_demand(self) -> Result<PartitionDemand, MemoryError> {
+        let tracing = self.tracing.partition_demand()?;
+        let tracing_demand = PartitionDemand {
+            storage_bytes: tracing.storage_bytes,
+            partition_bytes: tracing.partition_bytes,
+            alignment: align_of::<usize>(),
+            allocations: tracing.allocations,
+        };
+        let records = buffer_pool_demand(self.records.get(), self.record_bytes)?;
+        tracing_demand.checked_add(records)
+    }
+
+    /// Exact fresh-partition byte capacity for [`crate::OtelBackend::with_prepared_signals`]
+    /// inside the signal region.
+    ///
+    /// # Errors
+    /// Returns an invalid-layout or arithmetic-overflow error if tracing or
+    /// packed signal backing cannot be represented.
+    pub fn partition_bytes(self) -> Result<Bytes, MemoryError> {
+        Ok(self.partition_demand()?.partition_bytes)
+    }
 }
 
-/// Caller redaction writes approved output into each physically admitted record.
-#[derive(Clone)]
+/// Backing storage for prepared redaction callbacks with zero global-heap `Arc`s.
+enum PreparedOtelRedactionStorage {
+    /// Zero-allocation static function pointers (requires zero control frames).
+    Functions {
+        /// Redact core Effect annotations into bounded prepared span storage.
+        annotations: fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>,
+        /// Redact native typed attributes into bounded prepared signal storage.
+        attributes: fn(&[KeyValue], &mut PreparedAttributeWriter<'_>) -> Result<(), Defect>,
+    },
+    /// Stateful closures stored in one caller-provisioned regional control frame.
+    Regional {
+        /// Regional frame retaining the concrete `(annotations, attributes)` callback pair.
+        owner: ErasedSharedFrame,
+        /// Checked typed accessor borrowing the retained callback pair.
+        dispatch: RedactionDispatch,
+    },
+}
+
+/// Caller redaction writes approved output into each physically admitted record
+/// without global-heap `Arc` allocations.
 pub struct PreparedOtelRedaction {
-    /// Packed redacted span annotations borrowed from retained metadata.
-    pub(super) annotations: Arc<AnnotationRedactor>,
-    /// Native attributes retained for an admitted metric series or telemetry record.
-    attributes: Arc<AttributeRedactor>,
+    /// Function-pointer or regional-frame backing retaining the redaction callbacks.
+    storage: PreparedOtelRedactionStorage,
 }
 
 impl PreparedOtelRedaction {
+    /// Construct prepared redaction from stateless function pointers with zero
+    /// heap allocations and zero control frames.
     #[must_use]
-    /// Construct the configured local fixture or adapter with its required retained resources.
-    pub fn new(
-        annotations: impl Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
-        + Send
-        + Sync
-        + 'static,
-        attributes: impl Fn(&[KeyValue], &mut PreparedAttributeWriter<'_>) -> Result<(), Defect>
-        + Send
-        + Sync
-        + 'static,
+    pub const fn from_functions(
+        annotations: fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>,
+        attributes: fn(&[KeyValue], &mut PreparedAttributeWriter<'_>) -> Result<(), Defect>,
     ) -> Self {
         Self {
-            annotations: Arc::new(annotations),
-            attributes: Arc::new(attributes),
+            storage: PreparedOtelRedactionStorage::Functions {
+                annotations,
+                attributes,
+            },
+        }
+    }
+
+    /// Exact frame layout reserved from `frames` by [`Self::prepare`] for the
+    /// supplied annotation and attribute redaction closures.
+    #[must_use]
+    pub const fn control_frame_layout<A, B>(_annotations: &A, _attributes: &B) -> Layout
+    where
+        A: Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+        B: Fn(&[KeyValue], &mut PreparedAttributeWriter<'_>) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Layout::new::<(A, B)>()
+    }
+
+    /// Store stateful annotation and attribute redaction closures in a single
+    /// caller-provisioned regional frame (zero global-heap `Arc` allocations).
+    ///
+    /// # Errors
+    /// Returns the actual frame-pool reservation refusal if `frames` cannot
+    /// admit `(annotations, attributes)`.
+    pub fn prepare<A, B>(
+        frames: &FramePool<'static>,
+        annotations: A,
+        attributes: B,
+    ) -> Result<Self, MemoryError>
+    where
+        A: Fn(&Annotations, &mut PreparedSpanAnnotations<'_>) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+        B: Fn(&[KeyValue], &mut PreparedAttributeWriter<'_>) -> Result<(), Defect>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let owner = frames
+            .reserve()?
+            .initialize_shared((annotations, attributes))
+            .into_erased();
+        Ok(Self {
+            storage: PreparedOtelRedactionStorage::Regional {
+                owner,
+                dispatch: |owner| {
+                    let (annotations, attributes) = owner.downcast_ref::<(A, B)>()?;
+                    Some((annotations, attributes))
+                },
+            },
+        })
+    }
+
+    /// Retain another handle using checked regional ownership (or copy function pointers).
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if the regional callback frame cannot be retained.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        let storage = match &self.storage {
+            PreparedOtelRedactionStorage::Functions {
+                annotations,
+                attributes,
+            } => PreparedOtelRedactionStorage::Functions {
+                annotations: *annotations,
+                attributes: *attributes,
+            },
+            PreparedOtelRedactionStorage::Regional { owner, dispatch } => {
+                PreparedOtelRedactionStorage::Regional {
+                    owner: owner.try_clone()?,
+                    dispatch: *dispatch,
+                }
+            }
+        };
+        Ok(Self { storage })
+    }
+
+    /// Invoke the annotation redactor without heap allocation.
+    pub(super) fn redact_annotations(
+        &self,
+        source: &Annotations,
+        output: &mut PreparedSpanAnnotations<'_>,
+    ) -> Result<(), Defect> {
+        match &self.storage {
+            PreparedOtelRedactionStorage::Functions { annotations, .. } => {
+                annotations(source, output)
+            }
+            PreparedOtelRedactionStorage::Regional { owner, dispatch } => {
+                let Some((annotations, _)) = dispatch(owner) else {
+                    return Err(Defect::from(MemoryError::UnsupportedRunContract));
+                };
+                annotations(source, output)
+            }
+        }
+    }
+
+    /// Invoke the typed attribute redactor without heap allocation.
+    pub(super) fn redact_attributes(
+        &self,
+        source: &[KeyValue],
+        output: &mut PreparedAttributeWriter<'_>,
+    ) -> Result<(), Defect> {
+        match &self.storage {
+            PreparedOtelRedactionStorage::Functions { attributes, .. } => {
+                attributes(source, output)
+            }
+            PreparedOtelRedactionStorage::Regional { owner, dispatch } => {
+                let Some((_, attributes)) = dispatch(owner) else {
+                    return Err(Defect::from(MemoryError::UnsupportedRunContract));
+                };
+                attributes(source, output)
+            }
         }
     }
 }
@@ -132,33 +300,39 @@ impl PreparedSignals {
         attributes: &'a [KeyValue],
         links: &'a [opentelemetry::trace::Link],
     ) -> Result<SignalRecord, NativeError> {
-        let mut buffer = self.slots.checkout().map_err(fail)?;
+        let mut buffer = self.slots.checkout().map_err(NativeError::Memory)?;
         if name.len() > self.capacity.event_name_bytes.get() || links.len() > self.capacity.links {
-            return Err(fail(MemoryError::CollectionReservationFailed));
+            return Err(NativeError::Memory(
+                MemoryError::CollectionReservationFailed,
+            ));
         }
         let groups = || {
             std::iter::once(attributes).chain(links.iter().map(|link| link.attributes.as_slice()))
         };
         let mut count = 0usize;
-        let mut bytes = length_prefixed(name).map_err(fail)?;
+        let mut bytes = length_prefixed(name).map_err(NativeError::Memory)?;
         for group in groups() {
             count = count
                 .checked_add(group.len())
-                .ok_or_else(|| fail(MemoryError::ArithmeticOverflow))?;
+                .ok_or(NativeError::Memory(MemoryError::ArithmeticOverflow))?;
             if count > self.capacity.attributes {
-                return Err(fail(MemoryError::CollectionReservationFailed));
+                return Err(NativeError::Memory(
+                    MemoryError::CollectionReservationFailed,
+                ));
             }
-            bytes = bytes.checked_add(Bytes::new(WORD)).map_err(fail)?;
+            bytes = bytes
+                .checked_add(Bytes::new(WORD))
+                .map_err(NativeError::Memory)?;
             for value in group {
                 bytes = bytes
                     .checked_add(
                         attribute_bytes(value.key.as_str(), Borrowed::Native(&value.value))
-                            .map_err(fail)?,
+                            .map_err(NativeError::Memory)?,
                     )
-                    .map_err(fail)?;
+                    .map_err(NativeError::Memory)?;
             }
             if bytes > self.capacity.record_bytes {
-                return Err(fail(MemoryError::ValueTooLarge {
+                return Err(NativeError::Memory(MemoryError::ValueTooLarge {
                     requested: bytes,
                     capacity: self.capacity.record_bytes,
                 }));
@@ -166,21 +340,23 @@ impl PreparedSignals {
         }
 
         buffer.clear();
-        append_text(&mut buffer, name).map_err(fail)?;
+        append_text(&mut buffer, name).map_err(NativeError::Memory)?;
         let mut remaining = self.capacity.attributes;
         for group in groups() {
             let start = buffer.len();
             buffer
                 .extend_from_slice(&0usize.to_ne_bytes())
-                .map_err(fail)?;
+                .map_err(NativeError::Memory)?;
             let mut writer = PreparedAttributeWriter {
                 buffer: &mut buffer,
                 remaining,
                 failure: None,
             };
-            (self.redact.attributes)(group, &mut writer).map_err(NativeError::Native)?;
+            self.redact
+                .redact_attributes(group, &mut writer)
+                .map_err(NativeError::Native)?;
             if let Some(error) = writer.failure {
-                return Err(fail(error));
+                return Err(NativeError::Memory(error));
             }
             remaining = writer.remaining;
             let size = buffer.len() - start - WORD;
@@ -198,7 +374,7 @@ impl PreparedSignals {
 pub struct PreparedAttributeWriter<'a> {
     /// Bounded backing receiving encoded or redacted metadata.
     buffer: &'a mut Buffer<'static>,
-    /// Unconsumed byte allowance in the selected native ingress envelope.
+    /// Unconsumed attribute allowance in the selected record.
     remaining: usize,
     /// First retained staging failure, preventing later partial publication.
     failure: Option<MemoryError>,
@@ -223,6 +399,33 @@ impl PreparedAttributeWriter<'_> {
     /// arithmetic, or byte-capacity refusal while encoding the key and value.
     pub fn push_string(&mut self, key: &str, value: &str) -> Result<(), MemoryError> {
         self.push_value(key, Borrowed::String(value))
+    }
+
+    /// Write a boolean attribute directly without constructing an intermediate `KeyValue`.
+    ///
+    /// # Errors
+    /// Returns the first recorded refusal, or the actual attribute-count,
+    /// arithmetic, or byte-capacity refusal while encoding the key and value.
+    pub fn push_bool(&mut self, key: &str, value: bool) -> Result<(), MemoryError> {
+        self.push_value(key, Borrowed::Bool(value))
+    }
+
+    /// Write an `i64` attribute directly without constructing an intermediate `KeyValue`.
+    ///
+    /// # Errors
+    /// Returns the first recorded refusal, or the actual attribute-count,
+    /// arithmetic, or byte-capacity refusal while encoding the key and value.
+    pub fn push_i64(&mut self, key: &str, value: i64) -> Result<(), MemoryError> {
+        self.push_value(key, Borrowed::I64(value))
+    }
+
+    /// Write an `f64` attribute directly without constructing an intermediate `KeyValue`.
+    ///
+    /// # Errors
+    /// Returns the first recorded refusal, or the actual attribute-count,
+    /// arithmetic, or byte-capacity refusal while encoding the key and value.
+    pub fn push_f64(&mut self, key: &str, value: f64) -> Result<(), MemoryError> {
+        self.push_value(key, Borrowed::F64(value))
     }
 
     /// Append an attribute to the staged record while retaining any prior capacity failure.
@@ -264,12 +467,44 @@ pub(super) struct SignalRecord {
 }
 
 impl SignalRecord {
+    /// Convert this exclusive staged record into a shareable regional handle without copying.
+    #[cfg(feature = "server")]
+    pub(super) fn into_shared(self) -> SharedSignalRecord {
+        SharedSignalRecord {
+            buffer: self.buffer.share(),
+        }
+    }
+
     /// Decode the retained signal name and expose its packed attribute groups.
     pub(super) fn parts(&self) -> Result<(&str, Groups<'_>), NativeError> {
-        let mut bytes = self.buffer.as_slice();
-        let name = read_text(&mut bytes)?;
-        Ok((name, Groups(bytes)))
+        decode_parts(self.buffer.as_slice())
     }
+}
+
+/// Shared regional handle retaining a pre-staged signal record across poll boundaries.
+pub struct SharedSignalRecord {
+    /// Shared regional buffer returning to `PreparedSignals` when the last handle drops.
+    buffer: SharedBuffer<'static>,
+}
+
+impl SharedSignalRecord {
+    /// Retain another handle to the same staged record with checked regional ownership.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            buffer: self.buffer.try_clone()?,
+        })
+    }
+
+    /// Decode the retained signal name and expose its packed attribute groups.
+    pub(super) fn parts(&self) -> Result<(&str, Groups<'_>), NativeError> {
+        decode_parts(self.buffer.as_slice())
+    }
+}
+
+/// Decode the length-prefixed name and trailing attribute groups from packed bytes.
+fn decode_parts(mut bytes: &[u8]) -> Result<(&str, Groups<'_>), NativeError> {
+    let name = read_text(&mut bytes)?;
+    Ok((name, Groups(bytes)))
 }
 
 /// Cursor over length-prefixed attribute groups in a prepared signal record.
@@ -322,6 +557,12 @@ enum Borrowed<'a> {
     ),
     /// Borrow an annotation string for checked signal encoding.
     String(#[doc = "Borrowed annotation text encoded into the prepared signal record."] &'a str),
+    /// Direct boolean scalar encoded without allocating a `KeyValue`.
+    Bool(bool),
+    /// Direct `i64` scalar encoded without allocating a `KeyValue`.
+    I64(i64),
+    /// Direct `f64` scalar encoded without allocating a `KeyValue`.
+    F64(f64),
 }
 
 /// Compute the encoded text demand including its native-word length prefix.
@@ -333,14 +574,18 @@ const fn length_prefixed(text: &str) -> Result<Bytes, MemoryError> {
 fn attribute_bytes(key: &str, value: Borrowed<'_>) -> Result<Bytes, MemoryError> {
     let size = match value {
         Borrowed::String(text) => length_prefixed(text)?,
+        Borrowed::Bool(_) => Bytes::new(size_of::<u8>()),
+        Borrowed::I64(_) => Bytes::new(size_of::<i64>()),
+        Borrowed::F64(_) => Bytes::new(size_of::<f64>()),
         Borrowed::Native(value) => match value {
-            Value::Bool(_) => Bytes::new(1),
-            Value::I64(_) | Value::F64(_) => Bytes::new(8),
+            Value::Bool(_) => Bytes::new(size_of::<u8>()),
+            Value::I64(_) => Bytes::new(size_of::<i64>()),
+            Value::F64(_) => Bytes::new(size_of::<f64>()),
             Value::String(text) => length_prefixed(text.as_str())?,
             Value::Array(array) => match array {
-                Array::Bool(values) => Bytes::new(WORD).checked_add(Bytes::new(values.len()))?,
-                Array::I64(values) => array_bytes(values.len())?,
-                Array::F64(values) => array_bytes(values.len())?,
+                Array::Bool(values) => array_bytes::<u8>(values.len())?,
+                Array::I64(values) => array_bytes::<i64>(values.len())?,
+                Array::F64(values) => array_bytes::<f64>(values.len())?,
                 Array::String(values) => {
                     values.iter().try_fold(Bytes::new(WORD), |bytes, text| {
                         bytes.checked_add(length_prefixed(text.as_str())?)
@@ -352,13 +597,13 @@ fn attribute_bytes(key: &str, value: Borrowed<'_>) -> Result<Bytes, MemoryError>
         },
     };
     length_prefixed(key)?
-        .checked_add(Bytes::new(1))?
+        .checked_add(Bytes::new(size_of::<u8>()))?
         .checked_add(size)
 }
 
 /// Calculate array payload demand with checked element-count arithmetic.
-fn array_bytes(count: usize) -> Result<Bytes, MemoryError> {
-    Bytes::new(WORD).checked_add(Bytes::new(8).checked_mul(count)?)
+fn array_bytes<T>(count: usize) -> Result<Bytes, MemoryError> {
+    Bytes::new(WORD).checked_add(Bytes::new(size_of::<T>()).checked_mul(count)?)
 }
 
 /// Append a length-prefixed UTF-8 string to the selected packed record.
@@ -371,9 +616,9 @@ fn append_text(buffer: &mut Buffer<'_>, text: &str) -> Result<(), MemoryError> {
 fn encode(buffer: &mut Buffer<'_>, value: Borrowed<'_>) -> Result<(), MemoryError> {
     let tag = match value {
         Borrowed::String(_) | Borrowed::Native(Value::String(_)) => STRING,
-        Borrowed::Native(Value::Bool(_)) => BOOL,
-        Borrowed::Native(Value::I64(_)) => I64,
-        Borrowed::Native(Value::F64(_)) => F64,
+        Borrowed::Bool(_) | Borrowed::Native(Value::Bool(_)) => BOOL,
+        Borrowed::I64(_) | Borrowed::Native(Value::I64(_)) => I64,
+        Borrowed::F64(_) | Borrowed::Native(Value::F64(_)) => F64,
         Borrowed::Native(Value::Array(Array::Bool(_))) => BOOL_ARRAY,
         Borrowed::Native(Value::Array(Array::I64(_))) => I64_ARRAY,
         Borrowed::Native(Value::Array(Array::F64(_))) => F64_ARRAY,
@@ -383,6 +628,9 @@ fn encode(buffer: &mut Buffer<'_>, value: Borrowed<'_>) -> Result<(), MemoryErro
     buffer.extend_from_slice(&[tag])?;
     match value {
         Borrowed::String(text) => append_text(buffer, text),
+        Borrowed::Bool(value) => buffer.extend_from_slice(&[u8::from(value)]),
+        Borrowed::I64(value) => buffer.extend_from_slice(&value.to_ne_bytes()),
+        Borrowed::F64(value) => buffer.extend_from_slice(&value.to_ne_bytes()),
         Borrowed::Native(value) => match value {
             Value::Bool(value) => buffer.extend_from_slice(&[u8::from(*value)]),
             Value::I64(value) => buffer.extend_from_slice(&value.to_ne_bytes()),
@@ -473,16 +721,11 @@ fn read_array<T>(
     let mut values = Vec::new();
     values
         .try_reserve_exact(count)
-        .map_err(|_| fail(MemoryError::CollectionReservationFailed))?;
+        .map_err(|_| NativeError::Memory(MemoryError::CollectionReservationFailed))?;
     for _ in 0..count {
         values.push(read(bytes)?);
     }
     Ok(values)
-}
-
-/// Translate prepared signal storage refusal into the native telemetry error boundary.
-pub(super) fn fail(_: MemoryError) -> NativeError {
-    NativeError::Native(Defect::from(LibraryDefect::ProviderCapacityFull))
 }
 
 /// Create the native error returned for malformed packed signal storage.

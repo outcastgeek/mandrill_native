@@ -298,7 +298,9 @@ impl<E: Send + 'static> PreparedScopePool<E> {
                 Ok(inner) => ScopeLink::Prepared(inner),
                 Err(error) => return failed(finish, error, &on_capacity),
             };
-            let wait_frames = context.frames().unwrap_or(&owner.scope.callbacks);
+            let Some(wait_frames) = context.frames() else {
+                return failed(finish, MemoryError::MissingRuntimeStorage, &on_capacity);
+            };
             let close_frames = match super::start::CloseFrames::reserve(&closing, wait_frames) {
                 Ok(close_frames) => close_frames,
                 Err(error) => return failed(finish, error, &on_capacity),

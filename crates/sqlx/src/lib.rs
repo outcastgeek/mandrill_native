@@ -59,14 +59,15 @@ pub use sqlx_upstream::{
 };
 
 pub use sqlx_turso_core::{
-    PreparedTursoCursorError, PreparedTursoCursorReservation, PreparedTursoRowError,
-    PreparedTursoRowMemoryError, PreparedTursoRowReservation, PreparedTursoRowsCapacity,
-    PreparedTursoRowsDemand, PreparedTursoRowsPool, Turso, TursoAdapterError, TursoArguments,
-    TursoColumn, TursoConnectOptions, TursoConnection, TursoDatabaseError, TursoDatabaseTarget,
-    TursoDescribeExt, TursoEncryptionOptions, TursoExecutor, TursoExperimentalFeature,
-    TursoExperimentalFeatures, TursoIo, TursoNativeTransaction, TursoPool, TursoPoolOptions,
-    TursoQueryResult, TursoRow, TursoStatement, TursoSyncOptions, TursoTransaction,
-    TursoTransactionManager, TursoTypeChecking, TursoTypeInfo, TursoValue, TursoValueRef,
+    PreparedTursoCursorError, PreparedTursoCursorReservation, PreparedTursoCursorStream,
+    PreparedTursoRowError, PreparedTursoRowMemoryError, PreparedTursoRowReservation,
+    PreparedTursoRowsCapacity, PreparedTursoRowsDemand, PreparedTursoRowsPool, Turso,
+    TursoAdapterError, TursoArguments, TursoColumn, TursoConnectOptions, TursoConnection,
+    TursoDatabaseError, TursoDatabaseTarget, TursoDescribeExt, TursoEncryptionOptions,
+    TursoExecutor, TursoExperimentalFeature, TursoExperimentalFeatures, TursoIo, TursoMemoryId,
+    TursoNativeTransaction, TursoPool, TursoPoolOptions, TursoQueryResult, TursoRow,
+    TursoStatement, TursoSyncOptions, TursoTransaction, TursoTransactionManager, TursoTypeChecking,
+    TursoTypeInfo, TursoValue, TursoValueRef,
 };
 
 #[cfg(feature = "any")]

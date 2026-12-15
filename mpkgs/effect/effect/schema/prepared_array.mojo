@@ -1,5 +1,6 @@
 """Fixed typed arrays with separately admitted destruction-ordered owners."""
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     Region,
     RegionKey,
@@ -54,7 +55,7 @@ struct PreparedJsonArrayCapacity(ImplicitlyCopyable):
             PreparedMemory.storage_bytes(
                 self.arrays,
                 _checked_mul(self.elements, size_of[T]()),
-                max(64, align_of[T]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[T]()),
             ),
         )
         return PreparedJsonArrayDemand(

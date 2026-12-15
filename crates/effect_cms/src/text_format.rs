@@ -2,21 +2,72 @@
 
 use std::fmt;
 
+/// Typed failure returned when percent-style formatting exceeds a caller-configured bound or cannot write output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextFormatError {
+    /// A parsed width or precision overflowed `usize` or exceeded the caller-supplied maximum width.
+    WidthLimitExceeded {
+        /// Maximum width admitted by the caller.
+        limit: usize,
+    },
+    /// The destination writer refused formatted bytes.
+    Write(
+        /// Underlying formatting error from the destination writer.
+        fmt::Error,
+    ),
+}
+
+impl fmt::Display for TextFormatError {
+    /// Render a concise diagnostic describing the formatting refusal.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WidthLimitExceeded { limit } => {
+                write!(formatter, "format width exceeds limit {limit}")
+            }
+            Self::Write(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for TextFormatError {
+    /// Expose the underlying formatting error when writing failed.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WidthLimitExceeded { .. } => None,
+            Self::Write(error) => Some(error),
+        }
+    }
+}
+
+impl From<fmt::Error> for TextFormatError {
+    /// Wrap a destination writer error as a formatting failure.
+    fn from(error: fmt::Error) -> Self {
+        Self::Write(error)
+    }
+}
+
 /// Report whether a Unicode scalar is printable under the quote formatter's class.
-fn is_quote_printable(character: char, ascii: bool) -> Result<bool, fmt::Error> {
-    static PRINTABLE: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"^[\p{L}\p{M}\p{N}\p{P}\p{S} ]$"));
+fn is_quote_printable(character: char, ascii: bool) -> bool {
     if character.is_ascii() {
-        return Ok(character.is_ascii_graphic() || character == ' ');
+        return character.is_ascii_graphic() || character == ' ';
     }
     if ascii {
-        return Ok(false);
+        return false;
     }
-    let mut encoded = [0; 4];
-    Ok(PRINTABLE
-        .as_ref()
-        .map_err(|_| fmt::Error)?
-        .is_match(character.encode_utf8(&mut encoded)))
+    let mut buffer = [b'a'; 5];
+    let Some(tail) = buffer.get_mut(1..) else {
+        return false;
+    };
+    let encoded_len = character.encode_utf8(tail).len();
+    let Some(slice) = buffer.get(..1 + encoded_len) else {
+        return false;
+    };
+    let Ok(pair) = std::str::from_utf8(slice) else {
+        return false;
+    };
+    let mut escaped = pair.escape_debug();
+    let _ = escaped.next();
+    escaped.next() == Some(character) && escaped.next().is_none()
 }
 
 /// Write a quoted string with escapes, using raw backticks when requested and permitted by its characters.
@@ -41,14 +92,15 @@ fn quote(output: &mut dyn fmt::Write, value: &str, ascii: bool, raw: bool) -> fm
             '\t' => output.write_str("\\t")?,
             '\u{b}' => output.write_str("\\v")?,
             _ => {
-                if is_quote_printable(c, ascii)? {
+                let code = u32::from(c);
+                if is_quote_printable(c, ascii) {
                     output.write_char(c)?;
-                } else if (c as u32) < 0x20 || c == '\u{7f}' {
-                    write!(output, "\\x{:02x}", c as u32)?;
-                } else if (c as u32) <= 0xffff {
-                    write!(output, "\\u{:04x}", c as u32)?;
+                } else if code < 0x20 || c == '\u{7f}' {
+                    write!(output, "\\x{code:02x}")?;
+                } else if code <= 0xffff {
+                    write!(output, "\\u{code:04x}")?;
                 } else {
-                    write!(output, "\\U{:08x}", c as u32)?;
+                    write!(output, "\\U{code:08x}")?;
                 }
             }
         }
@@ -67,18 +119,13 @@ impl fmt::Write for CharCount {
     }
 }
 
-/// Write the requested number of ASCII spaces or zeroes in bounded chunks.
-fn padding(output: &mut dyn fmt::Write, mut count: usize, zero: bool) -> fmt::Result {
-    let block = if zero {
-        "00000000000000000000000000000000"
-    } else {
-        "                                "
-    };
-    while count >= block.len() {
-        output.write_str(block)?;
-        count -= block.len();
+/// Write the requested number of ASCII spaces or zeroes.
+fn padding(output: &mut dyn fmt::Write, count: usize, zero: bool) -> fmt::Result {
+    let fill = if zero { '0' } else { ' ' };
+    for _ in 0..count {
+        output.write_char(fill)?;
     }
-    output.write_str(block.get(..count).ok_or(fmt::Error)?)
+    Ok(())
 }
 
 /// Measure rendered Unicode scalars, then apply left or right padding to the requested width.
@@ -119,21 +166,46 @@ fn strip(input: &mut &str, prefix: char) -> bool {
     })
 }
 
-/// Consume decimal width or index digits, abandoning the remaining cursor for excessive values.
-fn number(input: &mut &str) -> Option<usize> {
+/// Consume decimal digits for an argument index using checked arithmetic.
+fn parse_index_number(input: &mut &str) -> Option<usize> {
     let initial = *input;
     let mut value = 0usize;
     while let Some(digit) = input.as_bytes().first().copied().filter(u8::is_ascii_digit) {
-        if value > 1_000_000 {
-            *input = "";
-            return None;
-        }
         value = value
-            .saturating_mul(10)
-            .saturating_add(usize::from(digit - b'0'));
+            .checked_mul(10)?
+            .checked_add(usize::from(digit - b'0'))?;
         let _ = next(input);
     }
     (initial.len() != input.len()).then_some(value)
+}
+
+/// Consume zero or more decimal digits up to `max_value`, reporting whether any digit was read.
+fn parse_bounded_digits(
+    input: &mut &str,
+    max_value: usize,
+) -> Result<(usize, bool), TextFormatError> {
+    let initial = *input;
+    let mut value = 0usize;
+    while let Some(digit) = input.as_bytes().first().copied().filter(u8::is_ascii_digit) {
+        value = value
+            .checked_mul(10)
+            .and_then(|scaled| scaled.checked_add(usize::from(digit - b'0')))
+            .ok_or(TextFormatError::WidthLimitExceeded { limit: max_value })?;
+        if value > max_value {
+            return Err(TextFormatError::WidthLimitExceeded { limit: max_value });
+        }
+        let _ = next(input);
+    }
+    Ok((value, initial.len() != input.len()))
+}
+
+/// Consume decimal width or precision digits and reject overflow or values exceeding `max_value`.
+fn parse_bounded_number(
+    input: &mut &str,
+    max_value: usize,
+) -> Result<Option<usize>, TextFormatError> {
+    let (value, read_digits) = parse_bounded_digits(input, max_value)?;
+    Ok(read_digits.then_some(value))
 }
 
 /// Track the next string argument and whether explicit argument indexing has occurred.
@@ -158,7 +230,7 @@ fn index(input: &mut &str, operand: &mut Operand, valid: &mut bool, count: usize
         *valid = false;
         return false;
     };
-    let value = number(&mut digits);
+    let value = parse_index_number(&mut digits);
     let parsed = value.is_some() && digits.is_empty();
     if let Some(value) = value.filter(|value| parsed && *value > 0 && *value <= count) {
         operand.next = value - 1;
@@ -176,22 +248,37 @@ fn precision_prefix(value: &str, precision: Option<usize>) -> &str {
         .char_indices()
         .nth(limit)
         .map_or(value.len(), |(start, _)| start);
-    value.get(..end).unwrap_or(value)
+    value
+        .split_at_checked(end)
+        .map_or(value, |(prefix, _)| prefix)
 }
 
 #[derive(Clone, Copy)]
 /// Bit assignments for the supported percent-format modifiers.
 enum FormatFlag {
     /// Pad on the right when a width is supplied.
-    Left = 1,
+    Left,
     /// Use zeroes for leading width padding.
-    Zero = 2,
+    Zero,
     /// Request alternate quoting or hexadecimal prefixes.
-    Sharp = 4,
+    Sharp,
     /// Restrict quoted output to ASCII escapes.
-    Plus = 8,
+    Plus,
     /// Separate hexadecimal bytes with spaces.
-    Space = 16,
+    Space,
+}
+
+impl FormatFlag {
+    /// Return the bit mask representing this modifier.
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Left => 1,
+            Self::Zero => 2,
+            Self::Sharp => 4,
+            Self::Plus => 8,
+            Self::Space => 16,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -203,12 +290,12 @@ struct Flags {
 impl Flags {
     /// Report whether a modifier is present in the set.
     const fn contains(&self, flag: FormatFlag) -> bool {
-        self.bits & flag as u8 != 0
+        self.bits & flag.bit() != 0
     }
 
     /// Add a modifier while preserving previously parsed modifiers.
     const fn insert(&mut self, flag: FormatFlag) {
-        self.bits |= flag as u8;
+        self.bits |= flag.bit();
     }
 
     /// Consume supported leading modifier characters, stopping at the first other character.
@@ -230,71 +317,77 @@ impl Flags {
 }
 
 /// Format a label with one string operand using the percent-style formatter.
-pub fn format_one_string(label: &str, language: &str) -> String {
-    format_strings(label, &[language])
+///
+/// # Errors
+/// Returns [`TextFormatError::WidthLimitExceeded`] when a directive width exceeds `max_width`
+/// or overflows `usize`, or [`TextFormatError::Write`] if output formatting fails.
+pub fn format_one_string(
+    label: &str,
+    language: &str,
+    max_width: usize,
+) -> Result<String, TextFormatError> {
+    format_strings(label, &[language], max_width)
 }
 
 /// Format string operands into an owned string, including diagnostics for malformed directives.
-pub fn format_strings(label: &str, arguments: &[&str]) -> String {
+///
+/// # Errors
+/// Returns [`TextFormatError::WidthLimitExceeded`] when a directive width exceeds `max_width`
+/// or overflows `usize`, or [`TextFormatError::Write`] if output formatting fails.
+pub fn format_strings(
+    label: &str,
+    arguments: &[&str],
+    max_width: usize,
+) -> Result<String, TextFormatError> {
     let mut output = String::with_capacity(label.len());
-    let _ = write_format_strings(label, arguments, &mut output);
-    output
+    write_format_strings(label, arguments, max_width, &mut output)?;
+    Ok(output)
 }
 
 /// Format directly into the selected destination, without a temporary quoted,
-/// padded, or hexadecimal operand. A finite writer can reject any expansion.
+/// padded, or hexadecimal operand. A finite writer or `max_width` bound rejects oversized expansion.
+///
+/// # Errors
+/// Returns [`TextFormatError::WidthLimitExceeded`] when a parsed width exceeds `max_width`
+/// or a width/precision overflows `usize`, or [`TextFormatError::Write`] if `output` rejects a write.
 pub fn write_format_strings(
     mut input: &str,
     arguments: &[&str],
+    max_width: usize,
     output: &mut dyn fmt::Write,
-) -> fmt::Result {
+) -> Result<(), TextFormatError> {
     let mut operand = Operand {
         next: 0,
         reordered: false,
     };
     while !input.is_empty() {
-        let Some(percent) = input.find('%') else {
+        let Some((literal, rest)) = input.split_once('%') else {
             output.write_str(input)?;
             break;
         };
-        if let Some(literal) = input.get(..percent)
-            && !literal.is_empty()
-        {
+        if !literal.is_empty() {
             output.write_str(literal)?;
         }
-        input = input.get(percent + 1..).unwrap_or_default();
+        input = rest;
         let flags = Flags::read(&mut input);
         let mut valid = true;
         let mut after_index = index(&mut input, &mut operand, &mut valid, arguments.len());
-        let width = if strip(&mut input, '*') {
-            operand.next = operand.next.saturating_add(1);
-            after_index = false;
-            output.write_str("%!(BADWIDTH)")?;
-            None
-        } else {
-            let width = number(&mut input);
-            if after_index && width.is_some() {
-                valid = false;
-            }
-            width
-        };
-        let precision =
-            if input.get(1..).is_some_and(|tail| !tail.is_empty()) && strip(&mut input, '.') {
-                if after_index {
-                    valid = false;
-                }
-                after_index = index(&mut input, &mut operand, &mut valid, arguments.len());
-                if strip(&mut input, '*') {
-                    operand.next = operand.next.saturating_add(1);
-                    after_index = false;
-                    output.write_str("%!(BADPREC)")?;
-                    None
-                } else {
-                    Some(number(&mut input).unwrap_or_default())
-                }
-            } else {
-                None
-            };
+        let width = parse_width(
+            &mut input,
+            &mut operand,
+            &mut valid,
+            &mut after_index,
+            max_width,
+            output,
+        )?;
+        let precision = parse_precision(
+            &mut input,
+            &mut operand,
+            &mut valid,
+            &mut after_index,
+            arguments.len(),
+            output,
+        )?;
         if !after_index {
             index(&mut input, &mut operand, &mut valid, arguments.len());
         }
@@ -317,7 +410,56 @@ pub fn write_format_strings(
         operand.next += 1;
         write_verb(output, verb, argument, width, precision, &flags)?;
     }
-    write_extra_arguments(output, arguments, &operand)
+    write_extra_arguments(output, arguments, &operand)?;
+    Ok(())
+}
+
+/// Parse an optional directive width under the caller's `max_width` limit.
+fn parse_width(
+    input: &mut &str,
+    operand: &mut Operand,
+    valid: &mut bool,
+    after_index: &mut bool,
+    max_width: usize,
+    output: &mut dyn fmt::Write,
+) -> Result<Option<usize>, TextFormatError> {
+    if strip(input, '*') {
+        operand.next = operand.next.saturating_add(1);
+        *after_index = false;
+        output.write_str("%!(BADWIDTH)")?;
+        return Ok(None);
+    }
+    let width = parse_bounded_number(input, max_width)?;
+    if *after_index && width.is_some() {
+        *valid = false;
+    }
+    Ok(width)
+}
+
+/// Parse an optional directive precision without arbitrary numeric caps.
+fn parse_precision(
+    input: &mut &str,
+    operand: &mut Operand,
+    valid: &mut bool,
+    after_index: &mut bool,
+    argument_count: usize,
+    output: &mut dyn fmt::Write,
+) -> Result<Option<usize>, TextFormatError> {
+    if !(input.get(1..).is_some_and(|tail| !tail.is_empty()) && strip(input, '.')) {
+        return Ok(None);
+    }
+    if *after_index {
+        *valid = false;
+    }
+    *after_index = index(input, operand, valid, argument_count);
+    if strip(input, '*') {
+        operand.next = operand.next.saturating_add(1);
+        *after_index = false;
+        output.write_str("%!(BADPREC)")?;
+        return Ok(None);
+    }
+    let (precision, _) = parse_bounded_digits(input, usize::MAX)?;
+    Ok(Some(precision))
 }
 
 /// Format a single resolved verb operand with width, precision, flags, and unknown-verb wrapping.
@@ -394,11 +536,10 @@ fn write_hex(
     lowercase: bool,
 ) -> fmt::Result {
     let prefix = if lowercase { "0x" } else { "0X" };
-    for (index, byte) in argument
-        .bytes()
-        .take(limit.unwrap_or(usize::MAX))
-        .enumerate()
-    {
+    for (index, byte) in argument.bytes().enumerate() {
+        if limit.is_some_and(|maximum| index >= maximum) {
+            break;
+        }
         if flags.contains(FormatFlag::Space) && index > 0 {
             output.write_char(' ')?;
         }

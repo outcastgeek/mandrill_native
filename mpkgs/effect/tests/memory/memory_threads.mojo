@@ -88,8 +88,8 @@ __async def retire_slow(
 
 def verify_weak_retirement_race() raises:
     var plan = MemoryPlan(8192)
-    var control_region = plan.partition(Partition[Controls](1))
-    var payload_region = plan.partition(Partition[Payload](1))
+    var control_region = plan.partition(Partition[Controls](1, 512))
+    var payload_region = plan.partition(Partition[Payload](1, 512))
     var sealed = plan^.seal()
     ref controls = control_region.select(RegionKey[Controls]())
     ref memory = payload_region.select(RegionKey[Payload]())
@@ -149,8 +149,8 @@ def verify_weak_retirement_race() raises:
 
 def main() raises:
     var plan = MemoryPlan(8192)
-    var control_region = plan.partition(Partition[Controls](1))
-    var payload_region = plan.partition(Partition[Payload](1))
+    var control_region = plan.partition(Partition[Controls](1, 512))
+    var payload_region = plan.partition(Partition[Payload](1, 512))
     var sealed = plan^.seal()
     ref controls = control_region.select(RegionKey[Controls]())
     ref memory = payload_region.select(RegionKey[Payload]())

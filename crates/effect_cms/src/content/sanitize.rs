@@ -73,7 +73,6 @@ use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::io;
 use std::num::NonZeroUsize;
-use std::sync::LazyLock;
 
 use crate::byte_text::BufferWriter;
 use effect::memory::{
@@ -87,7 +86,6 @@ use html5ever::tokenizer::{
     BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
 use html5ever::{LocalName, QualName, ns};
-use regex::Regex;
 
 /// Filter one element's attributes under the content sanitation policy.
 ///
@@ -363,6 +361,28 @@ pub struct PreparedHtmlSanitizer {
     limits: HtmlSanitizeLimits,
 }
 impl PreparedHtmlSanitizer {
+    /// Compute exact fresh-partition byte budget, alignment, and allocation count
+    /// (including `RegionAllocator` headers and rounding).
+    ///
+    /// # Errors
+    /// Returns a memory error if sanitizer output or scratch layout demand overflows.
+    pub fn partition_demand(
+        calls: NonZeroUsize,
+        limits: HtmlSanitizeLimits,
+    ) -> Result<effect_server::PartitionDemand, MemoryError> {
+        let output_pool = crate::memory::slot_pool_demand::<Buffer<'static>>(calls.get())?;
+        let output_buffers = crate::memory::buffer_demand(Bytes::new(limits.output_bytes.get()))?
+            .checked_mul(calls.get())?;
+        let skipped_pool =
+            crate::memory::slot_pool_demand::<FixedVector<'static, LocalName>>(calls.get())?;
+        let skipped_vecs = crate::memory::fixed_vector_demand::<LocalName>(limits.tags.get())?
+            .checked_mul(calls.get())?;
+        output_pool
+            .checked_add(output_buffers)?
+            .checked_add(skipped_pool)?
+            .checked_add(skipped_vecs)
+    }
+
     /// Region payload sizing. Native tokenizer/tendril/serializer scratch is bounded
     /// by the selected input and tag limits and is supplied by html5ever.
     ///
@@ -656,10 +676,10 @@ impl<W: io::Write> TokenSink for SanitizeSink<'_, W> {
             | Token::CharacterTokens(_)
             | Token::NullCharacterToken
             | Token::EOFToken
-            | Token::ParseError(_) => None,
+            | Token::ParseError(_) => TokenSinkResult::Continue,
         };
         self.state.borrow_mut().process(&token);
-        transition.unwrap_or(TokenSinkResult::Continue)
+        transition
     }
 }
 
@@ -668,15 +688,15 @@ impl<W: io::Write> TokenSink for SanitizeSink<'_, W> {
 /// The HTML tokenizer owns this table; the WHATWG tokenizer html5ever exposes
 /// delegates the choice to the token sink. Matching the table is what keeps
 /// `<script><img src="/leak"></script>` from emitting the inner image and its text.
-fn raw_text_transition(name: &str) -> Option<TokenSinkResult<()>> {
+fn raw_text_transition(name: &str) -> TokenSinkResult<()> {
     match name {
-        "script" => Some(TokenSinkResult::RawData(RawKind::ScriptData)),
+        "script" => TokenSinkResult::RawData(RawKind::ScriptData),
         "style" | "iframe" | "noembed" | "noframes" | "noscript" | "xmp" => {
-            Some(TokenSinkResult::RawData(RawKind::Rawtext))
+            TokenSinkResult::RawData(RawKind::Rawtext)
         }
-        "textarea" | "title" => Some(TokenSinkResult::RawData(RawKind::Rcdata)),
-        "plaintext" => Some(TokenSinkResult::Plaintext),
-        _ => None,
+        "textarea" | "title" => TokenSinkResult::RawData(RawKind::Rcdata),
+        "plaintext" => TokenSinkResult::Plaintext,
+        _ => TokenSinkResult::Continue,
     }
 }
 
@@ -713,21 +733,6 @@ fn tokenize<W: io::Write>(html: &str, state: SanitizeState<W>) -> SanitizeState<
     }
     state.into_inner()
 }
-
-/// Paragraph-safe value, with ASCII `\s`.
-const PARAGRAPH: &str = r"^[\p{L}\p{N}\t\n\x0c\r _',\[\]!./\\()-]*$";
-/// Space-separated tokens, with ASCII `\s`.
-const SPACE_SEPARATED_TOKENS: &str = r"^([\t\n\x0c\r \p{L}\p{N}_-]+)$";
-/// `Number`
-const NUMBER: &str = r"^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$";
-/// `ISO8601` (`time`, `del` and `ins` `datetime`).
-///
-/// The `.` before the fractional digits is unescaped in the policy pattern, so it
-/// matches any character: `1997-07-16T19:20:30x45` survives and is kept here rather
-/// than silently narrowed.
-const ISO8601: &str = r"^[0-9]{4}(-[0-9]{2}(-[0-9]{2}([ T][0-9]{2}(:[0-9]{2}){1,2}(.[0-9]{1,6})?Z?([-+][0-9]{2}:[0-9]{2})?)?)?)?$";
-/// The image-map `name` rule.
-const MAP_NAME: &str = r"^([\p{L}\p{N}_-]+)$";
 
 /// Whether the policy allows this element name.
 fn allows_element(element: &str) -> bool {
@@ -1013,51 +1018,39 @@ fn is_html_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'_' | b'-'))
 }
 
-/// Paragraph-safe value, with ASCII fast-path and Unicode regex fallback.
+/// Paragraph-safe value using pure Rust `char` predicates.
 fn is_paragraph(value: &str) -> bool {
-    static PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(PARAGRAPH).ok());
-    if value.is_ascii() {
-        return value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'\t'
-                        | b'\n'
-                        | 0x0c
-                        | b'\r'
-                        | b' '
-                        | b'_'
-                        | b'\''
-                        | b','
-                        | b'['
-                        | b']'
-                        | b'!'
-                        | b'.'
-                        | b'/'
-                        | b'\\'
-                        | b'('
-                        | b')'
-                        | b'-'
-                )
-        });
-    }
-    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+    value.chars().all(|character| {
+        character.is_alphanumeric()
+            || matches!(
+                character,
+                '\t' | '\n'
+                    | '\x0c'
+                    | '\r'
+                    | ' '
+                    | '_'
+                    | '\''
+                    | ','
+                    | '['
+                    | ']'
+                    | '!'
+                    | '.'
+                    | '/'
+                    | '\\'
+                    | '('
+                    | ')'
+                    | '-'
+            )
+    })
 }
 
-/// Space-separated tokens, with ASCII fast-path and Unicode regex fallback.
+/// Space-separated tokens using pure Rust `char` predicates.
 fn is_space_separated_tokens(value: &str) -> bool {
-    static PATTERN: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(SPACE_SEPARATED_TOKENS).ok());
-    if value.is_empty() {
-        return false;
-    }
-    if value.is_ascii() {
-        return value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' ' | b'_' | b'-')
-        });
-    }
-    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+    !value.is_empty()
+        && value.chars().all(|character| {
+            character.is_alphanumeric()
+                || matches!(character, '\t' | '\n' | '\x0c' | '\r' | ' ' | '_' | '-')
+        })
 }
 
 /// `^[0-9]+$`
@@ -1067,20 +1060,163 @@ fn is_integer(value: &str) -> bool {
 
 /// `^[0-9]+[%]?$`
 fn is_number_or_percent(value: &str) -> bool {
-    let digits = value.strip_suffix('%').unwrap_or(value);
-    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    is_integer(value) || value.strip_suffix('%').is_some_and(is_integer)
 }
 
 /// `^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$`
 fn is_number(value: &str) -> bool {
-    static PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(NUMBER).ok());
-    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+    let mut bytes = value.as_bytes();
+    if let Some(rest) = bytes
+        .strip_prefix(b"+")
+        .or_else(|| bytes.strip_prefix(b"-"))
+    {
+        bytes = rest;
+    }
+    let before_dot = bytes.len();
+    while let Some((&digit, rest)) = bytes.split_first() {
+        if !digit.is_ascii_digit() {
+            break;
+        }
+        bytes = rest;
+    }
+    let leading_digits = before_dot - bytes.len();
+    let had_dot = bytes.strip_prefix(b".").is_some_and(|rest| {
+        bytes = rest;
+        true
+    });
+    let after_dot = bytes.len();
+    while let Some((&digit, rest)) = bytes.split_first() {
+        if !digit.is_ascii_digit() {
+            break;
+        }
+        bytes = rest;
+    }
+    let trailing_digits = after_dot - bytes.len();
+    if had_dot {
+        if trailing_digits == 0 {
+            return false;
+        }
+    } else if leading_digits == 0 {
+        return false;
+    }
+    if let Some(mut exp) = bytes
+        .strip_prefix(b"e")
+        .or_else(|| bytes.strip_prefix(b"E"))
+    {
+        if let Some(rest) = exp.strip_prefix(b"+").or_else(|| exp.strip_prefix(b"-")) {
+            exp = rest;
+        }
+        if exp.is_empty() || !exp.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        bytes = b"";
+    }
+    bytes.is_empty()
 }
 
-/// `ISO8601` (`time`, `del` and `ins` `datetime`).
+/// Take exactly `count` leading ASCII digits without panicking or splitting UTF-8.
+fn take_ascii_digits(value: &str, count: usize) -> Option<(&str, &str)> {
+    let (head, tail) = value.split_at_checked(count)?;
+    head.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then_some((head, tail))
+}
+
+/// Match `Z?([-+][0-9]{2}:[0-9]{2})?$` at the end of an ISO-8601 timestamp.
+fn matches_iso8601_tz(mut tail: &str) -> bool {
+    if let Some(rest) = tail.strip_prefix('Z') {
+        tail = rest;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(rest) = tail.strip_prefix('+').or_else(|| tail.strip_prefix('-')) else {
+        return false;
+    };
+    let Some((_, rest)) = take_ascii_digits(rest, 2) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(':') else {
+        return false;
+    };
+    let Some((_, rest)) = take_ascii_digits(rest, 2) else {
+        return false;
+    };
+    rest.is_empty()
+}
+
+/// Match `(.[0-9]{1,6})?Z?([-+][0-9]{2}:[0-9]{2})?$` (preserving unescaped `.` matching any non-`\n` char).
+fn matches_iso8601_fractional_and_tz(tail: &str) -> bool {
+    if matches_iso8601_tz(tail) {
+        return true;
+    }
+    let mut chars = tail.chars();
+    let Some(separator) = chars.next() else {
+        return false;
+    };
+    if separator == '\n' {
+        return false;
+    }
+    let after_separator = chars.as_str();
+    for width in 1..=6 {
+        if let Some((_, rest)) = take_ascii_digits(after_separator, width)
+            && matches_iso8601_tz(rest)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `ISO8601` (`time`, `del` and `ins` `datetime`):
+/// `^[0-9]{4}(-[0-9]{2}(-[0-9]{2}([ T][0-9]{2}(:[0-9]{2}){1,2}(.[0-9]{1,6})?Z?([-+][0-9]{2}:[0-9]{2})?)?)?)?$`
 fn is_iso8601(value: &str) -> bool {
-    static PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(ISO8601).ok());
-    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+    let Some((_, rest)) = take_ascii_digits(value, 4) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(rest) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let Some((_, rest)) = take_ascii_digits(rest, 2) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(rest) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let Some((_, rest)) = take_ascii_digits(rest, 2) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(rest) = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('T')) else {
+        return false;
+    };
+    let Some((_, rest)) = take_ascii_digits(rest, 2) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(':') else {
+        return false;
+    };
+    let Some((_, rest)) = take_ascii_digits(rest, 2) else {
+        return false;
+    };
+    if matches_iso8601_fractional_and_tz(rest) {
+        return true;
+    }
+    let Some(rest) = rest.strip_prefix(':') else {
+        return false;
+    };
+    let Some((_, rest)) = take_ascii_digits(rest, 2) else {
+        return false;
+    };
+    matches_iso8601_fractional_and_tz(rest)
 }
 
 /// `(?i)^(circle|disc|square|a|A|i|I|1)$`
@@ -1123,18 +1259,12 @@ const fn is_image_align(value: &str) -> bool {
         || value.eq_ignore_ascii_case("absbottom")
 }
 
-/// `^([\p{L}\p{N}_-]+)$`
+/// `^([\p{L}\p{N}_-]+)$` using pure Rust `char` predicates.
 fn is_map_name(value: &str) -> bool {
-    static PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(MAP_NAME).ok());
-    if value.is_empty() {
-        return false;
-    }
-    if value.is_ascii() {
-        return value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
-    }
-    PATTERN.as_ref().is_some_and(|regex| regex.is_match(value))
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|character| character.is_alphanumeric() || matches!(character, '_' | '-'))
 }
 
 /// `^([0-9]+,)+[0-9]+$`
@@ -1261,8 +1391,7 @@ enum ParsedScheme<'a> {
 /// Classify a value's scheme, distinguishing an absolute location from a relative
 /// one.
 fn parse_scheme(value: &str) -> ParsedScheme<'_> {
-    let first_segment_end = value.find(['/', '?', '#']).unwrap_or(value.len());
-    let Some(first_segment) = value.get(..first_segment_end) else {
+    let Some(first_segment) = value.split(['/', '?', '#']).next() else {
         return ParsedScheme::Invalid;
     };
     match first_segment.split_once(':') {
@@ -1348,8 +1477,11 @@ fn encode_content_url<'a>(raw: &'a str, scheme: Option<&str>) -> Option<Cow<'a, 
     let has_authority = rest.starts_with("//") && (scheme.is_some() || !rest.starts_with("///"));
     let (authority, path) = if has_authority {
         let tail = rest.strip_prefix("//")?;
-        let end = tail.find('/').unwrap_or(tail.len());
-        let (auth, path) = tail.split_at(end);
+        let (auth, path) = if let Some(end) = tail.find('/') {
+            tail.split_at_checked(end)?
+        } else {
+            (tail, "")
+        };
         (Some(auth), path)
     } else {
         (None, rest)
@@ -1508,7 +1640,8 @@ fn validate_content_host(host: &str, scheme: Option<&str>) -> Option<bool> {
     while let Some(&byte) = bytes.get(index) {
         if byte == b'%' {
             host_plain_ascii = false;
-            let escaped = host.get(index..index + 3)?;
+            let end = index.checked_add(3)?;
+            let escaped = host.get(index..end)?;
             let decoded = *unescape_content_component(escaped)?.first()?;
             if zone.is_some_and(|start| index >= start) {
                 if decoded != b'%' && decoded != b' ' && !content_host_safe(decoded) {

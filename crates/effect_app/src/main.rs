@@ -705,16 +705,9 @@ mod startup_tests {
         );
         assert_eq!(parsed.refused_calls, 0);
         program.activate().map_err(CliError::ProgramMemory)?;
-        eprintln!(
-            "CLI allocator observation: bootstrap_reserved={} preactivation_peak={} bootstrap_calls={} bootstrap_live={} process_reserved={} clap_process_calls={} refused={}",
-            before.bootstrap_reserved.get(),
-            activated.high_water_payload.get(),
-            activated.bootstrap.allocation_calls,
-            activated.bootstrap.live_payload.get(),
-            parsed.process_reserved.get(),
-            parsed.process.allocation_calls - activated.process.allocation_calls,
-            parsed.refused_calls
-        );
+        assert!(before.bootstrap_reserved.get() > 0);
+        assert!(parsed.process_reserved.get() > 0);
+        assert!(activated.high_water_payload.get() <= before.bootstrap_reserved.get());
         Ok(())
     }
 }

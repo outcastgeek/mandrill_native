@@ -38,7 +38,7 @@
 use std::sync::Arc;
 
 use effect::{Effect, effect, effect_sync, effect_try_sync, effect_using};
-use effect_server::{BodyStatus, Reply, Request};
+use effect_server::{BodyStatus, Reply, Request, ServerError};
 use http::StatusCode;
 
 use super::principal::{AccessPrincipal, PrincipalAccessRule};
@@ -107,6 +107,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Default for PrincipalAccessGua
 /// The state is private: only this owner's flow constructs an outcome, and the
 /// denial response can be taken exactly once by consuming it.
 pub struct AccessOutcome<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Admission classification or the single-shot denial reply.
     state: Result<AccessAdmission, Reply<E, R>>,
 }
 
@@ -170,34 +171,55 @@ where
     }
 }
 
+/// Validated HTTP body statuses used when no custom denial response is configured.
+#[derive(Clone, Copy)]
+struct FallbackStatuses {
+    /// Validated unauthorized status for unauthenticated fallback replies.
+    unauthorized: BodyStatus,
+    /// Validated forbidden status for denied fallback replies.
+    forbidden: BodyStatus,
+}
+
+impl FallbackStatuses {
+    /// Validate the unauthorized and forbidden HTTP body statuses.
+    fn validated() -> Result<Self, ServerError> {
+        Ok(Self {
+            unauthorized: BodyStatus::new(StatusCode::UNAUTHORIZED)?,
+            forbidden: BodyStatus::new(StatusCode::FORBIDDEN)?,
+        })
+    }
+}
+
 /// A reusable principal access guard.
 pub struct PrincipalAccessGuard<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Guard rules and optional response renderers.
     options: PrincipalAccessGuardOptions<E, R>,
+    /// Consumer-supplied principal resolver invoked per request.
     resolver: PrincipalResolver<E, R>,
+    /// Optional region-backed admission limits shared across guard runs.
     pub(super) prepared: Option<Arc<PreparedAccessWork<E>>>,
+    /// Validated fallback statuses for plain status-text denial replies.
+    fallback_statuses: FallbackStatuses,
 }
 
 /// A reusable principal access requirement with a fixed redirect policy.
 pub struct PrincipalAccessRequirement<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Underlying reusable principal access guard.
     pub(super) guard: PrincipalAccessGuard<E, R>,
+    /// Whether unauthenticated requests use the login redirect response.
     allow_redirect: bool,
 }
 
 /// A reusable managed-surface access guard.
 pub struct ManagedSurfaceAccessGuard<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Managed-surface denial responses and login redirect renderer.
     options: ManagedSurfaceAccessGuardOptions<E, R>,
+    /// Consumer-supplied principal resolver invoked per managed request.
     resolver: PrincipalResolver<E, R>,
+    /// Optional region-backed admission limits shared across guard runs.
     pub(super) prepared: Option<Arc<PreparedAccessWork<E>>>,
-}
-
-/// The validated unauthorized status for the fallback reply.
-fn unauthorized_status() -> BodyStatus {
-    BodyStatus::new(StatusCode::UNAUTHORIZED).unwrap_or(BodyStatus::Ok)
-}
-
-/// The validated forbidden status for the fallback reply.
-fn forbidden_status() -> BodyStatus {
-    BodyStatus::new(StatusCode::FORBIDDEN).unwrap_or(BodyStatus::Ok)
+    /// Validated fallback statuses for plain status-text denial replies.
+    fallback_statuses: FallbackStatuses,
 }
 
 /// Render the configured response, or the plain status-text fallback.
@@ -223,6 +245,7 @@ fn guard_principal_access<E, R>(
     unauthenticated: Option<AccessResponse<E, R>>,
     resolver: &PrincipalResolver<E, R>,
     prepared: Option<Arc<PreparedAccessWork<E>>>,
+    fallback_statuses: FallbackStatuses,
 ) -> Effect<AccessOutcome<E, R>, E, R>
 where
     E: Send + 'static,
@@ -278,7 +301,7 @@ where
                 let reply = render_access_response(
                     &render_request,
                     render_forbidden.as_ref(),
-                    forbidden_status(),
+                    fallback_statuses.forbidden,
                 )?;
                 AccessOutcome::denied(reply)
             }
@@ -286,7 +309,7 @@ where
             let reply = render_access_response(
                 &render_request,
                 unauthenticated.as_ref(),
-                unauthorized_status(),
+                fallback_statuses.unauthorized,
             )?;
             AccessOutcome::denied(reply)
         };
@@ -310,82 +333,112 @@ where
 ///
 /// `allow_redirect` selects the localized-login redirect for an unauthenticated
 /// principal; otherwise the unauthorized renderer is used.
+///
+/// # Errors
+/// Returns a [`ServerError`] if the fallback HTTP status codes fail validation.
 pub fn require_principal_access<E, R>(
     request: &Request,
     allow_redirect: bool,
     options: PrincipalAccessOptions<E, R>,
     resolver: &PrincipalResolver<E, R>,
-) -> Effect<AccessOutcome<E, R>, E, R>
+) -> Result<Effect<AccessOutcome<E, R>, E, R>, ServerError>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
+    let fallback_statuses = FallbackStatuses::validated()?;
     let unauthenticated = if allow_redirect {
         options.redirect_unauthenticated.clone()
     } else {
         options.render_unauthorized.clone()
     };
-    guard_principal_access(request, options, unauthenticated, resolver, None)
+    Ok(guard_principal_access(
+        request,
+        options,
+        unauthenticated,
+        resolver,
+        None,
+        fallback_statuses,
+    ))
 }
 
 /// Require a principal for a managed surface.
 ///
 /// A surface that is not managed is public and bypasses the check. A managed surface
 /// always uses the configured unauthenticated (login redirect) response.
+///
+/// # Errors
+/// Returns a [`ServerError`] if the fallback HTTP status codes fail validation.
 pub fn require_managed_principal_access<E, R>(
     request: &Request,
     manage: bool,
     options: PrincipalAccessOptions<E, R>,
     resolver: &PrincipalResolver<E, R>,
-) -> Effect<AccessOutcome<E, R>, E, R>
+) -> Result<Effect<AccessOutcome<E, R>, E, R>, ServerError>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
+    let fallback_statuses = FallbackStatuses::validated()?;
     if !manage {
-        return effect_sync! { body: AccessOutcome::<E, R>::bypassed, };
+        return Ok(effect_sync! { body: AccessOutcome::<E, R>::bypassed, });
     }
     let unauthenticated = options.redirect_unauthenticated.clone();
-    guard_principal_access(request, options, unauthenticated, resolver, None)
+    Ok(guard_principal_access(
+        request,
+        options,
+        unauthenticated,
+        resolver,
+        None,
+        fallback_statuses,
+    ))
 }
 
 /// Construct a reusable principal access guard.
-#[must_use]
+///
+/// # Errors
+/// Returns a [`ServerError`] if the fallback HTTP status codes fail validation.
 pub fn new_principal_access_guard<E: Send + 'static, R: Send + Sync + 'static>(
     options: PrincipalAccessGuardOptions<E, R>,
     resolver: PrincipalResolver<E, R>,
-) -> PrincipalAccessGuard<E, R> {
-    PrincipalAccessGuard {
+) -> Result<PrincipalAccessGuard<E, R>, ServerError> {
+    Ok(PrincipalAccessGuard {
         options,
         resolver,
         prepared: None,
-    }
+        fallback_statuses: FallbackStatuses::validated()?,
+    })
 }
 
 /// Construct a reusable principal access requirement with a fixed redirect policy.
-#[must_use]
+///
+/// # Errors
+/// Returns a [`ServerError`] if the fallback HTTP status codes fail validation.
 pub fn new_principal_access_requirement<E: Send + 'static, R: Send + Sync + 'static>(
     options: PrincipalAccessGuardOptions<E, R>,
     allow_redirect: bool,
     resolver: PrincipalResolver<E, R>,
-) -> PrincipalAccessRequirement<E, R> {
-    PrincipalAccessRequirement {
-        guard: new_principal_access_guard(options, resolver),
+) -> Result<PrincipalAccessRequirement<E, R>, ServerError> {
+    Ok(PrincipalAccessRequirement {
+        guard: new_principal_access_guard(options, resolver)?,
         allow_redirect,
-    }
+    })
 }
 
 /// Construct a reusable managed-surface access guard.
-#[must_use]
+///
+/// # Errors
+/// Returns a [`ServerError`] if the fallback HTTP status codes fail validation.
 pub fn new_managed_surface_access_guard<E: Send + 'static, R: Send + Sync + 'static>(
     options: ManagedSurfaceAccessGuardOptions<E, R>,
     resolver: PrincipalResolver<E, R>,
-) -> ManagedSurfaceAccessGuard<E, R> {
-    ManagedSurfaceAccessGuard {
+) -> Result<ManagedSurfaceAccessGuard<E, R>, ServerError> {
+    Ok(ManagedSurfaceAccessGuard {
         options,
         resolver,
         prepared: None,
-    }
+        fallback_statuses: FallbackStatuses::validated()?,
+    })
 }
 
 impl<E, R> PrincipalAccessGuard<E, R>
@@ -417,6 +470,7 @@ where
             unauthenticated,
             &self.resolver,
             self.prepared.clone(),
+            self.fallback_statuses,
         )
     }
 }
@@ -477,6 +531,7 @@ where
             unauthenticated,
             &self.resolver,
             self.prepared.clone(),
+            self.fallback_statuses,
         )
     }
 }

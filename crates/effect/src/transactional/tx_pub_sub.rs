@@ -1,9 +1,8 @@
 //! Publish-subscribe delivery after transaction commit.
 
-use super::internal::journal::JournalError;
 use super::{Transaction, TransactionDomain, TransactionDomainError, TxRef, TxValue};
-use crate::{Chunk, Effect, Exit, Stream};
-use crate::{effect, effect_map, effect_try_future, effect_try_sync, transaction};
+use crate::{Chunk, Defect, Effect, Exit, Stream};
+use crate::{effect, effect_future, effect_map, effect_try_sync, transaction};
 use event_listener::Event;
 use futures_util::future::select;
 use std::collections::VecDeque;
@@ -314,20 +313,28 @@ impl<T: TxValue> TxPubSubSubscription<T> {
     /// Returns a lazy `Effect` with the declared success, error, and environment types.
     pub fn next<R: Send + Sync + 'static>(&self) -> Effect<(NonZeroU64, Arc<T>), TxPubSubError, R> {
         let subscription = self.clone();
-        effect_try_future! { body: move |cancellation| {
+        effect_future! { exit_with_context; body: move |_: Arc<R>, native| {
             let subscription = subscription.clone();
             async move {
+                let context = match native.into_admitted() {
+                    Ok(context) => context,
+                    Err(error) => return Exit::Die(Defect::from(error)),
+                };
+                let cancellation = &context.cancellation;
                 loop {
                     if subscription.inner.disposed.load(Ordering::Acquire) {
-                        return Err(TxPubSubError::Disposed);
+                        return Exit::Fail(TxPubSubError::Disposed);
                     }
                     let changed = subscription.inner.cell.changed().listen();
                     let closed = subscription.inner.closed.listen();
-                    let (_, state) = subscription
+                    let (_, state) = match subscription
                         .inner
                         .cell
                         .inspect_committed()
-                        .map_err(|_error: JournalError| TxPubSubError::MissingCell)?;
+                    {
+                        Ok(value) => value,
+                        Err(_error) => return Exit::Fail(TxPubSubError::MissingCell),
+                    };
                     {
                         let mut cursor = subscription
                             .inner
@@ -338,7 +345,7 @@ impl<T: TxValue> TxPubSubSubscription<T> {
                             && (*cursor).saturating_add(1) < first.get()
                         {
                             *cursor = first.get() - 1;
-                            return Err(TxPubSubError::Lagged {
+                            return Exit::Fail(TxPubSubError::Lagged {
                                 first_available: *first,
                             });
                         }
@@ -350,23 +357,27 @@ impl<T: TxValue> TxPubSubSubscription<T> {
                             *cursor = sequence.get();
                             let item = (*sequence, Arc::clone(value));
                             drop(cursor);
-                            return Ok(item);
+                            return Exit::Success(item);
                         }
                         drop(cursor);
                     }
                     if subscription.inner.disposed.load(Ordering::Acquire) {
-                        return Err(TxPubSubError::Disposed);
+                        return Exit::Fail(TxPubSubError::Disposed);
                     }
+                    let cancelled = match cancellation.try_cancelled() {
+                        Ok(cancelled) => cancelled,
+                        Err(error) => return Exit::Die(Defect::from(error)),
+                    };
                     let _ = select(
                         std::pin::pin!(changed),
-                        std::pin::pin!(select(std::pin::pin!(closed), std::pin::pin!(cancellation.cancelled()))),
+                        std::pin::pin!(select(std::pin::pin!(closed), std::pin::pin!(cancelled))),
                     )
                     .await;
                     if cancellation.is_requested() {
-                        return Err(TxPubSubError::Cancelled);
+                        return Exit::Fail(TxPubSubError::Cancelled);
                     }
                 }
             }
-        }, on_error: std::convert::identity, }
+        }, }
     }
 }

@@ -91,6 +91,44 @@ impl<A: Send + 'static, E: Send + 'static> QueryOperations<A, E> {
     }
 }
 impl<A: Send + 'static, E: Send + 'static> ReactiveQueryMemory<A, E> {
+    /// Checked regional storage demand for `ReactiveQueryMemory::prepare`, excluding allocator
+    /// headers, alignment padding, and caller-supplied recipe/cleanup/execution pools.
+    ///
+    /// # Errors
+    /// Returns a memory error if any query, reader, outcome, key-vector, or evaluator layout overflows.
+    pub fn storage_bytes(
+        limits: ReactiveQueryMemoryCapacity,
+    ) -> Result<crate::memory::Bytes, crate::memory::MemoryError> {
+        use std::alloc::Layout;
+
+        crate::memory::FramePool::storage_bytes(1, Layout::new::<QueryOperations<A, E>>())?
+            .checked_add(crate::memory::FramePool::storage_bytes(
+                limits.readers,
+                Layout::new::<crate::internal::destruction::MetadataLock<QueryState<A>>>(),
+            )?)?
+            .checked_add(crate::cache::PreparedOutcomePool::<A, E>::storage_bytes(
+                &crate::cache::PreparedOutcomeCapacity {
+                    active: limits.readers,
+                    values: limits.results,
+                    errors: limits.errors,
+                    cleanup: limits.cleanup_outcomes,
+                    retained: limits.cleanup_entries,
+                },
+            )?)?
+            .checked_add(crate::memory::SlotPool::<
+                crate::memory::FixedVector<'static, InvalidationKey>,
+            >::storage_bytes(limits.queries)?)?
+            .checked_add(
+                crate::memory::FixedVector::<'_, InvalidationKey>::storage_bytes(
+                    limits.keys_per_query,
+                )?
+                .checked_mul(limits.queries)?,
+            )?
+            .checked_add(crate::memory::FramePool::storage_bytes(
+                limits.queries,
+                limits.evaluator_layout,
+            )?)
+    }
     ///
     /// # Errors
     ///

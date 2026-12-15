@@ -50,7 +50,7 @@ impl ContentAssetConfig {
     #[must_use]
     pub fn from_base_url(base_url: Option<&str>) -> Self {
         Self {
-            base_url: base_url.unwrap_or_default().trim().to_owned(),
+            base_url: base_url.map_or_else(String::new, |url| url.trim().to_owned()),
         }
     }
 

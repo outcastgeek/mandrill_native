@@ -5,6 +5,7 @@ from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.computation import HasMemory, Exit, _PendingFrame, Effect
 from ..core.outcome import ErrorMapRefusal, RuntimeErrorMapTarget, CleanupRecord
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -254,11 +255,11 @@ struct PreparedResolverIndex[
     ) raises MemoryError -> Int:
         return _partition_charge(
             PreparedMemory.storage_bytes(
-                0, 0, max(64, Self._base_layout().alignment())
+                0, 0, max(CACHE_LINE_ALIGNMENT, Self._base_layout().alignment())
             ),
             Self._records(capacity),
             Self._base_slot(),
-            max(64, Self._base_layout().alignment()),
+            max(CACHE_LINE_ALIGNMENT, Self._base_layout().alignment()),
         )
 
     @staticmethod
@@ -341,11 +342,13 @@ struct PreparedResolverIndex[
     ](capacity: PreparedResolverCapacity) raises MemoryError -> Int:
         var control = _partition_charge(
             PreparedMemory.storage_bytes(
-                0, 0, max(64, Self._batch_layout[R]().alignment())
+                0,
+                0,
+                max(CACHE_LINE_ALIGNMENT, Self._batch_layout[R]().alignment()),
             ),
             Self._records(capacity, prepared_batches=True),
             Self._batch_slot[R](),
-            max(64, Self._batch_layout[R]().alignment()),
+            max(CACHE_LINE_ALIGNMENT, Self._batch_layout[R]().alignment()),
         )
         var values = _PreparedPools[Self.A, Self.E].storage_bytes(
             capacity.retained_values,
@@ -375,13 +378,15 @@ struct PreparedResolverIndex[
         var plan = MemoryPlan(
             total,
             backing=memory,
-            alignment=max(64, Self._base_layout().alignment()),
+            alignment=max(
+                CACHE_LINE_ALIGNMENT, Self._base_layout().alignment()
+            ),
         )
         var region = plan.partition(
             Partition[_ResolverControlTag](
                 Self._records(capacity),
                 Self._base_slot(),
-                max(64, Self._base_layout().alignment()),
+                max(CACHE_LINE_ALIGNMENT, Self._base_layout().alignment()),
             )
         )
         var control = region^._seal_backing()
@@ -402,22 +407,26 @@ struct PreparedResolverIndex[
         _ = Self.storage_bytes_with_batches[R](capacity)
         var total = _partition_charge(
             PreparedMemory.storage_bytes(
-                0, 0, max(64, Self._batch_layout[R]().alignment())
+                0,
+                0,
+                max(CACHE_LINE_ALIGNMENT, Self._batch_layout[R]().alignment()),
             ),
             Self._records(capacity, prepared_batches=True),
             Self._batch_slot[R](),
-            max(64, Self._batch_layout[R]().alignment()),
+            max(CACHE_LINE_ALIGNMENT, Self._batch_layout[R]().alignment()),
         )
         var plan = MemoryPlan(
             total,
             backing=memory,
-            alignment=max(64, Self._batch_layout[R]().alignment()),
+            alignment=max(
+                CACHE_LINE_ALIGNMENT, Self._batch_layout[R]().alignment()
+            ),
         )
         var region = plan.partition(
             Partition[_ResolverControlTag](
                 Self._records(capacity, prepared_batches=True),
                 Self._batch_slot[R](),
-                max(64, Self._batch_layout[R]().alignment()),
+                max(CACHE_LINE_ALIGNMENT, Self._batch_layout[R]().alignment()),
             )
         )
         var control = region^._seal_backing()

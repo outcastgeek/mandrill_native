@@ -224,7 +224,8 @@ pub mod websocket;
 pub mod workflow;
 
 pub use cancellation::{
-    Cancellation, OwnedCancellationWait, PreparedCancellationPool, PreparedCancellationTree,
+    Cancellation, OwnedCancellationWait, PreparedCancellationBank, PreparedCancellationPool,
+    PreparedCancellationTree,
 };
 pub use cleanup_failures::{
     CleanupFailures, CleanupFailuresIntoIter, CleanupReturnWaiter, PreparedCleanupAccumulator,

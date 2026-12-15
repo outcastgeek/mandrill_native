@@ -29,7 +29,12 @@ fn csp_header_retains_its_directives_and_nonce() -> Result<(), Box<dyn std::erro
     let value = value.to_str()?;
     assert!(value.contains("script-src 'nonce-Y2FmZS1yZXNwb25zZQ=='"));
     assert!(value.contains("object-src 'none'"));
+    assert_eq!(
+        policy.prepared_header_bytes(nonce.as_str().len())?,
+        effect::memory::Bytes::new(value.len())
+    );
     assert!(policy.header(None).is_err());
+    assert!(policy.prepared_header_bytes(0).is_err());
     Ok(())
 }
 
@@ -109,16 +114,25 @@ async fn cors_rejects_duplicate_normalized_origins_and_preserves_preflight()
         .body(())?;
     let response = service.oneshot(request).await?;
     assert_eq!(
-        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-        "https://one.example"
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|value| value.to_str().ok()),
+        Some("https://one.example")
     );
     assert_eq!(
-        response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
-        "GET"
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|value| value.to_str().ok()),
+        Some("GET")
     );
     assert_eq!(
-        response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
-        "content-type"
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|value| value.to_str().ok()),
+        Some("content-type")
     );
     Ok(())
 }

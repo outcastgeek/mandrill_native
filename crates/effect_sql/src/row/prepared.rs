@@ -138,6 +138,52 @@ impl<A: Send + 'static> Drop for RegionalRun<A> {
 }
 
 impl<A: Send + 'static, R: Send + Sync + 'static> RegionalProgram<A, R> {
+    /// Exact region and partition bytes required by [`RegionalProgram::prepare`] for `runs`.
+    pub(super) fn demand<F, P>(
+        runs: usize,
+    ) -> Result<super::PreparedRowDecoderDemand, effect::memory::MemoryError>
+    where
+        F: Fn(RowContext<R>) -> P + Send + Sync + 'static,
+        P: Future<Output = Result<A, Exit<A, RowError>>> + Send + 'static,
+    {
+        let row_layout = Layout::new::<TursoRow>();
+        let pending_layout = Layout::new::<P>();
+        let driver_layout = PreparedScopedUnitFutureReservation::<
+            Driver<P, A>,
+            PlainWorker,
+            ErasedSharedFrame,
+        >::layout();
+        let backend_layout = Layout::new::<Backend<A, R, F>>();
+
+        let region_bytes = FramePool::storage_bytes(runs, row_layout)?
+            .checked_add(FramePool::storage_bytes(runs, pending_layout)?)?
+            .checked_add(FramePool::storage_bytes(runs, driver_layout)?)?
+            .checked_add(SlotPool::<Output<A>>::storage_bytes(runs)?)?
+            .checked_add(FramePool::storage_bytes(1, backend_layout)?)?;
+
+        let partition_bytes = crate::demand_math::frame_pool_partition_bytes(runs, row_layout)?
+            .checked_add(crate::demand_math::frame_pool_partition_bytes(
+                runs,
+                pending_layout,
+            )?)?
+            .checked_add(crate::demand_math::frame_pool_partition_bytes(
+                runs,
+                driver_layout,
+            )?)?
+            .checked_add(crate::demand_math::slot_pool_partition_bytes::<Output<A>>(
+                runs,
+            )?)?
+            .checked_add(crate::demand_math::frame_pool_partition_bytes(
+                1,
+                backend_layout,
+            )?)?;
+
+        Ok(super::PreparedRowDecoderDemand {
+            region_bytes,
+            partition_bytes,
+        })
+    }
+
     /// Prepare concrete factory and run backing before any row invocation is admitted.
     pub(super) fn prepare<F, P>(
         memory: &PreparedMemory<'static>,

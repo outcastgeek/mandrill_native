@@ -77,6 +77,9 @@ struct MemoryError(Copyable, Movable, Writable):
 
 
 comptime _MAX = Int.max
+# Authoritative CPU cache-line alignment (64 bytes on arm64/x86_64) used when
+# callers opt into cache-line-isolated slab/partition geometry.
+comptime CACHE_LINE_ALIGNMENT: Int = 64
 # Distinct from a retiring owner (-1) and a reserved span continuation (-2).
 comptime _PROGRAM_ALLOCATION = -3
 # Exclusive resize custody; competing raw operations must refuse.
@@ -125,6 +128,18 @@ def _checked_mul(a: Int, b: Int) raises MemoryError -> Int:
 def _aligned(n: Int, alignment: Int) raises MemoryError -> Int:
     _ = _checked_add(n, alignment - 1)
     return align_up(n, alignment)
+
+
+def _validate_alignment(alignment: Int, required: Int) raises MemoryError:
+    if (
+        alignment <= 0
+        or alignment & (alignment - 1) != 0
+        or required <= 0
+        or required & (required - 1) != 0
+    ):
+        raise MemoryError(MemoryError.InvalidLayout)
+    if alignment < required:
+        raise MemoryError(MemoryError.UnsupportedAlignment, required, alignment)
 
 
 @fieldwise_init
@@ -563,7 +578,9 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def storage_bytes(
-        capacity: Int, slot_bytes: Int = 512, alignment: Int = 64
+        capacity: Int,
+        slot_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Int:
         if (
             capacity < 0
@@ -585,8 +602,8 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
     def __init__(
         out self,
         capacity: Int,
-        slot_bytes: Int = 512,
-        alignment: Int = 64,
+        slot_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
         bounded: Bool = True,
         owner_limit: Int = _MAX,
     ) raises MemoryError:
@@ -2120,7 +2137,9 @@ struct SlotPool[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
     def __init__[
         F: def(Int) raises MemoryError -> Self.T
-    ](out self, count: Int, factory: F, alignment: Int = 64) raises MemoryError:
+    ](
+        out self, count: Int, factory: F, alignment: Int = CACHE_LINE_ALIGNMENT
+    ) raises MemoryError:
         self._unsafe_memory = PreparedMemory(
             count, size_of[Self.T](), alignment
         )
@@ -2260,7 +2279,7 @@ struct SlotPool[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def storage_bytes_with_return_listeners(
-        count: Int, listeners: Int, alignment: Int = 64
+        count: Int, listeners: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         if listeners < 0:
             raise MemoryError(MemoryError.InvalidLayout)
@@ -2310,8 +2329,8 @@ struct Region[Tag: AnyType](Movable):
         out self,
         key: RegionKey[Self.Tag],
         capacity: Int,
-        slot_bytes: Int = 512,
-        alignment: Int = 64,
+        slot_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
         bounded: Bool = True,
         owner_limit: Int = _MAX,
     ) raises MemoryError:
@@ -2407,8 +2426,8 @@ struct BorrowedMemory[origin: MutOrigin](Movable):
         backing: Pointer[UInt8, Self.origin],
         length: Int,
         capacity: Int,
-        slot_bytes: Int = 512,
-        alignment: Int = 64,
+        slot_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
         bounded: Bool = True,
         owner_limit: Int = _MAX,
     ) raises MemoryError:
@@ -2716,8 +2735,8 @@ struct Partition[Tag: AnyType](Copyable, Movable):
     def __init__(
         out self,
         capacity: Int,
-        slot_bytes: Int = 512,
-        alignment: Int = 64,
+        slot_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
         bounded: Bool = True,
         owner_limit: Int = _MAX,
     ):
@@ -2776,7 +2795,10 @@ struct MemoryPlan(Movable):
     var _root: PreparedMemory
 
     def __init__(
-        out self, total_bytes: Int, alignment: Int = 64, owner_limit: Int = _MAX
+        out self,
+        total_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
+        owner_limit: Int = _MAX,
     ) raises MemoryError:
         if owner_limit < 1:
             raise MemoryError(MemoryError.InvalidLayout)
@@ -2800,7 +2822,7 @@ struct MemoryPlan(Movable):
         *,
         unsafe_static_backing: Pointer[UInt8, _StaticBackingOrigin],
         total_bytes: Int,
-        alignment: Int = 64,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
         owner_limit: Int = _MAX,
     ) raises MemoryError:
         """Prepare a plan without allocating a native backing block.
@@ -2824,7 +2846,7 @@ struct MemoryPlan(Movable):
         total_bytes: Int,
         *,
         backing: PreparedMemory,
-        alignment: Int = 64,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
         owner_limit: Int = _MAX,
     ) raises MemoryError:
         """Charge a plan to an existing region and retain its backing lease."""
@@ -3075,7 +3097,7 @@ struct ReturnListenerPool(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def storage_bytes(
-        count: Int, alignment: Int = 64
+        count: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         return PreparedMemory.storage_bytes(
             count, size_of[_ReturnListener](), alignment

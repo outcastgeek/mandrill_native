@@ -1,6 +1,13 @@
 """Compile-time descriptions with runtime input and statically checked roles."""
 
-from .outcome import Defect, FailurePolicy, FailureReason, Outcome, Refusal
+from .outcome import (
+    Defect,
+    FailurePolicy,
+    FailureReason,
+    Outcome,
+    Refusal,
+    LibraryDefect,
+)
 from .computation import Effect, Exit, HasMemory
 from .iteration import iterate
 from .capture import require_owned_capture
@@ -111,7 +118,7 @@ trait BorrowedPendingOperation(Deinitable, Movable):
         """Retire accepted work synchronously when the scoped driver is dropped.
         """
         return FailureReason[Self.E].defected(
-            Defect(1, "borrowed pending driver dropped")
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 
@@ -136,7 +143,7 @@ struct _BorrowedPending[Op: BorrowedPendingOperation, origin: ImmOrigin](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(1, "borrowed pending driver dropped"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def settle_driver_loss(mut self) -> Self.E:
         return self._state.settle_driver_loss(self._input[])

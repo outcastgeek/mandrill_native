@@ -1,34 +1,34 @@
 //! Dashboard data and search presentation helpers.
 
+/// Projection of declared dashboard sections together with consumer-supplied state.
 mod builders;
+/// Dashboard action filtering and lookup helpers.
 mod cards;
+/// Effectful dashboard page assembly with fixed or page-derived section state.
 mod page_builders;
 /// Registered dashboard cards and pages, built lazily over consumer callbacks.
 mod service;
 pub use builders::*;
 pub use page_builders::*;
 pub use service::*;
+/// Dashboard route, action, and search projection helpers.
 mod helpers;
+/// Dashboard page view models.
 mod pages;
 pub use cards::*;
 pub use helpers::*;
 pub use pages::*;
-
-/// Default search input identifier.
-pub const DEFAULT_DASHBOARD_SEARCH_ID: &str = "contentmgmt-dashboard-search";
-/// Default search form identifier.
-pub const DEFAULT_DASHBOARD_SEARCH_FORM_ID: &str = "contentmgmt-dashboard-search-form";
 
 /// Search state displayed on a dashboard.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DashboardSearchVM {
     /// Whether the search control is enabled by configuration.
     pub enabled: bool,
-    /// Search input element ID; construction supplies the canonical default when blank.
+    /// Trimmed search input element ID supplied by the caller.
     pub id: String,
-    /// Search form element ID; construction derives it from the input ID when blank.
+    /// Trimmed search form element ID supplied by the caller.
     pub form_id: String,
-    /// Submitted search field name; construction defaults to the canonical search parameter.
+    /// Trimmed submitted search field name supplied by the caller.
     pub name: String,
     /// Byte-preserving search query, trimmed during construction.
     pub value: crate::commands::InputBytes,
@@ -47,11 +47,11 @@ pub struct DashboardSearchVM {
 pub struct DashboardSearchOptions {
     /// Whether the search control is enabled by configuration.
     pub enabled: bool,
-    /// Search input element ID; construction supplies the canonical default when blank.
+    /// Search input element ID.
     pub id: String,
-    /// Search form element ID; construction derives it from the input ID when blank.
+    /// Search form element ID.
     pub form_id: String,
-    /// Submitted search field name; construction defaults to the canonical search parameter.
+    /// Submitted search field name.
     pub name: String,
     /// Byte-preserving search query, trimmed during construction.
     pub value: crate::commands::InputBytes,
@@ -70,19 +70,17 @@ pub type VM = DashboardSearchVM;
 /// Short alias for dashboard search construction options.
 pub type SearchOptions = DashboardSearchOptions;
 
-/// Construct search state, applying its defaults and whitespace normalization.
+/// Construct search state, trimming whitespace without substituting hidden default identifiers.
 #[must_use]
 pub fn new_dashboard_search_vm(
     options: impl std::borrow::Borrow<DashboardSearchOptions>,
 ) -> DashboardSearchVM {
     let options: &DashboardSearchOptions = std::borrow::Borrow::borrow(&options);
-    let id = first_non_blank(&options.id, DEFAULT_DASHBOARD_SEARCH_ID);
-    let form_id = first_non_blank(&options.form_id, &format!("{id}-form"));
     DashboardSearchVM {
         enabled: options.enabled,
-        id,
-        form_id,
-        name: first_non_blank(&options.name, crate::queries::SEARCH_QUERY_PARAM),
+        id: options.id.trim().to_owned(),
+        form_id: options.form_id.trim().to_owned(),
+        name: options.name.trim().to_owned(),
         value: options.value.trim(),
         placeholder: options.placeholder.trim().to_owned(),
         aria_label: options.aria_label.trim().to_owned(),
@@ -106,10 +104,10 @@ pub fn dashboard_search_enabled(search: &DashboardSearchVM) -> bool {
     search.enabled && !search.action.trim().is_empty()
 }
 
-/// Resolve the input name.
+/// Resolve the trimmed input name without substituting a hidden default.
 #[must_use]
 pub fn dashboard_search_name(search: &DashboardSearchVM) -> String {
-    first_non_blank(&search.name, crate::queries::SEARCH_QUERY_PARAM)
+    search.name.trim().to_owned()
 }
 
 /// Resolve the placeholder.

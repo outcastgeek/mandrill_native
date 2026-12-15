@@ -58,10 +58,10 @@ type LeaseSelectionFlow<T, E> =
 
 /// Detached FIFO idle entries paired with canonical shutdown cleanup storage.
 type ShutdownIdle<T, E> = (IdleQueue<EntryRef<T, E>>, CleanupReservation<E>);
-/// Population admission failure distinguishing closed owner, cancellation, and physical refusal.
+/// Population admission failure distinguishing closed owner, invalid target, cancellation, and physical refusal.
 enum PopulationRefusalKind {
-    /// Canonical shutdown/return settled; optional retained outcome is available to its designated consumer.
-    Closed,
+    /// Canonical shutdown/return settled or requested target violates the pool's configured capacity bound.
+    Defect(/** Exact pool library defect rejecting population admission. */ LibraryDefect),
     /// Cancellation or interrupted admission preserved without fabricating an application error.
     Interrupted,
     /// Original physical admission refusal retained before population dispatch.
@@ -163,11 +163,12 @@ struct State<T: Send + Sync + 'static, E: Send + 'static> {
     population: WorkList<PopulationJob<E>>,
 }
 impl<T: Send + Sync + 'static, E: Send + 'static> State<T, E> {
-    /// Clamps the requested idle population target to the pool's selected resource bound.
-    fn population_target(&self, target: usize) -> usize {
+    /// Validates the requested idle population target against the pool's selected resource bound.
+    const fn population_target(&self, target: usize) -> Result<usize, LibraryDefect> {
         match self.capacity {
-            PoolCapacity::Unbounded => target,
-            PoolCapacity::Bounded(limit) => target.min(limit.get()),
+            PoolCapacity::Unbounded => Ok(target),
+            PoolCapacity::Bounded(limit) if target <= limit.get() => Ok(target),
+            PoolCapacity::Bounded(_) => Err(LibraryDefect::PoolCapacityExceeded),
         }
     }
 }
@@ -912,6 +913,7 @@ impl<E> AcquisitionGate<E> {
                 Ok(permit) => Exit::Success(Either::Left(permit)),
                 Err(GateError::Interrupted) => Exit::Interrupted,
                 Err(GateError::Closed) => Exit::Die(Defect::from(LibraryDefect::PoolClosed)),
+                Err(GateError::Memory(error)) => Exit::Die(Defect::from(error)),
             },
             Self::Prepared(gate, _, on_error) => {
                 if cancellation.is_requested() {
@@ -2163,15 +2165,10 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
     }
 
     /// Reserves owned cancellation observation before acquisition can begin waiting.
-    fn cancellation_wait<'a>(
-        &self,
-        cancellation: &'a Cancellation,
-    ) -> Result<impl Future<Output = ()> + 'a + use<'a, T, E>, MemoryError> {
-        if self.inner.prepared_storage.is_some() {
-            cancellation.try_cancelled().map(Either::Left)
-        } else {
-            Ok(Either::Right(cancellation.cancelled()))
-        }
+    fn cancellation_wait(
+        cancellation: &Cancellation,
+    ) -> Result<impl Future<Output = ()> + '_ + use<'_, T, E>, MemoryError> {
+        cancellation.try_cancelled()
     }
 
     /// Reserves independent cleanup-failure ownership before lookup, acquisition, or maintenance enters work.
@@ -2870,7 +2867,7 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
                                 PoolCapacity::Bounded(limit) => state.resources < limit.get(),
                             }
                     });
-                    let cancelled = match self.cancellation_wait(&context.cancellation) {
+                    let cancelled = match Self::cancellation_wait(&context.cancellation) {
                         Ok(cancelled) => cancelled,
                         Err(error) => {
                             drop(turn.take());
@@ -3019,7 +3016,7 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
                     Ok(context) => context,
                     Err(error) => return runtime::finish(finish, pool.context_failure(error)),
                 };
-                let cancelled = match pool.cancellation_wait(&context.cancellation) {
+                let cancelled = match Self::cancellation_wait(&context.cancellation) {
                     Ok(cancelled) => cancelled,
                     Err(error) => {
                         return runtime::finish(finish, pool.context_failure(error));
@@ -3381,11 +3378,19 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed {
             return std::ops::ControlFlow::Break(PopulationRefusal {
-                kind: PopulationRefusalKind::Closed,
+                kind: PopulationRefusalKind::Defect(LibraryDefect::PoolClosed),
                 cleanup: None,
             });
         }
-        let maximum = state.population_target(target);
+        let maximum = match state.population_target(target) {
+            Ok(maximum) => maximum,
+            Err(defect) => {
+                return std::ops::ControlFlow::Break(PopulationRefusal {
+                    kind: PopulationRefusalKind::Defect(defect),
+                    cleanup: None,
+                });
+            }
+        };
         let new_jobs = maximum.saturating_sub(state.resources);
         if self.inner.prepared_storage.is_some() && new_jobs > state.population.remaining() {
             drop(state);
@@ -3519,9 +3524,11 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
                         if state.closed {
                             return Exit::Die(Defect::from(LibraryDefect::PoolClosed));
                         }
-                        if state.resources >= state.population_target(target)
-                            && state.population.len() == 0
-                        {
+                        let target_limit = match state.population_target(target) {
+                            Ok(limit) => limit,
+                            Err(defect) => return Exit::Die(Defect::from(defect)),
+                        };
+                        if state.resources >= target_limit && state.population.len() == 0 {
                             return Exit::Success(());
                         }
                     }
@@ -3549,7 +3556,7 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
                             WorkList::default(),
                         ),
                     };
-                    let cancelled = match pool.cancellation_wait(&context.cancellation) {
+                    let cancelled = match Self::cancellation_wait(&context.cancellation) {
                         Ok(cancelled) => cancelled,
                         Err(error) => return pool.context_failure(error),
                     };
@@ -3558,9 +3565,9 @@ impl<T: Send + Sync + 'static, E: Send + 'static> Pool<T, E> {
                     {
                         std::ops::ControlFlow::Continue(cleanup) => cleanup,
                         std::ops::ControlFlow::Break(PopulationRefusal {
-                            kind: PopulationRefusalKind::Closed,
+                            kind: PopulationRefusalKind::Defect(defect),
                             ..
-                        }) => return Exit::Die(Defect::from(LibraryDefect::PoolClosed)),
+                        }) => return Exit::Die(Defect::from(defect)),
                         std::ops::ControlFlow::Break(PopulationRefusal {
                             kind: PopulationRefusalKind::Interrupted,
                             ..

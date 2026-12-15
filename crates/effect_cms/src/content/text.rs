@@ -20,8 +20,8 @@
 //!   written in sorted key order. `TagsToJSON`, `JSONTextObjectPointer` and
 //!   `DelimitedJSONTextPairs` all produce the same bytes.
 //! - `Slugify` lowercases, collapses every run of characters outside `[a-z0-9]`
-//!   into one `-`, trims leading and trailing separators and keeps at most 120
-//!   characters.
+//!   into one `-`, trims leading and trailing separators, and rejects slugs that
+//!   exceed the caller-supplied maximum length rather than truncating silently.
 //! - `SplitDelimitedValues` splits on newline, carriage return, comma and semicolon
 //!   and drops blank values.
 //! - `JSONTextObjectValue` and `JSONTextPairValues` return blank values (never an
@@ -37,16 +37,35 @@
 //! and native tokenizer/serializer boundaries are documented in `sanitize`.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroUsize;
 
 use super::sanitize::sanitize_html as sanitize_with_content_policy;
 
-/// The longest slug [`slugify`] returns.
-const SLUG_MAX_CHARS: usize = 120;
+/// Typed error returned when a derived slug exceeds the caller-configured character limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlugTooLongError {
+    /// Caller-configured maximum length in ASCII slug characters.
+    pub limit: NonZeroUsize,
+}
+
+impl fmt::Display for SlugTooLongError {
+    /// Render a concise diagnostic identifying the violated slug length limit.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "slug exceeds maximum length of {} characters",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for SlugTooLongError {}
 
 /// Dereference an optional string, or the empty string.
 #[must_use]
 pub fn ptr_or_empty(value: Option<&str>) -> String {
-    value.unwrap_or_default().to_owned()
+    value.map_or_else(String::new, str::to_owned)
 }
 
 /// Dereference a trimmed optional string, or the empty string.
@@ -81,10 +100,17 @@ pub fn tags_from_json(tags_json: &str) -> Vec<String> {
         return Vec::new();
     };
     match serde_json::from_slice::<Option<Vec<Option<String>>>>(&document) {
-        Ok(Some(tags)) => tags
-            .into_iter()
-            .map(std::option::Option::unwrap_or_default)
-            .collect(),
+        Ok(Some(tags)) => {
+            let mut decoded = Vec::with_capacity(tags.len());
+            for tag in tags {
+                if let Some(text) = tag {
+                    decoded.push(text);
+                } else {
+                    decoded.push(String::new());
+                }
+            }
+            decoded
+        }
         Ok(None) | Err(_) => Vec::new(),
     }
 }
@@ -104,7 +130,7 @@ pub fn tags_to_json(raw: &str) -> String {
     if raw.trim().is_empty() {
         return "[]".to_owned();
     }
-    let mut encoded = String::with_capacity(raw.len().saturating_add(4));
+    let mut encoded = String::with_capacity(raw.len());
     encoded.push('[');
     let mut first = true;
     for tag in raw
@@ -128,32 +154,36 @@ pub fn sanitize_html(html: &str) -> String {
     sanitize_with_content_policy(html)
 }
 
-/// Derive a stable slug from a title.
-#[must_use]
-pub fn slugify(title: &str) -> String {
-    let mut slug = String::with_capacity(title.len().min(SLUG_MAX_CHARS + 1));
+/// Derive a stable slug from a title under an explicit caller-supplied character limit.
+///
+/// # Errors
+/// Returns [`SlugTooLongError`] when the derived slug exceeds `max_chars` characters.
+pub fn slugify(title: &str, max_chars: NonZeroUsize) -> Result<String, SlugTooLongError> {
+    let mut slug = String::new();
     let mut separator_pending = false;
-    for character in title
-        .chars()
-        .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
-    {
-        if character.is_ascii_lowercase() || character.is_ascii_digit() {
-            if separator_pending && !slug.is_empty() {
-                slug.push('-');
+    for character in title.chars() {
+        for lowered in character.to_lowercase().take(1) {
+            if lowered.is_ascii_lowercase() || lowered.is_ascii_digit() {
+                let needs_separator = separator_pending && !slug.is_empty();
+                let added = 1usize + usize::from(needs_separator);
+                let next_len = slug
+                    .len()
+                    .checked_add(added)
+                    .ok_or(SlugTooLongError { limit: max_chars })?;
+                if next_len > max_chars.get() {
+                    return Err(SlugTooLongError { limit: max_chars });
+                }
+                if needs_separator {
+                    slug.push('-');
+                }
+                separator_pending = false;
+                slug.push(lowered);
+            } else {
+                separator_pending = true;
             }
-            separator_pending = false;
-            slug.push(character);
-            if slug.len() >= SLUG_MAX_CHARS {
-                break;
-            }
-        } else {
-            separator_pending = true;
         }
     }
-    if slug.len() > SLUG_MAX_CHARS {
-        slug.truncate(SLUG_MAX_CHARS);
-    }
-    slug
+    Ok(slug)
 }
 
 /// Build a filename from a slug and an extension.
@@ -167,12 +197,13 @@ pub fn slug_filename(slug: &str, extension: &str, fallback: &str) -> String {
         return fallback.trim().to_owned();
     }
     let extension = extension.trim();
-    let mut filename = String::with_capacity(slug.len() + extension.len() + 1);
+    let needs_dot = !extension.is_empty() && !extension.starts_with('.');
+    let mut filename = String::with_capacity(slug.len() + extension.len() + usize::from(needs_dot));
     filename.push_str(slug);
     if extension.is_empty() {
         return filename;
     }
-    if !extension.starts_with('.') {
+    if needs_dot {
         filename.push('.');
     }
     filename.push_str(extension);
@@ -258,32 +289,35 @@ pub fn delimited_json_text_pairs(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .collect();
-    let max_len = first_values.len().max(second_values.len());
-    if max_len == 0 {
+    let pair_count = if first_values.len() >= second_values.len() {
+        first_values.len()
+    } else {
+        second_values.len()
+    };
+    if pair_count == 0 {
         return "[]".to_owned();
     }
-    let estimated = first_raw
-        .len()
-        .saturating_add(second_raw.len())
-        .saturating_add(max_len.saturating_mul(first_key.len() + second_key.len() + 12))
-        .saturating_add(2);
-    let mut encoded = String::with_capacity(estimated);
+    let mut encoded = String::new();
     encoded.push('[');
-    for index in 0..max_len {
+    for index in 0..pair_count {
         if index > 0 {
             encoded.push(',');
         }
-        let first = first_values.get(index).copied().unwrap_or("");
-        let second = second_values.get(index).copied().unwrap_or("");
-        let has_first = !first_key.is_empty() && !first.is_empty();
-        let has_second = !second_key.is_empty() && !second.is_empty();
+        let first = (!first_key.is_empty())
+            .then(|| first_values.get(index).copied())
+            .flatten()
+            .filter(|value| !value.is_empty());
+        let second = (!second_key.is_empty())
+            .then(|| second_values.get(index).copied())
+            .flatten()
+            .filter(|value| !value.is_empty());
         encoded.push('{');
         // Match map insertion semantics in sorted key order: equal keys keep the second value.
-        match (has_first, has_second) {
-            (false, false) => {}
-            (true, false) => push_json_pair(&mut encoded, first_key, first),
-            (false, true) => push_json_pair(&mut encoded, second_key, second),
-            (true, true) => match first_key.cmp(second_key) {
+        match (first, second) {
+            (None, None) => {}
+            (Some(first), None) => push_json_pair(&mut encoded, first_key, first),
+            (None, Some(second)) => push_json_pair(&mut encoded, second_key, second),
+            (Some(first), Some(second)) => match first_key.cmp(second_key) {
                 std::cmp::Ordering::Equal => push_json_pair(&mut encoded, second_key, second),
                 std::cmp::Ordering::Less => {
                     push_json_pair(&mut encoded, first_key, first);
@@ -376,10 +410,12 @@ fn push_json_string(encoded: &mut String, value: &str) {
             '&' => encoded.push_str("\\u0026"),
             '\u{2028}' => encoded.push_str("\\u2028"),
             '\u{2029}' => encoded.push_str("\\u2029"),
-            other if (other as u32) < 0x20 => {
-                let code = other as u32;
+            other if u32::from(other) < 0x20 => {
+                let code = u32::from(other);
                 encoded.push_str("\\u00");
-                push_lower_hex_byte(encoded, u8::try_from(code).unwrap_or_default());
+                if let Ok(byte) = u8::try_from(code) {
+                    push_lower_hex_byte(encoded, byte);
+                }
             }
             other => encoded.push(other),
         }

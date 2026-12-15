@@ -153,7 +153,7 @@ fn memory_entries_follow_stable_identity() -> Result<(), String> {
                                 return effect_die! { defect: Defect::new(format!("read first: {error:?}")), };
                             }
                         };
-                        let cache = cache.clone();
+                        let cache = cache.try_clone().expect("test clone");
                         effect! {
      bind;
      program: cache.get(3),
@@ -254,7 +254,7 @@ fn invalidation_removes_both_scoped_and_persisted_values() -> Result<(), String>
      bind;
      program: cache.get(1),
      body: move |first| {
-                        let cache = cache.clone();
+                        let cache = cache.try_clone().expect("test clone");
                         effect! {
      bind;
      program: cache.invalidate(1),
@@ -328,7 +328,7 @@ fn domain_failure_releases_key_for_invalidation_and_retry() -> Result<(), String
                             .with(|value| matches!(value, CacheError::Domain(7)))
                             .unwrap_or(false)
                     });
-                    let cache = cache.clone();
+                    let cache = cache.try_clone().expect("test clone");
                     effect! {
      bind;
      program: cache.invalidate(1),
@@ -555,7 +555,7 @@ fn lookup_started_during_backing_removal_cannot_install_stale_value() -> Result<
      program: effect_sync! { once; body: move || {
                             std::thread::spawn(move || -> Result<i64, Defect> {
                                 let invalidating = {
-                                    let cache = cache.clone();
+                                    let cache = cache.try_clone().expect("test clone");
                                     let environment = Arc::clone(&environment);
                                     std::thread::spawn(move || {
                                         block_on(cache.invalidate(1).run(environment))

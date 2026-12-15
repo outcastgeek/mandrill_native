@@ -100,6 +100,8 @@ mod body;
 mod endpoint;
 mod host;
 mod input;
+mod partition_demand;
+pub use partition_demand::PartitionDemand;
 mod prepared_body_completion;
 #[allow(dead_code)] // Connection settlement wiring is not yet connected to the host.
 mod prepared_connection_retention;
@@ -133,8 +135,8 @@ pub use prepared_endpoint::{PreparedInputEndpoint, PreparedInputEndpointPlan};
 pub use prepared_native_task::{PreparedNativeTaskFuture, PreparedNativeTaskPool};
 pub use prepared_streaming_channel::{PreparedBodyChannelCapacity, PreparedBodyChannelDemand};
 pub use prepared_terminal::{
-    PreparedConnectionTaskDemand, PreparedHostCapacity, PreparedHostResult,
-    PreparedRequestControlCapacity, PreparedServer,
+    PreparedConnectionTaskDemand, PreparedHostCapacity, PreparedHostExecutionDemand,
+    PreparedHostResult, PreparedRequestControlCapacity, PreparedServer,
 };
 #[cfg(feature = "websocket")]
 mod websocket;

@@ -59,7 +59,7 @@ fn losing_observer_does_not_drop_execution_or_its_cleanup() -> Result<(), Box<dy
     let settled = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&settled);
     let program: Effect<(), (), Cancellation> = effect_on_interrupt! { program: effect_future! { body: |token| async move {
-        token.cancelled().await;
+        let _ = token.cancelled().await;
     }, }, finalizer: effect_sync! { body: move || {
         let _ = witness.fetch_add(1, Ordering::SeqCst);
     }, }, };

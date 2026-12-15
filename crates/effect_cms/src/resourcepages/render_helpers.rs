@@ -44,7 +44,7 @@ pub(super) fn first<'a>(values: &[&'a str]) -> &'a str {
         .iter()
         .map(|s| s.trim())
         .find(|s| !s.is_empty())
-        .unwrap_or("")
+        .map_or("", |s| s)
 }
 #[must_use]
 /// Clone attributes whose names are nonblank, preserving retained names and values verbatim.
@@ -395,7 +395,15 @@ pub fn js_string(value: &str) -> String {
     if !value.contains(['\\', '\'', '\n', '\r']) {
         return value.to_owned();
     }
-    let mut out = String::with_capacity(value.len().saturating_add(8));
+    let exact_len = value.chars().fold(0_usize, |acc, ch| {
+        let delta = match ch {
+            '\\' | '\'' | '\n' => 2,
+            '\r' => 0,
+            other => other.len_utf8(),
+        };
+        acc.saturating_add(delta)
+    });
+    let mut out = String::with_capacity(exact_len);
     for ch in value.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),

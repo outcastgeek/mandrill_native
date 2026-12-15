@@ -3,27 +3,27 @@ from ..core.identity import StableIdentity, TextIdentity
 
 
 struct _EntityType:
-    pass
+    comptime ROLE_TAG: Int = 21
 
 
 struct _Entity:
-    pass
+    comptime ROLE_TAG: Int = 22
 
 
 struct _Shard:
-    pass
+    comptime ROLE_TAG: Int = 23
 
 
 struct _Request:
-    pass
+    comptime ROLE_TAG: Int = 24
 
 
 struct _Observer:
-    pass
+    comptime ROLE_TAG: Int = 25
 
 
 struct _Activation:
-    pass
+    comptime ROLE_TAG: Int = 26
 
 
 comptime ClusterEntityType = TextIdentity[_EntityType]

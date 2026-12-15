@@ -1,22 +1,6 @@
 """Collection child scopes retain the canonical invocation and issue services."""
-from ..context import (
-    ParseContext,
-    ParsePolicy,
-    ParseLimits,
-    SchemaErrorMode,
-    UnknownFields,
-    DuplicateFields,
-)
+from ..context import ParseContext, ParsePolicy
 from ..issue import SchemaIssue, IssueSegment
-
-
-def unbounded_policy() raises SchemaIssue -> ParsePolicy:
-    return ParsePolicy(
-        ParseLimits(Int.max, Int.max, Int.max, Int.max, Int.max),
-        SchemaErrorMode.first(),
-        UnknownFields.reject(),
-        DuplicateFields.reject(),
-    )
 
 
 def child_at(

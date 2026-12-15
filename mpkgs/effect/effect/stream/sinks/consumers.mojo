@@ -321,12 +321,21 @@ def _append[
             var current = values.capacity()
             if current == Int.max:
                 raise MemoryError(MemoryError.ArithmeticOverflow)
+            var required = current + 1
             var capacity = (
-                max(1, current * 2) if current <= Int.max // 2 else Int.max
+                max(required, current * 2) if current
+                <= Int.max // 2 else required
             )
             if case .some(limit) = selected_limit:
-                capacity = min(capacity, limit)
-            values.reserve_capacity(env.memory(), capacity)
+                if capacity > limit:
+                    capacity = limit
+            try:
+                values.reserve_capacity(env.memory(), capacity)
+            except error:
+                if capacity > required:
+                    values.reserve_capacity(env.memory(), required)
+                else:
+                    raise error^
         values.append(item^)
         return .success(values^)
     except error:

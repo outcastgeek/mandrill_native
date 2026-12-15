@@ -8,9 +8,11 @@ def borrow(ref item: Item) -> ref[item] Int:
 
 
 def main() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
-    var env = Env(PreparedMemory(16, 1024), PreparedMemory(1), seen.try_clone())
+    var env = Env(
+        PreparedMemory(16, 1024), PreparedMemory(1, 512), seen.try_clone()
+    )
     var construction = PreparedMemory(2, 1024)
     var recipe = collect_stream[Int, Source, Env, 1, source, on_memory](
         1, construction

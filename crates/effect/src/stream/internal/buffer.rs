@@ -106,7 +106,7 @@ impl<A: Send + 'static> Buffered<A> {
     ///
     /// # Returns
     /// Type: `Result<bool, LibraryDefect>`.
-    async fn offer(&self, value: A, cancellation: &Cancellation) -> Result<bool, LibraryDefect> {
+    async fn offer(&self, value: A, cancellation: &Cancellation) -> Result<bool, Defect> {
         let mut value = Some(value);
         loop {
             let changed = self.inner.changed.listen();
@@ -123,7 +123,7 @@ impl<A: Send + 'static> Buffered<A> {
                     let was_empty = state.values.is_empty();
                     let admitted = value
                         .take()
-                        .ok_or(LibraryDefect::StreamBufferValueMissing)?;
+                        .ok_or_else(|| Defect::from(LibraryDefect::StreamBufferValueMissing))?;
                     state.values.push_back(admitted);
                     drop(state);
                     if was_empty {
@@ -132,7 +132,7 @@ impl<A: Send + 'static> Buffered<A> {
                     return Ok(true);
                 }
             }
-            let cancelled = pin!(cancellation.cancelled());
+            let cancelled = pin!(cancellation.try_cancelled().map_err(Defect::from)?);
             let _ = select(changed, cancelled).await;
         }
     }
@@ -228,7 +228,7 @@ impl<A: Send + 'static> Buffered<A> {
                                     match buffer.offer(value, &context.cancellation).await {
                                         Ok(true) => {}
                                         Ok(false) => return Exit::Interrupted,
-                                        Err(defect) => return Exit::Die(defect.into()),
+                                        Err(defect) => return Exit::Die(defect),
                                     }
                                 }
                             }
@@ -272,29 +272,21 @@ impl<A: Send + 'static> Buffered<A> {
             let active = Arc::clone(&active);
             Step::suspended(Box::pin(async move {
                 let work = async {
-                    // Cloned readers share one pull gate, so only one can
-                    // transfer a producer's non-Clone terminal error.
-                    let gate = pin!(buffer.inner.pull_gate.lock());
-                    let cancelled = pin!(context.cancellation.cancelled());
-                    let _pull = match select(gate, cancelled).await {
-                        Either::Left((guard, _)) => guard,
-                        Either::Right(_) => return Exit::Interrupted,
-                    };
+                    let _pull =
+                        match acquire_pull_gate(&buffer.inner.pull_gate, &context.cancellation)
+                            .await
+                        {
+                            Ok(guard) => guard,
+                            Err(exit) => return exit,
+                        };
                     loop {
                         let changed = buffer.inner.changed.listen();
                         if context.cancelled() {
                             return Exit::Interrupted;
                         }
-                        let (left, right) = {
-                            let active = active
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let retained = retain_producers(&active);
-                            drop(active);
-                            match retained {
-                                Ok(retained) => retained,
-                                Err(error) => return runtime::frame_capacity_failure(None, error),
-                            }
+                        let (left, right) = match retain_active_producers(&active) {
+                            Ok(retained) => retained,
+                            Err(error) => return runtime::frame_capacity_failure(None, error),
                         };
                         let ready =
                             settled_producer_with_peer_cancellation(left.as_ref(), right.as_ref());
@@ -358,6 +350,7 @@ impl<A: Send + 'static> Buffered<A> {
                             Wake::Data | Wake::Finished => {}
                             Wake::Cancelled => return Exit::Interrupted,
                             Wake::Failed(error) => return Exit::Fail(error),
+                            Wake::Defected(defect) => return Exit::Die(defect),
                         }
                     }
                 };
@@ -373,6 +366,16 @@ impl<A: Send + 'static> Buffered<A> {
 
 /// Optional retained handles for both producer slots.
 type ProducerPair<E> = (Option<Fiber<(), E>>, Option<Fiber<(), E>>);
+
+/// Lock the active producer table and clone both live slots.
+fn retain_active_producers<E: Send + 'static>(
+    active: &Mutex<Vec<Option<Fiber<(), E>>>>,
+) -> Result<ProducerPair<E>, crate::memory::MemoryError> {
+    let guard = active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    retain_producers(&guard)
+}
 
 /// Retains independent checked aliases of the live producer handles.
 fn retain_producers<E: Send + 'static>(
@@ -427,6 +430,22 @@ fn settled_producer_with_peer_cancellation<E: Send + 'static>(
     ready
 }
 
+/// Acquire the shared pull gate while racing cancellation without fallback.
+async fn acquire_pull_gate<'a, A, E>(
+    gate: &'a AsyncMutex<()>,
+    cancellation: &Cancellation,
+) -> Result<futures_util::lock::MutexGuard<'a, ()>, Exit<Chunk<A>, E>> {
+    let lock = pin!(gate.lock());
+    let cancelled = match cancellation.try_cancelled() {
+        Ok(cancelled) => cancelled,
+        Err(error) => return Err(Exit::Die(Defect::from(error))),
+    };
+    match select(lock, pin!(cancelled)).await {
+        Either::Left((guard, _)) => Ok(guard),
+        Either::Right(_) => Err(Exit::Interrupted),
+    }
+}
+
 /// Variants of wake used by stream internal buffer.
 enum Wake<E> {
     /// A buffer notification arrived, or no producer handles remain.
@@ -437,6 +456,8 @@ enum Wake<E> {
     Cancelled,
     /// A producer settlement wait returned a domain error.
     Failed(/** The typed error returned by the settlement wait. */ E),
+    /// Waiting encountered a prepared cancellation or runtime storage defect.
+    Defected(/** The exact runtime defect preventing observation. */ Defect),
 }
 
 ///
@@ -464,8 +485,11 @@ async fn wait_for_change<E: Send + 'static>(
             let right_wait = pin!(right.settled());
             let finished = pin!(select(left_wait, right_wait));
             let wake = pin!(select(changed, finished));
-            let cancelled = pin!(cancellation.cancelled());
-            match select(wake, cancelled).await {
+            let cancelled = match cancellation.try_cancelled() {
+                Ok(cancelled) => cancelled,
+                Err(error) => return Wake::Defected(Defect::from(error)),
+            };
+            match select(wake, pin!(cancelled)).await {
                 Either::Left((Either::Left(_), _)) => Wake::Data,
                 Either::Left((
                     Either::Right((Either::Left((status, _)) | Either::Right((status, _)), _)),
@@ -477,8 +501,11 @@ async fn wait_for_change<E: Send + 'static>(
         (Some(fiber), None) | (None, Some(fiber)) => {
             let settled = pin!(fiber.settled());
             let wake = pin!(select(changed, settled));
-            let cancelled = pin!(cancellation.cancelled());
-            match select(wake, cancelled).await {
+            let cancelled = match cancellation.try_cancelled() {
+                Ok(cancelled) => cancelled,
+                Err(error) => return Wake::Defected(Defect::from(error)),
+            };
+            match select(wake, pin!(cancelled)).await {
                 Either::Left((Either::Left(_), _)) => Wake::Data,
                 Either::Left((Either::Right((status, _)), _)) => {
                     status.map_or_else(Wake::Failed, |_| Wake::Finished)

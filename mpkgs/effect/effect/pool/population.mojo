@@ -353,8 +353,13 @@ struct EnsureSizeOperation[
         if state[].population_polling:
             state[].lock.unlock()
             return False
-        var maximum = min(self.target, state[].limit)
-        var needed = max(0, maximum - state[].populated - state[].creating)
+        if self.target > state[].limit:
+            var limit = state[].limit
+            state[].lock.unlock()
+            raise state[].context_failure(
+                MemoryError(MemoryError.CapacityExceeded, self.target, limit)
+            )
+        var needed = max(0, self.target - state[].populated - state[].creating)
         if needed == 0 and (state[].on_error or not state[].lifecycle):
             var empty = not Bool(state[].population)
             if case .some(owner) = state[].population:
@@ -528,11 +533,15 @@ struct EnsureSizeOperation[
         if state[].population_polling:
             state[].lock.unlock()
             return False
+        if self.target > state[].limit:
+            var limit = state[].limit
+            state[].lock.unlock()
+            raise state[].context_failure(
+                MemoryError(MemoryError.CapacityExceeded, self.target, limit)
+            )
         var needed = max(
             0,
-            min(self.target, state[].limit)
-            - state[].populated
-            - state[].creating,
+            self.target - state[].populated - state[].creating,
         )
         var registry = (
             self.registry.value()

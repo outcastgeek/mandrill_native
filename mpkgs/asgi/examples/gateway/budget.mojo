@@ -1,6 +1,6 @@
 """512 MB root MemoryPlan blueprint, 6 disjoint segment tags, and 7 Rust sub-partition caps."""
 
-from effect import HasMemory
+from effect import CACHE_LINE_ALIGNMENT, HasMemory
 from asgi import (
     ASGI_PROTOCOL_HTTP1_AND_HTTP2,
     AsgiError,
@@ -62,7 +62,7 @@ comptime MEMORY_JSON_STACK_BUF_BYTES = 384
 
 comptime GatewayBlueprint = MemoryBudgetBlueprint[
     ROOT_BUDGET_BYTES,
-    64,
+    CACHE_LINE_ALIGNMENT,
     RustServerSegment,
     RUST_SEGMENT_BYTES,
     AsgiDriverSegment,
@@ -84,7 +84,9 @@ def verify_gateway_comptime_proofs[R: HasMemory & Deinitable]():
     assert_c_abi_layouts()
     _ = ProtocolSpec[ASGI_PROTOCOL_HTTP1_AND_HTTP2, UInt32(5000), True, True]()
     _ = GatewayBlueprint()
-    GatewayBlueprint.verify_driver_slot_layout[AsgiError, R, 4096, 64]()
+    GatewayBlueprint.verify_driver_slot_layout[
+        AsgiError, R, 4096, CACHE_LINE_ALIGNMENT
+    ]()
     GatewayBlueprint.verify_rust_subpartitions[
         RUST_HOST_META_BYTES,
         RUST_TOKIO_BYTES,
@@ -104,6 +106,10 @@ def build_tokio_config(worker_threads: UInt32) -> AsgiTokioConfig:
         blocking_admission_limit=UInt32(16),
         prepared_timers=UInt32(64),
         install_os_signal_cancel=True,
+        diag_entries=UInt32(64),
+        diag_messages=UInt32(64),
+        diag_bytes_per_message=UInt32(256),
+        diag_snapshots=UInt32(2),
     )
 
 
@@ -143,7 +149,7 @@ def build_validated_rust_budget(
     """Validate consumer's 128 MB Rust segment against exact untouched crate lower bounds.
     """
     var floor = query_rust_demand(tokio_cfg, cap)
-    var align = max(64, floor.required_alignment)
+    var align = max(CACHE_LINE_ALIGNMENT, floor.required_alignment)
     var rust_budget = AsgiRustSegmentBudget(
         total_segment_bytes=RUST_SEGMENT_BYTES - 1 * MB,
         alignment=align,

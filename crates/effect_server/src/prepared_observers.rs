@@ -2,8 +2,12 @@
 use effect::Effect;
 use effect::memory::{
     Admission, AdmissionBundle, Bytes, CapacityUnit, FixedVector, MemoryError, PreparedMemory,
-    RegionId, SlotLease, SlotPool,
+    RegionAllocator, RegionId, RegionalOwner, SlotLease, SlotPool,
 };
+
+/// Regional strong owner of the startup observer-batch pool.
+pub type ObserverBatchPoolOwner<E, R> =
+    RegionalOwner<ObserverBatchPool<E, R>, RegionAllocator<'static>>;
 
 /// Startup-prepared fixed observer lists with an optional per-batch slot quota.
 pub struct ObserverBatchPool<E: Send + 'static, R: Send + Sync + 'static> {
@@ -18,16 +22,43 @@ pub struct ObserverBatch<E: Send + 'static, R: Send + Sync + 'static> {
     reversed: bool,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> ObserverBatchPool<E, R> {
-    /// Return the concrete pool layout used to account for its shared owner.
+    /// Return the complete regional owner layout used to account for this pool.
     pub(crate) const fn arc_payload_layout() -> std::alloc::Layout {
-        std::alloc::Layout::new::<Self>()
+        ObserverBatchPoolOwner::<E, R>::layout()
     }
-    /// Compute slot and Effect-element backing, rejecting layout or arithmetic overflow.
+    /// Compute exact fresh-partition bytes, alignment, and allocation count for preparing
+    /// an `ObserverBatchPoolOwner`.
+    pub(crate) fn partition_demand(
+        batches: usize,
+        observers: usize,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        use crate::partition_demand::{
+            fixed_vector_demand, regional_owner_demand, slot_pool_demand,
+        };
+        let _ = Self::storage_bytes(batches, observers)?;
+        let vec_demand =
+            fixed_vector_demand::<Effect<(), E, R>>(observers)?.checked_mul(batches)?;
+        slot_pool_demand::<FixedVector<'static, Effect<(), E, R>>>(batches)?
+            .checked_add(vec_demand)?
+            .checked_add(regional_owner_demand::<Self>()?)
+    }
+    /// Compute slot, Effect-element, and regional-owner backing, rejecting layout or overflow.
     pub(crate) fn storage_bytes(batches: usize, observers: usize) -> Result<Bytes, MemoryError> {
         let values = std::alloc::Layout::array::<Effect<(), E, R>>(observers)
             .map_err(|_| MemoryError::InvalidLayout)?;
         SlotPool::<FixedVector<'static, Effect<(), E, R>>>::storage_bytes(batches)?
-            .checked_add(Bytes::new(values.size()).checked_mul(batches)?)
+            .checked_add(Bytes::new(values.size()).checked_mul(batches)?)?
+            .checked_add(ObserverBatchPoolOwner::<E, R>::storage_bytes())
+    }
+    /// Allocate fixed lists and their regional pool owner in the selected region.
+    pub(crate) fn prepare_owner(
+        memory: &PreparedMemory<'static>,
+        region: RegionId,
+        batches: usize,
+        observers: usize,
+    ) -> Result<ObserverBatchPoolOwner<E, R>, MemoryError> {
+        let pool = Self::prepare(memory, region, batches, observers)?;
+        RegionalOwner::try_new_in(pool, memory.allocator(region)?)
     }
     /// Allocate fixed lists in the selected region without running observer Effects.
     pub(crate) fn prepare(

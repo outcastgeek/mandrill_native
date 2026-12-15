@@ -77,9 +77,7 @@ struct _Ensured[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4102)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if not self._primary and not self._done:
@@ -204,9 +202,7 @@ struct _Ensured[
         if not cleanup:
             cleanup = Exit[NoneType, Self.ErrorType].failure(
                 Self.E.defected(
-                    Defect.library(
-                        LibraryDefect.ScopeCloseDriverDropped, code=4106
-                    )
+                    Defect.library(LibraryDefect.ScopeCloseDriverDropped)
                 )
             )
         var result = finish_cleanup(
@@ -366,9 +362,7 @@ struct _EnsuringWith[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4102)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if not self._report:
@@ -471,7 +465,7 @@ struct _EnsuringWith[
             retain_cleanup_failure(
                 self._report.value().cleanups,
                 Self.E.defected(
-                    Defect(4104, "cleanup allocation root changed")
+                    Defect.library(LibraryDefect.CleanupAllocationRootChanged)
                 ),
                 self._record.take(),
             )

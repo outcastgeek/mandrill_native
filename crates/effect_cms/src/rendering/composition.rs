@@ -27,7 +27,9 @@ pub struct Service<E>
 where
     E: Send + 'static,
 {
+    /// Underlying list page rendering service.
     list: ListService<E>,
+    /// Underlying detail page rendering service.
     detail: DetailService<E>,
 }
 

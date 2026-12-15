@@ -103,6 +103,10 @@ pub struct MediaAssetValidationBindingOptions<E> {
     pub multipart_values: ByteFieldBounds,
     /// Multipart file-memory allowance.
     pub file_memory: usize,
+    /// Maximum encoded query segments examined.
+    pub query_segments: NonZeroUsize,
+    /// Maximum encoded URL-encoded body segments examined.
+    pub body_segments: NonZeroUsize,
 }
 
 impl<E> Clone for MediaAssetValidationBindingOptions<E> {
@@ -119,6 +123,8 @@ impl<E> Clone for MediaAssetValidationBindingOptions<E> {
             multipart_fields: self.multipart_fields,
             multipart_values: self.multipart_values,
             file_memory: self.file_memory,
+            query_segments: self.query_segments,
+            body_segments: self.body_segments,
         }
     }
 }
@@ -485,6 +491,8 @@ fn validate_media_asset_mutation<E: Send + 'static, R: Send + Sync + 'static>(
                 multipart_fields: options.multipart_fields,
                 multipart_values: options.multipart_values,
                 file_memory: options.file_memory,
+                query_segments: options.query_segments,
+                body_segments: options.body_segments,
             },
             selected,
             move |error| on_error(error),
@@ -493,8 +501,26 @@ fn validate_media_asset_mutation<E: Send + 'static, R: Send + Sync + 'static>(
         let message = options.message(&request);
         if empty && !message.trim().is_empty() {
             let map = options.validation_error.clone();
-            effect_try_sync! { body: move || -> Result<(), E> { Err(map(validation_issue_error(VALIDATION_ISSUE_REQUIRED, "url", &message))) } }?
-        } else { () }
+            let issue = ValidationIssue {
+                code: ValidationIssueCode::new(VALIDATION_ISSUE_REQUIRED),
+                path: "url".to_owned(),
+                field_key: "url".to_owned(),
+                message,
+                ..ValidationIssue::default()
+            };
+            match ValidationError::new(vec![issue]) {
+                Some(error) => {
+                    effect_try_sync! { once; body: move || -> Result<(), E> { Err(map(error)) }, }?
+                }
+                None => effect::effect_die! {
+                    defect: effect::Defect::static_message(
+                        "validation error constructor rejected non-empty issue set",
+                    ),
+                }?,
+            }
+        } else {
+            ()
+        }
     }
 }
 
@@ -519,31 +545,6 @@ fn read_media_form<E: Send + 'static, R: Send + Sync + 'static>(
             media_asset_form_input_from_request(request, form, policy, on_error)
         }
     }
-}
-
-fn validation_issue_error(code: &str, path: &str, message: &str) -> ValidationError {
-    let issue = ValidationIssue {
-        code: ValidationIssueCode::new(code),
-        path: path.to_owned(),
-        field_key: path.to_owned(),
-        message: message.to_owned(),
-        ..ValidationIssue::default()
-    };
-    ValidationError::new(vec![issue]).unwrap_or_else(|| {
-        ValidationError::new(vec![ValidationIssue::default()])
-            .unwrap_or_else(unreachable_validation_error)
-    })
-}
-
-fn unreachable_validation_error() -> ValidationError {
-    // ValidationError::new rejects only an empty normalized issue set. A default
-    // issue normalizes to the required vocabulary, so this path has no observable
-    // success value; return a normalized required error as the invariant fallback.
-    ValidationError::new(vec![ValidationIssue {
-        code: ValidationIssueCode::new(VALIDATION_ISSUE_REQUIRED),
-        ..ValidationIssue::default()
-    }])
-    .unwrap_or_else(unreachable_validation_error)
 }
 
 fn command_input_media_id<E, R>(

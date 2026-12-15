@@ -6,12 +6,14 @@ from std.testing import assert_equal
 
 
 def main() raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
     # Nine working cells: terminal + pending frame + output/accumulator,
     # source + cleanup, and state + two wakes + driver payload.
     # Holding one cell therefore refuses admission before the source factory.
-    var env = Env(PreparedMemory(9, 1024), PreparedMemory(2), seen.try_clone())
+    var env = Env(
+        PreparedMemory(9, 1024), PreparedMemory(2, 512), seen.try_clone()
+    )
     var construction = PreparedMemory(2, 1024)
     var recipe = collect_stream[Int, Source, Env, 1, source, on_memory](
         1, construction
@@ -31,7 +33,7 @@ def main() raises:
     # Direct admission uses seven cells (source/cleanup plus five retirement
     # cells); preserve the original two spare cells for this payload retry.
     var direct = Env(
-        PreparedMemory(9, 1024), PreparedMemory(1), seen.try_clone()
+        PreparedMemory(9, 1024), PreparedMemory(1, 512), seen.try_clone()
     )
     var admission = StreamAdmission[Source](direct.working)
     var started = admission^.start[Int, Env, source](2, direct)

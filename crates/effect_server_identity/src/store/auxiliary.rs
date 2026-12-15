@@ -21,6 +21,9 @@ pub struct ChallengePurpose(
 );
 impl ChallengePurpose {
     /// Reject empty/oversize discriminators before persistence or allocation by SQL.
+    ///
+    /// # Errors
+    /// Returns [`RecordError::Bound`] if `value` is blank or exceeds `max_bytes`.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -65,11 +68,10 @@ impl<A: Send + 'static, C: RecordCodec<A>> ChallengeRepository<A, C> {
     pub fn belongs_to(&self, configuration: &crate::capabilities::StorageConfiguration) -> bool {
         self.records.belongs_to(configuration)
     }
-    /// Encode the stable typed owner and purpose into an unambiguous private partition.
-    fn partition(owner: UserId, purpose: &ChallengePurpose) -> String {
-        format!("{owner}:{}:{}", purpose.as_str().len(), purpose.as_str())
-    }
     /// Acknowledge one purpose-bound challenge only after expiry/quota/unique-ID insertion.
+    ///
+    /// # Errors
+    /// Returns a record error if bounds, codec, quota, conflict, or SQL persistence fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -84,8 +86,9 @@ impl<A: Send + 'static, C: RecordCodec<A>> ChallengeRepository<A, C> {
         value: A,
     ) -> Result<Uuid, RecordError> {
         self.records
-            .create_bounded(
-                &Self::partition(owner, purpose),
+            .create_bounded_challenge(
+                owner.as_uuid(),
+                purpose.as_str(),
                 id,
                 expires_at,
                 now,
@@ -96,6 +99,9 @@ impl<A: Send + 'static, C: RecordCodec<A>> ChallengeRepository<A, C> {
     }
     /// Consume exactly one matching unexpired owner/purpose/revision at the durable
     /// boundary. Protocol verification must still validate this typed native payload.
+    ///
+    /// # Errors
+    /// Returns a record error if bounds, codec decoding, or SQL persistence fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -109,7 +115,7 @@ impl<A: Send + 'static, C: RecordCodec<A>> ChallengeRepository<A, C> {
         now: OffsetDateTime,
     ) -> Result<Option<Record<A>>, RecordError> {
         self.records
-            .take_expiring(&Self::partition(owner, purpose), id, expected, now)
+            .take_expiring_challenge(owner.as_uuid(), purpose.as_str(), id, expected, now)
             .await
     }
 }
@@ -126,7 +132,7 @@ pub enum RequestKind {
 }
 impl RequestKind {
     /// Map stable request domains to distinct persisted category partitions.
-    fn category(self) -> RecordCategory {
+    const fn category(self) -> RecordCategory {
         match self {
             Self::Delivery => RecordCategory::Delivery,
             Self::Notification => RecordCategory::Notification,
@@ -169,7 +175,7 @@ impl<A: Send + 'static, C: RecordCodec<A>> RequestRepository<A, C> {
     }
     /// Borrow the actual selected domain without inferring it from a generic payload.
     #[must_use]
-    pub fn kind(&self) -> RequestKind {
+    pub const fn kind(&self) -> RequestKind {
         self.kind
     }
     /// Reject selection in a definition using another account-storage configuration.
@@ -178,6 +184,9 @@ impl<A: Send + 'static, C: RecordCodec<A>> RequestRepository<A, C> {
         self.records.belongs_to(configuration)
     }
     /// Acknowledge durable acceptance before a transport/worker receives the payload.
+    ///
+    /// # Errors
+    /// Returns a record error if bounds, encoding, conflict, or SQL persistence fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -200,6 +209,9 @@ impl<A: Send + 'static, C: RecordCodec<A>> RequestRepository<A, C> {
         })
     }
     /// Inspect acknowledged state after uncertainty; absence is distinct from outage.
+    ///
+    /// # Errors
+    /// Returns a record error if bounds, decoding, or SQL persistence fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -214,6 +226,9 @@ impl<A: Send + 'static, C: RecordCodec<A>> RequestRepository<A, C> {
     }
     /// Record caller-defined status only at the exact prior accepted revision.
     /// A callback result's meaning belongs to the selected application service.
+    ///
+    /// # Errors
+    /// Returns a record error if bounds, revision matching, encoding, or SQL persistence fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"

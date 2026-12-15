@@ -6,12 +6,16 @@ from effect import (
     Effect,
     EffectConstruction,
     FailureReason,
+    LibraryDefect,
     MemoryError,
     Outcome,
     PendingOperation,
+    PreparedMemory,
+    Refusal,
     RunContext,
 )
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
+from effect.encoding.owned import EncodingBytes
 from .bytes import (
     ASGI_BYTES_MOJO_OWNED,
     ASGI_BYTES_STATIC,
@@ -38,9 +42,11 @@ from .ffi import (
 from .operations import (
     HeaderBuf,
     _status_to_failure,
+    asgi_receive,
     asgi_send_ws_close,
 )
 from .types import AsgiEvent
+from .typestate import LIFESPAN_DONE, LIFESPAN_RUNNING, LifespanHandle
 
 # ---------------------------------------------------------------------------
 # 1. Full-Duplex Zero-Copy HTTP Echo Loop (single fused PendingOperation)
@@ -55,8 +61,8 @@ comptime _HTTP_ECHO_DONE = UInt8(4)
 
 struct _HttpEchoOp[
     Err: Movable & Deinitable,
-    MaxHeaders: Int = 16,
-    MaxTrailers: Int = 16,
+    MaxHeaders: Int,
+    MaxTrailers: Int,
 ](PendingOperation, UnsafeAuditedCapture):
     """Fused in-place HTTP echo state machine (0 Effect allocs & 0 spinlocks per chunk).
     """
@@ -227,14 +233,16 @@ struct _HttpEchoOp[
         return FailureReason[Self.Err].interrupted()
 
     def driver_lost(self) -> FailureReason[Self.Err]:
-        return FailureReason[Self.Err].defected(Defect(500, "http echo lost"))
+        return FailureReason[Self.Err].defected(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
 
 @fieldwise_init
 struct _HttpEchoCapture[
     Err: Movable & Deinitable,
-    MaxHeaders: Int = 16,
-    MaxTrailers: Int = 16,
+    MaxHeaders: Int,
+    MaxTrailers: Int,
 ](Copyable, Movable, UnsafeAuditedCapture):
     var status: UInt16
     var headers: HeaderBuf[Self.MaxHeaders]
@@ -250,8 +258,8 @@ struct _HttpEchoCapture[
 def _make_http_echo_op[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
-    MaxTrailers: Int = 16,
+    MaxHeaders: Int,
+    MaxTrailers: Int,
 ](
     cap: _HttpEchoCapture[Err, MaxHeaders, MaxTrailers],
     mut env: R,
@@ -279,12 +287,12 @@ def asgi_echo_http[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
-    MaxHeaders: Int = 16,
-    MaxTrailers: Int = 16,
+    MaxHeaders: Int = 1,
+    MaxTrailers: Int = 1,
 ](
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
-    status: UInt16 = UInt16(200),
+    status: UInt16,
     headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
     has_trailers: Bool = False,
     trailers: HeaderBuf[MaxTrailers] = HeaderBuf[MaxTrailers](),
@@ -321,7 +329,7 @@ comptime _WS_ECHO_DONE = UInt8(4)
 
 struct _WsEchoOp[
     Err: Movable & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](PendingOperation, UnsafeAuditedCapture):
     """Fused in-place WebSocket echo state machine (0 Effect allocs & 0 spinlocks per frame).
     """
@@ -478,13 +486,15 @@ struct _WsEchoOp[
         return FailureReason[Self.Err].interrupted()
 
     def driver_lost(self) -> FailureReason[Self.Err]:
-        return FailureReason[Self.Err].defected(Defect(500, "ws echo lost"))
+        return FailureReason[Self.Err].defected(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
 
 @fieldwise_init
 struct _WsEchoCapture[
     Err: Movable & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](Copyable, Movable, UnsafeAuditedCapture):
     var subprotocol: CAsgiSlice
     var headers: HeaderBuf[Self.MaxHeaders]
@@ -498,7 +508,7 @@ struct _WsEchoCapture[
 def _make_ws_echo_op[
     Err: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int,
 ](
     cap: _WsEchoCapture[Err, MaxHeaders], mut env: R, ctx: RunContext
 ) raises MemoryError -> _WsEchoOp[Err, MaxHeaders]:
@@ -514,7 +524,7 @@ def asgi_echo_ws[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     on_memory: def(MemoryError) thin -> E,
-    MaxHeaders: Int = 16,
+    MaxHeaders: Int = 1,
 ](
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
@@ -542,9 +552,330 @@ def asgi_deny_ws[
 ](
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
-    code: UInt16 = UInt16(1008),
-    reason: StaticString = "forbidden",
+    code: UInt16,
+    reason: StaticString,
 ) -> Effect[NoneType, E, R]:
     """Receive `websocket.connect` and deny upgrade (HTTP 403 + Connection: close).
     """
     return asgi_send_ws_close[E, R](construction, native_error, code, reason)
+
+
+# ---------------------------------------------------------------------------
+# 3. Bounded Zero-Heap HTTP Request Body Reader (single fused PendingOperation)
+# ---------------------------------------------------------------------------
+
+
+struct _ReadHttpBodyBoundedOp[
+    Err: Movable & Deinitable,
+    map_err: def(AsgiError) thin -> Err,
+](PendingOperation, UnsafeAuditedCapture):
+    """Fused in-place bounded HTTP request body reader into consumer-backed `EncodingBytes`.
+    """
+
+    comptime A = EncodingBytes
+    comptime E = FailureReason[Self.Err]
+
+    var invocation: c_size_t
+    var max_bytes: Int
+    var acc: Optional[EncodingBytes]
+    var done: Bool
+
+    @staticmethod
+    def audit_capture():
+        require_owned_capture[Self.Err]()
+        require_owned_capture[EncodingBytes]()
+
+    def __init__(
+        out self,
+        invocation: c_size_t,
+        max_bytes: Int,
+        var acc: EncodingBytes,
+    ):
+        self.invocation = invocation
+        self.max_bytes = max_bytes
+        self.acc = acc^
+        self.done = False
+
+    def poll(
+        mut self, mut context: RunContext
+    ) -> Optional[Outcome[EncodingBytes, FailureReason[Self.Err]]]:
+        if self.done:
+            return None
+        if self.max_bytes < 0 or self.invocation == c_size_t(0) or not self.acc:
+            self.acc = None
+            self.done = True
+            return Outcome[EncodingBytes, FailureReason[Self.Err]].failure(
+                FailureReason[Self.Err].expected(
+                    Self.map_err(AsgiError.invalid())
+                )
+            )
+        while True:
+            if context.interrupted():
+                self.acc = None
+                self.done = True
+                return Outcome[EncodingBytes, FailureReason[Self.Err]].failure(
+                    FailureReason[Self.Err].interrupted()
+                )
+            var raw = CAsgiReceiveEvent.empty()
+            var st = ffi_bridge_try_receive(self.invocation, raw)
+            if st == ASGI_PENDING:
+                return None
+            if st != ASGI_OK:
+                self.acc = None
+                self.done = True
+                return Outcome[EncodingBytes, FailureReason[Self.Err]].failure(
+                    _status_to_failure(st, Self.map_err)
+                )
+            var event = AsgiEvent.from_c(raw)
+            if event.is_http_request():
+                var chunk = event.payload.as_span()
+                var chunk_len = len(chunk)
+                var cur_len = len(self.acc.value())
+                if chunk_len > self.max_bytes - cur_len:
+                    _ = event^
+                    self.acc = None
+                    self.done = True
+                    return Outcome[
+                        EncodingBytes, FailureReason[Self.Err]
+                    ].failure(
+                        FailureReason[Self.Err].expected(
+                            Self.map_err(AsgiError.output_limit())
+                        )
+                    )
+                var more = event.more_body
+                if chunk_len > 0:
+                    var new_len = cur_len + chunk_len
+                    try:
+                        if not more:
+                            self.acc.value().reserve_exact(new_len)
+                        elif new_len > self.acc.value().capacity():
+                            var cap = self.acc.value().capacity()
+                            var doubled = (
+                                cap * 2 if cap
+                                <= Int.max // 2 else self.max_bytes
+                            )
+                            var target = min(
+                                self.max_bytes, max(new_len, doubled)
+                            )
+                            try:
+                                self.acc.value().reserve_exact(target)
+                            except:
+                                self.acc.value().reserve_exact(new_len)
+                        self.acc.value().extend(chunk)
+                    except err:
+                        _ = event^
+                        self.acc = None
+                        self.done = True
+                        return Outcome[
+                            EncodingBytes, FailureReason[Self.Err]
+                        ].failure(
+                            FailureReason[Self.Err].refused(
+                                Refusal.from_memory(err)
+                            )
+                        )
+                _ = event^
+                if not more:
+                    self.done = True
+                    return Outcome[
+                        EncodingBytes, FailureReason[Self.Err]
+                    ].success(self.acc.take())
+            elif event.is_http_disconnect():
+                _ = event^
+                self.acc = None
+                self.done = True
+                return Outcome[EncodingBytes, FailureReason[Self.Err]].failure(
+                    FailureReason[Self.Err].expected(
+                        Self.map_err(AsgiError.disconnected())
+                    )
+                )
+            else:
+                _ = event^
+                self.acc = None
+                self.done = True
+                return Outcome[EncodingBytes, FailureReason[Self.Err]].failure(
+                    FailureReason[Self.Err].expected(
+                        Self.map_err(AsgiError.protocol())
+                    )
+                )
+
+    def cancelled(self) -> FailureReason[Self.Err]:
+        return FailureReason[Self.Err].interrupted()
+
+    def driver_lost(self) -> FailureReason[Self.Err]:
+        return FailureReason[Self.Err].defected(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
+
+
+struct _ReadHttpBodyCapture(Movable, UnsafeAuditedCapture):
+    var max_bytes: Int
+    var control_memory: Optional[PreparedMemory]
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(
+        out self,
+        max_bytes: Int,
+        var control_memory: Optional[PreparedMemory] = None,
+    ):
+        self.max_bytes = max_bytes
+        self.control_memory = control_memory^
+
+
+def _make_read_http_body_op[
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    map_err: def(AsgiError) thin -> Err,
+](
+    cap: _ReadHttpBodyCapture, mut env: R, ctx: RunContext
+) raises MemoryError -> _ReadHttpBodyBoundedOp[Err, map_err]:
+    var inv = c_size_t(0)
+    if case .some(conn) = env.asgi_connection():
+        inv = conn.invocation_handle()
+    var mem: PreparedMemory
+    if case .some(ref explicit_mem) = cap.control_memory:
+        mem = explicit_mem.try_clone()
+    else:
+        mem = env.memory().try_clone()
+    var acc = EncodingBytes(mem)
+    return _ReadHttpBodyBoundedOp[Err, map_err](inv, cap.max_bytes, acc^)
+
+
+def asgi_read_http_body_bounded[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    map_err: def(AsgiError) thin -> E,
+    on_mem: def(MemoryError) thin -> E,
+](
+    construction: EffectConstruction[E, R],
+    max_bytes: Int,
+    *,
+    var control_memory: Optional[PreparedMemory] = None,
+) -> Effect[EncodingBytes, E, R]:
+    """Read HTTP request body chunks into R-backed `EncodingBytes` with strict `max_bytes` cap.
+
+    Accumulates all `http.request` chunks into `EncodingBytes` backed by `control_memory`
+    if provided, otherwise `env.memory()`. Strictly fails with `map_err(AsgiError.output_limit())`
+    if accumulated bytes would exceed `max_bytes` (never silently drops bytes and never copies
+    heap `String`s).
+    """
+    return Effect[EncodingBytes, E, R].pending_reason_with_storage[
+        _ReadHttpBodyCapture,
+        _ReadHttpBodyBoundedOp[E, map_err],
+        _make_read_http_body_op[E, R, map_err],
+    ](construction, _ReadHttpBodyCapture(max_bytes, control_memory^))
+
+
+# ---------------------------------------------------------------------------
+# 4. Reusable ASGI 3.0 Lifespan State Machine (`LifespanHandle` combinator)
+# ---------------------------------------------------------------------------
+
+
+def _noop_lifespan_hook[R: HasAsgiRequest & Deinitable](mut env: R):
+    pass
+
+
+def _drop_lifespan_done(
+    cap: Int, var done: LifespanHandle[LIFESPAN_DONE]
+) -> NoneType:
+    return None
+
+
+def _lifespan_on_shutdown_event[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    map_err: def(AsgiError) thin -> E,
+    on_mem: def(MemoryError) thin -> E,
+    on_shutdown: def(mut R) thin -> None,
+](
+    var cap: LifespanHandle[LIFESPAN_RUNNING],
+    var ev: AsgiEvent,
+    mut env: R,
+) -> Effect[NoneType, E, R]:
+    var c: EffectConstruction[E, R]
+    try:
+        c = EffectConstruction[E, R](env.memory().try_clone(), on_mem)
+    except err:
+        return Effect[NoneType, E, R].refused(err^, on_mem)
+    if ev.is_lifespan_shutdown():
+        on_shutdown(env)
+        return cap^.shutdown_complete[E, R](c, map_err).map_with_storage[
+            Int, NoneType, _drop_lifespan_done
+        ](c, 0)
+    return Effect[NoneType, E, R].succeed[on_mem](NoneType(), c.memory())
+
+
+def _lifespan_wait_for_shutdown[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    map_err: def(AsgiError) thin -> E,
+    on_mem: def(MemoryError) thin -> E,
+    on_shutdown: def(mut R) thin -> None,
+](
+    cap: Int,
+    var running: LifespanHandle[LIFESPAN_RUNNING],
+    mut env: R,
+) -> Effect[NoneType, E, R]:
+    try:
+        var c = EffectConstruction[E, R](env.memory().try_clone(), on_mem)
+        return asgi_receive[E, R](c, map_err).flat_map_once_with_storage[
+            LifespanHandle[LIFESPAN_RUNNING],
+            NoneType,
+            _lifespan_on_shutdown_event[E, R, map_err, on_mem, on_shutdown],
+        ](c, running^)
+    except err:
+        return Effect[NoneType, E, R].refused(err^, on_mem)
+
+
+def _lifespan_on_startup_event[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    map_err: def(AsgiError) thin -> E,
+    on_mem: def(MemoryError) thin -> E,
+    on_startup: def(mut R) thin -> None,
+    on_shutdown: def(mut R) thin -> None,
+](cap: Int, var ev: AsgiEvent, mut env: R) -> Effect[NoneType, E, R]:
+    var c: EffectConstruction[E, R]
+    try:
+        c = EffectConstruction[E, R](env.memory().try_clone(), on_mem)
+    except err:
+        return Effect[NoneType, E, R].refused(err^, on_mem)
+    guard case .some(conn) = env.asgi_connection() else:
+        return Effect[NoneType, E, R].succeed[on_mem](NoneType(), c.memory())
+    if ev.is_lifespan_startup():
+        on_startup(env)
+        return (
+            LifespanHandle.begin(conn)
+            .startup_complete[E, R](c, map_err)
+            .flat_map_with_storage[
+                Int,
+                NoneType,
+                _lifespan_wait_for_shutdown[E, R, map_err, on_mem, on_shutdown],
+            ](c, 0)
+        )
+    return Effect[NoneType, E, R].succeed[on_mem](NoneType(), c.memory())
+
+
+def asgi_run_lifespan[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    map_err: def(AsgiError) thin -> E,
+    on_mem: def(MemoryError) thin -> E,
+    on_startup: def(mut R) thin -> None = _noop_lifespan_hook[R],
+    on_shutdown: def(mut R) thin -> None = _noop_lifespan_hook[R],
+](construction: EffectConstruction[E, R],) -> Effect[NoneType, E, R]:
+    """Run the standard ASGI 3.0 Lifespan `startup -> park -> shutdown` state machine.
+
+    Drives linear `LifespanHandle` transitions (`receive(lifespan.startup) -> on_startup(env)
+    -> startup_complete() -> receive(lifespan.shutdown) -> on_shutdown(env) ->
+    shutdown_complete()`) without duplicating lifespan plumbing in every application.
+    """
+    return asgi_receive[E, R](construction, map_err).flat_map_with_storage[
+        Int,
+        NoneType,
+        _lifespan_on_startup_event[
+            E, R, map_err, on_mem, on_startup, on_shutdown
+        ],
+    ](construction, 0)

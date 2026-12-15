@@ -33,6 +33,21 @@ impl PreparedSqlRowsCapacity {
         SlotPool::<FixedVector<'static, A>>::storage_bytes(self.outputs)?
             .checked_add(Bytes::new(layout.size()).checked_mul(self.outputs)?)
     }
+
+    /// Exact worst-case partition bytes (including `RegionAllocator::fresh_partition_capacity`
+    /// headers and alignment slack) required to prepare this row pool inside one shared region.
+    ///
+    /// # Errors
+    /// Returns a memory error if the row layout or combined partition byte count overflows.
+    pub fn partition_demand<A: Send + 'static>(self) -> Result<Bytes, MemoryError> {
+        let vector_layout = std::alloc::Layout::array::<A>(self.rows_per_output)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        let slots =
+            crate::demand_math::slot_pool_partition_bytes::<FixedVector<'static, A>>(self.outputs)?;
+        let vectors = crate::demand_math::sequential_partition_bytes(vector_layout)?
+            .checked_mul(self.outputs)?;
+        slots.checked_add(vectors)
+    }
 }
 
 /// Startup-prepared fixed vectors for owned SQL results.
@@ -107,6 +122,23 @@ impl<T: Send + 'static> DerefMut for SqlPreparedSlot<T> {
     }
 }
 impl<A: Send + 'static> PreparedSqlRowsPool<A> {
+    /// Requested region slot and vector bytes for `capacity` (excluding allocator overhead).
+    ///
+    /// # Errors
+    /// Returns a memory error if the row layout or combined storage byte count overflows.
+    pub fn storage_bytes(capacity: PreparedSqlRowsCapacity) -> Result<Bytes, MemoryError> {
+        capacity.demand::<A>()
+    }
+
+    /// Exact worst-case partition bytes (including allocator headers and alignment slack)
+    /// for preparing `capacity` in one shared region.
+    ///
+    /// # Errors
+    /// Returns a memory error if the row layout or combined partition byte count overflows.
+    pub fn partition_demand(capacity: PreparedSqlRowsCapacity) -> Result<Bytes, MemoryError> {
+        capacity.partition_demand::<A>()
+    }
+
     /// Prepare every vector in the selected region before operations begin.
     ///
     /// # Errors
@@ -305,6 +337,24 @@ impl std::error::Error for PreparedNativeRowsError {
         }
     }
 }
+/// Exact worst-case partition bytes (including allocator headers and alignment slack)
+/// required to call [`prepare_native_rows`] for `capacity` in one region.
+///
+/// # Errors
+/// Returns a driver row error if any layout or combined partition byte count overflows.
+pub fn prepare_native_rows_partition_demand(
+    capacity: sqlx::PreparedTursoRowsCapacity,
+) -> Result<Bytes, PreparedNativeRowsError> {
+    capacity
+        .partition_demand::<effect::memory::RegionAllocator<'static>>(|layout| {
+            crate::demand_math::sequential_partition_bytes(layout)
+                .map(Bytes::get)
+                .map_err(|_| sqlx::PreparedTursoRowMemoryError::ArithmeticOverflow)
+        })
+        .map(Bytes::new)
+        .map_err(PreparedNativeRowsError::Rows)
+}
+
 /// Prepare actual retained native row backing from the selected memory region.
 ///
 /// # Errors
@@ -343,6 +393,8 @@ pub struct PreparedSqlRowLanes {
 pub struct PreparedSqlRowLanesDemand {
     /// Requested lane control and driver vector bytes.
     pub region_bytes: Bytes,
+    /// Worst-case partition bytes (including allocator headers and alignment slack) for all lanes.
+    pub partition_bytes: Bytes,
     /// Additional native pool Arcs per lane; zero because descriptors are inline.
     pub lane_pool_controls: usize,
     /// Payload layout of each native pool `Arc`.
@@ -352,7 +404,7 @@ pub struct PreparedSqlRowLanesDemand {
 }
 
 impl PreparedSqlRowLanes {
-    /// Calculate requested storage. `Arc` headers and allocator rounding are separate.
+    /// Calculate requested storage and exact worst-case partition bytes.
     ///
     /// # Errors
     /// Returns a region or driver layout error if the requested lane demand cannot be represented.
@@ -363,18 +415,37 @@ impl PreparedSqlRowLanes {
         let driver_per_lane = per_lane
             .demand::<effect::memory::RegionAllocator<'static>>()
             .map_err(PreparedNativeRowsError::Rows)?;
-        let region_bytes = (|| {
+        let driver_partition_per_lane = prepare_native_rows_partition_demand(per_lane)?;
+        let (region_bytes, partition_bytes) = (|| {
             let index = Layout::array::<RowLane>(lanes).map_err(|_| MemoryError::InvalidLayout)?;
-            let per_lane = Bytes::new(driver_per_lane.requested_vector_bytes);
-            Bytes::new(index.size()).checked_add(per_lane.checked_mul(lanes)?)
+            let per_lane_raw = Bytes::new(driver_per_lane.requested_vector_bytes);
+            let region_bytes =
+                Bytes::new(index.size()).checked_add(per_lane_raw.checked_mul(lanes)?)?;
+            let index_partition = crate::demand_math::sequential_partition_bytes(index)?;
+            let partition_bytes =
+                index_partition.checked_add(driver_partition_per_lane.checked_mul(lanes)?)?;
+            Ok((region_bytes, partition_bytes))
         })()
         .map_err(PreparedNativeRowsError::Region)?;
         Ok(PreparedSqlRowLanesDemand {
             region_bytes,
+            partition_bytes,
             lane_pool_controls: 0,
             lane_pool_payload: Layout::new::<sqlx::PreparedTursoRowsPool>(),
             driver_per_lane,
         })
+    }
+
+    /// Exact worst-case partition bytes (including allocator headers and alignment slack)
+    /// for preparing `lanes` exclusive native row lanes in one region.
+    ///
+    /// # Errors
+    /// Returns a region or driver layout error if the requested lane demand cannot be represented.
+    pub fn partition_demand(
+        lanes: usize,
+        per_lane: sqlx::PreparedTursoRowsCapacity,
+    ) -> Result<Bytes, PreparedNativeRowsError> {
+        Self::demand(lanes, per_lane).map(|demand| demand.partition_bytes)
     }
 
     /// Build independent driver row registries before the memory region is sealed.

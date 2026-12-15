@@ -90,7 +90,7 @@ async fn exercise(memory: scope_memory::ScopeMemory<Data>) -> Result<(), fx::mem
     storage: &storage, execution: &memory.execution,
     body: |scope| {
             effect! {
-                let scope = scope.clone();
+                let scope = scope.try_clone().expect("test clone");
                 let fetched = effect_future! { body: |_| async { Data(Cell::new(3)) }, }?;
                 let parsed = effect_cpu! { once; body: move |cancel| {
                     assert!(!cancel.is_requested());

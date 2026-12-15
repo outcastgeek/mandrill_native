@@ -25,14 +25,12 @@ percent-encoding = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v5"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-# The content owner builds authored HTML with the mandated Maud templates, applies
-# the sanitizer's value patterns with the workspace's resolved `regex` release, and
+# The content owner builds authored HTML with the mandated Maud templates and
 # tokenizes author-supplied HTML with a WHATWG tokenizer, writing the surviving
 # filtered token stream with html5ever's HTML serializer. `html5ever` supplies that
 # tokenizer and processed-content serializer for the one boundary; no CSS or DOM
 # feature of it is used. No database, SQL or storage dependency is added.
 maud = { workspace = true }
-regex = "1.13.1"
 html5ever = "0.40.1"
 # The forms owner renders its governed form controls, localized tabs and relation
 # editor with the workspace component library's published class/property contracts

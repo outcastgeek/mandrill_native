@@ -70,14 +70,20 @@ pub fn media_surface_is_inline(request: &Request, inline_surface: &str) -> bool 
         .eq_ignore_ascii_case(inline_surface.trim().as_bytes())
 }
 
-/// Parse a media query from the request and an optional merged form.
-#[must_use]
+/// Parse and validate a media query from the request and an optional merged form.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::InvalidPageSize`] when `limit <= 0`,
+/// [`crate::media::MediaError::InvalidPage`] when the supplied `page` parameter is unparseable or `<= 0`, or
+/// [`crate::media::MediaError::Overflow`] when `(page - 1) * limit` overflows `i64`.
 pub fn media_query_from_request(
     request: &Request,
     form: Option<&ByteFormData>,
     limit: i64,
-) -> MediaQuery {
-    let limit = if limit <= 0 { 1 } else { limit };
+) -> Result<MediaQuery, crate::media::MediaError> {
+    if limit <= 0 {
+        return Err(crate::media::MediaError::InvalidPageSize(limit));
+    }
     let value = |key: &str| -> InputBytes {
         if let Some(form) = form
             && let Some(values) = form.values.get(key.as_bytes())
@@ -88,20 +94,34 @@ pub fn media_query_from_request(
         }
         query_bytes(request, key)
     };
-    let page = value("page")
-        .to_str()
-        .ok()
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|page| *page > 0)
-        .unwrap_or(1);
-    MediaQuery {
+    let raw_page = value("page");
+    let page = if raw_page.is_empty() {
+        1_i64
+    } else {
+        let text = raw_page.to_str().map_err(|_| {
+            crate::media::MediaError::InvalidPage(crate::byte_text::encoding_text(
+                raw_page.as_bytes(),
+            ))
+        })?;
+        let parsed = text
+            .parse::<i64>()
+            .map_err(|_| crate::media::MediaError::InvalidPage(text.to_owned()))?;
+        if parsed <= 0 {
+            return Err(crate::media::MediaError::InvalidPage(text.to_owned()));
+        }
+        parsed
+    };
+    let offset = (page - 1)
+        .checked_mul(limit)
+        .ok_or(crate::media::MediaError::Overflow("media query offset"))?;
+    Ok(MediaQuery {
         search: value("search"),
         kind: value("kind"),
         status: value("status"),
         sort: value("sort"),
         limit,
-        offset: (page - 1).wrapping_mul(limit),
-    }
+        offset,
+    })
 }
 
 /// Resolve the surface mounts, applying request overrides in source order.
@@ -331,7 +351,7 @@ fn encode(value: &[u8]) -> String {
     for &byte in value {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
+                encoded.push(char::from(byte));
             }
             b' ' => encoded.push('+'),
             other => {
@@ -349,7 +369,7 @@ fn first_non_blank(values: &[InputBytes]) -> InputBytes {
         .iter()
         .map(InputBytes::trim)
         .find(|v| !v.is_empty())
-        .unwrap_or_default()
+        .unwrap_or_else(InputBytes::default)
 }
 /// Read the canonical byte-preserving request query value for the selected key.
 fn query_bytes(request: &Request, key: &str) -> InputBytes {

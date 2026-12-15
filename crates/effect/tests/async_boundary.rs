@@ -34,15 +34,17 @@ fn fresh_futures_per_run_and_inline_execution() {
 fn every_registered_waiter_and_late_waiter_observes_cancellation()
 -> Result<(), Box<dyn std::error::Error>> {
     let token = Cancellation::try_new()?;
-    let witnesses = (0..32).map(|_| token.clone()).collect::<Vec<_>>();
+    let witnesses = (0..32)
+        .map(|_| token.try_clone().expect("test clone"))
+        .collect::<Vec<_>>();
     let waiters = witnesses.iter().map(Cancellation::cancelled);
-    let requester = token.clone();
+    let requester = token.try_clone().expect("test clone");
     let (results, ()) = block_on(futures_util::future::join(join_all(waiters), async move {
         assert!(requester.request());
     }));
     assert_eq!(results.len(), 32);
     assert!(!token.request());
-    block_on(token.cancelled());
+    block_on(token.cancelled())?;
     Ok(())
 }
 
@@ -66,7 +68,7 @@ fn concurrent_request_and_registration_cannot_lose_a_wakeup()
 
     for _ in 0..256 {
         let token = Cancellation::try_new()?;
-        let requester = token.clone();
+        let requester = token.try_clone().expect("test clone");
         let start = Arc::new(Barrier::new(2));
         let other = Arc::clone(&start);
         let worker = std::thread::spawn(move || {
@@ -92,16 +94,16 @@ fn concurrent_request_and_registration_cannot_lose_a_wakeup()
 /// Verify cooperative async cancellation publishes interruption after native work settles.
 fn cooperative_async_cancellation_waits_for_settlement() -> Result<(), Box<dyn std::error::Error>> {
     let token = Cancellation::try_new()?;
-    let requested = token.clone();
+    let requested = token.try_clone().expect("test clone");
     let settled = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&settled);
     let entered = Cancellation::try_new()?;
-    let entered_witness = entered.clone();
+    let entered_witness = entered.try_clone().expect("test clone");
     let program: Effect<(), ()> = effect_future! { body: move |token| {
         let _ = entered_witness.request();
         let witness = Arc::clone(&witness);
         async move {
-            token.cancelled().await;
+            let _ = token.cancelled().await;
             let _ = witness.fetch_add(1, Ordering::SeqCst);
         }
     }, };
@@ -109,7 +111,7 @@ fn cooperative_async_cancellation_waits_for_settlement() -> Result<(), Box<dyn s
         effect_provide_some! { program: program, project: |_: &Cancellation| (), }
             .run_cancellable(Arc::new(token)),
         async move {
-            entered.cancelled().await;
+            let _ = entered.cancelled().await;
             assert!(requested.request());
         },
     ));
@@ -145,7 +147,7 @@ fn unwinding_panics_are_defects_at_each_user_boundary() -> Result<(), Box<dyn st
         Exit::Die(Defect::from_panic(Box::new("next")))
     );
     let token = Cancellation::try_new()?;
-    let requester = token.clone();
+    let requester = token.try_clone().expect("test clone");
     let panicking: Effect<(), ()> = effect_sync! { body: move || {
         let _ = requester.request();
         std::panic::resume_unwind(Box::new("cancel and panic"))

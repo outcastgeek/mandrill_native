@@ -308,7 +308,16 @@ impl<E: Send + 'static> PreparedScope<E> {
                     );
                 }
             };
-            let frames = context.frames().unwrap_or(&scope.callbacks);
+            let Some(frames) = context.frames() else {
+                return runtime::finish(
+                    finish,
+                    capacity_outcome_prepared(
+                        MemoryError::MissingRuntimeStorage,
+                        &on_capacity,
+                        panic,
+                    ),
+                );
+            };
             let acknowledgement = match frames.reserve() {
                 Ok(frame) => frame,
                 Err(error) => {
@@ -354,7 +363,9 @@ impl<E: Send + 'static> PreparedScope<E> {
                 Ok(scope) => ScopeLink::Prepared(scope),
                 Err(error) => return failed(finish, error, &on_capacity),
             };
-            let frames = context.frames().unwrap_or(&self.callbacks);
+            let Some(frames) = context.frames() else {
+                return failed(finish, MemoryError::MissingRuntimeStorage, &on_capacity);
+            };
             let acknowledgement = match frames.reserve() {
                 Ok(frame) => frame,
                 Err(error) => return failed(finish, error, &on_capacity),

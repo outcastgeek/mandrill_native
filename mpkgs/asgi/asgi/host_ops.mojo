@@ -7,6 +7,7 @@ from effect import (
     EffectConstruction,
     FailureReason,
     HasCancellation,
+    LibraryDefect,
     MemoryError,
     Outcome,
     PendingOperation,
@@ -16,6 +17,13 @@ from effect import (
     SharedSlot,
 )
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
+from effect.memory.ffi_bridge import (
+    MojoWakeBox,
+    pin_in_memory,
+    pinned_ptr,
+    unpin_and_drop,
+    wake_mojo_from_rust,
+)
 from .capabilities import HasAsgiHostMemory, HasAsgiRequestBinding
 from .config import AsgiHostCapacities
 from .driver import _MojoAppContext, make_app_vtable
@@ -33,9 +41,8 @@ from .ffi import (
     ffi_host_start,
     ffi_tokio_runtime_is_cancelled,
 )
-from .memory import pin_in_memory, pinned_ptr, unpin_and_drop
 from .policy import AsgiPolicy
-from .runtime import HasTokioRuntime, _MojoWakeBox, _wake_mojo_from_rust
+from .runtime import HasTokioRuntime
 from .types import AsgiBoundAddress, AsgiExtensions, AsgiHost
 
 
@@ -156,6 +163,29 @@ struct _HostStartCapture[
         self.fast_sync_addr = fast_sync_addr
         self.on_memory = on_memory
 
+    def into_parts(
+        deinit self,
+    ) -> Tuple[
+        String,
+        String,
+        AsgiHostCapacities,
+        AsgiPolicy[Self.Err, Self.R],
+        Optional[Effect[NoneType, Self.Err, Self.R]],
+        Optional[AsgiExtensions],
+        c_size_t,
+        def(MemoryError) thin -> Self.Err,
+    ]:
+        return (
+            self.bind_address^,
+            self.root_path^,
+            self.capacities,
+            self.policy,
+            self.application^,
+            self.extensions^,
+            self.fast_sync_addr,
+            self.on_memory,
+        )
+
 
 struct _HostStartOp[
     Err: Movable & Deinitable,
@@ -215,7 +245,7 @@ struct _HostStartOp[
             ffi_host_destroy(self.host_handle)
             self.host_handle = c_size_t(0)
         if self.wake_ctx != c_size_t(0):
-            unpin_and_drop[_MojoWakeBox](self.wake_ctx)
+            unpin_and_drop[MojoWakeBox](self.wake_ctx)
             self.wake_ctx = c_size_t(0)
         if self.app_ctx_handle != c_size_t(0):
             unpin_and_drop[_MojoAppContext[Self.Err, Self.R]](
@@ -243,8 +273,8 @@ struct _HostStartOp[
         if self.host_handle == c_size_t(0):
             try:
                 var maybe_waker = context.arm_return_waker()
-                self.wake_ctx = pin_in_memory[_MojoWakeBox](
-                    self.driver_mem, _MojoWakeBox(maybe_waker^)
+                self.wake_ctx = pin_in_memory[MojoWakeBox](
+                    self.driver_mem, MojoWakeBox(maybe_waker^)
                 )
             except err:
                 self.done = True
@@ -269,7 +299,7 @@ struct _HostStartOp[
                 CAsgiSlice.from_span(root_bytes),
                 ext_ptr,
                 self.wake_ctx,
-                _wake_mojo_from_rust,
+                wake_mojo_from_rust,
                 st,
             )
             if self.host_handle == c_size_t(0) or st != ASGI_OK:
@@ -286,9 +316,13 @@ struct _HostStartOp[
             try:
                 var maybe_waker = context.arm_return_waker()
                 if case .some(var w) = maybe_waker^:
-                    pinned_ptr[_MojoWakeBox](self.wake_ctx)[].install(w^)
-            except:
-                pass
+                    pinned_ptr[MojoWakeBox](self.wake_ctx)[].install(w^)
+            except mem_err:
+                self.done = True
+                self._cleanup_aborted()
+                return Outcome[Self.A, Self.E].failure(
+                    Self.E.refused(Refusal.from_memory(mem_err))
+                )
             return None
         if ready_st != ASGI_OK:
             self.done = True
@@ -303,11 +337,20 @@ struct _HostStartOp[
         self.host_handle = c_size_t(0)
         self.app_ctx_handle = c_size_t(0)
         if self.wake_ctx != c_size_t(0):
-            unpin_and_drop[_MojoWakeBox](self.wake_ctx)
+            unpin_and_drop[MojoWakeBox](self.wake_ctx)
             self.wake_ctx = c_size_t(0)
         var ext_opt = self.extensions^
         self.extensions = None
         self.done = True
+        var bound_addr: AsgiBoundAddress
+        try:
+            bound_addr = AsgiBoundAddress.from_c(raw_addr)
+        except addr_err:
+            ffi_host_destroy(host_h)
+            unpin_and_drop[_MojoAppContext[Self.Err, Self.R]](app_h)
+            return Outcome[Self.A, Self.E].failure(
+                Self.E.expected(self.native_error(addr_err))
+            )
         try:
             var slot = (
                 self.driver_mem.reserve[_LiveHostState[Self.Err, Self.R]]()
@@ -315,7 +358,7 @@ struct _HostStartOp[
                     _LiveHostState[Self.Err, Self.R](
                         host_h,
                         app_h,
-                        AsgiBoundAddress.from_c(raw_addr),
+                        bound_addr^,
                         ext_opt^,
                     )
                 )
@@ -335,42 +378,45 @@ struct _HostStartOp[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(500, "asgi host start lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
 
 def _make_host_start_op[
     Err: Movable & Deinitable,
     R: HasTokioRuntime & HasAsgiHostMemory & HasAsgiRequestBinding & Deinitable,
 ](
-    cap: _HostStartCapture[Err, R], mut env: R, ctx: RunContext
+    var cap: _HostStartCapture[Err, R], mut env: R, ctx: RunContext
 ) raises MemoryError -> _HostStartOp[Err, R]:
+    var (
+        bind_address,
+        root_path,
+        capacities,
+        policy,
+        app_opt,
+        ext_copy,
+        fast_sync_addr,
+        on_memory,
+    ) = cap^.into_parts()
     var driver_mem = env.asgi_driver_memory().try_clone()
     var cleanup_mem = env.asgi_cleanup_memory().try_clone()
     var rt_handle = env.tokio_runtime().raw_handle()
-    var ext_copy: Optional[AsgiExtensions] = None
-    if case .some(ref ext) = cap.extensions:
-        ext_copy = ext.try_clone()
-    var mut_cap = Pointer[_HostStartCapture[Err, R], MutUntrackedOrigin](
-        unsafe_from_address=Int(Pointer(to=cap))
-    )
-    if not mut_cap[].application:
+    if not app_opt:
         return _HostStartOp[Err, R](
             rt_handle,
             driver_mem^,
-            cap.bind_address.copy(),
-            cap.root_path.copy(),
-            cap.capacities,
+            bind_address^,
+            root_path^,
+            capacities,
             c_size_t(0),
             c_size_t(0),
             ext_copy^,
-            cap.policy.native_error,
+            policy.native_error,
             FailureReason[Err].expected(
-                cap.policy.native_error(AsgiError.invalid())
+                policy.native_error(AsgiError.invalid())
             ),
         )
-    var promoted_app = (
-        mut_cap[].application.value().try_clone_recipe(driver_mem)
-    )
+    var app_local = app_opt.take()
+    var promoted_app = app_local.try_clone_recipe(driver_mem)
     var services = env.snapshot_host_services()
     var services_slot = (
         driver_mem.reserve[R.SharedServices]().initialize(services^).share()
@@ -382,20 +428,20 @@ def _make_host_start_op[
             driver_mem.try_clone(),
             cleanup_mem^,
             promoted_app^,
-            cap.policy,
-            cap.on_memory,
+            policy,
+            on_memory,
         ),
     )
     return _HostStartOp[Err, R](
         rt_handle,
         driver_mem^,
-        cap.bind_address.copy(),
-        cap.root_path.copy(),
-        cap.capacities,
+        bind_address^,
+        root_path^,
+        capacities,
         app_ctx_handle,
-        cap.fast_sync_addr,
+        fast_sync_addr,
         ext_copy^,
-        cap.policy.native_error,
+        policy.native_error,
     )
 
 
@@ -462,7 +508,7 @@ struct _HostDrainOp[
             self.lease.value().destroy_handles()
         self.lease = None
         if self.wake_ctx != c_size_t(0):
-            unpin_and_drop[_MojoWakeBox](self.wake_ctx)
+            unpin_and_drop[MojoWakeBox](self.wake_ctx)
             self.wake_ctx = c_size_t(0)
 
     def __deinit__(deinit self):
@@ -485,8 +531,8 @@ struct _HostDrainOp[
             self.requested = True
             try:
                 var maybe_waker = context.arm_return_waker()
-                self.wake_ctx = pin_in_memory[_MojoWakeBox](
-                    self.cleanup_mem, _MojoWakeBox(maybe_waker^)
+                self.wake_ctx = pin_in_memory[MojoWakeBox](
+                    self.cleanup_mem, MojoWakeBox(maybe_waker^)
                 )
             except err:
                 self.done = True
@@ -496,15 +542,19 @@ struct _HostDrainOp[
                 )
             ffi_host_request_shutdown(host_h)
         var st = ffi_host_poll_shutdown(
-            host_h, self.wake_ctx, _wake_mojo_from_rust
+            host_h, self.wake_ctx, wake_mojo_from_rust
         )
         if st == ASGI_PENDING:
             try:
                 var maybe_waker = context.arm_return_waker()
                 if case .some(var w) = maybe_waker^:
-                    pinned_ptr[_MojoWakeBox](self.wake_ctx)[].install(w^)
-            except:
-                pass
+                    pinned_ptr[MojoWakeBox](self.wake_ctx)[].install(w^)
+            except mem_err:
+                self.done = True
+                self._finish_cleanup()
+                return Outcome[NoneType, Self.E].failure(
+                    Self.E.refused(Refusal.from_memory(mem_err))
+                )
             return None
         self.done = True
         self._finish_cleanup()
@@ -518,7 +568,7 @@ struct _HostDrainOp[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(500, "asgi host drain lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
 
 def _make_host_drain_op[
@@ -589,15 +639,18 @@ struct _WaitForCancelOp[Err: Movable & Deinitable](
             return Outcome[NoneType, Self.E].success(None)
         try:
             _ = context.arm_return_waker()
-        except:
-            pass
+        except mem_err:
+            self.done = True
+            return Outcome[NoneType, Self.E].failure(
+                Self.E.refused(Refusal.from_memory(mem_err))
+            )
         return None
 
     def cancelled(self) -> Self.E:
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(500, "wait_for_cancel lost"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
 
 @fieldwise_init

@@ -1,4 +1,5 @@
 //! Caller-selected native byte backing for prepared streaming copies.
+use crate::partition_demand::{PartitionDemand, fixed_vector_demand, slot_pool_demand};
 use bytes::{Bytes, BytesMut};
 use effect::memory::{
     Bytes as MemoryBytes, FixedVector, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotPool,
@@ -71,6 +72,17 @@ impl PreparedNativeBytesCapacity {
             startup_system_arc_controls: 0,
             startup_system_arc_payload_bytes: MemoryBytes::new(0),
         })
+    }
+    /// Exact fresh-partition demand (including allocator headers & alignment) for preparing
+    /// this native-bytes metadata pool inside a `RegionAllocator` partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns arithmetic overflow or invalid layout if the selected capacity cannot be represented.
+    pub fn partition_demand(self) -> Result<PartitionDemand, MemoryError> {
+        let _ = self.demand()?;
+        fixed_vector_demand::<Mutex<BytesMut>>(self.buffers)?
+            .checked_add(slot_pool_demand::<State>(1)?)
     }
 }
 impl PreparedNativeBytesPool {
@@ -258,7 +270,7 @@ impl PreparedNativeBytesPool {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
     use effect::memory::{MemoryPlan, Partition};
 
@@ -366,7 +378,7 @@ pub(crate) mod tests {
     #[global_allocator]
     static ALLOCATOR: LocalCounter = LocalCounter;
 
-    pub(crate) fn counted<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    pub fn counted<T>(run: impl FnOnce() -> T) -> (T, usize) {
         ALLOCATIONS.with(|counter| counter.set(Some(0)));
         let result = run();
         let allocations = ALLOCATIONS
@@ -375,7 +387,7 @@ pub(crate) mod tests {
         (result, allocations)
     }
 
-    pub(crate) fn allocation_count() -> usize {
+    pub fn allocation_count() -> usize {
         ALLOCATIONS.with(|counter| counter.get().unwrap_or(0))
     }
 
@@ -489,7 +501,7 @@ pub(crate) mod tests {
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = pool.try_fill(4, |output| {
                 output.copy_from_slice(b"lost");
-                panic!("encoder unwind");
+                std::panic::resume_unwind(Box::new("encoder unwind"));
             });
         }));
         assert!(unwound.is_err());

@@ -16,14 +16,13 @@
 mod picker;
 
 use crate::commands::InputBytes;
+use crate::media::MediaError;
 use crate::validation::trim_unicode_whitespace;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use effect::{AtomicRef, Effect, effect, effect_sync};
 use effect_server::{ByteFormData, Request, ServerError};
-use uuid::Uuid;
 
 type MediaScopeNormalizer = Arc<dyn Fn(&[u8]) -> InputBytes + Send + Sync + 'static>;
 type MediaEditURLResolver = Arc<dyn Fn(&Request, &MediaAssetRecord) -> String + Send + Sync>;
@@ -48,12 +47,12 @@ use crate::definitions::{
 };
 use crate::media::assets::media_attachment_form_item_from_records;
 use crate::media::assets::{
-    ContentMediaAttachmentStore, DEFAULT_MEDIA_LIBRARY_PAGE_SIZE, MEDIA_KIND_IMAGE,
-    MediaAssetFormInput, MediaAssetIdGenerator, MediaAssetListResult, MediaAssetNowUnix,
-    MediaAssetRecord, MediaAssetStore, MediaAssetURLResolver, MediaStoreAttachmentOptions,
-    apply_media_asset_form_record, list_media_attachment_form_items_from_store,
+    ContentMediaAttachmentStore, MEDIA_KIND_IMAGE, MediaAssetFormInput, MediaAssetIdGenerator,
+    MediaAssetListResult, MediaAssetNowUnix, MediaAssetRecord, MediaAssetStore,
+    MediaAssetURLResolver, MediaStoreAttachmentOptions, apply_media_asset_form_record,
+    list_media_attachment_form_items_from_store,
     list_prepared_media_attachment_form_items_from_store, media_shortcode_items_from_result,
-    prepare_record_for_create, prepare_record_for_update, record_from_form,
+    prepare_record_for_create_sync, prepare_record_for_update_sync, record_from_form,
     replace_media_attachments_from_store_request,
     replace_prepared_media_attachments_from_store_request,
 };
@@ -171,13 +170,13 @@ where
     pub routes: MediaAssetStoreRuntimeRoutes,
     /// Optional mounts resolver.
     pub mounts_for_scope: Option<crate::media::surface::MountsResolver>,
-    /// Default page size.
+    /// Default page size (must be strictly positive).
     pub default_page_size: i64,
     /// Optional total-page resolver.
     pub total_pages: Option<Arc<dyn Fn(i64, i64) -> i64 + Send + Sync>>,
-    /// Optional identity generator; the source's generated identity is the default.
+    /// Required identity generator supplied by the consumer.
     pub new_id: Option<MediaAssetIdGenerator>,
-    /// Optional time source; the source's current Unix time is the default.
+    /// Required Unix-time source supplied by the consumer.
     pub now_unix: Option<MediaAssetNowUnix>,
 }
 
@@ -277,10 +276,14 @@ where
     pub resources: Option<Arc<dyn crate::definitions::Registry + Send + Sync>>,
     /// Resource kind used to fill route names when absent.
     pub resource_kind: ResourceKind,
-    /// Default page size.
+    /// Default page size (must be strictly positive).
     pub default_page_size: i64,
     /// Optional total-page resolver.
     pub total_pages: Option<Arc<dyn Fn(i64, i64) -> i64 + Send + Sync>>,
+    /// Required identity generator supplied by the consumer.
+    pub new_id: Option<MediaAssetIdGenerator>,
+    /// Required Unix-time source supplied by the consumer.
+    pub now_unix: Option<MediaAssetNowUnix>,
 }
 
 impl<E, R> Default for MediaAssetStoreRuntimeBindingOptions<E, R>
@@ -310,6 +313,8 @@ where
             resource_kind: ResourceKind::default(),
             default_page_size: 0,
             total_pages: None,
+            new_id: None,
+            now_unix: None,
         }
     }
 }
@@ -341,6 +346,8 @@ where
             resource_kind: self.resource_kind.clone(),
             default_page_size: self.default_page_size,
             total_pages: self.total_pages.clone(),
+            new_id: self.new_id.clone(),
+            now_unix: self.now_unix.clone(),
         }
     }
 }
@@ -457,25 +464,24 @@ where
     }
 }
 
-impl<E, R> Default for MediaAssetStoreRuntime<E, R>
-where
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    fn default() -> Self {
-        new_media_asset_store_runtime(MediaAssetStoreRuntimeOptions::default())
-    }
-}
-
 /// Construct the store-backed runtime.
-#[must_use]
+///
+/// # Errors
+/// Returns [`MediaError::InvalidPageSize`] when `options.default_page_size <= 0`,
+/// [`MediaError::MissingIdGenerator`] when `options.new_id` is absent, or
+/// [`MediaError::MissingClock`] when `options.now_unix` is absent.
 pub fn new_media_asset_store_runtime<E, R>(
     options: MediaAssetStoreRuntimeOptions<E, R>,
-) -> MediaAssetStoreRuntime<E, R>
+) -> Result<MediaAssetStoreRuntime<E, R>, MediaError>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
+    if options.default_page_size <= 0 {
+        return Err(MediaError::InvalidPageSize(options.default_page_size));
+    }
+    let new_id = options.new_id.ok_or(MediaError::MissingIdGenerator)?;
+    let now_unix = options.now_unix.ok_or(MediaError::MissingClock)?;
     let routes = &options.routes;
     let route_path = options.route_path.clone();
     let edit_url = options.edit_url.or_else(|| {
@@ -492,7 +498,7 @@ where
             ) as MediaEditURLResolver,
         )
     });
-    MediaAssetStoreRuntime {
+    Ok(MediaAssetStoreRuntime {
         assets: options.assets,
         attachments: options.attachments,
         image_kind: MEDIA_KIND_IMAGE.to_owned(),
@@ -523,31 +529,20 @@ where
         default_picker_root_id: DEFAULT_MEDIA_PICKER_ROOT_ID.to_owned(),
         default_create_root_id: DEFAULT_MEDIA_CREATE_ROOT_ID.to_owned(),
         inline_surface: MEDIA_SURFACE_INLINE.to_owned(),
-        default_page_size: first_positive(
-            options.default_page_size,
-            DEFAULT_MEDIA_LIBRARY_PAGE_SIZE,
-        ),
+        default_page_size: options.default_page_size,
         total_pages: options.total_pages,
-        new_id: options
-            .new_id
-            .unwrap_or_else(|| Arc::new(|| Uuid::new_v4().to_string())),
-        now_unix: options.now_unix.unwrap_or_else(|| {
-            Arc::new(|| {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |duration| {
-                        i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-                    })
-            })
-        }),
-    }
+        new_id,
+        now_unix,
+    })
 }
 
 /// Construct a runtime from consumer binding values.
-#[must_use]
+///
+/// # Errors
+/// Returns [`MediaError`] if `options.default_page_size <= 0` or `new_id`/`now_unix` is absent.
 pub fn new_media_asset_store_runtime_from_bindings<E, R>(
     options: MediaAssetStoreRuntimeBindingOptions<E, R>,
-) -> MediaAssetStoreRuntime<E, R>
+) -> Result<MediaAssetStoreRuntime<E, R>, MediaError>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
@@ -607,17 +602,20 @@ where
         mounts_for_scope,
         default_page_size: options.default_page_size,
         total_pages: options.total_pages,
-        new_id: None,
-        now_unix: None,
+        new_id: options.new_id,
+        now_unix: options.now_unix,
     })
 }
 
 /// Resolve the configured runtime, binding from values when no runtime field is set.
-#[must_use]
+///
+/// # Errors
+/// Returns [`MediaError`] if binding construction fails or the retained runtime's
+/// `default_page_size` is not strictly positive.
 pub fn resolve_media_asset_service_runtime<E, R>(
     runtime: MediaAssetStoreRuntime<E, R>,
     bindings: MediaAssetStoreRuntimeBindingOptions<E, R>,
-) -> MediaAssetStoreRuntime<E, R>
+) -> Result<MediaAssetStoreRuntime<E, R>, MediaError>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
@@ -627,7 +625,10 @@ where
         || runtime.mounts_for_scope.is_some()
         || runtime.resolve_url.is_some()
     {
-        return runtime;
+        if runtime.default_page_size <= 0 {
+            return Err(MediaError::InvalidPageSize(runtime.default_page_size));
+        }
+        return Ok(runtime);
     }
     if bindings.assets.is_some()
         || bindings.attachments.is_some()
@@ -636,7 +637,10 @@ where
     {
         return new_media_asset_store_runtime_from_bindings(bindings);
     }
-    runtime
+    if runtime.default_page_size <= 0 {
+        return Err(MediaError::InvalidPageSize(runtime.default_page_size));
+    }
+    Ok(runtime)
 }
 
 /// Resolve the media resource kind, defaulting to the media kind.
@@ -822,9 +826,10 @@ pub struct MediaSurfaceContextLabelOptions {
 pub fn new_media_surface_context_labeler(
     options: MediaSurfaceContextLabelOptions,
 ) -> MediaContextLabelResolver {
-    let normalize_scope = options
-        .normalize_scope
-        .unwrap_or_else(|| new_media_scope_normalizer(&options.default_scope, &[]));
+    let normalize_scope = match options.normalize_scope {
+        Some(normalize_scope) => normalize_scope,
+        None => new_media_scope_normalizer(&options.default_scope, &[]),
+    };
     let hero_scope =
         normalize_scope(first_non_blank(&[options.hero_scope, options.default_scope]).as_bytes());
     let hero_role = normalize_media_attachment_role(first_non_blank(&[
@@ -861,10 +866,6 @@ pub fn new_media_surface_context_labeler(
             None => key,
         }
     })
-}
-
-const fn first_positive(value: i64, fallback: i64) -> i64 {
-    if value > 0 { value } else { fallback }
 }
 
 /// The runtime route names from a definition registry.
@@ -1312,8 +1313,11 @@ where
     }
 
     /// Resolve a media query from the request and page size.
-    #[must_use]
-    pub fn media_query(&self, request: &Request, limit: i64) -> MediaQuery {
+    ///
+    /// # Errors
+    /// Returns [`MediaError`] when `limit <= 0`, the request `page` parameter is invalid,
+    /// or the computed offset overflows `i64`.
+    pub fn media_query(&self, request: &Request, limit: i64) -> Result<MediaQuery, MediaError> {
         media_query_from_request(request, None, limit)
     }
 
@@ -1358,7 +1362,10 @@ where
                 .as_ref()
                 .map_or_default(|resolve| resolve(&request_owner));
             let record = record_from_form(&input, &created_by);
-            let prepared = prepare_record_for_create(record, Some(&new_id), Some(&now))?;
+            let prepared = match prepare_record_for_create_sync(record, &new_id, &now) {
+                Ok(prepared) => prepared,
+                Err(error) => effect::effect_die! { defect: effect::Defect::new(error.to_string()), }?,
+            };
             let handle = AtomicRef::new(prepared);
             assets.create(handle.clone())?;
             handle.with(|record| record.id.clone())?
@@ -1383,7 +1390,10 @@ where
             let record = assets.get_by_id(id.trim())?;
             if let Some(record) = record {
                 let applied = apply_media_asset_form_record(record, &input);
-                let prepared = prepare_record_for_update(applied, Some(&now))?;
+                let prepared = match prepare_record_for_update_sync(applied, &now) {
+                    Ok(prepared) => prepared,
+                    Err(error) => effect::effect_die! { defect: effect::Defect::new(error.to_string()), }?,
+                };
                 let handle = AtomicRef::new(prepared);
                 assets.update(handle)?;
             }
@@ -1435,13 +1445,16 @@ where
                         .map_or_default(|resolve| resolve(&edit_request, asset))
                 }
             };
-            let items = media_shortcode_items_from_result(
+            let items = match media_shortcode_items_from_result(
                 result.as_ref(),
                 &runtime.inline_role_name(),
                 &runtime.image_kind_name(),
                 Some(&resolver),
                 &edit_url,
-            );
+            ) {
+                Ok(items) => items,
+                Err(error) => effect::effect_die! { defect: effect::Defect::new(error.to_string()), }?,
+            };
             (items, total)
         }
     }
@@ -1491,7 +1504,7 @@ where
         form: Option<Arc<ByteFormData>>,
         policy: crate::attachments::MediaFormPolicy,
         on_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
-        publish: Arc<dyn Fn(PickerPageState) -> P + Send + Sync + 'static>,
+        publish: Arc<dyn Fn(PickerPageState) -> Result<P, MediaError> + Send + Sync + 'static>,
     ) -> Effect<P, E, R>
     where
         P: Default + Send + 'static,

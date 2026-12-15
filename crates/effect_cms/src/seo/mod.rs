@@ -105,9 +105,9 @@ pub use self::documents::{
 };
 pub use self::head::seo_head;
 pub use self::props::{
-    CollectionSEOPropsInput, Hreflang, ResourceFilteredSEOInput, ResourceSEOPropsOptions,
-    SEOCanonicalURLForPathFunc, SEOLocaleFunc, SEOProps, SEOPropsOptions, SEORequestOrigin,
-    SEOSiteNameFunc, SEOVM, StructuredSEOPropsInput, collection_seo_props,
+    CollectionSEOPropsInput, FilteredSEOError, Hreflang, ResourceFilteredSEOInput,
+    ResourceSEOPropsOptions, SEOCanonicalURLForPathFunc, SEOLocaleFunc, SEOProps, SEOPropsOptions,
+    SEORequestOrigin, SEOSiteNameFunc, SEOVM, StructuredSEOPropsInput, collection_seo_props,
     collection_seo_props_in_place, resource_filtered_canonical_url, resource_filtered_hreflangs,
     resource_filtered_list_seo_description, resource_filtered_list_seo_title,
     resource_filtered_query_values, resource_seo_props, seo_props_from_view_model,

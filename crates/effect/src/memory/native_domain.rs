@@ -3,7 +3,7 @@
 //! no allocation/metadata is acquired after startup, and close cannot free live
 //! blocks. This is a backing primitive, NOT certification of a native consumer.
 use super::{
-    Admission, AdmissionBundle, Allocation, CapacityUnit, FixedVector, Layout, MaybeUninit,
+    Admission, AdmissionBundle, Allocation, Bytes, CapacityUnit, FixedVector, Layout, MaybeUninit,
     MemoryError, NonNull, PreparedMemory, RegionId, SlotLease, SlotPool,
 };
 use super::{NativeAllocation, NativeDomain as Domain, NativeRefusal as Refusal};
@@ -100,6 +100,37 @@ pub struct NativeAllocationDomain {
     admission: Option<Admission<'static, 2>>,
 }
 impl NativeAllocationDomain {
+    /// Checked metadata-region storage demand for `classes`, excluding allocator headers and padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the class table or block pools cannot be sized.
+    pub fn metadata_storage_bytes(classes: &[NativeAllocationClass]) -> Result<Bytes, MemoryError> {
+        let mut total = FixedVector::<'_, Class>::storage_bytes(classes.len())?;
+        for class in classes {
+            total = total.checked_add(SlotPool::<Block>::storage_bytes(class.slots)?)?;
+        }
+        Ok(total)
+    }
+    /// Checked payload-region storage demand summed across all `classes`, excluding allocator headers and padding.
+    ///
+    /// # Errors
+    /// Returns an arithmetic-overflow error if the combined payload footprint overflows.
+    pub fn payload_storage_bytes(classes: &[NativeAllocationClass]) -> Result<Bytes, MemoryError> {
+        let mut total = Bytes::new(0);
+        for class in classes {
+            let bytes = Bytes::new(class.layout.size()).checked_mul(class.slots)?;
+            total = total.checked_add(bytes)?;
+        }
+        Ok(total)
+    }
+    /// Checked combined metadata and payload storage demand for `classes` when sharing one region,
+    /// excluding allocator headers and padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the combined storage demand cannot be represented.
+    pub fn storage_bytes(classes: &[NativeAllocationClass]) -> Result<Bytes, MemoryError> {
+        Self::metadata_storage_bytes(classes)?.checked_add(Self::payload_storage_bytes(classes)?)
+    }
     ///
     /// # Errors
     /// Returns the actual layout, arithmetic, region-selection, allocation, or ownership refusal while preparing the selected backing. Returns `MemoryError::NoSlot` if the prepared class table cannot accept a record.

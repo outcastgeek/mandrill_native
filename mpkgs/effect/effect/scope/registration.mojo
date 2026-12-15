@@ -62,7 +62,7 @@ struct _RegisterRelease[
         self._entry = None
         self._report = ScopeFinalization[Self.R.E](
             PrimaryOutcome[Self.R.E].defected(
-                Defect.library(LibraryDefect.ScopeRegistrationClosed, code=4108)
+                Defect.library(LibraryDefect.ScopeRegistrationClosed)
             )
         )
         self._done = False
@@ -72,9 +72,7 @@ struct _RegisterRelease[
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=4109)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def poll(
         mut self, mut context: RunContext

@@ -327,9 +327,7 @@ struct _Next[T: Movable & Deinitable](PendingOperation, UnsafeAuditedCapture):
         return Self.E.expected(TxSubscriptionError.Cancelled.copy())
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def settle_driver_loss(mut self) -> Self.E:
         self._unlink()

@@ -53,6 +53,10 @@ pub enum OutputLimit {
     TrailerBytes,
 }
 impl OutputLimit {
+    /// Lowest atomic completion-state code reserved for `OutputLimit`.
+    pub(crate) const MIN_CODE: u8 = Self::HeadFields.code();
+    /// Highest atomic completion-state code reserved for `OutputLimit`.
+    pub(crate) const MAX_CODE: u8 = Self::TrailerBytes.code();
     /// Encodes the limit in the reserved range of completion-state values.
     pub(crate) const fn code(self) -> u8 {
         match self {
@@ -239,22 +243,25 @@ pub enum BodySignalWait {
     ),
 }
 /// Request extension retaining the selected prepared completion pool and cleanup policy.
-/// A failed pool retention remains explicit through subsequent extension clones.
+/// A failed pool or cleanup retention remains explicit through subsequent extension clones.
 pub struct BodyPoolAccess<E: Send + 'static>(
     /// Selected body pool, or the error that prevented retaining it.
     pub(crate) Result<crate::prepared_body_completion::BodyPoolOwner, effect::memory::MemoryError>,
     /// Cleanup configuration shared with writers from the selected pool.
-    pub(crate) Arc<effect::PreparedCleanupConfig<E>>,
+    pub(crate) Result<effect::PreparedCleanupConfig<E>, effect::memory::MemoryError>,
 );
 impl<E: Send + 'static> Clone for BodyPoolAccess<E> {
-    /// Retains the pool when possible and preserves the resulting retention error.
+    /// Retains the pool and cleanup config when possible and preserves any retention error.
     fn clone(&self) -> Self {
         Self(
             self.0
                 .as_ref()
                 .map_err(|error| *error)
                 .and_then(crate::prepared_body_completion::BodyPoolOwner::try_clone),
-            self.1.clone(),
+            self.1
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(effect::PreparedCleanupConfig::try_clone),
         )
     }
 }
@@ -395,43 +402,52 @@ struct WriterState {
 /// Effect-owned bounded body writer; handles share only one checked native sink.
 pub struct BodyWriter<E: Send + 'static, R: Send + Sync + 'static> {
     /// Single sink owner shared with generated callbacks.
-    state: WriterStorage<E>,
+    state: WriterStorage<E, R>,
     /// Explicit native-input to application error mapping.
     map_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     /// R remains the sole application/provider selector.
     environment: PhantomData<fn() -> R>,
 }
+/// Prepared channel writer, cleanup configuration, chunk policy and optional construction storage.
+struct PreparedWriterState<E: Send + 'static, R: Send + Sync + 'static> {
+    /// Writer retaining the selected prepared channel.
+    writer: crate::prepared_streaming_channel::Writer,
+    /// Prepared cleanup configuration also used by sink adapters.
+    cleanup: effect::PreparedCleanupConfig<E>,
+    /// Policy that limits accepted chunks for this writer.
+    policy: BodyPolicy,
+    /// Optional prepared construction storage framing writer effects.
+    storage: Option<effect::EffectConstruction<R, E>>,
+}
 /// The native or prepared sink state selected for response streaming.
-enum WriterStorage<E: Send + 'static> {
+enum WriterStorage<E: Send + 'static, R: Send + Sync + 'static> {
     /// Uses the ordinary writer state and native delivery channel.
     Ordinary(
         /// Shared state retaining the writer's native delivery sender.
         Arc<WriterState>,
     ),
-    /// Writer using preadmitted delivery and cleanup storage.
-    Prepared {
-        /// Writer retaining the selected prepared channel.
-        writer: crate::prepared_streaming_channel::Writer,
-        /// Prepared cleanup configuration also used by sink adapters.
-        cleanup: Arc<effect::PreparedCleanupConfig<E>>,
-        /// Policy that limits accepted chunks for this writer.
-        policy: BodyPolicy,
-    },
+    /// Writer using preadmitted delivery and cleanup storage (or deferred retention refusal).
+    Prepared(Result<PreparedWriterState<E, R>, effect::memory::MemoryError>),
 }
-impl<E: Send + 'static> Clone for WriterStorage<E> {
+impl<E: Send + 'static, R: Send + Sync + 'static> Clone for WriterStorage<E, R> {
     /// Shares the selected writer state without moving queued body data.
     fn clone(&self) -> Self {
         match self {
             Self::Ordinary(state) => Self::Ordinary(state.clone()),
-            Self::Prepared {
-                writer,
-                cleanup,
-                policy,
-            } => Self::Prepared {
-                writer: writer.clone(),
-                cleanup: cleanup.clone(),
-                policy: *policy,
-            },
+            Self::Prepared(state) => {
+                Self::Prepared(state.as_ref().map_err(|e| *e).and_then(|state| {
+                    Ok(PreparedWriterState {
+                        writer: state.writer.try_clone()?,
+                        cleanup: state.cleanup.try_clone()?,
+                        policy: state.policy,
+                        storage: state
+                            .storage
+                            .as_ref()
+                            .map(effect::EffectConstruction::try_clone)
+                            .transpose()?,
+                    })
+                }))
+            }
         }
     }
 }
@@ -446,6 +462,13 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for BodyWriter<E, R> {
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
+    /// Borrow prepared effect construction storage attached to this writer, when present.
+    pub(crate) const fn storage(&self) -> Option<&effect::EffectConstruction<R, E>> {
+        match &self.state {
+            WriterStorage::Prepared(Ok(state)) => state.storage.as_ref(),
+            WriterStorage::Ordinary(_) | WriterStorage::Prepared(Err(_)) => None,
+        }
+    }
     /// Reserves a JSON sink from a prepared writer with prepared byte backing.
     pub(crate) fn reserve_json_writer(
         &self,
@@ -455,15 +478,18 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
         effect::memory::MemoryError,
     > {
         match &self.state {
-            WriterStorage::Prepared { writer, .. } => {
-                writer
+            WriterStorage::Prepared(Ok(state)) => {
+                state
+                    .writer
                     .bytes_pool()
                     .ok_or(effect::memory::MemoryError::MissingRuntimeStorage)?;
-                writer
+                state
+                    .writer
                     .json_writers()
                     .ok_or(effect::memory::MemoryError::MissingRuntimeStorage)?
                     .reserve_sink(policy)
             }
+            WriterStorage::Prepared(Err(error)) => Err(*error),
             WriterStorage::Ordinary(_) => Err(effect::memory::MemoryError::UnsupportedRunContract),
         }
     }
@@ -478,16 +504,26 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
                     send_frame(&state, Frame::data(bytes)).await
                 }, on_error: move |error| map(error), }
             }
-            WriterStorage::Prepared {
-                writer,
-                cleanup,
-                policy,
-            } => {
-                let writer = writer.clone();
-                let cleanup = cleanup.clone();
-                let policy = *policy;
+            WriterStorage::Prepared(state) => {
                 let map = self.map_error.clone();
-                crate::endpoint::native_once(move |_, _| async move {
+                let (writer, cleanup, policy, storage) =
+                    match state.as_ref().map_err(|e| *e).and_then(|state| {
+                        Ok((
+                            state.writer.try_clone()?,
+                            state.cleanup.try_clone()?,
+                            state.policy,
+                            state.storage.as_ref(),
+                        ))
+                    }) {
+                        Ok(retained) => retained,
+                        Err(error) => {
+                            return crate::endpoint::from_result_in(
+                                state.as_ref().ok().and_then(|s| s.storage.as_ref()),
+                                Err(map(ServerError::Memory(error))),
+                            );
+                        }
+                    };
+                crate::endpoint::native_once_in(storage, move |_, _| async move {
                     let mapper = match effect::PreparedExitMapper::admit(&cleanup) {
                         Ok(mapper) => mapper,
                         Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
@@ -533,7 +569,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
     /// Move terminal HTTP trailers into the native body, preserving repeated fields.
     pub fn trailers(&self, trailers: HeaderMap) -> Effect<(), E, R> {
         if trailers.is_empty() {
-            return effect_sync! { body: || (), };
+            return self.storage().map_or_else(
+                || effect_sync! { body: || (), },
+                |storage| effect_sync! { storage: storage, body: || (), },
+            );
         }
         match &self.state {
             WriterStorage::Ordinary(state) => {
@@ -541,13 +580,25 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
                 let map = self.map_error.clone();
                 effect_try_future! { once; body: move |_| async move { send_frame(&state, Frame::trailers(trailers)).await }, on_error: move |error| map(error), }
             }
-            WriterStorage::Prepared {
-                writer, cleanup, ..
-            } => {
-                let writer = writer.clone();
-                let cleanup = cleanup.clone();
+            WriterStorage::Prepared(state) => {
                 let map = self.map_error.clone();
-                crate::endpoint::native_once(move |_, _| async move {
+                let (writer, cleanup, storage) =
+                    match state.as_ref().map_err(|e| *e).and_then(|state| {
+                        Ok((
+                            state.writer.try_clone()?,
+                            state.cleanup.try_clone()?,
+                            state.storage.as_ref(),
+                        ))
+                    }) {
+                        Ok(retained) => retained,
+                        Err(error) => {
+                            return crate::endpoint::from_result_in(
+                                state.as_ref().ok().and_then(|s| s.storage.as_ref()),
+                                Err(map(ServerError::Memory(error))),
+                            );
+                        }
+                    };
+                crate::endpoint::native_once_in(storage, move |_, _| async move {
                     let mapper = match effect::PreparedExitMapper::admit(&cleanup) {
                         Ok(mapper) => mapper,
                         Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
@@ -576,17 +627,26 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
     }
     /// Emit a checked SSE record with LF framing and no injected field lines.
     pub fn sse(&self, record: SseRecord, policy: SsePolicy) -> Effect<(), E, R> {
-        if let WriterStorage::Prepared {
-            writer,
-            cleanup,
-            policy: body_policy,
-        } = &self.state
-        {
-            let writer = writer.clone();
-            let cleanup = cleanup.clone();
-            let body_policy = *body_policy;
+        if let WriterStorage::Prepared(state) = &self.state {
             let map = self.map_error.clone();
-            return crate::endpoint::native_once(move |_, _| async move {
+            let (writer, cleanup, body_policy, storage) =
+                match state.as_ref().map_err(|e| *e).and_then(|state| {
+                    Ok((
+                        state.writer.try_clone()?,
+                        state.cleanup.try_clone()?,
+                        state.policy,
+                        state.storage.as_ref(),
+                    ))
+                }) {
+                    Ok(retained) => retained,
+                    Err(error) => {
+                        return crate::endpoint::from_result_in(
+                            state.as_ref().ok().and_then(|s| s.storage.as_ref()),
+                            Err(map(ServerError::Memory(error))),
+                        );
+                    }
+                };
+            return crate::endpoint::native_once_in(storage, move |_, _| async move {
                 let Some(pool) = writer.bytes_pool() else {
                     return Exit::Fail(map(ServerError::Memory(
                         effect::memory::MemoryError::MissingRuntimeStorage,
@@ -644,7 +704,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
                     .take();
                 drop(sender);
             }
-            WriterStorage::Prepared { writer, .. } => writer.finish(),
+            WriterStorage::Prepared(Ok(state)) => state.writer.finish(),
+            WriterStorage::Prepared(Err(_)) => {}
         }
     }
 }
@@ -789,34 +850,46 @@ impl Drop for PreparedDeliveryBody {
 }
 /// Split an admitted channel into its native body, Effect writer and settlement owners.
 /// Body polling acknowledges accepted frames; no producer is started here.
+///
+/// # Errors
+///
+/// Returns the regional writer retention refusal if the prepared channel writer
+/// cannot be shared.
+#[allow(clippy::type_complexity)]
 pub fn prepared_channel<E: Send + 'static, R: Send + Sync + 'static>(
     policy: BodyPolicy,
     map_error: Arc<dyn Fn(ServerError) -> E + Send + Sync>,
     completion: BodySignal,
     vacancy: crate::prepared_streaming_channel::BodyChannelVacancy,
-    cleanup: Arc<effect::PreparedCleanupConfig<E>>,
-) -> (
-    Body,
-    BodyWriter<E, R>,
-    crate::prepared_streaming_channel::Writer,
-    crate::prepared_streaming_channel::SettlementWait,
-) {
+    cleanup: effect::PreparedCleanupConfig<E>,
+    storage: Option<effect::EffectConstruction<R, E>>,
+) -> Result<
+    (
+        Body,
+        BodyWriter<E, R>,
+        crate::prepared_streaming_channel::Writer,
+        crate::prepared_streaming_channel::SettlementWait,
+    ),
+    effect::memory::MemoryError,
+> {
     let (receiver, writer, settlement) = vacancy.split();
+    let handle_writer = writer.try_clone()?;
     let body = Body::new(PreparedDeliveryBody {
         receiver,
         completion,
         ended: false,
     });
     let handle = BodyWriter {
-        state: WriterStorage::Prepared {
-            writer: writer.clone(),
+        state: WriterStorage::Prepared(Ok(PreparedWriterState {
+            writer: handle_writer,
             cleanup,
             policy,
-        },
+            storage,
+        })),
         map_error,
         environment: PhantomData,
     };
-    (body, handle, writer, settlement)
+    Ok((body, handle, writer, settlement))
 }
 #[derive(Debug)]
 /// Native body failure or an explicitly enforced response output limit.
@@ -1087,51 +1160,54 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyProgram<E, R> {
         Self {
             body: Arc::new(move |writer, scope| {
                 let write = write.clone();
+                if let Some(storage) = writer.storage() {
+                    let outer_storage = match storage.try_clone() {
+                        Ok(s) => s,
+                        Err(error) => {
+                            let err = (writer.map_error)(ServerError::Memory(error));
+                            return effect_from_result! { once; storage: storage, result: Err(err), };
+                        }
+                    };
+                    let inner_storage = match storage.try_clone() {
+                        Ok(s) => s,
+                        Err(error) => {
+                            let err = (writer.map_error)(ServerError::Memory(error));
+                            return effect_from_result! { once; storage: storage, result: Err(err), };
+                        }
+                    };
+                    return effect! {
+                        bind; storage: &outer_storage,
+                        program: source.open(scope),
+                        body: move |reader| {
+                            let write = write.clone();
+                            let writer = writer.clone();
+                            effect_future! {
+                                exit_with_context; storage: &inner_storage,
+                                body: move |env: Arc<R>, context| {
+                                    let reader = reader.clone();
+                                    let write = write.clone();
+                                    let writer = writer.clone();
+                                    pump_body_source(reader, write, writer, env, context)
+                                },
+                            }
+                        },
+                    };
+                }
                 effect! {
-                bind;
-                program: source.open(scope),
-                body: move |reader| {
-                                   let write = write.clone();
-                                   let writer = writer.clone();
-                                   effect_future! {
-                                       exit_with_context; body: move |env: Arc<R>, context| {
-                                       let reader = reader.clone();
-                                       let write = write.clone();
-                                       let writer = writer.clone();
-                                       async move {
-                                           loop {
-                                               match effect::effect! {
-                                                   run_in_context;
-                                                   context: context,
-                                                   program: effect::stream! { pull; reader: reader, },
-                                                   environment: env.clone(),
-                                               }.await {
-                                                   Exit::Success(values @ (effect::Chunk::One(_) | effect::Chunk::Values(_))) => {
-                                                       for value in values {
-                                                           let result = effect::effect! {
-                                                               run_in_context;
-                                                               context: context,
-                                                               program: write(value, writer.clone()),
-                                                               environment: env.clone(),
-                                                           }
-                                                               .await;
-                                                           if !matches!(result, Exit::Success(())) {
-                                                               return result;
-                                                           }
-                                                       }
-                                                   }
-                                                   Exit::Success(effect::Chunk::End) => return Exit::Success(()),
-                                                   Exit::Fail(error) => return Exit::Fail(error),
-                                                   Exit::Die(defect) => return Exit::Die(defect),
-                                                   Exit::Interrupted => return Exit::Interrupted,
-                                                   Exit::FinalizationFailed(failure) => {
-                                                       return Exit::FinalizationFailed(failure);
-                                                   }
-                                               }
-                                           }
-                                       }
-                                   }, }
-                               },
+                    bind;
+                    program: source.open(scope),
+                    body: move |reader| {
+                        let write = write.clone();
+                        let writer = writer.clone();
+                        effect_future! {
+                            exit_with_context; body: move |env: Arc<R>, context| {
+                                let reader = reader.clone();
+                                let write = write.clone();
+                                let writer = writer.clone();
+                                pump_body_source(reader, write, writer, env, context)
+                            },
+                        }
+                    },
                 }
             }),
         }
@@ -1155,6 +1231,53 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyProgram<E, R> {
     /// Execute with the supplied owner; no run boundary or native task is introduced.
     pub(crate) fn execute(&self, writer: BodyWriter<E, R>, scope: Scope<E>) -> Effect<(), E, R> {
         (self.body)(writer, scope)
+    }
+}
+/// Element writer callback driving a streaming `BodyProgram::source`.
+type BodySourceWriter<A, E, R> = Arc<dyn Fn(A, BodyWriter<E, R>) -> Effect<(), E, R> + Send + Sync>;
+
+/// Pull chunks from an opened core stream and write each element into the bounded body sink.
+async fn pump_body_source<A, E, R>(
+    reader: effect::StreamReader<A, E, R>,
+    write: BodySourceWriter<A, E, R>,
+    writer: BodyWriter<E, R>,
+    env: Arc<R>,
+    context: effect::NativeContext,
+) -> Exit<(), E>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    loop {
+        match effect::effect! {
+            run_in_context;
+            context: context,
+            program: effect::stream! { pull; reader: reader, },
+            environment: env.clone(),
+        }
+        .await
+        {
+            Exit::Success(values @ (effect::Chunk::One(_) | effect::Chunk::Values(_))) => {
+                for value in values {
+                    let result = effect::effect! {
+                        run_in_context;
+                        context: context,
+                        program: write(value, writer.clone()),
+                        environment: env.clone(),
+                    }
+                    .await;
+                    if !matches!(result, Exit::Success(())) {
+                        return result;
+                    }
+                }
+            }
+            Exit::Success(effect::Chunk::End) => return Exit::Success(()),
+            Exit::Fail(error) => return Exit::Fail(error),
+            Exit::Die(defect) => return Exit::Die(defect),
+            Exit::Interrupted => return Exit::Interrupted,
+            Exit::FinalizationFailed(failure) => return Exit::FinalizationFailed(failure),
+        }
     }
 }
 /// Caller-selected maximum SSE frame and cursor bytes.
@@ -1328,22 +1451,18 @@ fn validate_cursor(cursor: &str, policy: SsePolicy) -> Result<(), ServerError> {
 /// Returns `Duplicate` for repeated Last-Event-ID fields, `Invalid` for
 /// invalid header text or cursor characters, or `Limit` for an oversized cursor.
 pub fn sse_cursor(request: &Request, policy: SsePolicy) -> Result<Option<String>, ServerError> {
-    let values = request
-        .headers()
-        .get_all("last-event-id")
-        .iter()
-        .collect::<Vec<_>>();
-    match values.as_slice() {
-        [] => Ok(None),
-        [value] => {
-            let cursor = value
-                .to_str()
-                .map_err(|_| ServerError::Invalid("SSE cursor".into()))?;
-            validate_cursor(cursor, policy)?;
-            Ok(Some(cursor.to_owned()))
-        }
-        _ => Err(ServerError::Duplicate("Last-Event-ID".into())),
+    let mut values = request.headers().get_all("last-event-id").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ServerError::Duplicate("Last-Event-ID".into()));
     }
+    let cursor = value
+        .to_str()
+        .map_err(|_| ServerError::Invalid("SSE cursor".into()))?;
+    validate_cursor(cursor, policy)?;
+    Ok(Some(cursor.to_owned()))
 }
 /// Apply the SSE media type as a named protocol value, independent of caller policies.
 #[must_use]
@@ -1390,7 +1509,7 @@ impl NativeJsonSink {
             WriterStorage::Ordinary(state) => Some(Self {
                 state: JsonSinkState::Ordinary(state.clone()),
             }),
-            WriterStorage::Prepared { .. } => None,
+            WriterStorage::Prepared(_) => None,
         }
     }
     /// Preadmit all prepared sink authorities before the codec runs.
@@ -1404,22 +1523,20 @@ impl NativeJsonSink {
                 },
                 None,
             )),
-            WriterStorage::Prepared {
-                writer,
-                cleanup,
-                policy,
-            } => {
-                writer
+            WriterStorage::Prepared(Err(error)) => Err(*error),
+            WriterStorage::Prepared(Ok(state)) => {
+                state
+                    .writer
                     .bytes_pool()
                     .ok_or(effect::memory::MemoryError::MissingRuntimeStorage)?;
-                let mapper = effect::PreparedExitMapper::admit(cleanup)?;
-                let carrier = cleanup.reserve_failures()?;
-                let (sink, receiver) = writer.blocking_sink()?;
+                let mapper = effect::PreparedExitMapper::admit(&state.cleanup)?;
+                let carrier = state.cleanup.reserve_failures()?;
+                let (sink, receiver) = state.writer.blocking_sink()?;
                 Ok((
                     Self {
                         state: JsonSinkState::Prepared {
                             sink,
-                            chunk_bytes: policy.chunk_bytes.get(),
+                            chunk_bytes: state.policy.chunk_bytes.get(),
                         },
                     },
                     Some(JsonWitness {

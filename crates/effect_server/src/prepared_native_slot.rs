@@ -1,5 +1,8 @@
 //! Startup-owned native extension loan controls.
 use crate::host::NativeSlot;
+use crate::partition_demand::{
+    PartitionDemand, fixed_vector_demand, regional_owner_demand, slot_pool_demand,
+};
 use effect::memory::{
     Bytes, FixedVector, MemoryError, PreparedMemory, RegionAllocator, RegionId, RegionalOwner,
     SharedSlot, SlotPool,
@@ -69,6 +72,16 @@ impl<E: Send + 'static, R: Send + Sync + 'static> NativeSlotRegistry<E, R> {
                 RegionalOwner::<Control<E, R>, RegionAllocator<'static>>::storage_bytes()
                     .checked_mul(count)?,
             )
+    }
+    /// Exact fresh-partition demand (including allocator headers & alignment) for preparing
+    /// `NativeSlotRegistryOwner`.
+    pub(crate) fn partition_demand(count: usize) -> Result<PartitionDemand, MemoryError> {
+        let _ = Self::storage_bytes(count)?;
+        slot_pool_demand::<Payload<E, R>>(count)?
+            .checked_add(fixed_vector_demand::<Cell<E, R>>(count)?)?
+            .checked_add(regional_owner_demand::<Control<E, R>>()?.checked_mul(count)?)?
+            .checked_add(slot_pool_demand::<Controls<E, R>>(1)?)?
+            .checked_add(regional_owner_demand::<Self>()?)
     }
     /// Prepare slot payloads, regional controls and their fixed registry in the selected region.
     pub(crate) fn prepare(

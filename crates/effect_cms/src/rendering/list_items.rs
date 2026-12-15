@@ -7,6 +7,7 @@
 //! caller's port; an absent port keeps the trimmed key.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use effect_server::Request;
 use maud::Markup;
@@ -73,13 +74,22 @@ pub struct ResourceListSectionState {
     pub items: Vec<ResourceListItemVM>,
 }
 
+/// Explicit consumer split counts for featured, secondary, and remaining grid sections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeaturedSectionSplit {
+    /// Number of leading items placed in the featured section.
+    pub featured_count: NonZeroUsize,
+    /// Number of subsequent items placed in the secondary section before remaining items enter the grid.
+    pub secondary_count: usize,
+}
+
 /// The supplied list state.
 #[derive(Clone, Debug, Default)]
 pub struct ResourceListState {
     /// Items to build.
     pub items: Vec<ResourceListItemVM>,
-    /// Whether the leading item is highlighted.
-    pub highlight_leading: bool,
+    /// Explicit featured/secondary section split; `None` places all items in the grid section.
+    pub featured_split: Option<FeaturedSectionSplit>,
     /// Section overrides keyed by section.
     pub sections: BTreeMap<ResourceSectionKey, ResourceListSectionState>,
 }
@@ -299,7 +309,7 @@ fn build_featured_resource_list_sections(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
 ) -> Vec<ResourceListSectionVM> {
-    let base_sections = resource_split_list_sections(&state.items, state.highlight_leading);
+    let base_sections = resource_split_list_sections(&state.items, state.featured_split);
     if base_sections.is_empty() {
         return Vec::new();
     }
@@ -327,48 +337,51 @@ fn build_featured_resource_list_sections(
     })
 }
 
-/// Split list items into the source featured/secondary/grid shape.
+/// Split list items into featured, secondary, and remaining grid sections using explicit consumer counts.
 #[must_use]
 pub fn resource_split_list_sections(
     items: &[ResourceListItemVM],
-    highlight_leading: bool,
+    featured_split: Option<FeaturedSectionSplit>,
 ) -> Vec<ResourceListSectionVM> {
     if items.is_empty() {
         return Vec::new();
     }
-    if !highlight_leading {
+    let Some(split) = featured_split else {
         return vec![ResourceListSectionVM {
             key: ResourceSectionKey::new(RESOURCE_SECTION_KEY_GRID),
             items: items.to_vec(),
             ..ResourceListSectionVM::default()
         }];
-    }
+    };
     let mut sections = Vec::new();
-    if let Some(first) = items.first() {
+    let (featured, after_featured) = items
+        .split_at_checked(split.featured_count.get())
+        .unwrap_or((items, &[]));
+    if !featured.is_empty() {
         sections.push(ResourceListSectionVM {
             key: ResourceSectionKey::new(RESOURCE_SECTION_KEY_FEATURED),
-            items: vec![first.clone()],
+            items: featured.to_vec(),
             ..ResourceListSectionVM::default()
         });
     }
-    if items.len() > 1 {
-        let end = items.len().min(3);
-        if let Some(secondary) = items.get(1..end) {
+    if !after_featured.is_empty() {
+        let (secondary, grid) = after_featured
+            .split_at_checked(split.secondary_count)
+            .unwrap_or((after_featured, &[]));
+        if !secondary.is_empty() {
             sections.push(ResourceListSectionVM {
                 key: ResourceSectionKey::new(RESOURCE_SECTION_KEY_SECONDARY),
                 items: secondary.to_vec(),
                 ..ResourceListSectionVM::default()
             });
         }
-    }
-    if items.len() > 3
-        && let Some(grid) = items.get(3..)
-    {
-        sections.push(ResourceListSectionVM {
-            key: ResourceSectionKey::new(RESOURCE_SECTION_KEY_GRID),
-            items: grid.to_vec(),
-            ..ResourceListSectionVM::default()
-        });
+        if !grid.is_empty() {
+            sections.push(ResourceListSectionVM {
+                key: ResourceSectionKey::new(RESOURCE_SECTION_KEY_GRID),
+                items: grid.to_vec(),
+                ..ResourceListSectionVM::default()
+            });
+        }
     }
     sections
 }
@@ -403,6 +416,7 @@ fn clone_list_items(items: &[ResourceListItemVM]) -> Vec<ResourceListItemVM> {
         .collect()
 }
 
+/// Wrap a non-empty vector in a detached shared list, returning `None` when empty.
 fn detached_nonempty<T>(values: Vec<T>) -> Option<SharedList<T>> {
     if values.is_empty() {
         None

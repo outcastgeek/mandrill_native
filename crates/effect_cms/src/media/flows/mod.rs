@@ -54,7 +54,8 @@ pub type MediaPickerPageBuilder<E, R> = Arc<
         + Sync,
 >;
 /// Render a complete picker page projection into Maud markup.
-pub type MediaPickerPageRenderer = Arc<dyn Fn(MediaPickerPageVM) -> Markup + Send + Sync>;
+pub type MediaPickerPageRenderer =
+    Arc<dyn Fn(MediaPickerPageVM) -> Result<Markup, crate::media::MediaError> + Send + Sync>;
 /// Load current attachment inputs for the resolved surface and decoded form.
 pub type MediaAttachmentInputsLoader<E, R> = Arc<
     dyn Fn(
@@ -90,7 +91,8 @@ pub type MediaShortcodeItemsLoader<E, R> = Arc<
     dyn Fn(&Request, MediaQuery) -> Effect<(Vec<MediaAttachmentFormItem>, i64), E, R> + Send + Sync,
 >;
 /// Render the shortcode tools modal from its presentation props.
-pub type MediaShortcodeModalRenderer = Arc<dyn Fn(ShortcodeToolsProps) -> Markup + Send + Sync>;
+pub type MediaShortcodeModalRenderer =
+    Arc<dyn Fn(ShortcodeToolsProps) -> Result<Markup, crate::media::MediaError> + Send + Sync>;
 /// Decode consumer input from an already parsed request form.
 pub type MediaInputParser<I> = Arc<dyn Fn(&Request, &ByteFormData) -> I + Send + Sync>;
 /// Return the consumer validation message for parsed input.

@@ -2,7 +2,7 @@
 //!
 //! Language normalization and localized field naming apply these rules in order:
 //!
-//! - the configured default language is trimmed, and a blank result becomes `en`;
+//! - the configured default language is trimmed and must be non-blank;
 //! - preserved entries are trimmed and blank entries are dropped, and the set is
 //!   matched exactly against the *normalized* value;
 //! - the caller's normalizer runs first and its result is trimmed afterwards, so
@@ -40,7 +40,7 @@ pub type NormalizerRef<'a> = &'a (dyn Fn(&str) -> String + Send + Sync);
 /// caller did not supply.
 #[derive(Clone, Default)]
 pub struct ContractLanguageNormalizerOptions {
-    /// The language used for an empty value; trimmed, and `en` when blank.
+    /// The required default language used for an empty value; trimmed and rejected when blank.
     pub default_language: String,
     /// Languages returned unchanged even when a fallback key could apply.
     pub preserve: Vec<String>,
@@ -67,15 +67,18 @@ pub fn normalized_language(lang: &str, normalize: Option<NormalizerRef<'_>>) -> 
 /// The returned callback resolves an empty language to the configured default,
 /// returns an explicitly preserved language unchanged, and otherwise applies the
 /// caller's normalized value, the caller's fallback key and finally that value.
-#[must_use]
-pub fn new_contract_language_normalizer(options: ContractLanguageNormalizerOptions) -> Normalizer {
+///
+/// # Errors
+/// Returns [`super::LocalizationError::BlankDefaultLanguage`] when `options.default_language` is blank.
+pub fn new_contract_language_normalizer(
+    options: ContractLanguageNormalizerOptions,
+) -> Result<Normalizer, super::LocalizationError> {
     let default_language = {
         let trimmed = options.default_language.trim();
         if trimmed.is_empty() {
-            "en".to_owned()
-        } else {
-            trimmed.to_owned()
+            return Err(super::LocalizationError::BlankDefaultLanguage);
         }
+        trimmed.to_owned()
     };
     let preserved: BTreeSet<String> = options
         .preserve
@@ -86,7 +89,7 @@ pub fn new_contract_language_normalizer(options: ContractLanguageNormalizerOptio
         .collect();
     let normalize = options.normalize;
     let fallback_key = options.fallback_key;
-    Arc::new(move |lang: &str| {
+    Ok(Arc::new(move |lang: &str| {
         let normalized = normalized_language(lang, normalize.as_deref());
         if normalized.is_empty() {
             return default_language.clone();
@@ -101,7 +104,7 @@ pub fn new_contract_language_normalizer(options: ContractLanguageNormalizerOptio
             }
         }
         normalized
-    })
+    }))
 }
 
 /// The normalized field suffix for a language.

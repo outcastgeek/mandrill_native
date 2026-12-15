@@ -283,7 +283,7 @@ fn late_success_installs_ownership_before_pending_cancellation()
     let cancellation = Arc::new(ResourceEnvironment::new()?);
     let request = Arc::clone(&cancellation);
     let entered = Cancellation::try_new()?;
-    let entered_witness = entered.clone();
+    let entered_witness = entered.try_clone().expect("test clone");
     let releases = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&releases);
     let bodies = Arc::new(AtomicUsize::new(0));
@@ -291,7 +291,7 @@ fn late_success_installs_ownership_before_pending_cancellation()
     let resource: ResourceBinding<Native, Error, ResourceEnvironment> = effect_resource! { binding; acquire: effect_future! { body: move |cancel| {
         assert!(entered_witness.request());
         async move {
-            cancel.cancelled().await;
+            let _ = cancel.cancelled().await;
             Native { id: 42 }
         }
     }, }, release: move |native, reason| {
@@ -314,7 +314,7 @@ fn late_success_installs_ownership_before_pending_cancellation()
         )
         .expect("owned-run handles");
     let (((), outcome), ()) = block_on(join(join(driver, observer), async move {
-        entered.cancelled().await;
+        let _ = entered.cancelled().await;
         assert!(request.request());
     }));
     assert_eq!(outcome, Exit::Interrupted);
@@ -459,13 +459,13 @@ fn losing_observer_keeps_resource_release_owned_by_the_driver()
         }, }
     }, };
     let entered = Cancellation::try_new()?;
-    let entered_witness = entered.clone();
+    let entered_witness = entered.try_clone().expect("test clone");
     let program = effect_resource! { use; binding: binding, body: move |_| {
-        let entered_witness = entered_witness.clone();
+        let entered_witness = entered_witness.try_clone().expect("test clone");
         effect_future! { body: move |cancel| {
             assert!(entered_witness.request());
             async move {
-                cancel.cancelled().await;
+                let _ = cancel.cancelled().await;
             }
         }, }
     }, };

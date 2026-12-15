@@ -16,10 +16,11 @@ pub(super) type MediaAssetListStateResolver =
 
 use crate::definitions::{Registry, ResourceKind};
 use crate::localization::TranslateKeyFunc;
+use crate::media::MediaError;
 use crate::media::assets::{
-    DEFAULT_MEDIA_LIBRARY_PAGE_SIZE, MEDIA_KIND_IMAGE, MediaAssetListResult, MediaAssetRecord,
-    MediaAssetStore, MediaAssetURLResolver, media_asset_display_name, media_asset_preview_url,
-    normalize_media_kind, normalize_media_status,
+    MEDIA_KIND_IMAGE, MediaAssetListResult, MediaAssetRecord, MediaAssetStore,
+    MediaAssetURLResolver, media_asset_display_name, media_asset_preview_url, normalize_media_kind,
+    normalize_media_status,
 };
 use crate::media::surface::MediaQuery;
 use crate::rendering::{
@@ -225,15 +226,20 @@ where
 }
 
 /// Construct the store-backed list page builder.
-#[must_use]
+///
+/// # Errors
+/// Returns [`MediaError::InvalidPageSize`] when `options.default_page_size <= 0`.
 pub fn new_media_asset_list_page_builder<E, R>(
     options: MediaAssetListPageBuilderOptions<E, R>,
-) -> MediaAssetListPageBuilder<E, R>
+) -> Result<MediaAssetListPageBuilder<E, R>, MediaError>
 where
-    E: Send + 'static,
+    E: From<crate::rendering::PaginationError> + From<crate::queries::QueryError> + Send + 'static,
     R: Send + Sync + 'static,
 {
-    Arc::new(move |request, query| {
+    if options.default_page_size <= 0 {
+        return Err(MediaError::InvalidPageSize(options.default_page_size));
+    }
+    Ok(Arc::new(move |request, query| {
         let request = match request.try_clone() {
             Ok(request) => request,
             Err(error) => return effect::effect_die! {defect:effect::Defect::from(error),},
@@ -247,7 +253,7 @@ where
             let result = load_media_asset_list::<E, R>(options.store.clone(), query.clone())?;
             let state = options.state.as_ref().map_or_else(ResourceListPageState::default, |resolve| resolve(&request));
             let page_request = crate::media::assets::checked_media_capture(request.try_clone())?;
-            let page = build_media_asset_list_page(BuildMediaAssetListPageOptions {
+            let page_program = match build_media_asset_list_page(BuildMediaAssetListPageOptions {
                 request: page_request,
                 resources: Arc::clone(&options.resources),
                 kind: options.kind.clone(),
@@ -262,36 +268,48 @@ where
                 state,
                 translate_key: options.translate_key.clone(),
                 page_options: options.page_options.clone(),
-            })?;
+            }) {
+                Ok(program) => program,
+                Err(error) => effect::effect_die! { defect: effect::Defect::new(error.to_string()), }?,
+            };
+            let page = page_program?;
             options.render_page.as_ref().map(|render| render(&request, &page))
         }
-    })
+    }))
 }
 
 /// Build one media list page from a supplied result.
+///
+/// # Errors
+/// Returns [`MediaError::InvalidPageSize`] when `options.default_page_size <= 0` or
+/// `options.query.limit < 0`, or [`MediaError::NegativeOffset`] when `options.query.offset < 0`.
 pub fn build_media_asset_list_page<E, R>(
     options: BuildMediaAssetListPageOptions<E, R>,
-) -> Effect<ResourceListPageVM, E, R>
+) -> Result<Effect<ResourceListPageVM, E, R>, MediaError>
 where
-    E: Send + 'static,
+    E: From<crate::rendering::PaginationError> + From<crate::queries::QueryError> + Send + 'static,
     R: Send + Sync + 'static,
 {
-    effect! {
+    if options.default_page_size <= 0 {
+        return Err(MediaError::InvalidPageSize(options.default_page_size));
+    }
+    if options.query.limit < 0 {
+        return Err(MediaError::InvalidPageSize(options.query.limit));
+    }
+    if options.query.offset < 0 {
+        return Err(MediaError::NegativeOffset(options.query.offset));
+    }
+    let page_size = if options.query.limit > 0 {
+        options.query.limit
+    } else {
+        options.default_page_size
+    };
+    let page = resource_list_current_page(options.query.offset, page_size)?;
+    Ok(effect! {
         let request_capture = options.request.try_clone();
         let options_capture = options.try_clone();
         let request = crate::media::assets::checked_media_capture(request_capture)?;
         let options = crate::media::assets::checked_media_capture(options_capture)?;
-        let fallback_size = if options.default_page_size > 0 {
-            options.default_page_size
-        } else {
-            DEFAULT_MEDIA_LIBRARY_PAGE_SIZE
-        };
-        let page_size = if options.query.limit > 0 {
-            options.query.limit
-        } else {
-            fallback_size
-        };
-        let page = resource_list_current_page(options.query.offset, page_size, fallback_size);
         let items = media_asset_list_item_states(
             &request,
             &options.result,
@@ -316,12 +334,12 @@ where
             },
             Arc::clone(&options.resources),
             items,
-            false,
+            None,
             options.state,
             options.translate_key,
             options.page_options,
         )?
-    }
+    })
 }
 
 /// Project store records into canonical list item states.
@@ -410,6 +428,6 @@ where
         let store = store.clone();
         let query = query.clone();
         let result = store.list(query)?;
-        result.unwrap_or_default()
+        result.unwrap_or_else(MediaAssetListResult::default)
     }
 }

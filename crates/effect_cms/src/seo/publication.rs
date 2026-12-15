@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+/// Shared validator callback invoked once on a prepared SEO value before publication.
 type SeoValueValidator<Value, Error> =
     Arc<dyn Fn(&mut Value) -> Result<(), Error> + Send + Sync + 'static>;
 

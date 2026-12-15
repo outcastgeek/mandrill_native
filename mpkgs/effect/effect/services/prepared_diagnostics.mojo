@@ -9,6 +9,7 @@ from ..core.defect import Defect, DefectKind
 from ..encoding.bytes import PreparedBytePool, PreparedBytes
 from ..memory.buffer import PreparedValues
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     SharedSlot,
@@ -157,7 +158,9 @@ struct PreparedDiagnosticCapacity(Equatable, ImplicitlyCopyable, Writable):
             and self.snapshots == other.snapshots
         )
 
-    def storage_bytes(self, alignment: Int = 64) raises MemoryError -> Int:
+    def storage_bytes(
+        self, alignment: Int = CACHE_LINE_ALIGNMENT
+    ) raises MemoryError -> Int:
         if (
             self.entries <= 0
             or self.messages <= 0

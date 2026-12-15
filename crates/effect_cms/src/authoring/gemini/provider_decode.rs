@@ -24,10 +24,10 @@ enum Field {
         /// Provider diagnostic extracted from the envelope.
         GeminiProviderError,
     ),
-    /// Non-negative numeric code before range checking.
-    Number(
-        /// Raw unsigned code prior to conversion to a status-sized value.
-        u64,
+    /// Range-checked numeric status code.
+    Code(
+        /// Status code validated to fit in `u16`.
+        u16,
     ),
     /// Owned status or message text.
     Text(
@@ -110,19 +110,18 @@ impl<'de> Visitor<'de> for Seed<'_> {
     fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Field, E> {
         Ok(Field::Other)
     }
-    /// Retains non-negative signed integers only for the error code.
+    /// Retains signed integers in `u16` range only for the error code.
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Field, E> {
-        Ok(match (self.layer, u64::try_from(value)) {
-            (Layer::Code, Ok(value)) => Field::Number(value),
+        Ok(match (self.layer, u16::try_from(value)) {
+            (Layer::Code, Ok(code)) => Field::Code(code),
             _ => Field::Other,
         })
     }
-    /// Retains an unsigned integer only for the error code.
+    /// Retains unsigned integers in `u16` range only for the error code.
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Field, E> {
-        Ok(if matches!(self.layer, Layer::Code) {
-            Field::Number(value)
-        } else {
-            Field::Other
+        Ok(match (self.layer, u16::try_from(value)) {
+            (Layer::Code, Ok(code)) => Field::Code(code),
+            _ => Field::Other,
         })
     }
     /// Copies text only when reading a status or message field.
@@ -168,7 +167,7 @@ impl<'de> Visitor<'de> for Seed<'_> {
                         layer: Layer::Code,
                         scratch: &mut *self.scratch,
                     })? {
-                        Field::Number(value) => u16::try_from(value).unwrap_or_default(),
+                        Field::Code(value) => value,
                         Field::Error(_) | Field::Text(_) | Field::Other => 0,
                     };
                 }
@@ -178,7 +177,7 @@ impl<'de> Visitor<'de> for Seed<'_> {
                         scratch: &mut *self.scratch,
                     })? {
                         Field::Text(value) => value,
-                        Field::Error(_) | Field::Number(_) | Field::Other => String::new(),
+                        Field::Error(_) | Field::Code(_) | Field::Other => String::new(),
                     };
                 }
                 (Layer::Error, Key::Message) => {
@@ -187,7 +186,7 @@ impl<'de> Visitor<'de> for Seed<'_> {
                         scratch: &mut *self.scratch,
                     })? {
                         Field::Text(value) => value,
-                        Field::Error(_) | Field::Number(_) | Field::Other => String::new(),
+                        Field::Error(_) | Field::Code(_) | Field::Other => String::new(),
                     };
                 }
                 _ => {
@@ -216,6 +215,6 @@ pub(super) fn decode(
     deserializer.end()?;
     Ok(match value {
         Field::Error(error) => Some(error),
-        Field::Number(_) | Field::Text(_) | Field::Other => None,
+        Field::Code(_) | Field::Text(_) | Field::Other => None,
     })
 }

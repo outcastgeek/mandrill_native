@@ -82,6 +82,10 @@ typedef struct AsgiTokioConfig {
     uint32_t prepared_timers;
     uint8_t install_os_signal_cancel; /* 1=wire SIGINT/SIGTERM into host Cancellation */
     uint8_t _pad[3];
+    uint32_t diag_entries;
+    uint32_t diag_messages;
+    uint32_t diag_bytes_per_message;
+    uint32_t diag_snapshots;
 } AsgiTokioConfig;
 
 typedef struct AsgiHostCapacities {
@@ -443,6 +447,27 @@ int32_t asgi_bridge_send_ws_frame_foreign(
 int32_t asgi_bridge_send_ws_close(void *rust_invocation, uint16_t code, const AsgiSlice *reason);
 int32_t asgi_bridge_send_lifespan(void *rust_invocation, uint8_t event_kind, const AsgiSlice *message);
 void asgi_foreign_bytes_release(void *lease_handle);
+
+/* 11) Optional executable-root ProgramAllocator shim (libasgi_rust_program_allocator.a)
+ * NEVER linked by library artifacts; only final consumer executables link it. */
+typedef struct AsgiProgramAllocatorUsage {
+    size_t allocation_calls;
+    size_t refused_calls;
+    size_t deallocation_calls;
+    size_t live_payload_bytes;
+    size_t high_water_payload_bytes;
+    size_t bootstrap_reserved_bytes;
+    size_t process_reserved_bytes;
+} AsgiProgramAllocatorUsage;
+
+int32_t asgi_activate_rust_global_allocator(
+    const AsgiAllocatorVTable *vtable,
+    size_t total_bytes,
+    size_t alignment
+);
+int32_t asgi_rust_global_allocator_usage(AsgiProgramAllocatorUsage *out_usage);
+/* Available when libasgi_rust_program_allocator.a is built with `--features aws-lc-allocator`. */
+int32_t asgi_install_aws_lc_on_active_allocator(void);
 
 #ifdef __cplusplus
 }

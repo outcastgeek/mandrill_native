@@ -336,12 +336,11 @@ mod tests {
         pool.execute("CREATE TABLE test (id INTEGER PRIMARY KEY)")
             .await?;
 
-        let error = match pool
+        let Err(error) = pool
             .execute("INSERT INTO missing_table (id) VALUES (1)")
             .await
-        {
-            Err(error) => error,
-            Ok(_) => return Err(Error::Protocol("missing-table insert succeeded".to_owned())),
+        else {
+            return Err(Error::Protocol("missing-table insert succeeded".to_owned()));
         };
         assert!(error.as_database_error().is_some());
 

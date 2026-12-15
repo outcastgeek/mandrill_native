@@ -5,6 +5,7 @@ from .collections import MapEntry
 from .prepared_data import PreparedGraph, PreparedNode, Edge, Work, Observation
 from ..prepared_invalidation import InvalidationKey
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -23,7 +24,9 @@ def _bytes[
     T: Movable & Deinitable
 ](count: Int, width: Int) raises MemoryError -> Int:
     return PreparedMemory.storage_bytes(
-        count, max(1, _checked_mul(width, size_of[T]())), max(64, align_of[T]())
+        count,
+        max(1, _checked_mul(width, size_of[T]())),
+        max(CACHE_LINE_ALIGNMENT, align_of[T]()),
     )
 
 
@@ -138,42 +141,44 @@ struct PreparedRegistryStorage(Movable, UnsafeAuditedCapture):
         _ = capacity.storage_bytes()
         var graph = plan.partition(
             Partition[_Graph](
-                1, size_of[PreparedGraph](), max(64, align_of[PreparedGraph]())
+                1,
+                size_of[PreparedGraph](),
+                max(CACHE_LINE_ALIGNMENT, align_of[PreparedGraph]()),
             )
         )
         var nodes = plan.partition(
             Partition[_Nodes](
                 1,
                 _checked_mul(capacity.atoms, size_of[MapEntry[PreparedNode]]()),
-                max(64, align_of[MapEntry[PreparedNode]]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[MapEntry[PreparedNode]]()),
             )
         )
         var edges = plan.partition(
             Partition[_Edges](
                 1,
                 _checked_mul(capacity.edges, size_of[Edge]()),
-                max(64, align_of[Edge]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[Edge]()),
             )
         )
         var walks = plan.partition(
             Partition[_Walk](
                 capacity.operations,
                 _checked_mul(capacity.atoms, size_of[AtomId]()),
-                max(64, align_of[AtomId]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[AtomId]()),
             )
         )
         var proposed = plan.partition(
             Partition[_Proposed](
                 capacity.operations,
                 _checked_mul(capacity.dependencies, size_of[AtomId]()),
-                max(64, align_of[AtomId]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[AtomId]()),
             )
         )
         var aliases = plan.partition(
             Partition[_Aliases](
                 capacity.operations,
                 _checked_mul(capacity.dependencies, size_of[Edge]()),
-                max(64, align_of[Edge]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[Edge]()),
             )
         )
         var keys = plan.partition(
@@ -183,12 +188,14 @@ struct PreparedRegistryStorage(Movable, UnsafeAuditedCapture):
                     max(capacity.atoms, capacity.dependencies),
                     size_of[InvalidationKey](),
                 ),
-                max(64, align_of[InvalidationKey]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[InvalidationKey]()),
             )
         )
         var work = plan.partition(
             Partition[_Work](
-                capacity.operations, size_of[Work](), max(64, align_of[Work]())
+                capacity.operations,
+                size_of[Work](),
+                max(CACHE_LINE_ALIGNMENT, align_of[Work]()),
             )
         )
 

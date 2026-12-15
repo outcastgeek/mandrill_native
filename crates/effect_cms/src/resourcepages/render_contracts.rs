@@ -6,7 +6,7 @@ use crate::{
 };
 use effect_server::Request;
 use maud::Markup;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 /// Request and translation context shared with canonical media presenters.
 pub type ResourceRenderContext<'a> = crate::media::presentation::MediaRenderContext<'a>;
 /// Render localized form tabs within the callback lifetime.
@@ -15,12 +15,14 @@ pub type LocalizedTabsRenderer<'a> = Arc<dyn Fn(&LocalizedTabsProps) -> Markup +
 pub type MediaAttachmentManagerRenderer<'a> =
     Arc<dyn Fn(&MediaAttachmentManagerProps) -> Markup + Send + Sync + 'a>;
 #[derive(Clone, Default)]
-/// Optional specialized widget renderers used while composing resource fields.
+/// Optional specialized widget renderers and explicit form defaults used while composing resource fields.
 pub struct ResourceFormRenderOptions<'a> {
     /// Optional renderer for localized tab widget props.
     pub localized_tabs: Option<LocalizedTabsRenderer<'a>>,
     /// Optional renderer for attachment manager props.
     pub media_attachment_manager: Option<MediaAttachmentManagerRenderer<'a>>,
+    /// Explicit fallback row count for textarea/collection fields when `field.rows <= 0`.
+    pub default_textarea_rows: Option<NonZeroU32>,
 }
 #[derive(Clone, Default)]
 /// Request context and labels supplied to a resource breadcrumb component.

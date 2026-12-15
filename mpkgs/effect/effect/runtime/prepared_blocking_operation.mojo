@@ -5,6 +5,7 @@ from .parallel import ParallelJob, ParallelReport, TaskStatus
 from .max_cpu import MAXParallelOperation, _MAXStartStorage, _EffectErrorDomain
 from ..core.capture import UnsafeAuditedCapture
 from ..core.outcome import (
+    LibraryDefect,
     Outcome,
     FailureReason,
     CleanupCustody,
@@ -206,7 +207,7 @@ struct PreparedBlockingOperation[
     def driver_lost(self) -> Self.E:
         if self.worker:
             return self.worker.value().driver_lost()
-        return Self.E.defected(Defect(1, "MAX CPU driver dropped"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def settle_driver_loss(mut self) -> Self.E:
         if not self.worker:

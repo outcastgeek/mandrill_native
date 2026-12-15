@@ -6,7 +6,8 @@ use effect::{
     PreparedPayloadView,
     memory::{
         Admission, AdmissionBundle, CapacityUnit, FixedVector, FramePool, FrameReservation,
-        MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool,
+        MemoryError, PreparedMemory, RegionAllocator, RegionId, RegionalOwner, SharedSlot,
+        SlotLease, SlotPool,
     },
 };
 use std::{
@@ -132,6 +133,10 @@ struct ConnectionRecord<E: Send + 'static, R: Send + Sync + 'static> {
     /// Physical request capacity represented in the HTTP/2 stream settings type.
     http2_max_streams: u32,
 }
+/// Regional strong owner of the startup connection-retention pool.
+pub type ConnectionRetentionPoolOwner<E, R> =
+    RegionalOwner<ConnectionRetentionPool<E, R>, RegionAllocator<'static>>;
+
 /// Startup-backed connection, request-result and native-child retention capacity.
 pub struct ConnectionRetentionPool<E: Send + 'static, R: Send + Sync + 'static> {
     /// Fixed pool from which physical connection records are checked out.
@@ -204,7 +209,33 @@ pub struct RequestRetention<E: Send + 'static, R: Send + Sync + 'static> {
     pending: bool,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> ConnectionRetentionPool<E, R> {
-    /// Calculate startup storage for connection records, child guards, and associated pools.
+    /// Compute exact fresh-partition bytes, alignment, and allocation count for preparing
+    /// a `ConnectionRetentionPoolOwner`.
+    pub(crate) fn partition_demand(
+        connections: usize,
+        requests: usize,
+        children: usize,
+    ) -> Result<crate::PartitionDemand, MemoryError> {
+        use crate::partition_demand::{
+            fixed_vector_demand, prepared_payload_demand, regional_owner_demand, slot_pool_demand,
+        };
+        let _ = Self::storage_bytes(connections, requests, children)?;
+        let guard_capacity = connections
+            .checked_mul(children)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let per_connection = slot_pool_demand::<Mutex<Option<Guard<E, R>>>>(requests)?
+            .checked_add(slot_pool_demand::<()>(children)?)?
+            .checked_add(fixed_vector_demand::<RequestSlot<E, R>>(requests)?)?;
+        slot_pool_demand::<ConnectionRecord<E, R>>(connections)?
+            .checked_add(per_connection.checked_mul(connections)?)?
+            .checked_add(prepared_payload_demand::<NativeGuard<E, R>>(
+                guard_capacity,
+            )?)?
+            .checked_add(slot_pool_demand::<futures_util::task::AtomicWaker>(1)?)?
+            .checked_add(regional_owner_demand::<Self>()?)
+    }
+
+    /// Calculate startup storage for connection records, child guards, regional owner, and associated pools.
     pub(crate) fn storage_bytes(
         connections: usize,
         requests: usize,
@@ -221,7 +252,20 @@ impl<E: Send + 'static, R: Send + Sync + 'static> ConnectionRetentionPool<E, R> 
             .checked_add(Self::child_guard_storage_bytes(connections, children)?)?
             .checked_add(SlotPool::<futures_util::task::AtomicWaker>::storage_bytes(
                 1,
-            )?)
+            )?)?
+            .checked_add(ConnectionRetentionPoolOwner::<E, R>::storage_bytes())
+    }
+
+    /// Prepare fixed slots and their regional pool owner in the selected region.
+    pub(crate) fn prepare_owner(
+        memory: &PreparedMemory<'static>,
+        region: RegionId,
+        connections: usize,
+        requests: usize,
+        children: usize,
+    ) -> Result<ConnectionRetentionPoolOwner<E, R>, MemoryError> {
+        let pool = Self::prepare(memory, region, connections, requests, children)?;
+        RegionalOwner::try_new_in(pool, memory.allocator(region)?)
     }
 
     /// Prepare fixed slots, rejecting a request capacity that cannot fit HTTP/2 settings.
@@ -889,7 +933,7 @@ pub struct TrackedExecutor<E: Send + 'static, R: Send + Sync + 'static> {
     /// Prepared native-task dispatcher selected for configured startup execution.
     tasks: Option<Arc<dyn crate::prepared_native_task::NativeTaskDispatch<E, R>>>,
     /// Pool backing child guards and their post-retirement owners.
-    retention: Arc<ConnectionRetentionPool<E, R>>,
+    retention: Option<ConnectionRetentionPoolOwner<E, R>>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> TrackedExecutor<E, R> {
     /// Record the first head on a live handle and report whether a deadline expired.
@@ -914,28 +958,43 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TrackedExecutor<E, R> {
         handle: ConnectionHandle<E, R>,
         reactor: tokio::runtime::Handle,
         tasks: Option<Arc<dyn crate::prepared_native_task::NativeTaskDispatch<E, R>>>,
-        retention: Arc<ConnectionRetentionPool<E, R>>,
+        retention: ConnectionRetentionPoolOwner<E, R>,
     ) -> Self {
         Self {
             handle: Some(handle),
             reactor,
             tasks,
-            retention,
+            retention: Some(retention),
         }
     }
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for TrackedExecutor<E, R> {
     /// Retain the connection if possible, otherwise return a permanently refused clone.
     fn clone(&self) -> Self {
-        let handle = self
-            .handle
+        let retention = self
+            .retention
             .as_ref()
-            .and_then(|handle| handle.try_tracked_clone().ok());
+            .and_then(|pool| match pool.try_clone() {
+                Ok(pool) => Some(pool),
+                Err(error) => {
+                    if let Some(handle) = &self.handle {
+                        handle.refuse(ConnectionRefusal::Memory(error));
+                    }
+                    None
+                }
+            });
+        let handle = if retention.is_some() {
+            self.handle
+                .as_ref()
+                .and_then(|handle| handle.try_tracked_clone().ok())
+        } else {
+            None
+        };
         Self {
             handle,
             reactor: self.reactor.clone(),
             tasks: self.tasks.clone(),
-            retention: self.retention.clone(),
+            retention,
         }
     }
 }
@@ -947,7 +1006,7 @@ where
 {
     /// Admit and submit a native child, or retire it under the reactor on refusal.
     fn execute(&self, future: F) {
-        let Some(handle) = &self.handle else {
+        let (Some(handle), Some(retention)) = (&self.handle, &self.retention) else {
             let _entered = self.reactor.enter();
             drop(future);
             return;
@@ -967,7 +1026,7 @@ where
                     return;
                 }
             };
-            let child = match self.retention.reserve_child_owners(tasks.frames()) {
+            let child = match retention.reserve_child_owners(tasks.frames()) {
                 Ok(value) => value,
                 Err(error) => {
                     let _entered = self.reactor.enter();

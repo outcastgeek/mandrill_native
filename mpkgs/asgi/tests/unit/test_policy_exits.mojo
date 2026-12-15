@@ -5,6 +5,7 @@ from std.collections import Array
 from std.ffi import c_int, c_size_t, external_call
 from std.testing import assert_equal, assert_true
 from effect import (
+    CACHE_LINE_ALIGNMENT,
     Defect,
     Effect,
     EffectConstruction,
@@ -240,9 +241,9 @@ def _send_418(
         var c = EffectConstruction[AsgiError, _PolicyEnv](
             env.memory().try_clone(), _on_mem
         )
-        var hdr = HeaderBuf()
+        var hdr = HeaderBuf[1]()
         _ = hdr.push_static["content-type", "text/plain"]()
-        return asgi_send_http_complete[AsgiError, _PolicyEnv](
+        return asgi_send_http_complete[AsgiError, _PolicyEnv, 1](
             c, _id_err, UInt16(418), hdr, AsgiBytes.from_static("teapot")
         )
     except err:
@@ -251,7 +252,9 @@ def _send_418(
 
 def _defect_leaf(cap: Int, mut env: _PolicyEnv) -> Exit[NoneType, AsgiError]:
     return Exit[NoneType, AsgiError].failure(
-        FailureReason[AsgiError].defected(Defect(599, "intentional defect"))
+        FailureReason[AsgiError].defected(
+            Defect.static_message("intentional defect")
+        )
     )
 
 
@@ -283,9 +286,9 @@ def _dispatch_policy_app(
             Int, _defect_leaf
         ](c, 0)
     if scope.path_equals("/committed-err"):
-        var hdr = HeaderBuf()
+        var hdr = HeaderBuf[1]()
         _ = hdr.push_static["content-type", "text/plain"]()
-        return asgi_send_http_start[AsgiError, _PolicyEnv](
+        return asgi_send_http_start[AsgiError, _PolicyEnv, 1](
             c, _id_err, UInt16(200), hdr, False
         ).flat_map_with_storage[Int, NoneType, _fail_recursively](c, 0)
     return (
@@ -441,6 +444,10 @@ def main() raises:
         blocking_admission_limit=UInt32(4),
         prepared_timers=UInt32(16),
         install_os_signal_cancel=False,
+        diag_entries=UInt32(64),
+        diag_messages=UInt32(64),
+        diag_bytes_per_message=UInt32(256),
+        diag_snapshots=UInt32(2),
     )
     var cap = AsgiHostCapacities(
         max_connections=UInt32(16),
@@ -468,7 +475,7 @@ def main() raises:
         enable_lifespan=False,
     )
     var floor = query_rust_demand(tokio_cfg, cap)
-    var align = max(64, floor.required_alignment)
+    var align = max(CACHE_LINE_ALIGNMENT, floor.required_alignment)
     var host_meta = floor.min_host_meta_bytes + 512 * 1024
     var tokio_b = floor.min_tokio_bytes + 128 * 1024
     var reqs_b = floor.min_requests_bytes + 256 * 1024
@@ -495,10 +502,10 @@ def main() raises:
         Partition[_RustSeg](1, rust_seg_cap, alignment=align)
     )
     var driver_reg = plan.partition(
-        Partition[_DriverSeg](1024, 4096, alignment=64)
+        Partition[_DriverSeg](1024, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var cleanup_reg = plan.partition(
-        Partition[_CleanupSeg](256, 4096, alignment=64)
+        Partition[_CleanupSeg](256, 4096, alignment=CACHE_LINE_ALIGNMENT)
     )
     var sealed = plan^.seal()
 

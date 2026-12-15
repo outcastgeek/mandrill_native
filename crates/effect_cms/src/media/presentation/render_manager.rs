@@ -38,12 +38,15 @@ fn attachment_section(
     } else {
         "mediaAdditionalOpen"
     };
-    let items: Vec<_> = p
+    let filtered = p
         .attachments
         .iter()
-        .filter(|i| (normalize_media_attachment_role(&i.role) == "hero") == hero)
-        .take(if hero { 1 } else { usize::MAX })
-        .collect();
+        .filter(|i| (normalize_media_attachment_role(&i.role) == "hero") == hero);
+    let items: Vec<_> = if hero {
+        filtered.take(1).collect()
+    } else {
+        filtered.collect()
+    };
     let title = c.t(&format!("media.attachments.{key}.title"));
     let summary = if items.is_empty() {
         c.t("media.attachments.count_empty")

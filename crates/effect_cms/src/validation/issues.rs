@@ -167,7 +167,12 @@ impl ValidationArgument {
         match self {
             Self::Integer(value) => *value,
             Self::Number(value) => integer_from_number(*value),
-            Self::Text(value) => value.trim().parse().unwrap_or(0),
+            Self::Text(value) => {
+                let Ok(parsed) = value.trim().parse::<i64>() else {
+                    return 0;
+                };
+                parsed
+            }
         }
     }
 }
@@ -184,7 +189,10 @@ fn integer_from_number(value: f64) -> i64 {
     };
     let magnitude = i128::from(magnitude.as_secs());
     let integer = if negative { -magnitude } else { magnitude };
-    i64::try_from(integer).unwrap_or(bound)
+    let Ok(converted) = i64::try_from(integer) else {
+        return bound;
+    };
+    converted
 }
 
 /// One validation issue, normalized to the owner's canonical shape.
@@ -274,9 +282,8 @@ impl ValidationError {
     /// The wrapped cause.
     #[must_use]
     pub fn cause(&self) -> Option<&(dyn Error + 'static)> {
-        self.cause
-            .as_deref()
-            .map(|cause| cause as &(dyn Error + 'static))
+        let error: &(dyn Error + 'static) = self.cause.as_deref()?;
+        Some(error)
     }
 }
 

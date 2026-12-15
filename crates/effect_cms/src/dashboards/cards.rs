@@ -1,3 +1,5 @@
+//! Dashboard action filtering and lookup helpers.
+
 use crate::definitions::DashboardActionLocation;
 
 use super::ActionVM;

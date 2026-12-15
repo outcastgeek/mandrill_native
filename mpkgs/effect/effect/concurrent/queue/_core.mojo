@@ -632,6 +632,12 @@ struct PreparedQueue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         # application payloads before those owned records cross erasure.
         require_owned_capture[Self.T]()
 
+    # Exact per-operation notification cells: 1 _Notice + 1 _WakeCell.
+    comptime _NOTICES_PER_OPERATION: Int = 2
+    # Exact per-operation cancellation-control cells in RunContext.try_capture:
+    # 1 _CancellationState + 1 native _Forward + 1 external _Forward.
+    comptime _CONTROLS_PER_OPERATION: Int = 3
+
     @staticmethod
     def demand(
         logical: QueueCapacity, capacity: PreparedQueueCapacity
@@ -643,9 +649,8 @@ struct PreparedQueue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         """
         var demand = _diagnostic_demand(logical, capacity, 0)
         var operations = _checked_add(capacity.producers, capacity.takers)
-        var margins = _checked_add(operations, 1)
-        var notices = _checked_mul(margins, 2)
-        var controls = _checked_mul(margins, 3)
+        var notices = _checked_mul(operations, Self._NOTICES_PER_OPERATION)
+        var controls = _checked_mul(operations, Self._CONTROLS_PER_OPERATION)
         var notice_width = max(size_of[_Notice](), size_of[_WakeCell]())
         var control_width = max(
             size_of[_CancellationState](), size_of[_Forward]()
@@ -696,7 +701,6 @@ struct PreparedQueue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         """
         _ = Self.demand(logical, capacity)
         var operations = _checked_add(capacity.producers, capacity.takers)
-        var margins = _checked_add(operations, 1)
         var notice_width = max(size_of[_Notice](), size_of[_WakeCell]())
         var control_width = max(
             size_of[_CancellationState](), size_of[_Forward]()
@@ -721,12 +725,14 @@ struct PreparedQueue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         )
         var notifications = memory.partition(
             Partition[_QueueNotificationRegion](
-                _checked_mul(margins, 2), notice_width
+                _checked_mul(operations, Self._NOTICES_PER_OPERATION),
+                notice_width,
             )
         )
         var controls = memory.partition(
             Partition[_QueueControlRegion](
-                _checked_mul(margins, 3), control_width
+                _checked_mul(operations, Self._CONTROLS_PER_OPERATION),
+                control_width,
             )
         )
         var state_backing = state^._seal_backing()
@@ -1659,11 +1665,11 @@ def _queue_reason(var error: QueueError) -> FailureReason[QueueError]:
         return FailureReason[QueueError].interrupted()
     if error.code == QueueError.driver_lost:
         return FailureReason[QueueError].defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
     if error.code == QueueError.consumed:
         return FailureReason[QueueError].defected(
-            Defect.library(LibraryDefect.QueueOfferConsumed, code=1001)
+            Defect.library(LibraryDefect.QueueOfferConsumed)
         )
     if error.code == QueueError.memory_refused:
         if case .some(reason) = error.memory:
@@ -1742,7 +1748,7 @@ struct QueueReasonOperation[Op: PendingOperation](
 
     def driver_lost(self) -> Self.E:
         return FailureReason[QueueError].defected(
-            Defect.library(LibraryDefect.RunDriverDropped, code=1)
+            Defect.library(LibraryDefect.RunDriverDropped)
         )
 
 

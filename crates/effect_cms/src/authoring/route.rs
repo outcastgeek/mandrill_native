@@ -83,7 +83,9 @@ where
     T: Send + 'static,
     R: Send + Sync + 'static,
 {
+    /// Consumer route service options.
     options: AuthoringRouteServiceOptions<A, T, R>,
+    /// Underlying managed route service configured with `options.access`.
     routes: crate::routing::Service<AuthoringHandlerError<A, T>, R>,
 }
 
@@ -151,10 +153,20 @@ where
         let has_router = router.is_some();
         effect::effect! {
             bind;
-            program:effect::effect_try_sync! { once; body:move || {
-                let registrations=has_router.then(|| service.translation_route()).flatten().into_iter().collect();
-                service.routes.with_routes(registrations)
-            }, on_error: |error| X::from(crate::routing::ManagedStartError::Registration(error)), },
+            storage: &execution.storage,
+            program: effect::effect_try_sync! {
+                once;
+                storage: &execution.storage,
+                body: move || {
+                    let registrations = has_router
+                        .then(|| service.translation_route())
+                        .flatten()
+                        .into_iter()
+                        .collect();
+                    service.routes.with_routes(registrations)
+                },
+                on_error: |error| X::from(crate::routing::ManagedStartError::Registration(error)),
+            },
             body: move |routes| crate::cms! {
                 register_routes; service: routes, execution: authority.value(), scope: &owner,
                 router: router.clone(), mounter: mounter.as_ref(),
@@ -181,6 +193,7 @@ where
         register(router, &self.options.access, mounter, &route)
     }
 
+    /// Build the managed authoring translation route when name, path, and authoring service are present.
     fn translation_route(&self) -> Option<ManagedRoute<AuthoringHandlerError<A, T>, R>> {
         if self.options.route_name.is_empty() || self.options.path.is_empty() {
             return None;

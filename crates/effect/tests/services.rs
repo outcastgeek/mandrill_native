@@ -291,11 +291,19 @@ fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_expl
     assert_eq!(clock.now(), Duration::from_secs(5));
     let cancelled = cancellations.reserve().unwrap();
     assert!(matches!(
-        clock.sleep(Duration::from_secs(1), cancelled.clone(), None),
+        clock.sleep(
+            Duration::from_secs(1),
+            cancelled.try_clone().expect("test clone"),
+            None
+        ),
         Err(MemoryError::MissingRuntimeStorage)
     ));
     let mut sleeper = clock
-        .sleep(Duration::from_secs(1), cancelled.clone(), Some(&frames))
+        .sleep(
+            Duration::from_secs(1),
+            cancelled.try_clone().expect("test clone"),
+            Some(&frames),
+        )
         .unwrap();
     drive::until(std::pin::Pin::new(&mut sleeper), || clock.pending() == 1);
     assert!(cancelled.request());
@@ -547,7 +555,7 @@ fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_f
         logs.logs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(event.context.clone());
+            .push(event.context.try_clone().expect("test clone"));
         Ok(())
     });
     let env = Arc::new(TraceEnv {
@@ -659,7 +667,7 @@ fn schedule_exhaustion_delay_cancellation_and_timeout_cleanup_keep_full_outcomes
             let body_entered = Arc::clone(&body_entered);
             async move {
                 body_entered.fetch_add(1, Ordering::SeqCst);
-                cancel.cancelled().await;
+                let _ = cancel.cancelled().await;
                 1usize
             }
         }, }, release: { let __dsl_cleanup = effect_try_sync! { body: { let __dsl_error = || 7; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }; move |_| __dsl_cleanup.clone() },

@@ -1,3 +1,5 @@
+//! Dashboard route, action, and search projection helpers.
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -15,13 +17,13 @@ use crate::queries::{self, ResourceListQuery};
 pub type DashboardRoutePath =
     Arc<dyn Fn(Option<&Request>, &str, &[(String, String)]) -> String + Send + Sync + 'static>;
 
+/// Return the first non-blank trimmed slice, or an empty string.
 fn first_non_blank_str(values: &[&str]) -> String {
     values
         .iter()
         .map(|value| value.trim())
         .find(|value| !value.is_empty())
-        .unwrap_or_default()
-        .to_owned()
+        .map_or_else(String::new, str::to_owned)
 }
 
 /// Select a route name for an action slot.
@@ -64,6 +66,7 @@ pub fn dashboard_action_route_name(
     }
 }
 
+/// Resolve the target URL for one declared dashboard action.
 fn action_href(
     request: Option<&Request>,
     definition: &ResourceDefinition,
@@ -126,6 +129,7 @@ pub fn dashboard_action_href<E: Send + 'static, R: Send + Sync + 'static>(
     effect_sync! { body: move || action_href(request.as_ref(), &definition, &action, route_path.as_ref()) }
 }
 
+/// Synchronously project declared dashboard actions with resolved targets and labels.
 pub(super) fn build_dashboard_actions_sync<C>(
     context: &C,
     request: Option<&Request>,
@@ -186,6 +190,7 @@ pub fn dashboard_search_query_value(request: Option<&Request>) -> crate::command
     })
 }
 
+/// Resolve the dashboard search form action target from a route name or request path.
 fn search_action(
     request: Option<&Request>,
     route: &str,
@@ -211,6 +216,7 @@ pub fn dashboard_search_action<E: Send + 'static, R: Send + Sync + 'static>(
     effect_sync! { body: move || search_action(request.as_ref(), &route, route_path.as_ref()) }
 }
 
+/// Synchronously build resource-specific dashboard search state from definition and query inputs.
 pub(super) fn resource_dashboard_search_vm_sync<C>(
     context: &C,
     request: Option<&Request>,

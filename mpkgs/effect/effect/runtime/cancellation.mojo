@@ -2,9 +2,10 @@
 from std.atomic import Atomic, Ordering
 from std.builtin._coroutine import AnyCoroutine, _suspend_async
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
-from std.sys import size_of
+from std.sys import size_of, align_of
 from ..core.capture import UnsafeAuditedCapture
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     SharedSlot,
@@ -17,6 +18,7 @@ from ..memory.storage import (
     MemoryUsage,
     _checked_add,
     _checked_mul,
+    _validate_alignment,
 )
 from ..memory.buffer import PreparedValues
 from .wake import _RunWake, _schedule_resume
@@ -842,12 +844,26 @@ struct PreparedCancellationBank(Movable, UnsafeAuditedCapture):
         pass  # Only fixed cancellation metadata and owning generation links.
 
     @staticmethod
+    def detached_partition_alignment() -> Int:
+        return max(
+            CACHE_LINE_ALIGNMENT,
+            max(align_of[_State](), align_of[_Observer]()),
+        )
+
+    @staticmethod
     def detached_storage_bytes(
-        nodes: Int, listeners: Int
+        nodes: Int,
+        listeners: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Int:
-        var states = Partition[_State](nodes, size_of[_State]()).storage_bytes()
+        _validate_alignment(
+            alignment, max(align_of[_State](), align_of[_Observer]())
+        )
+        var states = Partition[_State](
+            nodes, size_of[_State](), alignment
+        ).storage_bytes()
         var observers = Partition[_Observer](
-            listeners, size_of[_Observer]()
+            listeners, size_of[_Observer](), alignment
         ).storage_bytes()
         return _checked_add(states, _checked_mul(nodes, observers))
 
@@ -881,17 +897,23 @@ struct PreparedCancellationBank(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def _prepare_nodes(
-        plan: MemoryPlan, nodes: Int, listeners: Int, linked: Bool
+        plan: MemoryPlan,
+        nodes: Int,
+        listeners: Int,
+        linked: Bool,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
-        _ = Self.detached_storage_bytes(nodes, listeners)
-        var region = plan.partition(Partition[_State](nodes, size_of[_State]()))
+        _ = Self.detached_storage_bytes(nodes, listeners, alignment)
+        var region = plan.partition(
+            Partition[_State](nodes, size_of[_State](), alignment)
+        )
 
         def factory(
             index: Int,
-        ) raises MemoryError {plan, listeners, linked} -> _State:
+        ) raises MemoryError {plan, listeners, linked, alignment} -> _State:
             _ = index
             var observer_region = plan.partition(
-                Partition[_Observer](listeners, size_of[_Observer]())
+                Partition[_Observer](listeners, size_of[_Observer](), alignment)
             )
 
             def observer_factory(slot: Int) raises MemoryError -> _Observer:
@@ -908,9 +930,12 @@ struct PreparedCancellationBank(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def prepare_detached(
-        plan: MemoryPlan, nodes: Int, listeners: Int
+        plan: MemoryPlan,
+        nodes: Int,
+        listeners: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
-        return Self._prepare_nodes(plan, nodes, listeners, False)
+        return Self._prepare_nodes(plan, nodes, listeners, False, alignment)
 
     @staticmethod
     def prepare(

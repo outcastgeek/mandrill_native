@@ -22,7 +22,13 @@ from .queue_types import (
 from .memory import _equal
 from .queue_store import PersistedQueueStore, QueueRequest, QueueResponse
 from ..runtime.poll import PendingOperation, RunContext
-from ..core.outcome import Outcome, FailureReason, Defect, Refusal
+from ..core.outcome import (
+    Outcome,
+    FailureReason,
+    Defect,
+    Refusal,
+    LibraryDefect,
+)
 from ..memory.storage import PreparedMemory, SharedSlot, MemoryError
 from ..memory.buffer import PreparedValues
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
@@ -646,9 +652,7 @@ struct MemoryQueueOperation[capacity: Int](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect(5111, "volatile queue operation abandoned")
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def poll(
         mut self, mut context: RunContext

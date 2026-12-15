@@ -10,30 +10,31 @@ use identity_rs::identity::StoreError;
 
 /// Select the native category without disclosing query text, bindings or keys.
 /// Commit uncertainty remains uncertainty even when cleanup also failed.
-pub(crate) fn sql_category(error: &SqlError) -> StoreError {
+pub(super) fn sql_category(error: &SqlError) -> StoreError {
     match error {
-        SqlError::CommitOutcomeUnknown(_) => StoreError::CommitOutcomeUnknown,
+        SqlError::CommitOutcomeUnknown(_)
+        | SqlError::Migration {
+            uncertain: true, ..
+        } => StoreError::CommitOutcomeUnknown,
         SqlError::ReplicaNotAuthoritative => StoreError::UnsupportedTopology,
         SqlError::Cleanup { primary, cleanup } => primary
             .as_deref()
-            .map(sql_category)
-            .unwrap_or_else(|| sql_category(cleanup)),
-        SqlError::Migration {
-            uncertain: true, ..
-        } => StoreError::CommitOutcomeUnknown,
+            .map_or_else(|| sql_category(cleanup), sql_category),
         SqlError::Provider(error) => provider_category(error),
-        SqlError::Binding(error) => {
-            if let Some(error) = error.downcast_ref::<NativeCommandFailure>() {
-                error.category.clone()
-            } else if let Some(error) = error.downcast_ref::<ProviderFailure>() {
-                provider_category(error.0.as_ref())
-            } else {
-                error
-                    .downcast_ref::<StoreError>()
-                    .cloned()
-                    .unwrap_or(StoreError::CorruptStoredData)
-            }
-        }
+        SqlError::Binding(error) => error.downcast_ref::<NativeCommandFailure>().map_or_else(
+            || {
+                error.downcast_ref::<ProviderFailure>().map_or_else(
+                    || {
+                        error
+                            .downcast_ref::<StoreError>()
+                            .cloned()
+                            .unwrap_or(StoreError::CorruptStoredData)
+                    },
+                    |error| provider_category(error.0.as_ref()),
+                )
+            },
+            |error| error.category.clone(),
+        ),
         SqlError::RowAbsent => StoreError::NotFound,
         SqlError::Decode(_) => StoreError::CorruptStoredData,
         SqlError::Memory(_)
@@ -52,9 +53,9 @@ pub(crate) fn sql_category(error: &SqlError) -> StoreError {
     }
 }
 
-/// Map only stable SQLx/Turso error codes. Message matching would risk secret
+/// Map only stable `SQLx`/Turso error codes. Message matching would risk secret
 /// disclosure and would turn provider wording into an authentication policy.
-pub(crate) fn provider_category(error: impl std::borrow::Borrow<sqlx::Error>) -> StoreError {
+pub(super) fn provider_category(error: impl std::borrow::Borrow<sqlx::Error>) -> StoreError {
     match error.borrow() {
         sqlx::Error::RowNotFound => StoreError::NotFound,
         sqlx::Error::PoolTimedOut => StoreError::Timeout,
@@ -82,19 +83,17 @@ pub(crate) fn provider_category(error: impl std::borrow::Borrow<sqlx::Error>) ->
         | sqlx::Error::Migrate(_)
         | sqlx::Error::InvalidSavePointStatement
         | sqlx::Error::BeginFailed
-        | sqlx::Error::ConfigFile(_) => StoreError::BackendUnavailable,
-        // SQLx's public error enum is non-exhaustive; future native categories
-        // remain unavailable until this boundary classifies them explicitly.
-        _ => StoreError::BackendUnavailable,
+        | sqlx::Error::ConfigFile(_)
+        | _ => StoreError::BackendUnavailable,
     }
 }
 
 /// Shared ownership retains a provider diagnostic while a native trait returns
 /// only its stable category. This contains no copied bindings or credential data.
 #[derive(Clone)]
-pub(crate) struct ProviderFailure(
+pub(super) struct ProviderFailure(
     #[doc = "Original provider diagnostic retained without copying credential bindings."]
-    pub(crate) std::sync::Arc<sqlx::Error>,
+    pub(super) std::sync::Arc<sqlx::Error>,
 );
 impl std::fmt::Debug for ProviderFailure {
     /// Omit provider wording and binding values from ordinary Debug output.
@@ -129,11 +128,11 @@ impl From<ProviderFailure> for SqlError {
 
 /// Native category and its original operation-local provider diagnostic.
 #[derive(Debug)]
-pub(crate) struct NativeCommandFailure {
+pub(super) struct NativeCommandFailure {
     /// Category selected by the native store's actual operation semantics.
-    pub(crate) category: StoreError,
+    pub(super) category: StoreError,
     /// Original failure, retained until the outer native invocation settles.
-    pub(crate) provider: Option<ProviderFailure>,
+    pub(super) provider: Option<ProviderFailure>,
 }
 impl std::fmt::Display for NativeCommandFailure {
     /// Expose only the stable native category in public error formatting.
@@ -151,6 +150,6 @@ impl std::error::Error for NativeCommandFailure {
 /// Preserve a native command rejection through SQL's rollback path. The boxed
 /// error is invocation-local and is recovered by `sql_category`; it is neither
 /// a binding error exposed to clients nor a second error/interpreter channel.
-pub(crate) fn command_error(error: StoreError) -> SqlError {
+pub(super) fn command_error(error: StoreError) -> SqlError {
     SqlError::Binding(Box::new(error))
 }

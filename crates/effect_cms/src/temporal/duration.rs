@@ -19,21 +19,59 @@
 //! `semana`, days/`jour`/`día`, hours/`hr`/`heure`/`hora` and minutes/`min`/`minuto`,
 //! with fractional-unit rounding and the allowed separators
 //! (`,`, `+`, `;`, `/`, `and`, `et`, `y`, `e`). Structured parts are nonnegative
-//! integers, minutes are `0..=59`, and the value must be a multiple of the step; the
-//! step default (`1`) and the maximum default (`0`, meaning unlimited) apply, and no
-//! additional limit is invented.
+//! integers, minutes are `0..=59`, and the value must be a multiple of the strictly
+//! positive step; non-positive steps or negative maxima return [`DurationPolicyError`].
+//! A maximum of `0` denotes no upper limit, and no additional limit is invented.
+
+use std::fmt;
+use std::num::NonZeroU64;
 
 use crate::temporal::translate::TemporalContext;
 
-/// The default step in minutes.
-pub const DEFAULT_STEP_MINUTES: i64 = 1;
+/// Typed error raised when duration policy parameters are invalid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DurationPolicyError {
+    /// Step granularity in minutes was zero or negative.
+    NonPositiveStepMinutes {
+        /// Supplied step granularity in minutes.
+        step_minutes: i64,
+    },
+    /// Maximum duration bound in minutes was negative.
+    NegativeMaxMinutes {
+        /// Supplied maximum duration bound in minutes.
+        max_minutes: i64,
+    },
+}
 
-/// The default maximum in minutes; `0` means unlimited.
-pub const DEFAULT_MAX_MINUTES: i64 = 0;
+impl fmt::Display for DurationPolicyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonPositiveStepMinutes { step_minutes } => {
+                write!(
+                    formatter,
+                    "step_minutes must be positive, got {step_minutes}"
+                )
+            }
+            Self::NegativeMaxMinutes { max_minutes } => {
+                write!(
+                    formatter,
+                    "max_minutes must be non-negative, got {max_minutes}"
+                )
+            }
+        }
+    }
+}
 
+impl std::error::Error for DurationPolicyError {}
+
+/// Number of minutes in one hour.
 const MINUTES_PER_HOUR: u16 = 60;
+/// Number of minutes in one 24-hour day.
 const MINUTES_PER_DAY: u16 = 24 * MINUTES_PER_HOUR;
+/// Number of minutes in one 7-day week.
 const MINUTES_PER_WEEK: u16 = 7 * MINUTES_PER_DAY;
+/// Exact number of duration breakdown units (weeks, days, hours, minutes).
+const DURATION_PART_COUNT: usize = 4;
 
 /// A parsed duration value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -367,12 +405,14 @@ pub fn parse_duration_minutes(value: &str) -> Option<i64> {
     parsed.valid.then_some(parsed.minutes)
 }
 
-/// Normalize a minute count against the maximum.
-fn normalize_minutes(minutes: i64, max_minutes: i64) -> (String, i64, bool) {
+/// Normalize a minute count against an optional positive maximum bound.
+fn normalize_minutes(minutes: i64, max_minutes: Option<NonZeroU64>) -> (String, i64, bool) {
     if minutes <= 0 {
         return (String::new(), 0, true);
     }
-    if max_minutes > 0 && minutes > max_minutes {
+    if let Some(limit) = max_minutes
+        && u64::try_from(minutes).is_ok_and(|value| value > limit.get())
+    {
         return (String::new(), 0, false);
     }
     (minutes.to_string(), minutes, true)
@@ -386,19 +426,18 @@ pub fn normalize_duration_value(value: &str) -> Option<String> {
         return Some(String::new());
     }
     let minutes = parse_duration_minutes(trimmed)?;
-    let (canonical, _minutes, ok) = normalize_minutes(minutes, DEFAULT_MAX_MINUTES);
+    let (canonical, _minutes, ok) = normalize_minutes(minutes, None);
     ok.then_some(canonical)
 }
 
-/// Canonical minutes from structured weeks/days/hours/minutes.
-#[must_use]
-pub fn canonical_minutes_from_structured_parts(
+/// Compute canonical minutes from structured parts under a validated positive step and optional max.
+fn structured_parts_minutes(
     weeks: &str,
     days: &str,
     hours: &str,
     minutes: &str,
-    step_minutes: i64,
-    max_minutes: i64,
+    step: NonZeroU64,
+    max_minutes: Option<NonZeroU64>,
 ) -> (String, i64, bool) {
     let weeks_text = weeks.trim();
     let days_text = days.trim();
@@ -430,13 +469,7 @@ pub fn canonical_minutes_from_structured_parts(
     if minutes >= i64::from(MINUTES_PER_HOUR) {
         return (String::new(), 0, false);
     }
-
-    let step = if step_minutes <= 0 {
-        DEFAULT_STEP_MINUTES
-    } else {
-        step_minutes
-    };
-    if minutes % step != 0 {
+    if !u64::try_from(minutes).is_ok_and(|value| value.is_multiple_of(step.get())) {
         return (String::new(), 0, false);
     }
 
@@ -446,14 +479,45 @@ pub fn canonical_minutes_from_structured_parts(
     normalize_minutes(total, max_minutes)
 }
 
+/// Canonical minutes from structured weeks/days/hours/minutes.
+///
+/// # Errors
+///
+/// Returns [`DurationPolicyError::NonPositiveStepMinutes`] when `step_minutes <= 0` or
+/// [`DurationPolicyError::NegativeMaxMinutes`] when `max_minutes < 0`. A `max_minutes` of `0`
+/// denotes no upper limit.
+pub fn canonical_minutes_from_structured_parts(
+    weeks: &str,
+    days: &str,
+    hours: &str,
+    minutes: &str,
+    step_minutes: i64,
+    max_minutes: i64,
+) -> Result<(String, i64, bool), DurationPolicyError> {
+    let step = u64::try_from(step_minutes)
+        .ok()
+        .and_then(NonZeroU64::new)
+        .ok_or(DurationPolicyError::NonPositiveStepMinutes { step_minutes })?;
+    let max_value = u64::try_from(max_minutes)
+        .map_err(|_| DurationPolicyError::NegativeMaxMinutes { max_minutes })?;
+    let max = NonZeroU64::new(max_value);
+    Ok(structured_parts_minutes(
+        weeks, days, hours, minutes, step, max,
+    ))
+}
+
 /// Canonical minutes from hours and minutes.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`DurationPolicyError::NonPositiveStepMinutes`] when `step_minutes <= 0` or
+/// [`DurationPolicyError::NegativeMaxMinutes`] when `max_minutes < 0`.
 pub fn canonical_minutes_from_parts(
     hours: &str,
     minutes: &str,
     step_minutes: i64,
     max_minutes: i64,
-) -> (String, i64, bool) {
+) -> Result<(String, i64, bool), DurationPolicyError> {
     canonical_minutes_from_structured_parts("", "", hours, minutes, step_minutes, max_minutes)
 }
 
@@ -483,7 +547,7 @@ fn localized_duration_parts<C: TemporalContext + ?Sized>(ctx: &C, minutes: i64) 
         return Vec::new();
     }
     let parts = breakdown_duration(minutes);
-    let mut localized = Vec::with_capacity(4);
+    let mut localized = Vec::with_capacity(DURATION_PART_COUNT);
     let mut append = |value: i64, singular: &str, plural: &str| {
         if value <= 0 {
             return;
@@ -560,14 +624,8 @@ pub fn normalize_duration_form_values(
     }
 
     if !weeks.is_empty() || !days.is_empty() || !hours.is_empty() || !minutes.is_empty() {
-        let (canonical, _total, ok) = canonical_minutes_from_structured_parts(
-            weeks,
-            days,
-            hours,
-            minutes,
-            DEFAULT_STEP_MINUTES,
-            DEFAULT_MAX_MINUTES,
-        );
+        let (canonical, _total, ok) =
+            structured_parts_minutes(weeks, days, hours, minutes, NonZeroU64::MIN, None);
         return if ok {
             (canonical, true)
         } else {

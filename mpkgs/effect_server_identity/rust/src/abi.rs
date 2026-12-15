@@ -1,0 +1,607 @@
+//! C-ABI structs, status codes, policy/capability bitmasks, and error mapping for
+//! `effect_server_identity_bridge`.
+//!
+//! Every `#[repr(C)]` struct matches `include/effect_server_identity_bridge.h` and
+//! `effect_server_identity/ffi.mojo` 1-for-1 with zero implicit padding.
+
+use effect::memory::MemoryError;
+use effect_server_identity::{CapabilityName, IdentityError};
+use mojo_effect_bridge::abi::{MojoRegionUsage, MojoSlice};
+use std::ffi::c_void;
+
+// ---------------------------------------------------------------------------
+// Policy & Capability Bitmasks (mirrored in Mojo `config.mojo`)
+// ---------------------------------------------------------------------------
+
+/// Enable cookie session policy (`POL_COOKIES`).
+pub const POL_COOKIES: u32 = 1 << 0;
+/// Enable bearer token policy (`POL_BEARER`).
+pub const POL_BEARER: u32 = 1 << 1;
+/// Enable WebAuthn passkeys policy (`POL_PASSKEYS`).
+pub const POL_PASSKEYS: u32 = 1 << 2;
+/// Enable browser origin/CSRF protection policy (`POL_BROWSER_CSRF`).
+pub const POL_BROWSER_CSRF: u32 = 1 << 3;
+/// Enable multi-factor authentication policy (`POL_MFA`).
+pub const POL_MFA: u32 = 1 << 4;
+
+/// Enable password registration and sign-in capability (`CAP_PASSWORD`).
+pub const CAP_PASSWORD: u32 = 1 << 0;
+/// Enable administrative account/role query and mutation capability (`CAP_ADMIN`).
+pub const CAP_ADMIN: u32 = 1 << 1;
+/// Enable external identity provider capability (`CAP_EXTERNAL`).
+pub const CAP_EXTERNAL: u32 = 1 << 2;
+/// Enable server-stored session capability (`CAP_SESSIONS`).
+pub const CAP_SESSIONS: u32 = 1 << 3;
+/// Enable consent and preference storage capability (`CAP_CONSENT`).
+pub const CAP_CONSENT: u32 = 1 << 4;
+/// Enable dynamic data-protection key-ring capability (`CAP_KEYRING`).
+pub const CAP_KEYRING: u32 = 1 << 5;
+/// Enable email/phone contact verification capability (`CAP_CONTACT`).
+pub const CAP_CONTACT: u32 = 1 << 6;
+/// Enable atomic account snapshot capability (`CAP_SNAPSHOTS`).
+pub const CAP_SNAPSHOTS: u32 = 1 << 7;
+/// Enable durable delivery/notification/job request capability (`CAP_REQUESTS`).
+pub const CAP_REQUESTS: u32 = 1 << 8;
+
+/// Cookie `SameSite=Strict` discriminant.
+pub const COOKIE_SAMESITE_STRICT: u8 = 0;
+/// Cookie `SameSite=Lax` discriminant.
+pub const COOKIE_SAMESITE_LAX: u8 = 1;
+/// Cookie `SameSite=None` discriminant.
+pub const COOKIE_SAMESITE_NONE: u8 = 2;
+
+/// `LoginOutcome` unset discriminant.
+pub const LOGIN_OUTCOME_NONE: u8 = 0;
+/// `LoginOutcome::Completed` discriminant.
+pub const LOGIN_OUTCOME_COMPLETED: u8 = 1;
+/// `LoginOutcome::Pending` discriminant.
+pub const LOGIN_OUTCOME_PENDING: u8 = 2;
+/// `LoginOutcome::Rejected` discriminant.
+pub const LOGIN_OUTCOME_REJECTED: u8 = 3;
+
+/// `CookieAuthentication::Missing` discriminant.
+pub const COOKIE_AUTH_MISSING: u8 = 0;
+/// `CookieAuthentication::Authenticated` discriminant.
+pub const COOKIE_AUTH_AUTHENTICATED: u8 = 1;
+/// `CookieAuthentication::Rejected` discriminant.
+pub const COOKIE_AUTH_REJECTED: u8 = 2;
+
+/// `PermissionTarget::Account` discriminant.
+pub const PERM_TARGET_ACCOUNT: u8 = 0;
+/// `PermissionTarget::Role` discriminant.
+pub const PERM_TARGET_ROLE: u8 = 1;
+/// `PermissionTarget::Accounts` discriminant.
+pub const PERM_TARGET_ACCOUNTS: u8 = 2;
+/// `PermissionTarget::Roles` discriminant.
+pub const PERM_TARGET_ROLES: u8 = 3;
+/// `PermissionTarget::Application` discriminant.
+pub const PERM_TARGET_APPLICATION: u8 = 4;
+
+/// `PermissionOperation::AccountsRead` discriminant.
+pub const PERM_OP_ACCOUNTS_READ: u8 = 0;
+/// `PermissionOperation::AccountMutation` discriminant.
+pub const PERM_OP_ACCOUNT_MUTATION: u8 = 1;
+/// `PermissionOperation::MembershipAdd` discriminant.
+pub const PERM_OP_MEMBERSHIP_ADD: u8 = 2;
+/// `PermissionOperation::MembershipRemove` discriminant.
+pub const PERM_OP_MEMBERSHIP_REMOVE: u8 = 3;
+/// `PermissionOperation::RolesRead` discriminant.
+pub const PERM_OP_ROLES_READ: u8 = 4;
+/// `PermissionOperation::RoleCreate` discriminant.
+pub const PERM_OP_ROLE_CREATE: u8 = 5;
+/// `PermissionOperation::RoleRename` discriminant.
+pub const PERM_OP_ROLE_RENAME: u8 = 6;
+/// `PermissionOperation::RoleDelete` discriminant.
+pub const PERM_OP_ROLE_DELETE: u8 = 7;
+/// `PermissionOperation::RoleClaimAdd` discriminant.
+pub const PERM_OP_ROLE_CLAIM_ADD: u8 = 8;
+/// `PermissionOperation::RoleClaimRemove` discriminant.
+pub const PERM_OP_ROLE_CLAIM_REMOVE: u8 = 9;
+/// `PermissionOperation::Application` discriminant.
+pub const PERM_OP_APPLICATION: u8 = 10;
+
+pub use mojo_effect_bridge::allocator::extension_id_fnv1a;
+
+/// Exact extension ID matching `asgi.EXT_IDENTITY_GRANT = extension_id("effect.identity.grant")`.
+pub const EXT_IDENTITY_GRANT: u64 = extension_id_fnv1a(b"effect.identity.grant");
+
+/// Stable C-ABI status codes across `effect_server_identity_bridge`.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdentityStatus {
+    Ok = 0,
+    Pending = 1,
+    Invalid = 2,
+    Configuration = 3,
+    AdmissionFull = 4,
+    AdmissionClosed = 5,
+    MemoryNoSlot = 6,
+    MemoryTooLarge = 7,
+    MemoryBudget = 8,
+    MemoryClosed = 9,
+    MemoryBusy = 10,
+    MissingCapability = 11,
+    MissingPolicy = 12,
+    WrongConfiguration = 13,
+    Unauthorized = 14,
+    StaleGrant = 15,
+    NativeRejected = 16,
+    StoreFailed = 17,
+    SqlFailed = 18,
+    PolicyRejected = 19,
+    RecordFailed = 20,
+    RecordBound = 21,
+    RecordConflict = 22,
+    InputFailed = 23,
+    BearerFailed = 24,
+    TicketFailed = 25,
+    TokenFailed = 26,
+    UnsupportedFeature = 27,
+    Cancelled = 28,
+    Defect = 29,
+}
+
+impl IdentityStatus {
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    #[must_use]
+    pub const fn from_memory(err: MemoryError) -> Self {
+        match err {
+            MemoryError::NoSlot
+            | MemoryError::CapacityExceeded { .. }
+            | MemoryError::CollectionReservationFailed
+            | MemoryError::OwnerLimit => Self::MemoryNoSlot,
+            MemoryError::ValueTooLarge { .. } | MemoryError::ArithmeticOverflow => {
+                Self::MemoryTooLarge
+            }
+            MemoryError::BudgetExceeded { .. }
+            | MemoryError::Exhausted { .. }
+            | MemoryError::BackingAllocationFailed
+            | MemoryError::BackingExceedsBudget { .. } => Self::MemoryBudget,
+            MemoryError::Closed | MemoryError::Sealed | MemoryError::PreparedOnly => {
+                Self::MemoryClosed
+            }
+            MemoryError::Busy => Self::MemoryBusy,
+            MemoryError::InvalidLayout
+            | MemoryError::UnknownRegion(_)
+            | MemoryError::DuplicateRegion(_)
+            | MemoryError::UnsupportedAlignment { .. }
+            | MemoryError::NotSealed
+            | MemoryError::InvalidUtf8Boundary
+            | MemoryError::InvalidRange
+            | MemoryError::MissingRuntimeStorage
+            | MemoryError::UnsupportedRunContract
+            | MemoryError::ConstructionAlreadyBound
+            | MemoryError::ConstructionUnbound
+            | MemoryError::ConstructionDuplicateKey(_)
+            | MemoryError::ConstructionMissingKey(_)
+            | MemoryError::ConstructionTypeMismatch(_)
+            | MemoryError::ConstructionAlreadyClaimed(_)
+            | MemoryError::ControlPoolAlias => Self::Invalid,
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn from_identity_error(err: &IdentityError) -> (Self, u16) {
+        match err {
+            IdentityError::Configuration(_) => (Self::Configuration, 400),
+            IdentityError::Admission(adm) => match adm {
+                effect::PreparedAdmissionError::Memory(mem) => (Self::from_memory(*mem), 503),
+                effect::PreparedAdmissionError::Admission(
+                    effect::AdmissionError::Full | effect::AdmissionError::Overflow,
+                ) => (Self::AdmissionFull, 503),
+                effect::PreparedAdmissionError::Admission(effect::AdmissionError::Closed) => {
+                    (Self::AdmissionClosed, 503)
+                }
+            },
+            IdentityError::MissingCapability(_) => (Self::MissingCapability, 501),
+            IdentityError::MissingPolicy(_) => (Self::MissingPolicy, 501),
+            IdentityError::WrongConfiguration => (Self::WrongConfiguration, 403),
+            IdentityError::Unauthorized => (Self::Unauthorized, 401),
+            IdentityError::StaleGrant => (Self::StaleGrant, 401),
+            IdentityError::Native(_) => (Self::NativeRejected, 400),
+            IdentityError::Store(_) => (Self::StoreFailed, 500),
+            #[cfg(feature = "sqlx-turso")]
+            IdentityError::Sql(_) => (Self::SqlFailed, 500),
+            IdentityError::Policy(code) => (Self::PolicyRejected, code.as_u16()),
+            #[cfg(feature = "sqlx-turso")]
+            IdentityError::Record(rec) => match rec.as_ref() {
+                effect_server_identity::store::records::RecordError::Bound => {
+                    (Self::RecordBound, 413)
+                }
+                effect_server_identity::store::records::RecordError::Conflict => {
+                    (Self::RecordConflict, 409)
+                }
+                effect_server_identity::store::records::RecordError::WrongConfiguration => {
+                    (Self::WrongConfiguration, 403)
+                }
+                effect_server_identity::store::records::RecordError::Corrupt
+                | effect_server_identity::store::records::RecordError::Codec(_)
+                | effect_server_identity::store::records::RecordError::Sql(_) => {
+                    (Self::RecordFailed, 500)
+                }
+            },
+            IdentityError::Input(_) => (Self::InputFailed, 400),
+            IdentityError::Bearer(_) => (Self::BearerFailed, 401),
+            IdentityError::Ticket(_) => (Self::TicketFailed, 401),
+            IdentityError::Token(_) => (Self::TokenFailed, 401),
+        }
+    }
+
+    #[must_use]
+    pub const fn capability_code(name: CapabilityName) -> u16 {
+        match name {
+            CapabilityName::Accounts => 1,
+            CapabilityName::Sessions => 2,
+            CapabilityName::Keys => 3,
+            CapabilityName::Roles => 4,
+            CapabilityName::Permissions => 5,
+            CapabilityName::Challenges => 6,
+            CapabilityName::Queries => 7,
+            CapabilityName::Audit => 8,
+            CapabilityName::Consent => 9,
+            CapabilityName::Delivery => 10,
+            CapabilityName::Notifications => 11,
+            CapabilityName::Jobs => 12,
+            CapabilityName::PersonalData => 13,
+            CapabilityName::NativeUserQueries => 14,
+            CapabilityName::NativeRoleQueries => 15,
+        }
+    }
+}
+
+/// Consumer-supplied Identity workload capacities (zero library defaults).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityCapacities {
+    /// Maximum concurrently admitted Identity workflows.
+    pub workflow_admission: u32,
+    /// Maximum concurrent password-hashing workers (`<= max_blocking_threads` when nonzero).
+    pub password_workers: u32,
+    /// Maximum retained password-manager permits in `PreparedIdentityCrypto`.
+    pub password_managers: u32,
+    /// Optional consumer blocking-thread ceiling (`0` disables cross-check).
+    pub max_blocking_threads: u32,
+    /// Maximum concurrent store invocations in `PreparedIdentityInvocations`.
+    pub invocations: u32,
+    /// Maximum security records retained per concurrent invocation lane.
+    pub security_records_per_invocation: u32,
+    /// Maximum encoded byte capacity per security record buffer.
+    pub security_record_bytes: u32,
+    /// Maximum concurrent private record buffer leases.
+    pub record_operations: u32,
+    /// Maximum byte capacity per private record buffer.
+    pub record_bytes: u32,
+    /// Maximum pending passkey/account token challenges retained concurrently.
+    pub challenge_capacity: u32,
+    /// Maximum byte capacity per projected `EXT_IDENTITY_GRANT` ASGI scope payload buffer (`>= 32`).
+    pub scope_payload_bytes: u32,
+    /// Maximum regional `Text` scratch byte capacity per concurrent workflow in `REGION_ID_META`.
+    pub result_text_bytes: u32,
+    /// Bounded opaque grant slots budgeted per admitted lane (`workflow_admission + invocations`).
+    pub grants_per_admitted_lane: u32,
+}
+
+/// Consumer-supplied 6-partition byte budget inside consumer's dedicated `Region[IdentitySegment]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentitySegmentBudget {
+    pub total_segment_bytes: usize,
+    pub alignment: usize,
+    pub meta_bytes: usize,
+    pub admission_bytes: usize,
+    pub crypto_bytes: usize,
+    pub invocations_bytes: usize,
+    pub security_records_bytes: usize,
+    pub records_bytes: usize,
+}
+
+impl IdentitySegmentBudget {
+    #[must_use]
+    pub const fn sub_partition_sum(&self) -> Option<usize> {
+        let Some(s1) = self.meta_bytes.checked_add(self.admission_bytes) else {
+            return None;
+        };
+        let Some(s2) = s1.checked_add(self.crypto_bytes) else {
+            return None;
+        };
+        let Some(s3) = s2.checked_add(self.invocations_bytes) else {
+            return None;
+        };
+        let Some(s4) = s3.checked_add(self.security_records_bytes) else {
+            return None;
+        };
+        s4.checked_add(self.records_bytes)
+    }
+}
+
+/// Exact checked minimum physical byte floors reported by `effect_identity_query_demand`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdentityDemand {
+    pub required_alignment: usize,
+    pub min_total_segment_bytes: usize,
+    pub min_meta_bytes: usize,
+    pub min_admission_bytes: usize,
+    pub min_crypto_bytes: usize,
+    pub min_invocations_bytes: usize,
+    pub min_security_records_bytes: usize,
+    pub min_records_bytes: usize,
+}
+
+/// Live per-partition memory report across all 6 disjoint Identity partitions.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdentityMemoryReport {
+    pub committed_bytes: usize,
+    pub root_control_bytes: usize,
+    pub partition_storage_bytes: usize,
+    pub meta: MojoRegionUsage,
+    pub admission: MojoRegionUsage,
+    pub crypto: MojoRegionUsage,
+    pub invocations: MojoRegionUsage,
+    pub security_records: MojoRegionUsage,
+    pub records: MojoRegionUsage,
+}
+
+/// Consumer-selected Identity service configuration passed at creation time.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityConfig {
+    pub self_lifetime_secs: i64,
+    pub recent_lifetime_secs: i64,
+    pub session_lifetime_secs: u64,
+    pub bearer_lifetime_secs: u64,
+    pub cookie_header_limit_bytes: usize,
+    pub bearer_header_limit_bytes: usize,
+    pub password_hash_iterations: u32,
+    pub enabled_policies: u32,
+    pub enabled_capabilities: u32,
+    pub cookie_same_site: u8,
+    pub cookie_secure: u8,
+    pub cookie_http_only: u8,
+    pub cookie_allow_refresh: u8,
+    pub auth_scheme: MojoSlice,
+    pub cookie_name: MojoSlice,
+    pub trusted_origin: MojoSlice,
+    pub initial_keyring_xml: MojoSlice,
+    pub passkey_rp_id: MojoSlice,
+    pub passkey_rp_name: MojoSlice,
+    pub passkey_origin: MojoSlice,
+    pub external_shared_secret: MojoSlice,
+    pub key_repo_owner: MojoSlice,
+}
+
+/// Unified asynchronous operation outcome returned by `effect_identity_op_poll`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityOpOutcome {
+    pub status: i32,
+    pub http_status: u16,
+    pub outcome_kind: u8,
+    pub bool_val: u8,
+    pub primary_grant_id: u64,
+    pub secondary_grant_id: u64,
+    pub tertiary_grant_id: u64,
+    pub user_id: [u8; 16],
+    pub record_id: [u8; 16],
+    pub result_handle: *mut c_void,
+    pub aux_u64: u64,
+}
+
+// SAFETY: `result_handle` is either null or a uniquely owned regional `IdentityResultBuf` raw
+// pointer allocated via `regional_into_raw` and transferred once via `IdentityOpHandle::poll`.
+unsafe impl Send for IdentityOpOutcome {}
+
+impl IdentityOpOutcome {
+    #[must_use]
+    pub const fn pending() -> Self {
+        Self {
+            status: IdentityStatus::Pending.as_i32(),
+            http_status: 0,
+            outcome_kind: 0,
+            bool_val: 0,
+            primary_grant_id: 0,
+            secondary_grant_id: 0,
+            tertiary_grant_id: 0,
+            user_id: [0; 16],
+            record_id: [0; 16],
+            result_handle: core::ptr::null_mut(),
+            aux_u64: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn ok() -> Self {
+        Self {
+            status: IdentityStatus::Ok.as_i32(),
+            http_status: 200,
+            outcome_kind: 0,
+            bool_val: 0,
+            primary_grant_id: 0,
+            secondary_grant_id: 0,
+            tertiary_grant_id: 0,
+            user_id: [0; 16],
+            record_id: [0; 16],
+            result_handle: core::ptr::null_mut(),
+            aux_u64: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn err(status: IdentityStatus, http_status: u16) -> Self {
+        Self {
+            status: status.as_i32(),
+            http_status,
+            outcome_kind: 0,
+            bool_val: 0,
+            primary_grant_id: 0,
+            secondary_grant_id: 0,
+            tertiary_grant_id: 0,
+            user_id: [0; 16],
+            record_id: [0; 16],
+            result_handle: core::ptr::null_mut(),
+            aux_u64: 0,
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn from_identity_error(err: &IdentityError) -> Self {
+        let (st, code) = IdentityStatus::from_identity_error(err);
+        Self::err(st, code)
+    }
+}
+
+/// One path-prefix protection rule attached to `IdentityAsgiHook`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityProtectedRoute {
+    pub path_prefix: MojoSlice,
+    pub required_role: MojoSlice,
+    pub required_permission: MojoSlice,
+    pub require_auth: u8,
+    pub require_csrf: u8,
+    pub pad: [u8; 6],
+}
+
+/// Configuration for attaching `IdentityAsgiHook` to `AsgiExtensionList`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityAsgiHookConfig {
+    pub enable_cookie_auth: u8,
+    pub enable_bearer_auth: u8,
+    pub enforce_global_csrf_on_unsafe: u8,
+    pub pad: [u8; 5],
+    pub routes: *const IdentityProtectedRoute,
+    pub route_count: usize,
+}
+
+/// One HTTP header pair passed across C-ABI (e.g. for `authenticate_cookie`, `issue_antiforgery`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityHeaderPair {
+    pub name: MojoSlice,
+    pub value: MojoSlice,
+}
+
+/// Static layout locks checked at Rust compile time (mirrored by Mojo `comptime assert`).
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<IdentityCapacities>() == 52);
+    assert!(align_of::<IdentityCapacities>() == 4);
+    assert!(offset_of!(IdentityCapacities, workflow_admission) == 0);
+    assert!(offset_of!(IdentityCapacities, password_workers) == 4);
+    assert!(offset_of!(IdentityCapacities, password_managers) == 8);
+    assert!(offset_of!(IdentityCapacities, max_blocking_threads) == 12);
+    assert!(offset_of!(IdentityCapacities, invocations) == 16);
+    assert!(offset_of!(IdentityCapacities, security_records_per_invocation) == 20);
+    assert!(offset_of!(IdentityCapacities, security_record_bytes) == 24);
+    assert!(offset_of!(IdentityCapacities, record_operations) == 28);
+    assert!(offset_of!(IdentityCapacities, record_bytes) == 32);
+    assert!(offset_of!(IdentityCapacities, challenge_capacity) == 36);
+    assert!(offset_of!(IdentityCapacities, scope_payload_bytes) == 40);
+    assert!(offset_of!(IdentityCapacities, result_text_bytes) == 44);
+    assert!(offset_of!(IdentityCapacities, grants_per_admitted_lane) == 48);
+
+    assert!(size_of::<IdentitySegmentBudget>() == 64);
+    assert!(align_of::<IdentitySegmentBudget>() == 8);
+    assert!(offset_of!(IdentitySegmentBudget, total_segment_bytes) == 0);
+    assert!(offset_of!(IdentitySegmentBudget, alignment) == 8);
+    assert!(offset_of!(IdentitySegmentBudget, meta_bytes) == 16);
+    assert!(offset_of!(IdentitySegmentBudget, admission_bytes) == 24);
+    assert!(offset_of!(IdentitySegmentBudget, crypto_bytes) == 32);
+    assert!(offset_of!(IdentitySegmentBudget, invocations_bytes) == 40);
+    assert!(offset_of!(IdentitySegmentBudget, security_records_bytes) == 48);
+    assert!(offset_of!(IdentitySegmentBudget, records_bytes) == 56);
+
+    assert!(size_of::<IdentityDemand>() == 64);
+    assert!(align_of::<IdentityDemand>() == 8);
+    assert!(offset_of!(IdentityDemand, required_alignment) == 0);
+    assert!(offset_of!(IdentityDemand, min_total_segment_bytes) == 8);
+    assert!(offset_of!(IdentityDemand, min_meta_bytes) == 16);
+    assert!(offset_of!(IdentityDemand, min_admission_bytes) == 24);
+    assert!(offset_of!(IdentityDemand, min_crypto_bytes) == 32);
+    assert!(offset_of!(IdentityDemand, min_invocations_bytes) == 40);
+    assert!(offset_of!(IdentityDemand, min_security_records_bytes) == 48);
+    assert!(offset_of!(IdentityDemand, min_records_bytes) == 56);
+
+    assert!(size_of::<IdentityMemoryReport>() == 216);
+    assert!(align_of::<IdentityMemoryReport>() == 8);
+    assert!(offset_of!(IdentityMemoryReport, committed_bytes) == 0);
+    assert!(offset_of!(IdentityMemoryReport, root_control_bytes) == 8);
+    assert!(offset_of!(IdentityMemoryReport, partition_storage_bytes) == 16);
+    assert!(offset_of!(IdentityMemoryReport, meta) == 24);
+    assert!(offset_of!(IdentityMemoryReport, admission) == 56);
+    assert!(offset_of!(IdentityMemoryReport, crypto) == 88);
+    assert!(offset_of!(IdentityMemoryReport, invocations) == 120);
+    assert!(offset_of!(IdentityMemoryReport, security_records) == 152);
+    assert!(offset_of!(IdentityMemoryReport, records) == 184);
+
+    assert!(size_of::<IdentityConfig>() == 208);
+    assert!(align_of::<IdentityConfig>() == 8);
+    assert!(offset_of!(IdentityConfig, self_lifetime_secs) == 0);
+    assert!(offset_of!(IdentityConfig, recent_lifetime_secs) == 8);
+    assert!(offset_of!(IdentityConfig, session_lifetime_secs) == 16);
+    assert!(offset_of!(IdentityConfig, bearer_lifetime_secs) == 24);
+    assert!(offset_of!(IdentityConfig, cookie_header_limit_bytes) == 32);
+    assert!(offset_of!(IdentityConfig, bearer_header_limit_bytes) == 40);
+    assert!(offset_of!(IdentityConfig, password_hash_iterations) == 48);
+    assert!(offset_of!(IdentityConfig, enabled_policies) == 52);
+    assert!(offset_of!(IdentityConfig, enabled_capabilities) == 56);
+    assert!(offset_of!(IdentityConfig, cookie_same_site) == 60);
+    assert!(offset_of!(IdentityConfig, cookie_secure) == 61);
+    assert!(offset_of!(IdentityConfig, cookie_http_only) == 62);
+    assert!(offset_of!(IdentityConfig, cookie_allow_refresh) == 63);
+    assert!(offset_of!(IdentityConfig, auth_scheme) == 64);
+    assert!(offset_of!(IdentityConfig, cookie_name) == 80);
+    assert!(offset_of!(IdentityConfig, trusted_origin) == 96);
+    assert!(offset_of!(IdentityConfig, initial_keyring_xml) == 112);
+    assert!(offset_of!(IdentityConfig, passkey_rp_id) == 128);
+    assert!(offset_of!(IdentityConfig, passkey_rp_name) == 144);
+    assert!(offset_of!(IdentityConfig, passkey_origin) == 160);
+    assert!(offset_of!(IdentityConfig, external_shared_secret) == 176);
+    assert!(offset_of!(IdentityConfig, key_repo_owner) == 192);
+
+    assert!(size_of::<IdentityOpOutcome>() == 80);
+    assert!(align_of::<IdentityOpOutcome>() == 8);
+    assert!(offset_of!(IdentityOpOutcome, status) == 0);
+    assert!(offset_of!(IdentityOpOutcome, http_status) == 4);
+    assert!(offset_of!(IdentityOpOutcome, outcome_kind) == 6);
+    assert!(offset_of!(IdentityOpOutcome, bool_val) == 7);
+    assert!(offset_of!(IdentityOpOutcome, primary_grant_id) == 8);
+    assert!(offset_of!(IdentityOpOutcome, secondary_grant_id) == 16);
+    assert!(offset_of!(IdentityOpOutcome, tertiary_grant_id) == 24);
+    assert!(offset_of!(IdentityOpOutcome, user_id) == 32);
+    assert!(offset_of!(IdentityOpOutcome, record_id) == 48);
+    assert!(offset_of!(IdentityOpOutcome, result_handle) == 64);
+    assert!(offset_of!(IdentityOpOutcome, aux_u64) == 72);
+
+    assert!(size_of::<IdentityProtectedRoute>() == 56);
+    assert!(align_of::<IdentityProtectedRoute>() == 8);
+    assert!(offset_of!(IdentityProtectedRoute, path_prefix) == 0);
+    assert!(offset_of!(IdentityProtectedRoute, required_role) == 16);
+    assert!(offset_of!(IdentityProtectedRoute, required_permission) == 32);
+    assert!(offset_of!(IdentityProtectedRoute, require_auth) == 48);
+    assert!(offset_of!(IdentityProtectedRoute, require_csrf) == 49);
+    assert!(offset_of!(IdentityProtectedRoute, pad) == 50);
+
+    assert!(size_of::<IdentityAsgiHookConfig>() == 24);
+    assert!(align_of::<IdentityAsgiHookConfig>() == 8);
+    assert!(offset_of!(IdentityAsgiHookConfig, enable_cookie_auth) == 0);
+    assert!(offset_of!(IdentityAsgiHookConfig, enable_bearer_auth) == 1);
+    assert!(offset_of!(IdentityAsgiHookConfig, enforce_global_csrf_on_unsafe) == 2);
+    assert!(offset_of!(IdentityAsgiHookConfig, pad) == 3);
+    assert!(offset_of!(IdentityAsgiHookConfig, routes) == 8);
+    assert!(offset_of!(IdentityAsgiHookConfig, route_count) == 16);
+
+    assert!(size_of::<IdentityHeaderPair>() == 32);
+    assert!(align_of::<IdentityHeaderPair>() == 8);
+    assert!(offset_of!(IdentityHeaderPair, name) == 0);
+    assert!(offset_of!(IdentityHeaderPair, value) == 16);
+};

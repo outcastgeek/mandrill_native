@@ -1,0 +1,27 @@
+[workspace]
+name = "effect_otel"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
+
+# Thin delegating manifest: reuses the workspace root Pixi environment (Mojo 1.3 + Zig 0.17).
+[tasks]
+package-deps = { cmd = "pixi run --manifest-path pixi.toml package effect && pixi run --manifest-path pixi.toml package asgi && pixi run --manifest-path pixi.toml package effect_tracing", cwd = "../..", description = "Precompile upstream dist/mojo/{effect,asgi,effect_tracing}.mojoc" }
+package = { cmd = "pixi run --manifest-path pixi.toml package effect_otel", cwd = "../..", depends-on = ["package-deps"], description = "Precompile portable dist/mojo/effect_otel.mojoc" }
+build-rust-backend = { cmd = "pixi run --manifest-path ../../pixi.toml zig build effect-otel-backend -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], description = "Compile the host target's standalone Rust effect_otel_bridge archive" }
+build-asgi-bundle = { cmd = "pixi run --manifest-path ../../pixi.toml zig build effect-otel-asgi-bundle -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], description = "Compile the deduplicated ASGI+OTel Rust staticlib bundle" }
+
+check-sources = { cmd = "pixi run --manifest-path ../../pixi.toml zig build check-sources -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Compile all positive effect_otel Mojo test sources" }
+check-negative = { cmd = "pixi run --manifest-path ../../pixi.toml zig build check-negative -j4", depends-on = ["package"], description = "Verify compile-fail negative tests exit 1 under Mojo 1.3" }
+build-unit-tests = { cmd = "pixi run --manifest-path ../../pixi.toml zig build build-unit-tests -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Build runnable Mojo effect_otel standalone and ASGI unit test binaries" }
+build-unit-tests-release = { cmd = "pixi run --manifest-path ../../pixi.toml zig build build-unit-tests -j4 -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast Mojo effect_otel test binaries" }
+test-mojo-standalone = { cmd = "./zig-out/bin/test_otel_runtime", depends-on = ["build-unit-tests-release"], description = "Run compiled Mojo effect_otel standalone runtime test binary" }
+test-mojo-asgi = { cmd = "./zig-out/bin/test_otel_asgi", depends-on = ["build-unit-tests-release"], description = "Run compiled Mojo effect_otel live ASGI integration test binary" }
+
+test-rust-clippy = { cmd = "cargo clippy --offline --manifest-path mpkgs/effect_otel/rust/Cargo.toml --all-targets -- -D warnings && cargo clippy --offline --manifest-path mpkgs/effect_otel/rust/Cargo.toml --features server --all-targets -- -D warnings", cwd = "../..", description = "Run strict clippy on effect-otel-mojo-bridge (default and server features)" }
+test-rust = { cmd = "cargo test --offline --manifest-path mpkgs/effect_otel/rust/Cargo.toml && cargo test --offline --manifest-path mpkgs/effect_otel/rust/Cargo.toml --features server", cwd = "../..", description = "Run Rust bridge unit and ASGI integration tests (dev)" }
+test-rust-release = { cmd = "cargo test --release --offline --manifest-path mpkgs/effect_otel/rust/Cargo.toml && cargo test --release --offline --manifest-path mpkgs/effect_otel/rust/Cargo.toml --features server", cwd = "../..", description = "Run Rust bridge unit and ASGI integration tests (release)" }
+
+fmt = { cmd = "cargo fmt --manifest-path mpkgs/effect_otel/rust/Cargo.toml && pixi run --manifest-path pixi.toml mojo format mpkgs/effect_otel", cwd = "../..", description = "Format Rust and Mojo sources" }
+fmt-check = { cmd = "cargo fmt --manifest-path mpkgs/effect_otel/rust/Cargo.toml --check", cwd = "../..", description = "Verify Rust formatting" }
+check = { depends-on = ["check-sources", "check-negative", "test-rust-clippy"], description = "Run compile-only Mojo checks, negative tests, and Rust clippy" }
+test = { depends-on = ["check", "test-rust-release", "test-mojo-standalone", "test-mojo-asgi"], description = "Run complete effect_otel verification suite" }

@@ -628,9 +628,7 @@ struct MemoryProjectionOperation[S: Movable & Deinitable, capacity: Int](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect(5130, "projection store operation abandoned")
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         pass
@@ -704,9 +702,7 @@ struct _ProjectionCall[P: AtomicProjectionStore](
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(
-            Defect(5130, "projection store operation abandoned")
-        )
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def request_interrupt(mut self):
         if case .some(ref operation) = self.operation:

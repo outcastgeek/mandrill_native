@@ -18,6 +18,7 @@
 //! forged or replayed stage cannot be constructed through the public contract.
 
 use std::collections::BTreeMap;
+/// Exercise the JSON escape repair and fence trimming helpers.
 #[cfg(test)]
 mod parser_tests;
 use std::num::NonZeroUsize;
@@ -48,10 +49,15 @@ where
     T: Send + 'static,
     R: Send + Sync + 'static,
 {
+    /// Trimmed authoring scope.
     scope: InputBytes,
+    /// Normalized source language.
     source: InputBytes,
+    /// Normalized deduplicated target languages excluding the source language.
     targets: Vec<InputBytes>,
+    /// Shared normalized non-blank fields.
     fields: SharedList<AuthoringTranslationField>,
+    /// Optional consumer translator callback.
     translator: Option<AuthoringTranslator<T, R>>,
 }
 
@@ -103,6 +109,7 @@ pub fn normalize_authoring_fields(
     normalized
 }
 
+/// Stream normalized non-blank fields to the caller-supplied sink.
 pub(super) fn write_normalized_fields<E>(
     fields: &[AuthoringTranslationField],
     mut write: impl FnMut(AuthoringTranslationField) -> Result<(), E>,
@@ -142,6 +149,7 @@ pub fn authoring_field_format_map(
 /// The provider fields response.
 #[derive(Default, Deserialize)]
 struct AuthoringTranslationFieldsResponse {
+    /// Optional translated field values keyed by field name.
     #[serde(default)]
     fields: Option<BTreeMap<InputBytes, InputBytes>>,
 }
@@ -221,13 +229,14 @@ fn invalid_json_escape_positions(data: &[u8]) -> impl Iterator<Item = usize> + '
     })
 }
 
+/// Duplicate unrecognized backslash escapes in JSON string tokens with exact output capacity.
 fn fix_invalid_json_escapes(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let mut positions = invalid_json_escape_positions(data);
-    let Some(first) = positions.next() else {
+    let extra = invalid_json_escape_positions(data).count();
+    if extra == 0 {
         return std::borrow::Cow::Borrowed(data);
-    };
-    let mut result = Vec::with_capacity(data.len().saturating_add(64));
-    let mut positions = std::iter::once(first).chain(positions).peekable();
+    }
+    let mut result = Vec::with_capacity(data.len().saturating_add(extra));
+    let mut positions = invalid_json_escape_positions(data).peekable();
     for (index, byte) in data.iter().enumerate() {
         if positions.peek().is_some_and(|invalid| *invalid == index) {
             result.push(b'\\');
@@ -238,9 +247,18 @@ fn fix_invalid_json_escapes(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(result)
 }
 
+/// Error raised while repairing or decoding translated fields in a prepared buffer.
 pub(super) enum PreparedFieldParseError {
-    Memory(effect::memory::MemoryError),
-    Json(serde_json::Error),
+    /// Prepared repair buffer refused capacity or range access.
+    Memory(
+        /// Memory error from the prepared repair buffer.
+        effect::memory::MemoryError,
+    ),
+    /// Repaired provider output was not valid JSON.
+    Json(
+        /// Original JSON decoding error.
+        serde_json::Error,
+    ),
 }
 
 /// The provider path reserves this repair buffer before its HTTP acquisition.
@@ -282,13 +300,17 @@ pub(super) fn parse_authoring_translation_fields_prepared(
     Ok(response.fields.unwrap_or_default())
 }
 
+/// Retained construction storage and scoped execution for concurrent translation targets.
 struct TranslationScopeAuthority<T: Send + 'static, R: Send + Sync + 'static> {
+    /// Effect construction storage funded by the caller.
     storage: effect::EffectConstruction<R, AuthoringTranslationError<T>>,
+    /// Prepared scoped execution for target concurrency and deadlines.
     execution: effect::PreparedScopedExecution<AuthoringTranslationError<T>>,
 }
 
 /// Caller-selected scope rows and construction storage for the collection and target deadlines.
 pub struct AuthoringTranslationScopes<T: Send + 'static, R: Send + Sync + 'static> {
+    /// Captured scope authority or deferred clone admission failure.
     authority: Result<
         effect::memory::SharedFrameValue<TranslationScopeAuthority<T, R>>,
         effect::memory::MemoryError,
@@ -325,7 +347,7 @@ impl<T: Send + 'static, R: Send + Sync + 'static> Clone for AuthoringTranslation
     }
 }
 
-/// Translate one field set for one target under the supplied deadline.
+/// Translate one field set for one target under the required positive deadline.
 fn translate_one<T, R>(
     scopes: &TranslationScopeAuthority<T, R>,
     translator: Option<AuthoringTranslator<T, R>>,
@@ -337,8 +359,14 @@ where
     T: Send + 'static,
     R: HasClock + HasTaskSpawner + Send + Sync + 'static,
 {
+    if timeout.is_zero() {
+        return effect::effect_fail! {
+            storage: &scopes.storage,
+            error: AuthoringTranslationError::InvalidTimeout,
+        };
+    }
     let Some(translator) = translator else {
-        return effect_sync! { once; body: move || None };
+        return effect_sync! { once; storage: &scopes.storage, body: move || None, };
     };
     let program = effect::effect! {
         storage: &scopes.storage;
@@ -350,9 +378,6 @@ where
             map: AuthoringTranslationError::<T>::Translator,
         }?
     };
-    if timeout.is_zero() {
-        return program;
-    }
     effect_timeout! {
         storage: &scopes.storage,
         execution: &scopes.execution,
@@ -362,10 +387,10 @@ where
     }
 }
 
-/// Translate one field set with the source's optional per-call deadline.
+/// Translate one field set with the required positive per-call deadline.
 ///
 /// An absent translator keeps the source's `(nil, nil)` result: the effect succeeds
-/// with no result. A zero duration performs the call without a deadline.
+/// with no result. A zero duration fails with [`AuthoringTranslationError::InvalidTimeout`].
 pub fn translate_authoring_fields_with_timeout<T, R>(
     scopes: &AuthoringTranslationScopes<T, R>,
     request: &Request,
@@ -378,18 +403,17 @@ where
     R: HasClock + HasTaskSpawner + Send + Sync + 'static,
 {
     match &scopes.authority {
-        Ok(authority) => translate_one(
-            authority.value(),
-            translator,
+        Ok(authority) => {
+            let scope_ref = authority.value();
             match request.try_clone() {
-                Ok(request) => request,
-                Err(error) => {
-                    return effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(error)), };
-                }
-            },
-            input,
-            timeout,
-        ),
+                Ok(request) => translate_one(scope_ref, translator, request, input, timeout),
+                Err(error) => effect::effect_from_result! {
+                    once;
+                    storage: &scope_ref.storage,
+                    result: Err(AuthoringTranslationError::Memory(error)),
+                },
+            }
+        }
         Err(error) => {
             effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(*error)), }
         }
@@ -398,10 +422,11 @@ where
 
 /// Build one translation signal patch.
 ///
-/// A request with no source language, no target languages or no fields produces the
-/// no-op status patch. Otherwise each target is translated concurrently; the ready
-/// patch carries the done status, the cleared submit-error signals and every
-/// returned field's value/format/has-content signals.
+/// A zero timeout fails with [`AuthoringTranslationError::InvalidTimeout`]. A request
+/// with no source language, no target languages or no fields produces the no-op status
+/// patch. Otherwise each target is translated concurrently; the ready patch carries the
+/// done status, the cleared submit-error signals and every returned field's
+/// value/format/has-content signals.
 pub fn build_authoring_translation_patch<T, R>(
     scopes: &AuthoringTranslationScopes<T, R>,
     request: &Request,
@@ -414,6 +439,19 @@ where
     T: Send + 'static,
     R: HasClock + HasTaskSpawner + Send + Sync + 'static,
 {
+    let scopes_handle = match &scopes.authority {
+        Ok(scopes) => scopes,
+        Err(error) => {
+            return effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(*error)), };
+        }
+    };
+    let scope_ref = scopes_handle.value();
+    if timeout.is_zero() {
+        return effect::effect_fail! {
+            storage: &scope_ref.storage,
+            error: AuthoringTranslationError::InvalidTimeout,
+        };
+    }
     let translation_request: &AuthoringTranslationRequest =
         std::borrow::Borrow::borrow(&translation_request);
     let input = normalize_translation(
@@ -421,16 +459,25 @@ where
         options.normalize_language.as_deref(),
         translator,
     );
-    if input.source.is_empty() || input.targets.is_empty() || input.fields.is_empty() {
+    let Some(concurrency) = NonZeroUsize::new(input.targets.len()) else {
         let patch =
             authoring_translation_status_patch(&options.signals, &options.ready_status_text);
-        return effect_sync! { once; body: move || patch };
+        return effect_sync! { once; storage: &scope_ref.storage, body: move || patch, };
+    };
+    if input.source.is_empty() || input.fields.is_empty() {
+        let patch =
+            authoring_translation_status_patch(&options.signals, &options.ready_status_text);
+        return effect_sync! { once; storage: &scope_ref.storage, body: move || patch, };
     }
 
     let request = match request.try_clone() {
         Ok(request) => request,
         Err(error) => {
-            return effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(error)), };
+            return effect::effect_from_result! {
+                once;
+                storage: &scope_ref.storage,
+                result: Err(AuthoringTranslationError::Memory(error)),
+            };
         }
     };
     let NormalizedTranslation {
@@ -441,25 +488,19 @@ where
         translator,
     } = input;
     let field_formats = fields.with(authoring_field_format_map);
-    let concurrency = NonZeroUsize::new(targets.len()).unwrap_or(NonZeroUsize::MIN);
-    let scopes = match &scopes.authority {
-        Ok(scopes) => scopes,
-        Err(error) => {
-            return effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(*error)), };
-        }
-    };
-    let targets_scopes = match scopes.try_clone() {
+    let targets_scopes = match scopes_handle.try_clone() {
         Ok(retained) => retained,
         Err(error) => {
             return effect::effect_from_result! {
-                once; storage: &scopes.value().storage, result: Err(AuthoringTranslationError::Memory(error)),
+                once;
+                storage: &scope_ref.storage,
+                result: Err(AuthoringTranslationError::Memory(error)),
             };
         }
     };
-    let scopes = scopes.value();
     let program = effect_for_each_concurrent! {
-        storage: &scopes.storage,
-        execution: &scopes.execution,
+        storage: &scope_ref.storage,
+        execution: &scope_ref.execution,
         concurrency: concurrency,
         values: targets,
         body: move |target: &InputBytes| {
@@ -469,10 +510,19 @@ where
                 target_language: target.clone(),
                 fields: fields.clone(),
             };
-            translate_one(targets_scopes.value(), translator.clone(), match request.try_clone() { Ok(request) => request, Err(error) => return effect::effect_from_result! { once; result: Err(AuthoringTranslationError::Memory(error)), } }, input, timeout)
+            let target_scope = targets_scopes.value();
+            match request.try_clone() {
+                Ok(request) => translate_one(target_scope, translator.clone(), request, input, timeout),
+                Err(error) => effect::effect_from_result! {
+                    once;
+                    storage: &target_scope.storage,
+                    result: Err(AuthoringTranslationError::Memory(error)),
+                },
+            }
         },
     };
     effect_map! {
+        storage: &scope_ref.storage,
         program: program,
         map: move |results| ready_patch(&options, &field_formats, &results),
     }
@@ -553,9 +603,7 @@ fn ready_patch(
                     TranslationSignalValue::Text(crate::byte_text::encoding_text(
                         field_formats
                             .get(&normalized_field_name)
-                            .cloned()
-                            .unwrap_or_default()
-                            .as_bytes(),
+                            .map_or(&[][..], InputBytes::as_bytes),
                     )),
                 );
             }

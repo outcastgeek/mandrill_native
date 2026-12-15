@@ -166,6 +166,19 @@ pub struct HttpHeadersMemory {
     cells: SlotPool<'static, Cell>,
 }
 impl HttpHeadersMemory {
+    /// Checked regional storage demand for `capacity`, excluding allocator headers and alignment padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the header tables or byte cells cannot be sized.
+    pub fn storage_bytes(capacity: HttpHeadersCapacity) -> Result<Bytes, MemoryError> {
+        let bytes_per_entry =
+            Bytes::new(capacity.key_bytes).checked_add(Bytes::new(capacity.value_bytes))?;
+        let per_table = FixedVector::<'_, Entry>::storage_bytes(capacity.headers)?
+            .checked_add(FixedVector::<'_, usize>::storage_bytes(capacity.headers)?)?
+            .checked_add(bytes_per_entry.checked_mul(capacity.headers)?)?;
+        SlotPool::<Cell>::storage_bytes(capacity.tables)?
+            .checked_add(per_table.checked_mul(capacity.tables)?)
+    }
     /// # Errors
     /// Returns regional allocation or pool preparation errors for the selected table and field capacities.
     pub fn prepare(

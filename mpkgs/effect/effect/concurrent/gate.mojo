@@ -1,6 +1,6 @@
 """An exclusive prepared gate built on weighted FIFO semaphore ownership."""
 
-from ..memory.storage import MemoryError, PreparedMemory
+from ..memory.storage import MemoryError, PreparedMemory, CACHE_LINE_ALIGNMENT
 from .semaphore import (
     PositiveWeight,
     PreparedSemaphore,
@@ -42,13 +42,15 @@ struct PreparedGate(Movable):
 
     @staticmethod
     def preparation_bytes(
-        waiters: Int, alignment: Int = 64
+        waiters: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         return PreparedSemaphore.preparation_bytes(waiters, alignment)
 
     @staticmethod
     def prepare(
-        memory: PreparedMemory, waiters: Int, alignment: Int = 64
+        memory: PreparedMemory,
+        waiters: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises SemaphoreError -> Self:
         var semaphore = PreparedSemaphore.prepare(
             memory, PositiveWeight(1), 1, waiters, alignment

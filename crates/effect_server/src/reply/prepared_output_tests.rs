@@ -55,9 +55,12 @@ fn negotiation_quality_and_parameters_keep_protocol_validation() -> Result<(), S
         HeaderValue::from_static(r#"TEXT/PLAIN;PrOfIlE="a;b";ChArSeT="utf-8""#),
     );
     let accepted = preferences(&headers, http::header::ACCEPT)?;
-    assert_eq!(accepted[0].parameters.len(), 2);
+    let first = accepted
+        .first()
+        .ok_or_else(|| ServerError::Invalid("missing accepted preference".into()))?;
+    assert_eq!(first.parameters.len(), 2);
     assert!(
-        accepted[0]
+        first
             .parameters
             .iter()
             .all(|parameter| parameters.matches_parameter(parameter))
@@ -273,14 +276,14 @@ fn writer<R: Send + Sync + 'static>() -> Result<
         &queue_cleanup,
         &panics,
     )?;
-    let cleanup = Arc::new(PreparedCleanupConfig::new(
+    let cleanup = PreparedCleanupConfig::new(
         PreparedCleanupPool::<ServerError>::prepare(&memory, region, 16, 4)?,
         memory.frames(
             region,
             16,
             PreparedCleanupPool::<ServerError>::frame_layout(),
         )?,
-    ));
+    );
     let completion = crate::BodyCompletion::new(effect::Cancellation::try_new()?);
     let (body, writer, _, _) = crate::body::prepared_channel(
         policy,
@@ -288,7 +291,8 @@ fn writer<R: Send + Sync + 'static>() -> Result<
         BodySignal::Ordinary(completion),
         channels.reserve()?,
         cleanup,
-    );
+        None,
+    )?;
     Ok((body, writer, memory))
 }
 
@@ -323,7 +327,7 @@ struct NoBlocking;
 impl effect::HasBlockingExecutor for NoBlocking {
     type Executor = effect_tokio::TokioBlocking;
     fn blocking_executor(&self) -> &Self::Executor {
-        panic!("missing storage reached the blocking provider")
+        std::panic::resume_unwind(Box::new("missing storage reached the blocking provider"))
     }
 }
 impl HasServerError for NoBlocking {
@@ -339,8 +343,8 @@ async fn prepared_json_without_native_pool_never_invokes_the_codec()
     let (_body, writer, memory) = writer::<NoBlocking>()?;
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
-    let codec = effect::codec! { pure; ast: effect::SchemaAst::opaque(), decode: |_: &effect::JsonValue| Ok(()), encode: |_: &()| Ok(effect::JsonValue::Null), }
-        .with_writer(move |_, output| { observed.fetch_add(1, Ordering::Relaxed); output.null() });
+    let codec = effect::codec! { pure; ast: effect::SchemaAst::opaque(), decode: |_: &effect::JsonValue| Ok(()), encode: |(): &()| Ok(effect::JsonValue::Null), }
+        .with_writer(move |(), output| { observed.fetch_add(1, Ordering::Relaxed); output.null() });
     let codec = JsonWriterCodec::require(codec)?;
     let reply: Reply<ServerError, NoBlocking> = crate::reply! { json_codec(codec, (), effect::JsonWriterPolicy { bytes: NonZeroUsize::MIN.saturating_add(63), depth: NonZeroUsize::MIN }) };
     let ReplyBody::Program(program) = reply.body else {

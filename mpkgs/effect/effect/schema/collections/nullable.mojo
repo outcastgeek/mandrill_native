@@ -24,7 +24,7 @@ from ...encoding.bytes import PreparedBytes
 from ...memory.storage import PreparedMemory, MemoryError
 from ...memory.buffer import PreparedValues
 from std.builtin.rebind import rebind_var, rebind
-from ._context import retain_context, descended, json_policy, unbounded_policy
+from ._context import retain_context, descended, json_policy
 
 
 struct NullableCodec[
@@ -50,7 +50,7 @@ struct NullableCodec[
         var element: Self.C,
         output: PreparedJsonParserPool,
         memory: PreparedMemory,
-        policy: Optional[ParsePolicy] = None,
+        policy: ParsePolicy,
     ) raises SchemaIssue:
         var selected: Optional[PreparedJsonParserPool] = None
         comptime if Self.managed:
@@ -61,19 +61,22 @@ struct NullableCodec[
         self = Self._new(element^, selected^, memory, policy)
 
     def __init__(
-        out self, var element: Self.C, memory: PreparedMemory
+        out self,
+        var element: Self.C,
+        memory: PreparedMemory,
+        policy: ParsePolicy,
     ) raises SchemaIssue:
         comptime assert (
             not Self.managed
         ), "prepared nullable requires selected document pool"
-        self = Self._new(element^, None, memory, None)
+        self = Self._new(element^, None, memory, policy)
 
     @staticmethod
     def _new(
         var element: Self.C,
         var output: Optional[PreparedJsonParserPool],
         memory: PreparedMemory,
-        policy: Optional[ParsePolicy],
+        policy: ParsePolicy,
     ) raises SchemaIssue -> Self:
         comptime assert (
             Self.C.Encoded == JsonValue
@@ -93,7 +96,7 @@ struct NullableCodec[
             element=element^,
             output=output^,
             memory=selected^,
-            policy=policy.value() if policy else unbounded_policy(),
+            policy=policy,
             ast=ast^,
         )
 
@@ -279,17 +282,20 @@ struct NullableCodec[
 def nullable[
     C: ReusablePureCodec & HasSchemaAst
 ](
-    var element: C, output: PreparedJsonParserPool, memory: PreparedMemory
+    var element: C,
+    output: PreparedJsonParserPool,
+    memory: PreparedMemory,
+    policy: ParsePolicy,
 ) raises SchemaIssue -> NullableCodec[C]:
-    return NullableCodec[C](element^, memory)
+    return NullableCodec[C](element^, memory, policy)
 
 
 def json_nullable[
     C: ReusablePureCodec & HasSchemaAst
-](var element: C, memory: PreparedMemory) raises SchemaIssue -> NullableCodec[
-    C
-]:
-    return NullableCodec[C](element^, memory)
+](
+    var element: C, memory: PreparedMemory, policy: ParsePolicy
+) raises SchemaIssue -> NullableCodec[C]:
+    return NullableCodec[C](element^, memory, policy)
 
 
 def json_prepared_nullable[

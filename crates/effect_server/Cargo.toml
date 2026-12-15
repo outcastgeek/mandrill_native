@@ -37,6 +37,7 @@ effect-otel = { path = "../effect_otel", features = ["server"] }
 effect-tokio = { path = "../effect_tokio" }
 opentelemetry = { workspace = true, features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "logs", "testing"] }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

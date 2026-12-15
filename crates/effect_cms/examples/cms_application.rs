@@ -16,6 +16,7 @@ use effect::{
 use effect_cms::definitions::{ResourceDefinition, ResourceDisplayDefinition, ResourceKind};
 use effect_cms::rendering::RenderingError;
 use effect_cms::resourcepages::ResourcePageRenderer;
+use effect_cms::validation::ActionFormPolicy;
 use effect_cms::{DefinitionServiceSetOptions, cms};
 use effect_server::native::axum::body::Body;
 use effect_server::{
@@ -70,15 +71,21 @@ struct CatalogueEnv {
 
 fn catalogue() -> Endpoint<PageError, CatalogueEnv> {
     let kind = ResourceKind::new("article");
-    let mut options = DefinitionServiceSetOptions::new(ByteFormPolicy {
-        body: BodyLimit::new(NonZeroUsize::MIN.saturating_add(4_095)),
-        fields: NonZeroUsize::MIN.saturating_add(31),
-        values: ByteFieldBounds {
-            count: NonZeroUsize::MIN.saturating_add(15),
-            bytes: NonZeroUsize::MIN.saturating_add(1_023),
+    let mut options = DefinitionServiceSetOptions::new(
+        ActionFormPolicy {
+            urlencoded: ByteFormPolicy {
+                body: BodyLimit::new(NonZeroUsize::MIN.saturating_add(4_095)),
+                fields: NonZeroUsize::MIN.saturating_add(31),
+                values: ByteFieldBounds {
+                    count: NonZeroUsize::MIN.saturating_add(15),
+                    bytes: NonZeroUsize::MIN.saturating_add(1_023),
+                },
+            },
+            query_segments: NonZeroUsize::MIN.saturating_add(15),
+            body_segments: NonZeroUsize::MIN.saturating_add(31),
         },
-    });
-    options.default_page_size = 20;
+        NonZeroUsize::MIN.saturating_add(19),
+    );
     options.definitions.push(ResourceDefinition {
         kind: kind.clone(),
         display: ResourceDisplayDefinition {
@@ -88,7 +95,9 @@ fn catalogue() -> Endpoint<PageError, CatalogueEnv> {
         ..Default::default()
     });
     let services = cms! { definition_services; options: options, };
-    let renderer = ResourcePageRenderer::new(Default::default());
+    let renderer = ResourcePageRenderer::new(
+        effect_cms::resourcepages::ResourcePageRendererOptions::default(),
+    );
     endpoint! {
         effect: cms! { definition_list_reply; renderer: renderer, services: &services, kind: &kind, },
     }
@@ -103,7 +112,7 @@ fn render_failure(_: PageError) -> Effect<Reply<PageError, CatalogueEnv>, PageEr
     }
 }
 
-fn native_failure(error: ServerError) -> PageError {
+const fn native_failure(error: ServerError) -> PageError {
     RenderingError::Consumer(CatalogueFailure::Server(error))
 }
 
@@ -126,7 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let root = Arc::new(CatalogueEnv {
         providers,
-        request: Request::from_native(http::Request::new(Body::empty()), Cancellation::try_new()?),
+        request: Request::from_native(http::Request::new(Body::empty()), Cancellation::try_new()?)?,
     });
     let routes = router! { get("/articles", catalogue()); }?;
     let policy = server! {
@@ -143,10 +152,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let routes = routes.clone();
             effect_sync! { once; body: move || routes, }
         },
-        environment: |_, request: Request| service! {
-            env: move |root: &CatalogueEnv| Arc::new(CatalogueEnv {
-                providers: Arc::clone(&root.providers), request: request.clone(),
-            }),
+        environment: |_, request: Request| effect! {
+            let request = request.try_clone();
+            let request = effect_from_result! {
+                once;
+                result: request.map_err(|error| {
+                    RenderingError::Consumer(CatalogueFailure::Web(WebError::Memory(error)))
+                }),
+            }?;
+            let providers = service! {
+                env: |root: &CatalogueEnv| Arc::clone(&root.providers),
+            }?;
+            Arc::new(CatalogueEnv { providers, request })
         },
         listen: ([127, 0, 0, 1], 0).into(),
         protocols: HttpProtocols::Http1,
@@ -171,9 +188,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let outcome =
         runtime.block_on(execution.run_cancellable_with_frames(Arc::clone(&root), control.frames));
-    runtime.block_on(root.providers.tasks.stop().wait())?;
+    runtime.block_on(root.providers.tasks.stop()?.wait())?;
     match outcome {
         Exit::Success(()) => Ok(()),
-        other => Err(format!("catalogue host: {other:?}").into()),
+        other
+        @ (Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => {
+            Err(format!("catalogue host: {other:?}").into())
+        }
     }
 }

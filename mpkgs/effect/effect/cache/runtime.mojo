@@ -1596,15 +1596,22 @@ def _join_entry[
     if cancel:
         _ = entry._unsafe_mut_pointer()[].cancellation.request()
     var receipt: Optional[CacheLoadReservation[K, A, E]] = None
-    var task = create_task(_cooperative_join_entry(entry, receipt))
-    _ = task.wait()
+    var cell = entry._unsafe_mut_pointer()
+    var loaned: Bool
+    with BlockingScopedLock(cell[].gate):
+        loaned = cell[].load_checked_out
+        if not loaned and cell[].load:
+            receipt = cell[].load.take()
+            cell[].load_checked_out = True
+    if loaned:
+        var task = create_task(_cooperative_join_entry(entry, receipt))
+        _ = task.wait()
     if receipt:
         if cancel:
             receipt.value().cancel()
         # The checkout helper has returned: native join runs on this explicit
         # synchronous caller, never inside that helper's async poll loop.
         receipt.value().join()
-        var cell = entry._unsafe_mut_pointer()
         with BlockingScopedLock(cell[].gate):
             cell[].load_checked_out = False
         _ = receipt.take()

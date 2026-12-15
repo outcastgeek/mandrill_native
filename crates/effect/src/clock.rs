@@ -1,5 +1,6 @@
 //! Injectable monotonic clocks and deterministic test time.
 
+use crate::cancellation::OwnedCancellationWait;
 use crate::internal::destruction::MetadataLock;
 use crate::internal::runtime::{self, Finish, Step};
 use crate::internal::runtime_storage::FutureReservation;
@@ -7,7 +8,8 @@ use crate::internal::waiting::{Position, Waiting};
 use crate::memory::{FramePool, MemoryError, RuntimeFrame, SharedFrameValue};
 use crate::{Cancellation, Defect, Effect, Exit, LibraryDefect, effect_fail};
 use futures_util::task::AtomicWaker;
-use std::future::{Future, poll_fn};
+use std::alloc::Layout;
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{
@@ -761,6 +763,117 @@ impl TestClock {
         drop(removed);
     }
 }
+impl TestClock {
+    /// Exact frame layout of the sleep future reserved in caller frames by `TestClock::sleep`.
+    #[must_use]
+    pub const fn sleep_frame_layout() -> Layout {
+        Layout::new::<TestClockSleepFuture>()
+    }
+
+    /// Exact frame layouts reserved in caller frames by one non-zero `TestClock::sleep` call:
+    /// `[acknowledgement, sleeper, sleep_future]`.
+    #[must_use]
+    pub const fn sleep_frame_layouts() -> [Layout; 3] {
+        [
+            Layout::new::<Acknowledgement>(),
+            Layout::new::<Sleeper>(),
+            Self::sleep_frame_layout(),
+        ]
+    }
+}
+
+/// Named future state for `TestClock::sleep` without an unnameable async block.
+enum TestClockSleepState {
+    Init {
+        clock: TestClock,
+        duration: Duration,
+        cancellation: Cancellation,
+        sleeper: SharedFrameValue<Sleeper>,
+        registered: SharedFrameValue<Sleeper>,
+        observer: OwnedCancellationWait,
+    },
+    Waiting {
+        guard: SleepRegistration,
+        cancellation: Cancellation,
+        observer: OwnedCancellationWait,
+    },
+    Done,
+}
+
+/// Named future stored directly in caller frames by `TestClock::sleep`.
+struct TestClockSleepFuture(TestClockSleepState);
+
+impl Future for TestClockSleepFuture {
+    type Output = ClockResult;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if matches!(this.0, TestClockSleepState::Init { .. }) {
+            let TestClockSleepState::Init {
+                clock,
+                duration,
+                cancellation,
+                sleeper,
+                registered,
+                observer,
+            } = std::mem::replace(&mut this.0, TestClockSleepState::Done)
+            else {
+                return Poll::Ready(Err(ClockError::Defect(Defect::static_message(
+                    "clock wait already completed",
+                ))));
+            };
+            if cancellation.is_requested() {
+                return Poll::Ready(Err(ClockError::Interrupted));
+            }
+            let deadline = {
+                let mut state = clock.state.lock();
+                let Some(deadline) = state.now.checked_add(duration) else {
+                    return Poll::Ready(Err(ClockError::Overflow));
+                };
+                state.sleepers.insert(deadline, registered);
+                deadline
+            };
+            this.0 = TestClockSleepState::Waiting {
+                guard: SleepRegistration {
+                    clock,
+                    sleeper,
+                    deadline,
+                },
+                cancellation,
+                observer,
+            };
+        }
+        match &mut this.0 {
+            TestClockSleepState::Waiting {
+                guard,
+                cancellation,
+                observer,
+            } => {
+                if cancellation.is_requested() {
+                    this.0 = TestClockSleepState::Done;
+                    return Poll::Ready(Err(ClockError::Interrupted));
+                }
+                guard.sleeper.value().wake.register(cx.waker());
+                if let Some(outcome) = guard.sleeper.value().outcome.with(Option::take) {
+                    this.0 = TestClockSleepState::Done;
+                    return Poll::Ready(outcome);
+                }
+                if observer.poll_wait(cx).is_ready() {
+                    if cancellation.is_requested() {
+                        this.0 = TestClockSleepState::Done;
+                        return Poll::Ready(Err(ClockError::Interrupted));
+                    }
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            }
+            TestClockSleepState::Init { .. } | TestClockSleepState::Done => Poll::Ready(Err(
+                ClockError::Defect(Defect::static_message("clock wait already completed")),
+            )),
+        }
+    }
+}
+
 impl Clock for TestClock {
     ///
     /// # Returns
@@ -800,41 +913,15 @@ impl Clock for TestClock {
             (advance, acknowledgement),
         ));
         let registered = sleeper.try_clone()?;
-        let observer = cancellation.reserve_wait_owned()?;
-        let clock = self.clone();
-        let pending = async move {
-            if cancellation.is_requested() {
-                return Err(ClockError::Interrupted);
-            }
-            let deadline = {
-                let mut state = clock.state.lock();
-                let Some(deadline) = state.now.checked_add(duration) else {
-                    return Err(ClockError::Overflow);
-                };
-                state.sleepers.insert(deadline, registered);
-                deadline
-            };
-            let guard = SleepRegistration {
-                clock,
-                sleeper,
-                deadline,
-            };
-            let mut cancelled = std::pin::pin!(observer.wait());
-            poll_fn(|cx| {
-                if cancellation.is_requested() {
-                    return Poll::Ready(Err(ClockError::Interrupted));
-                }
-                guard.sleeper.value().wake.register(cx.waker());
-                if let Some(outcome) = guard.sleeper.value().outcome.with(Option::take) {
-                    return Poll::Ready(outcome);
-                }
-                if cancelled.as_mut().poll(cx).is_ready() {
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Pending
-            })
-            .await
-        };
+        let observer = cancellation.reserve_prepared_wait_owned()?;
+        let pending = TestClockSleepFuture(TestClockSleepState::Init {
+            clock: self.clone(),
+            duration,
+            cancellation,
+            sleeper,
+            registered,
+            observer,
+        });
         ClockFuture::in_frames(frames, pending)
     }
 }

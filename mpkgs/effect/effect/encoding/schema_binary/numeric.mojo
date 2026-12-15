@@ -9,13 +9,24 @@ from std.memory import bitcast
 from std.collections.string import StringSpan
 
 
+# IEEE 754 binary64 shortest decimal representation: at most 17 significant
+# digits plus sign (1), decimal point (1), and signed 3-digit exponent (5) =
+# 24 bytes; add 8 bytes of headroom for fixed-notation formatting across
+# exponents [-5, 15] and raw stdlib Float64.write_to output before normalization.
+comptime _IEEE754_F64_SHORTEST_MAX_BYTES: Int = 24
+comptime _F64_FIXED_NOTATION_MARGIN: Int = 8
+comptime NUMBER_TEXT_CAPACITY: Int = (
+    _IEEE754_F64_SHORTEST_MAX_BYTES + _F64_FIXED_NOTATION_MARGIN
+)
+
+
 struct NumberText(Movable, Sized, Writer):
-    var _bytes: Array[UInt8, 64]
+    var _bytes: Array[UInt8, NUMBER_TEXT_CAPACITY]
     var _used: Int
     var overflow: Bool
 
     def __init__(out self):
-        self._bytes = Array[UInt8, 64](fill=0)
+        self._bytes = Array[UInt8, NUMBER_TEXT_CAPACITY](fill=0)
         self._used = 0
         self.overflow = False
 
@@ -25,7 +36,7 @@ struct NumberText(Movable, Sized, Writer):
     def write_bytes(mut self, bytes: Span[mut=False, UInt8, _]):
         if self.overflow:
             return
-        if len(bytes) > 64 - self._used:
+        if len(bytes) > NUMBER_TEXT_CAPACITY - self._used:
             self.overflow = True
             return
         for byte in bytes:

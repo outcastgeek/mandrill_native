@@ -29,6 +29,7 @@ from ..concurrent.pub_sub_memory import (
 from ..concurrent.queue import BoundedQueueCapacity
 from ..concurrent.semaphore import Semaphore, SemaphoreMemory, PositiveWeight
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
@@ -390,7 +391,7 @@ struct InvalidationMemory(Movable, UnsafeAuditedCapture):
                     Partition[_Updates](
                         _checked_mul(pending, width),
                         update_layout.size(),
-                        max(64, update_layout.alignment()),
+                        max(CACHE_LINE_ALIGNMENT, update_layout.alignment()),
                     )
                 )
                 ^._seal_backing()
@@ -401,7 +402,7 @@ struct InvalidationMemory(Movable, UnsafeAuditedCapture):
                 Partition[_OrderStates](
                     instances,
                     state_layout.size(),
-                    max(64, state_layout.alignment()),
+                    max(CACHE_LINE_ALIGNMENT, state_layout.alignment()),
                 )
             )
             order_queues = (

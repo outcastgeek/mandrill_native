@@ -276,6 +276,64 @@ pub struct PubSubConstruction<A: Send + Sync + 'static> {
     options: PubSubOptions,
 }
 impl<A: Send + Sync + 'static> PubSubConstruction<A> {
+    /// Checked regional storage demand for `instances` prepared `PubSub<A>` hubs,
+    /// excluding allocator headers and alignment padding.
+    pub(crate) fn storage_bytes(
+        options: PubSubOptions,
+        capacity: PubSubMemoryCapacity,
+        instances: usize,
+    ) -> Result<crate::memory::Bytes, PubSubError> {
+        let options = options.validate()?;
+        let history = match options.replay {
+            ReplayPolicy::None => 0,
+            ReplayPolicy::Last(count) => count.get(),
+        };
+        let events = instances
+            .checked_mul(capacity.subscriptions)
+            .ok_or(PubSubError::Memory(
+                crate::memory::MemoryError::ArithmeticOverflow,
+            ))?;
+        let total = (|| -> Result<crate::memory::Bytes, crate::memory::MemoryError> {
+            crate::memory::FramePool::storage_bytes(
+                instances,
+                std::alloc::Layout::new::<Inner<A>>(),
+            )?
+            .checked_add(crate::memory::SlotPool::<
+                crate::memory::FixedVector<'static, (u64, Subscriber<A>)>,
+            >::storage_bytes(instances)?)?
+            .checked_add(
+                crate::memory::FixedVector::<'_, (u64, Subscriber<A>)>::storage_bytes(
+                    capacity.subscriptions,
+                )?
+                .checked_mul(instances)?,
+            )?
+            .checked_add(
+                crate::memory::SlotPool::<FixedRing<PubSubValue<A>>>::storage_bytes(instances)?,
+            )?
+            .checked_add(
+                crate::memory::FixedVector::<'_, Option<PubSubValue<A>>>::storage_bytes(history)?
+                    .checked_mul(instances)?,
+            )?
+            .checked_add(
+                crate::memory::SlotPool::<prepared_notification::Event>::storage_bytes(instances)?,
+            )?
+            .checked_add(
+                prepared_notification::Event::storage_bytes(capacity.publication_waiters)?
+                    .checked_mul(instances)?,
+            )?
+            .checked_add(
+                crate::memory::SlotPool::<prepared_notification::Event>::storage_bytes(events)?,
+            )?
+            .checked_add(
+                prepared_notification::Event::storage_bytes(
+                    capacity.take_waiters_per_subscription,
+                )?
+                .checked_mul(events)?,
+            )
+        })()
+        .map_err(PubSubError::Memory)?;
+        Ok(total)
+    }
     /// Provisions all regional hub construction inventories for the configured bounds.
     pub(crate) fn prepare(
         memory: &crate::memory::PreparedMemory<'static>,
@@ -610,7 +668,51 @@ pub struct PubSubPublicationMemory<A: Send + Sync + 'static> {
     /// Frame pool for publication payloads that can outlive their publishers.
     payloads: crate::memory::FramePool<'static>,
 }
+/// Extra value-retirement slots per publication beyond subscribers (1 displaced current value + 1 evicted replay entry).
+const PUBLICATION_EXTRA_RETIREMENTS: usize = 2;
+
 impl<A: Send + Sync + 'static> PubSubPublicationMemory<A> {
+    /// Checked regional storage demand for `capacity`, excluding allocator headers and alignment padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the publication scratch pools or payload frames cannot be sized.
+    pub fn storage_bytes(
+        capacity: PubSubPublicationCapacity,
+    ) -> Result<crate::memory::Bytes, crate::memory::MemoryError> {
+        let retired = capacity
+            .subscribers
+            .checked_add(PUBLICATION_EXTRA_RETIREMENTS)
+            .ok_or(crate::memory::MemoryError::ArithmeticOverflow)?;
+        crate::memory::SlotPool::<crate::memory::FixedVector<'static, Notification<A>>>::storage_bytes(
+            capacity.publishers,
+        )?
+        .checked_add(
+            crate::memory::FixedVector::<'_, Notification<A>>::storage_bytes(capacity.subscribers)?
+                .checked_mul(capacity.publishers)?,
+        )?
+        .checked_add(
+            crate::memory::SlotPool::<crate::memory::FixedVector<'static, PubSubValue<A>>>::storage_bytes(
+                capacity.publishers,
+            )?,
+        )?
+        .checked_add(
+            crate::memory::FixedVector::<'_, PubSubValue<A>>::storage_bytes(retired)?
+                .checked_mul(capacity.publishers)?,
+        )?
+        .checked_add(
+            crate::memory::SlotPool::<crate::memory::FixedVector<'static, PubSubValue<A>>>::storage_bytes(
+                capacity.publishers,
+            )?,
+        )?
+        .checked_add(
+            crate::memory::FixedVector::<'_, PubSubValue<A>>::storage_bytes(retired)?
+                .checked_mul(capacity.publishers)?,
+        )?
+        .checked_add(crate::memory::FramePool::storage_bytes(
+            capacity.retained_values,
+            std::alloc::Layout::new::<A>(),
+        )?)
+    }
     /// Provisions independent work buffers and retained payload frames.
     pub(crate) fn prepare(
         memory: &crate::memory::PreparedMemory<'static>,
@@ -619,7 +721,7 @@ impl<A: Send + Sync + 'static> PubSubPublicationMemory<A> {
     ) -> Result<Self, crate::memory::MemoryError> {
         let retired = capacity
             .subscribers
-            .checked_add(2)
+            .checked_add(PUBLICATION_EXTRA_RETIREMENTS)
             .ok_or(crate::memory::MemoryError::ArithmeticOverflow)?;
         Ok(Self {
             notifications: memory.slots(region, capacity.publishers, |_| {
@@ -676,6 +778,30 @@ pub struct PubSubShutdownMemory<A: Send + Sync + 'static> {
         crate::memory::SlotPool<'static, crate::memory::FixedVector<'static, PubSubValue<A>>>,
 }
 impl<A: Send + Sync + 'static> PubSubShutdownMemory<A> {
+    /// Checked regional storage demand for `capacity`, excluding allocator headers and alignment padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the shutdown scratch pools cannot be sized.
+    pub fn storage_bytes(
+        capacity: PubSubShutdownCapacity,
+    ) -> Result<crate::memory::Bytes, crate::memory::MemoryError> {
+        crate::memory::SlotPool::<crate::memory::FixedVector<'static, Notification<A>>>::storage_bytes(
+            capacity.operations,
+        )?
+        .checked_add(
+            crate::memory::FixedVector::<'_, Notification<A>>::storage_bytes(capacity.subscribers)?
+                .checked_mul(capacity.operations)?,
+        )?
+        .checked_add(
+            crate::memory::SlotPool::<crate::memory::FixedVector<'static, PubSubValue<A>>>::storage_bytes(
+                capacity.operations,
+            )?,
+        )?
+        .checked_add(
+            crate::memory::FixedVector::<'_, PubSubValue<A>>::storage_bytes(capacity.retired_values)?
+                .checked_mul(capacity.operations)?,
+        )
+    }
     /// Provisions shutdown scratch at the selected concurrency and retirement bounds.
     pub(crate) fn prepare(
         memory: &crate::memory::PreparedMemory<'static>,

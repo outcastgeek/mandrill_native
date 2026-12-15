@@ -3,9 +3,12 @@
 use crate::{Reply, host::NativeOutput};
 use axum::body::{Body, Bytes};
 use bytes::Buf;
-use effect::{LeasedRunResult, memory::MemoryError};
+use effect::{
+    LeasedRunResult,
+    memory::{MemoryError, MetadataLock, SharedSlot, SlotLease},
+};
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use std::sync::Arc;
+use std::mem::ManuallyDrop;
 use std::{
     fmt,
     pin::Pin,
@@ -25,6 +28,56 @@ pub struct FastTransportOrigin<E: Send + 'static, R: Send + Sync + 'static> {
     pub(crate) _queue_permit: Option<effect::PreparedSemaphorePermit>,
 }
 
+/// Shared regional slot storing one fast-dispatch transport origin.
+type FastOriginSlot<E, R> = SharedSlot<'static, MetadataLock<Option<FastTransportOrigin<E, R>>>>;
+
+/// Regional counted owner of a fast-dispatch transport origin with ordered retirement:
+/// connection retention drops first, then the regional slot returns to its pool, then
+/// quota and queue permit release last so newly admitted requests never race slot reuse.
+pub struct FastOriginOwner<E: Send + 'static, R: Send + Sync + 'static>(
+    ManuallyDrop<FastOriginSlot<E, R>>,
+);
+
+impl<E: Send + 'static, R: Send + Sync + 'static> FastOriginOwner<E, R> {
+    /// Publish an initialized `FastTransportOrigin` into a pre-reserved regional slot.
+    pub(crate) fn publish(
+        slot: SlotLease<'static, MetadataLock<Option<FastTransportOrigin<E, R>>>>,
+        origin: FastTransportOrigin<E, R>,
+    ) -> Self {
+        let displaced = slot.with(|cell| cell.replace(origin));
+        drop(displaced);
+        Self(ManuallyDrop::new(slot.share()))
+    }
+
+    /// Fallibly retain another reference to the same regional fast-dispatch origin.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self(ManuallyDrop::new(self.0.try_clone()?)))
+    }
+}
+
+impl<E: Send + 'static, R: Send + Sync + 'static> Drop for FastOriginOwner<E, R> {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is initialized once by `publish`/`try_clone` and taken only here.
+        let slot = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(slot) = slot.into_last() {
+            let (retention, quota, queue_permit) = match slot.with(Option::take) {
+                Some(FastTransportOrigin {
+                    _retention: retention,
+                    _quota: quota,
+                    _queue_permit: queue_permit,
+                }) => (Some(retention), quota, queue_permit),
+                None => (None, None, None),
+            };
+            let mut failures = effect::__private::CleanupUnwinds::new();
+            failures.capture(|| drop(retention));
+            failures.capture(|| drop(slot));
+            failures.capture(|| drop(quota));
+            failures.capture(|| drop(queue_permit));
+            failures.finish();
+        }
+    }
+}
+
 /// Prepared graph ownership or the selected host's native request reservation.
 pub enum TransportOrigin<E: Send + 'static, R: Send + Sync + 'static> {
     /// Graph result origin and optional native queue owner retained with data.
@@ -39,10 +92,10 @@ pub enum TransportOrigin<E: Send + 'static, R: Send + Sync + 'static> {
         /// Owner of the outstanding native response state.
         NativeOutput<E, R>,
     ),
-    /// Lightweight fast-dispatch connection/queue retention without control channels.
+    /// Lightweight fast-dispatch connection/queue retention stored in a regional slot.
     Fast(
-        /// Shared fast-dispatch retention released when the final frame retires.
-        Arc<FastTransportOrigin<E, R>>,
+        /// Regional shared fast-dispatch retention released when the final frame retires.
+        FastOriginOwner<E, R>,
     ),
 }
 
@@ -53,10 +106,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> TransportOrigin<E, R> {
         match self {
             Self::Graph { origin, queue } => Ok(Self::Graph {
                 origin: origin.try_retain()?,
-                queue: queue.clone(),
+                queue: queue.as_ref().map(NativeOutput::try_clone).transpose()?,
             }),
-            Self::Native(owner) => Ok(Self::Native(owner.clone())),
-            Self::Fast(owner) => Ok(Self::Fast(Arc::clone(owner))),
+            Self::Native(owner) => Ok(Self::Native(owner.try_clone()?)),
+            Self::Fast(owner) => Ok(Self::Fast(owner.try_clone()?)),
         }
     }
 }

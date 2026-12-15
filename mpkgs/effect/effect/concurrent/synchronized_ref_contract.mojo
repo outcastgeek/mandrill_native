@@ -1,6 +1,6 @@
 """Checked reference geometry and the Effect adapter's admission counts."""
 
-from ..memory.storage import MemoryError
+from ..memory.storage import MemoryError, CACHE_LINE_ALIGNMENT
 from .synchronized_ref import SynchronizedRefMemory
 
 
@@ -24,7 +24,7 @@ def synchronized_ref_demand[
 ](
     versions: Int,
     waiters: Int,
-    alignment: Int = 64,
+    alignment: Int = CACHE_LINE_ALIGNMENT,
 ) raises MemoryError -> PreparedSynchronizedRefDemand:
     """Charge one reference, all retained versions and its actual writer queue.
 

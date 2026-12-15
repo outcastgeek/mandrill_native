@@ -109,7 +109,7 @@ def finish(
 
 
 def main() raises:
-    var memory = PreparedMemory(4)
+    var memory = PreparedMemory(4, 512)
     var deferred = Deferred[Int, Int].prepare(memory)
     var entered = Atomic[Int64](0)
     # Fixture atomic remains live until the MAX operation joins both workers.

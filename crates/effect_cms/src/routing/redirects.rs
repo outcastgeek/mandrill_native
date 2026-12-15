@@ -11,8 +11,8 @@
 //! # Query-preserving redirects
 //!
 //! The resolved target is trimmed; an absent builder, a blank route name or a blank
-//! resolved target produces the not-found response. Any redirection status is retained and
-//! any other status becomes the permanent redirection status. The request's query values
+//! resolved target produces the not-found response. Redirection statuses (3xx) are
+//! required and non-redirection statuses are rejected with an error. The request's query values
 //! are appended to the resolved target, so repeated values and their order are retained and
 //! the fragment of a supplied target stays where the target put it. Every redirection status
 //! shares the same request-aware target resolution: a body-bearing status is rendered by the
@@ -84,30 +84,21 @@ pub struct LegacyRoute {
     pub category: String,
 }
 
-/// The not-found status for the response contract.
-fn not_found_status() -> BodyStatus {
-    BodyStatus::new(StatusCode::NOT_FOUND).unwrap_or(BodyStatus::Ok)
-}
-
-/// The see-other status for the response contract.
-fn see_other_status() -> BodyStatus {
-    BodyStatus::new(StatusCode::SEE_OTHER).unwrap_or(BodyStatus::Ok)
-}
-
 /// The not-found response.
-fn not_found_reply<E, R>() -> Reply<E, R>
+fn not_found_reply<E, R>() -> Result<Reply<E, R>, ServerError>
 where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
-    reply! {
-        status(not_found_status());
+    let status = BodyStatus::new(StatusCode::NOT_FOUND)?;
+    Ok(reply! {
+        status(status);
         header(
             HeaderName::from_static("x-content-type-options"),
             HeaderValue::from_static("nosniff")
         );
         text(String::from("404 page not found\n"));
-    }
+    })
 }
 
 /// The bodyless redirect response for a body-forbidden redirection status.
@@ -136,8 +127,32 @@ where
 ///
 /// The declared route name is passed to the builder unchanged. See the module
 /// documentation for the not-found, status, body and query rules.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`ServerError::Invalid`] when `status` is not a 3xx HTTP redirection status.
 pub fn new_query_preserving_route_redirect_handler<E, R>(
+    route_name: &str,
+    route_path: Option<RoutePathBuilder>,
+    status: StatusCode,
+) -> Result<RouteHandler<E, R>, ServerError>
+where
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    if !status.is_redirection() {
+        return Err(ServerError::Invalid(format!(
+            "redirect status must be 3xx, got {}",
+            status.as_u16()
+        )));
+    }
+    Ok(build_query_preserving_redirect_handler(
+        route_name, route_path, status,
+    ))
+}
+
+/// Construct the query-preserving redirect handler for a validated 3xx redirection status.
+fn build_query_preserving_redirect_handler<E, R>(
     route_name: &str,
     route_path: Option<RoutePathBuilder>,
     status: StatusCode,
@@ -147,11 +162,6 @@ where
     R: Send + Sync + 'static,
 {
     let route_name = route_name.to_owned();
-    let status = if (300..=399).contains(&status.as_u16()) {
-        status
-    } else {
-        StatusCode::PERMANENT_REDIRECT
-    };
     Arc::new(move |request: &Request| {
         let target_request = match request.try_clone() {
             Ok(request) => request,
@@ -190,7 +200,10 @@ where
                     )(&response_request)?,
                     Err(_) => bodyless_redirect_reply(status, &response_request, target.as_str()),
                 },
-                None => not_found_reply(),
+                None => match not_found_reply() {
+                    Ok(reply) => reply,
+                    Err(error) => effect::effect_die! { defect: effect::Defect::new(error.to_string()), }?,
+                },
             }
         }
     })
@@ -217,7 +230,7 @@ where
         name: name.to_owned(),
         method: Method::GET.as_str().to_owned(),
         pattern: pattern.to_owned(),
-        handler: Some(new_query_preserving_route_redirect_handler(
+        handler: Some(build_query_preserving_redirect_handler(
             target_route,
             route_path,
             StatusCode::PERMANENT_REDIRECT,
@@ -309,6 +322,7 @@ pub fn build_resource_sse_url_into(
     Ok(())
 }
 
+/// Append one URL-encoded query pair and advance the separator to `&`.
 fn append_query_pair(
     output: &mut Buffer<'_>,
     separator: &mut u8,
@@ -323,6 +337,7 @@ fn append_query_pair(
     Ok(())
 }
 
+/// Format a signed 64-bit page number into a stack buffer sized for `i64::MIN` (20 decimal bytes).
 fn encode_page(page: i64, output: &mut [u8; 20]) -> Result<&[u8], MemoryError> {
     use std::io::Write as _;
     let length = {
@@ -431,6 +446,15 @@ where
 {
     let result = result.cloned();
     let fallback_language = fallback_language.to_owned();
+    let status = match BodyStatus::new(StatusCode::SEE_OTHER) {
+        Ok(status) => status,
+        Err(error) => {
+            let message = error.to_string();
+            return Arc::new(move |_request: &Request| {
+                effect::effect_die! { defect: effect::Defect::new(message.clone()), }
+            });
+        }
+    };
     let response = new_redirect_access_response::<E, R>(
         Some(Arc::new(move |request: &Request| {
             let target = mutation_result_path(
@@ -440,7 +464,7 @@ where
             );
             resolved_redirect_target(request, target.as_str())
         })),
-        see_other_status(),
+        status,
     );
     Arc::new(move |request: &Request| response(request))
 }

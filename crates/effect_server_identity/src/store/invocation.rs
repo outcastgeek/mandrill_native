@@ -5,13 +5,17 @@
 //! store handle. No global context, nested interpreter or synchronous I/O is used.
 
 use super::SqlxIdentityStore;
+use crate::demand::{
+    ContextFutureFactory, IdentityOperationDemand, uninterruptible_context_future_demand,
+};
 use crate::{effect_future, effect_uninterruptible};
 use effect::memory::{
-    Bytes, MemoryError, MetadataLock, PreparedMemory, RegionId, SharedSlot, SlotPool,
+    Bytes, MemoryError, MetadataLock, PreparedMemory, RegionId, SharedFrameValue, SharedSlot,
+    SlotPool,
 };
-use effect::{Effect, Exit};
+use effect::{Effect, EffectConstruction, Exit, NativeContext};
 use effect_sql::SqlError;
-use std::{future::Future, sync::Arc};
+use std::{alloc::Layout, future::Future, sync::Arc};
 
 /// One private carrier owned by exactly one native workflow invocation.
 pub(crate) struct InvocationDiagnostics {
@@ -19,7 +23,7 @@ pub(crate) struct InvocationDiagnostics {
     failure: MetadataLock<Option<SqlError>>,
 }
 impl InvocationDiagnostics {
-    /// Retain a failure before the native trait returns only StoreError.
+    /// Retain a failure before the native trait returns only `StoreError`.
     pub(crate) fn retain(&self, error: SqlError) {
         let mut pending = Some(error);
         self.failure.with(|retained| {
@@ -41,11 +45,28 @@ pub struct PreparedIdentityInvocations {
 }
 impl PreparedIdentityInvocations {
     /// Region space for complete carriers, with allocator headers budgeted by the owner.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the demand cannot be represented.
     pub fn storage_bytes(capacity: usize) -> Result<Bytes, MemoryError> {
         SlotPool::<Option<InvocationDiagnostics>>::storage_bytes(capacity)
     }
 
+    /// Exact fresh-partition demand (including `RegionAllocator::fresh_partition_capacity` headers
+    /// and padding) for [`Self::prepare`] with `capacity` diagnostic slots.
+    ///
+    /// # Errors
+    /// Returns an arithmetic or layout error if the demand cannot be represented.
+    pub fn partition_demand(
+        capacity: usize,
+    ) -> Result<crate::demand::PartitionDemand, MemoryError> {
+        crate::demand::slot_pool_partition_demand::<Option<InvocationDiagnostics>>(capacity)
+    }
+
     /// Prepare one reusable carrier per concurrently live invocation.
+    ///
+    /// # Errors
+    /// Returns a memory error if `region` cannot satisfy `capacity` diagnostic slots.
     pub fn prepare(
         memory: &PreparedMemory<'static>,
         region: RegionId,
@@ -75,30 +96,34 @@ pub(crate) enum InvocationOwner {
         #[doc = "Optional live prepared diagnostic slot."]
         Option<SharedSlot<'static, Option<InvocationDiagnostics>>>,
     ),
+    /// Deferred ownership refusal recorded when infallible `Clone` could not retain the slot.
+    Refused(#[doc = "Memory error deferred from infallible clone."] MemoryError),
 }
 impl Clone for InvocationOwner {
-    #[expect(
-        clippy::expect_used,
-        reason = "an existing carrier only fails to clone if its reference count is unrepresentable"
-    )]
     /// Retain the same carrier, preserving first-failure identity across native store clones.
-    /// Prepared reference-count exhaustion follows the existing infallible Clone contract.
+    /// Prepared reference-count exhaustion is deferred as a typed memory error instead of panicking.
     fn clone(&self) -> Self {
-        match self {
-            Self::Ordinary(cell) => Self::Ordinary(cell.clone()),
-            Self::Prepared(cell) => Self::Prepared(cell.as_ref().map(|cell| {
-                cell.try_clone()
-                    .expect("identity invocation reference count")
-            })),
-        }
+        self.try_clone().unwrap_or_else(Self::Refused)
     }
 }
 impl InvocationOwner {
+    /// Fallibly retain the same carrier without panicking on reference-count refusal.
+    pub(crate) fn try_clone(&self) -> Result<Self, MemoryError> {
+        match self {
+            Self::Ordinary(cell) => Ok(Self::Ordinary(cell.clone())),
+            Self::Prepared(cell) => Ok(Self::Prepared(
+                cell.as_ref().map(SharedSlot::try_clone).transpose()?,
+            )),
+            Self::Refused(error) => Err(*error),
+        }
+    }
+
     /// Borrow this owner's live carrier without creating another invocation.
     fn cell(&self) -> Option<&InvocationDiagnostics> {
         match self {
             Self::Ordinary(cell) => Some(cell),
             Self::Prepared(cell) => cell.as_ref().and_then(|cell| (**cell).as_ref()),
+            Self::Refused(_) => None,
         }
     }
 
@@ -111,7 +136,12 @@ impl InvocationOwner {
 
     /// Move out the retained failure once, leaving aliases with an empty carrier.
     pub(crate) fn take(&self) -> Option<SqlError> {
-        self.cell().and_then(InvocationDiagnostics::take)
+        match self {
+            Self::Refused(error) => Some(SqlError::Memory(*error)),
+            Self::Ordinary(_) | Self::Prepared(_) => {
+                self.cell().and_then(InvocationDiagnostics::take)
+            }
+        }
     }
 }
 impl Drop for InvocationOwner {
@@ -177,7 +207,10 @@ impl StoreInvocation {
         backend: &SqlxIdentityStore,
         pool: &PreparedIdentityInvocations,
     ) -> Result<Self, MemoryError> {
-        Ok(Self::with_diagnostics(backend, pool.reserve()?))
+        let diagnostics = pool.reserve()?;
+        let mut store = backend.shared_backend();
+        store.invocation = Some(diagnostics.try_clone()?);
+        Ok(Self { store, diagnostics })
     }
 
     /// Install the same private carrier into a shared backend and restoration owner.
@@ -201,40 +234,101 @@ impl StoreInvocation {
     /// Consume the invocation after native work has settled and restore its first
     /// complete failure even if a narrower native component suppressed its category.
     pub fn finish<A, E>(self, result: Result<A, E>) -> Exit<A, InvocationError<E>> {
-        if let Some(error) = self.diagnostics.take() {
-            error.into_exit().map_error(InvocationError::Storage)
-        } else {
-            match result {
+        self.diagnostics.take().map_or_else(
+            || match result {
                 Ok(value) => Exit::Success(value),
                 Err(error) => Exit::Fail(InvocationError::Native(error)),
-            }
+            },
+            |error| error.into_exit().map_error(InvocationError::Storage),
+        )
+    }
+    /// Exact upfront recipe, work, cleanup, and detached-cancellation demand for [`invoke`].
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic error if the demand cannot be represented.
+    pub fn frame_demand<A, E, R, Select, Op, F>() -> Result<IdentityOperationDemand, MemoryError>
+    where
+        A: Send + 'static,
+        E: Send + 'static,
+        R: Send + Sync + 'static,
+        Select: Fn(&R) -> SqlxIdentityStore + Send + Sync + 'static,
+        Op: Fn(Arc<R>, SqlxIdentityStore) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<A, E>> + Send + 'static,
+    {
+        let factory = build_invoke_factory::<A, E, R, Select, Op, F>(None);
+        uninterruptible_context_future_demand(&factory, 1, Layout::new::<Op>())
+    }
+}
+
+/// Shared contextual future factory used by both [`invoke`] and [`StoreInvocation::frame_demand`]
+/// so the upfront demand calculator measures the exact compiler closure and future layout.
+fn build_invoke_factory<A, E, R, Select, Op, F>(
+    state: Option<(Select, SharedFrameValue<Op>)>,
+) -> impl ContextFutureFactory<A, InvocationError<E>, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    Select: Fn(&R) -> SqlxIdentityStore + Send + Sync + 'static,
+    Op: Fn(Arc<R>, SqlxIdentityStore) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<A, E>> + Send + 'static,
+{
+    move |env: Arc<R>, _: NativeContext| {
+        let prepared = state.as_ref().map(|(select, operation)| {
+            let invocation = select(&env).try_invocation();
+            let operation = operation.try_clone();
+            (invocation, operation)
+        });
+        async move {
+            let Some((invocation, operation)) = prepared else {
+                return Exit::Die(effect::Defect::from(
+                    effect::LibraryDefect::FutureFactoryConsumed,
+                ));
+            };
+            let invocation = match invocation {
+                Ok(invocation) => invocation,
+                Err(error) => return Exit::Fail(InvocationError::Storage(SqlError::Memory(error))),
+            };
+            let operation = match operation {
+                Ok(operation) => operation,
+                Err(error) => return Exit::Fail(InvocationError::Storage(SqlError::Memory(error))),
+            };
+            let result = (operation.value())(env, invocation.store()).await;
+            invocation.finish(result)
         }
     }
 }
+
 /// Lift a whole native workflow lazily using its per-invocation replacement store.
+///
 /// The callback creates fresh request inputs and selected components for each run.
 /// SQL settles every operation-owned transaction before native results are restored.
-pub fn invoke<A, E, R, F>(
-    select: impl Fn(&R) -> SqlxIdentityStore + Send + Sync + 'static,
-    operation: impl Fn(Arc<R>, SqlxIdentityStore) -> F + Send + Sync + 'static,
+pub fn invoke<A, E, R, Select, Op, F>(
+    storage: &EffectConstruction<R, InvocationError<E>>,
+    select: Select,
+    operation: Op,
 ) -> Effect<A, InvocationError<E>, R>
 where
     A: Send + 'static,
     E: Send + 'static,
     R: Send + Sync + 'static,
+    Select: Fn(&R) -> SqlxIdentityStore + Send + Sync + 'static,
+    Op: Fn(Arc<R>, SqlxIdentityStore) -> F + Send + Sync + 'static,
     F: Future<Output = Result<A, E>> + Send + 'static,
 {
-    let operation = Arc::new(operation);
+    let operation = match storage.capture(operation) {
+        Ok(operation) => operation,
+        Err(error) => return Effect::construction_refused(storage, error),
+    };
+    let factory = build_invoke_factory(Some((select, operation)));
     effect_uninterruptible! {
+        storage: storage,
         program: effect_future! {
-        exit_with_context; body: move |env: Arc<R>, _| {
-        let invocation = select(&env).invocation();
-        let operation = operation.clone();
-        async move {
-            let result = operation(env, invocation.store()).await;
-            invocation.finish(result)
-        }
-    }, }, }
+            exit_with_context;
+            storage: storage,
+            body: factory,
+        },
+    }
 }
 
 #[cfg(test)]

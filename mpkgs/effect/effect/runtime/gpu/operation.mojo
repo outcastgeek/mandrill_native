@@ -12,6 +12,7 @@ from std.sys import size_of
 from ...core.capture import UnsafeAuditedCapture, require_owned_capture
 from ...core.computation import Effect, HasMemory
 from ...core.outcome import (
+    LibraryDefect,
     Outcome,
     Refusal,
     ProviderFailure,
@@ -206,7 +207,7 @@ struct _GPUOperation[W: GPUWork](PendingOperation, UnsafeAuditedCapture):
         )
         if lost:
             primary = PrimaryOutcome[Self.W.E].defected(
-                Defect(1, "GPU driver retired")
+                Defect.library(LibraryDefect.RunDriverDropped)
             )
         elif interrupted:
             primary = PrimaryOutcome[Self.W.E].interrupted()
@@ -265,7 +266,7 @@ struct _GPUOperation[W: GPUWork](PendingOperation, UnsafeAuditedCapture):
         return Self.E.interrupted()
 
     def driver_lost(self) -> Self.E:
-        return Self.E.defected(Defect(1, "GPU driver retired"))
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
 
     def settle_driver_loss(mut self) -> Self.E:
         self._settle()

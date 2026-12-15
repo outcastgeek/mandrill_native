@@ -1,0 +1,10 @@
+.{
+    .name = .mojo_effect_sql_build,
+    .fingerprint = 0x2c705894ea0ac3d7,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "rust", "rust_aws_lc_allocator", "include" },
+}

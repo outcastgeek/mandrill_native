@@ -1,5 +1,13 @@
 //! Finite V03 SQL contracts; native driver/core tests retain their existing lower-level evidence.
 #![cfg(feature = "turso")]
+#![expect(
+    clippy::result_large_err,
+    reason = "integration tests retain unboxed native SqlError and RowError"
+)]
+#![expect(
+    clippy::significant_drop_tightening,
+    reason = "integration tests retain prepared memory, pools, and sessions until close"
+)]
 
 use effect::{effect, effect_die, effect_sync, effect_try_sync};
 #[path = "support/database.rs"]
@@ -56,7 +64,7 @@ fn decoder_memory_with_capacity(
     )
     .and_then(|plan| plan.metadata(RegionId(0)))
     .and_then(|plan| plan.alignment(64))
-    .and_then(|plan| plan.prepare())
+    .and_then(MemoryPlan::prepare)
     .map_err(SqlError::Memory)
 }
 /// Runtime cells for the normal client execute endpoint, from this fixture's memory.
@@ -166,10 +174,11 @@ fn drink_row(
 #[tokio::test]
 /// Verify that native full-text search respects the bound query text.
 async fn native_full_text_search_matches_bound_query() -> Result<(), SqlError> {
+    use effect_sql::sqlx::{TursoConnectOptions, TursoExperimentalFeature, TursoPoolOptions};
+
     let memory = decoder_memory()?;
     let client_frames = client_frames(&memory)?;
     let execution = row_execution::empty(&memory).map_err(SqlError::Memory)?;
-    use effect_sql::sqlx::{TursoConnectOptions, TursoExperimentalFeature, TursoPoolOptions};
 
     let options = TursoConnectOptions::new()
         .experimental_feature(TursoExperimentalFeature::IndexMethod, true);
@@ -219,6 +228,10 @@ async fn native_full_text_search_matches_bound_query() -> Result<(), SqlError> {
 
 /// Binding order, quoting, SQL `NULL`/native mismatch, optional absence, scalar/fold and batch results.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential contract verifies statements, rows, scalars, folds, batches, and predicates"
+)]
 async fn statements_rows_and_result_modes() -> Result<(), SqlError> {
     let memory = decoder_memory_with_capacity(2 * 1024 * 1024)?;
     let client_frames = client_frames(&memory)?;
@@ -341,7 +354,6 @@ async fn statements_rows_and_result_modes() -> Result<(), SqlError> {
         450
     );
     drop(scalar);
-    eprintln!("normal scalar work accounting: {:?}", client_frames.usage());
     let (fold_storage, fold_execution) = fold_scope::<SqlClient>(&memory, &client_frames)?;
     let fold = sql! { fold; storage:&fold_storage,execution:&fold_execution,client: database.client, statement: || sql! { text: "SELECT drink FROM orders", }, decoder: drink_row(&memory, &execution)?, initial: String::new, step: |mut all: String, Drink(value): Drink| {
         all.push_str(&value);
@@ -353,9 +365,6 @@ async fn statements_rows_and_result_modes() -> Result<(), SqlError> {
             client_frames.try_clone().map_err(SqlError::Memory)?,
         )
         .await;
-    if !matches!(folded_sum, Exit::Success(_)) {
-        eprintln!("fold work accounting: {:?}", client_frames.usage());
-    }
     assert_eq!(success(folded_sum)?, "oat latte");
     let folded = sql! { fold_effect; storage:&fold_storage,execution:&fold_execution,client: database.client, statement: || sql! { text: "SELECT drink FROM orders", }, decoder: drink_row(&memory, &execution)?, initial: || 0_usize, step: |count: usize, _: Drink| effect_sync! { once; body: move || count + 1, }, };
     assert_eq!(
@@ -448,16 +457,34 @@ async fn statements_rows_and_result_modes() -> Result<(), SqlError> {
 
 /// Savepoint rollback leaves outer writes intact; outer errors/defects settle before handle reuse.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential contract exercises savepoints, stale handles, errors, and defects"
+)]
 async fn transaction_savepoint_and_stale_handles() -> Result<(), SqlError> {
     let memory = decoder_memory()?;
+    let tx_demand = SqlClient::transaction_demand::<
+        fn(effect_sql::SqlTransaction) -> Effect<(), SqlError, SqlClient>,
+        (),
+        SqlClient,
+    >()
+    .map_err(SqlError::Memory)?;
+    let scalar_demand = SqlClient::scalar_demand::<
+        _,
+        fn() -> Result<effect_sql::SqlStatement, SqlError>,
+        i64,
+        SqlClient,
+    >()
+    .map_err(SqlError::Memory)?;
+    let combined_demand = tx_demand.union(scalar_demand).map_err(SqlError::Memory)?;
+    let recipe_layout = std::alloc::Layout::from_size_align(
+        combined_demand.recipe.frame_layout.size().max(4096),
+        combined_demand.recipe.frame_layout.align().max(64),
+    )
+    .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?;
     let database = Database::open(
         memory
-            .frames(
-                effect::memory::RegionId(0),
-                8,
-                std::alloc::Layout::from_size_align(4096, 8)
-                    .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?,
-            )
+            .frames(effect::memory::RegionId(0), 8, recipe_layout)
             .map_err(SqlError::Memory)?,
     )
     .await?;
@@ -502,9 +529,9 @@ async fn transaction_savepoint_and_stale_handles() -> Result<(), SqlError> {
     let recipes = memory
         .frames(effect::memory::RegionId(0), 8, layout)
         .map_err(SqlError::Memory)?;
-    // The concrete transaction transition needs 5824 payload bytes.
-    let work_layout = std::alloc::Layout::from_size_align(5824, 64)
-        .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?;
+    let work_layout = combined_demand
+        .maximum_work_layout()
+        .map_err(SqlError::Memory)?;
     let frames = effect::memory::RunFrames::new(
         memory
             .frames(effect::memory::RegionId(0), 64, work_layout)
@@ -587,7 +614,7 @@ async fn cancellation_and_native_cleanup_channels() -> Result<(), SqlError> {
             .frames(
                 effect::memory::RegionId(0),
                 8,
-                std::alloc::Layout::from_size_align(4096, 8)
+                std::alloc::Layout::from_size_align(4096, 64)
                     .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?,
             )
             .map_err(SqlError::Memory)?,
@@ -604,14 +631,15 @@ async fn cancellation_and_native_cleanup_channels() -> Result<(), SqlError> {
         capacity(memory, effect::memory::RegionId(0), 1, execution);
         let entered = entered.clone();
         let released = released.clone();
-            if let Some(entered) = entered
+            let pending_entered = entered
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
+                .take();
+            if let Some(entered) = pending_entered {
                 let _sent = entered.send(());
             }
-            if let Some(released) = released.lock().await.take() {
+            let pending_released = released.lock().await.take();
+            if let Some(released) = pending_released {
                 let _released = released.await;
             }
             1_i64
@@ -624,9 +652,11 @@ async fn cancellation_and_native_cleanup_channels() -> Result<(), SqlError> {
     let mut run = tokio::spawn(fold.run_cancellable_with_frames(env.clone(), fold_frames));
     tokio::select! {
         completed = &mut run => {
-            eprintln!("fold completed before decoder entry: {:?}", observed_frames.usage());
             success(completed.map_err(|error| SqlError::Configuration(error.to_string()))?)?;
-            return Err(SqlError::Configuration("fold completed before decoder entry".into()));
+            return Err(SqlError::Configuration(format!(
+                "fold completed before decoder entry: {:?}",
+                observed_frames.usage()
+            )));
         }
         entered = waiting => entered.map_err(|error| SqlError::Configuration(error.to_string()))?,
     }
@@ -706,7 +736,7 @@ async fn migration_plan_dirty_recovery_and_write_authority() -> Result<(), SqlEr
             .frames(
                 effect::memory::RegionId(0),
                 8,
-                std::alloc::Layout::from_size_align(4096, 8)
+                std::alloc::Layout::from_size_align(4096, 64)
                     .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?,
             )
             .map_err(SqlError::Memory)?,
@@ -757,11 +787,15 @@ async fn migration_plan_dirty_recovery_and_write_authority() -> Result<(), SqlEr
         })
         .await?;
     assert!(migrator.inspect_dirty().await?.is_none());
-    assert!(migrator.plan_up().await?.is_empty());
+    assert_eq!(migrator.plan_up().await?, [] as [i64; 0]);
     database.close().await
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies retry-after-refusal for both atomic batch and atomic query operations"
+)]
 /// Verify that refusing checkout leaves atomic SQL operations available for another attempt.
 async fn atomic_sql_operations_retry_after_checkout_refusal() -> Result<(), SqlError> {
     use effect::memory::{Admission, Bytes, CapacityUnit, RegionId, ResourceCapacity, RunFrames};
@@ -966,7 +1000,10 @@ async fn atomic_sql_operations_retry_after_checkout_refusal() -> Result<(), SqlE
             .run_with_frames(Arc::clone(&environment), retained_frames()?)
             .await,
     )?;
-    assert_eq!(result.as_slice()[0].as_slice(), b"water");
+    assert_eq!(
+        result.as_slice().first().map(|lease| lease.as_slice()),
+        Some(b"water".as_slice())
+    );
     assert!(matches!(
         query
             .run_with_frames(Arc::clone(&environment), retained_frames()?)
@@ -1016,7 +1053,10 @@ async fn atomic_sql_operations_retry_after_checkout_refusal() -> Result<(), SqlE
     drop(held);
     let execution = frames.try_clone().map_err(SqlError::Memory)?;
     let result = success(query.run_with_frames(environment, execution).await)?;
-    assert_eq!(result.as_slice()[0].as_slice(), b"juice");
+    assert_eq!(
+        result.as_slice().first().map(|lease| lease.as_slice()),
+        Some(b"juice".as_slice())
+    );
     assert_eq!(frames.usage().work.active, 0);
     database.close().await
 }
@@ -1024,6 +1064,10 @@ async fn atomic_sql_operations_retry_after_checkout_refusal() -> Result<(), SqlE
 /// Normal buffered queries preserve multi-result ordering and non-atomic SQL
 /// effects even when bounded staging or the first asynchronous decoder fails.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies staging, escaped output authority, failure, overflow, and late error contracts"
+)]
 async fn normal_query_stages_before_decoding_and_retains_output_authority() -> Result<(), SqlError>
 {
     use effect::memory::{MemoryError, RegionId};

@@ -358,7 +358,10 @@ impl ResourcePageRenderer {
             let rendering = rendering.clone();
             let kind = kind.clone();
             let request = server! { request; }?;
-            let query = queries.list_query(&request, &kind)?;
+            let query = effect_map_error! {
+                program: queries.list_query(&request, &kind),
+                map: RenderingError::Query,
+            }?;
             let page = rendering.list_page(&request, &kind, query)?;
             renderer.list_reply(&request, page)?
         }

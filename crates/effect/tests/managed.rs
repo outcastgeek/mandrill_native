@@ -268,7 +268,7 @@ fn cache_shares_owned_nonclone_values_then_invalidates_expires_and_evicts()
             let loads = Arc::clone(&loads);
             effect! {
                 let loads = Arc::clone(&loads);
-                let cache = Cache::make(scope.clone(), CacheConfig { equal: Arc::new(|a: &usize,b| a==b), ttl: Some(Duration::from_secs(2)), capacity: CacheCapacity::Bounded(NonZeroUsize::MIN), cache_failure: Arc::new(|_| false) }, move |_| { let loads = Arc::clone(&loads); effect_sync! { body: move || Value(Cell::new(loads.fetch_add(1,Ordering::SeqCst))), } })?;
+                let cache = Cache::make(scope.try_clone().expect("test clone"), CacheConfig { equal: Arc::new(|a: &usize,b| a==b), ttl: Some(Duration::from_secs(2)), capacity: CacheCapacity::Bounded(NonZeroUsize::MIN), cache_failure: Arc::new(|_| false) }, move |_| { let loads = Arc::clone(&loads); effect_sync! { body: move || Value(Cell::new(loads.fetch_add(1,Ordering::SeqCst))), } })?;
                 let first = cache.get(1)?;
                 let second = cache.get(1)?;
                 assert_eq!(first.with(|value| std::ptr::from_ref(value) as usize), second.with(|value| std::ptr::from_ref(value) as usize));
@@ -316,7 +316,7 @@ fn concurrent_cache_misses_share_one_producer_and_observed_cleanup_is_not_retain
             effect! {
                 let parallel_authority=Arc::clone(&parallel_authority);
                 let loads = Arc::clone(&loads);
-                let cache = cache! {storage:&parallel_authority.0,scope:scope.clone(),config:CacheConfig { equal: Arc::new(|a: &usize,b| a==b), ttl: None, capacity: CacheCapacity::Unbounded, cache_failure: Arc::new(|_| false) },options:CacheOptions {ttl:CacheTtl::Fixed(None),admission:CacheAdmission::Unbounded},load:move |_| { let loads = Arc::clone(&loads); effect_sync! { body: move || loads.fetch_add(1,Ordering::SeqCst), } },}?;
+                let cache = cache! {storage:&parallel_authority.0,scope:scope.try_clone().expect("test clone"),config:CacheConfig { equal: Arc::new(|a: &usize,b| a==b), ttl: None, capacity: CacheCapacity::Unbounded, cache_failure: Arc::new(|_| false) },options:CacheOptions {ttl:CacheTtl::Fixed(None),admission:CacheAdmission::Unbounded},load:move |_| { let loads = Arc::clone(&loads); effect_sync! { body: move || loads.fetch_add(1,Ordering::SeqCst), } },}?;
                 let results = effect_all_concurrent! { storage:&parallel_authority.0,execution:&parallel_authority.1,concurrency: nz(4), items: (0..16).map(|_| cache.get(1)).collect(), }?;
                 assert!(results.iter().all(|value| value.with(|value| *value) == Ok(0)));
             }
@@ -335,10 +335,10 @@ fn concurrent_cache_misses_share_one_producer_and_observed_cleanup_is_not_retain
     let cleanup: Effect<(), SharedValue<()>, Env> = effect_scope! {storage:&scope_storage,execution:&scope_memory.execution,
     body: |scope| {
             effect! {
-                let cache = Cache::make(scope.clone(), CacheConfig { equal: Arc::new(|a: &usize,b| a==b), ttl: None, capacity: CacheCapacity::NoRetention, cache_failure: Arc::new(|_| false) }, |_| effect_resource! {
+                let cache = Cache::make(scope.try_clone().expect("test clone"), CacheConfig { equal: Arc::new(|a: &usize,b| a==b), ttl: None, capacity: CacheCapacity::NoRetention, cache_failure: Arc::new(|_| false) }, |_| effect_resource! {
     ensuring; program: effect_sync! { body: || (), }, release: { let __dsl_cleanup = effect_die! { defect: Defect::from(LibraryDefect::ProviderClosed), }; move |_| __dsl_cleanup.clone() },
     })?;
-                let observed = effect_future! { exit_with_context; body: move |env: Arc<Env>, native: NativeContext| { let cache = cache.clone(); async move { Exit::Success(native.run(cache.get(1),env).await) } }, }?;
+                let observed = effect_future! { exit_with_context; body: move |env: Arc<Env>, native: NativeContext| { let cache = cache.try_clone().expect("test clone"); async move { Exit::Success(native.run(cache.get(1),env).await) } }, }?;
                 assert!(matches!(observed, Exit::FinalizationFailed(_)));
             }
         },
@@ -383,7 +383,7 @@ fn rejected_cache_submission_keeps_the_reported_provider_cause() {
             effect! {
      bind;
      program: Cache::make(
-                scope.clone(),
+                scope.try_clone().expect("test clone"),
                 CacheConfig {
                     equal: Arc::new(|a: &usize, b| a == b),
                     ttl: None,
@@ -417,7 +417,7 @@ fn weak_cache_never_retains_a_settled_value_to_key_cycle_and_partitions_are_sepa
                 let loads = Arc::clone(&loads);
                 let key = Arc::new(String::from("key"));
                 let weak = Arc::downgrade(&key);
-                let cache = WeakCache::make(scope.clone())?;
+                let cache = WeakCache::make(scope.try_clone().expect("test clone"))?;
                 let source = Arc::clone(&key);
                 let first = weak_cache! { cache: cache, key: &key, load: move || { let source = Arc::clone(&source); effect_sync! { body: move || Arc::clone(&source), } }, }?;
                 let loads = Arc::clone(&loads);
@@ -464,11 +464,11 @@ fn pool_population_is_independent_and_capacity_validation_ttl_and_disposal_own_r
             let create = effect! { let creating = Arc::clone(&creating); let wait = wait.clone(); let resource = effect_sync! { body: move || Resource(creating.fetch_add(1,Ordering::SeqCst)), }?; wait.await_open()?; resource };
             effect! {
                 let disposing = Arc::clone(&disposing);
-                let scope = scope.clone();
-                let pool = pool! { scope: scope.clone(), capacity: PoolCapacity::Bounded(nz(2)), idle_ttl: Some(Duration::from_secs(2)), create: create.clone(), validate: |resource: &Resource| { let valid = resource.0 != usize::MAX; effect_sync! { body: move || valid, } }, dispose: move |resource| { let disposing = Arc::clone(&disposing); effect_sync! { once; body: move || { drop(resource); disposing.fetch_add(1,Ordering::SeqCst); }, } },  }?;
+                let scope = scope.try_clone().expect("test clone");
+                let pool = pool! { scope: scope.try_clone().expect("test clone"), capacity: PoolCapacity::Bounded(nz(2)), idle_ttl: Some(Duration::from_secs(2)), create: create.clone(), validate: |resource: &Resource| { let valid = resource.0 != usize::MAX; effect_sync! { body: move || valid, } }, dispose: move |resource| { let disposing = Arc::clone(&disposing); effect_sync! { once; body: move || { drop(resource); disposing.fetch_add(1,Ordering::SeqCst); }, } },  }?;
                 pool.ensure_size(2)?;
                 let idle = pool! { exists_idle; pool: pool, predicate: |_| true, }?; assert!(idle);
-                let lease = pool.acquire(scope.clone())?;
+                let lease = pool.acquire(scope.try_clone().expect("test clone"))?;
                 assert!(lease.with(|resource| resource.0 < 2).unwrap_or(false));
                 let status = lease.release()?; assert_eq!(status, PoolEndStatus::Clean);
                 assert!(lease.with(|_| ()).is_err());
@@ -788,9 +788,9 @@ impl WebSocket for Socket {
         _: Cancellation,
         frames: &effect::memory::FramePool<'static>,
     ) -> Result<TransportFuture<()>, effect::memory::MemoryError> {
-        let aborted = self.abort.clone();
+        let aborted = self.abort.try_clone().expect("test clone");
         TransportFuture::prepare(frames, move || async move {
-            aborted.cancelled().await;
+            let _ = aborted.cancelled().await;
             Ok(())
         })
     }
@@ -915,9 +915,9 @@ fn cache_waiter_interruption_preserves_producer_and_root_cancellation_joins_clea
             let started = started.clone();
             let released = released.clone();
             effect! {
-                let scope=scope.clone(); let loaded=Arc::clone(&loaded); let started=started.clone(); let released=released.clone();
+                let scope=scope.try_clone().expect("test clone"); let loaded=Arc::clone(&loaded); let started=started.clone(); let released=released.clone();
                 let load_started=started.clone(); let load_released=released.clone();
-                let cache=Cache::make(scope.clone(),CacheConfig { equal:Arc::new(|a:&usize,b|a==b), ttl:None,capacity:CacheCapacity::Unbounded,cache_failure:Arc::new(|_|false) },move |_| { let loaded=Arc::clone(&loaded); let started=load_started.clone(); let released=load_released.clone(); effect! { let loaded=Arc::clone(&loaded); let started=started.clone(); let released=released.clone(); effect_sync! { body: move|| { loaded.fetch_add(1,Ordering::SeqCst); }, }?; started.open()?; released.await_open()?; 7usize } })?;
+                let cache=Cache::make(scope.try_clone().expect("test clone"),CacheConfig { equal:Arc::new(|a:&usize,b|a==b), ttl:None,capacity:CacheCapacity::Unbounded,cache_failure:Arc::new(|_|false) },move |_| { let loaded=Arc::clone(&loaded); let started=load_started.clone(); let released=load_released.clone(); effect! { let loaded=Arc::clone(&loaded); let started=started.clone(); let released=released.clone(); effect_sync! { body: move|| { loaded.fetch_add(1,Ordering::SeqCst); }, }?; started.open()?; released.await_open()?; 7usize } })?;
                 let first=scope.fork(cache.get(1))?;
                 started.await_open()?;
                 let cancelled=first.interrupt()?;
@@ -963,7 +963,7 @@ fn cache_waiter_interruption_preserves_producer_and_root_cancellation_joins_clea
     ensuring; program: effect_future! { body: move |cancel| {
                         entered.fetch_add(1, Ordering::SeqCst);
                         async move {
-                            cancel.cancelled().await;
+                            let _ = cancel.cancelled().await;
                         }
                     }, }, release: { let __dsl_cleanup = effect_sync! { body: move || {
                         cleanup.fetch_add(1, Ordering::SeqCst);
@@ -1005,8 +1005,8 @@ fn pool_invalid_idle_replacement_and_discard_keep_canonical_cleanup_errors()
             let created = Arc::clone(&created);
             let disposed = Arc::clone(&disposed);
             effect! {
-                let scope=scope.clone(); let created=Arc::clone(&created); let disposed=Arc::clone(&disposed);
-                let pool=pool! { scope: scope.clone(), capacity: PoolCapacity::Bounded(NonZeroUsize::MIN), idle_ttl: None, create: effect_sync! { body: move||created.fetch_add(1,Ordering::SeqCst), }, validate: |value:&usize| { let valid=*value!=0; effect_sync! { body: move||valid, } }, dispose: move |_| { let disposed=Arc::clone(&disposed); effect_sync! { body: move|| { disposed.fetch_add(1,Ordering::SeqCst); }, } },  }?;
+                let scope=scope.try_clone().expect("test clone"); let created=Arc::clone(&created); let disposed=Arc::clone(&disposed);
+                let pool=pool! { scope: scope.try_clone().expect("test clone"), capacity: PoolCapacity::Bounded(NonZeroUsize::MIN), idle_ttl: None, create: effect_sync! { body: move||created.fetch_add(1,Ordering::SeqCst), }, validate: |value:&usize| { let valid=*value!=0; effect_sync! { body: move||valid, } }, dispose: move |_| { let disposed=Arc::clone(&disposed); effect_sync! { body: move|| { disposed.fetch_add(1,Ordering::SeqCst); }, } },  }?;
                 pool.ensure_size(1)?;
                 let lease=pool.acquire(scope)?;
                 assert_eq!(lease.with(|value|*value),Ok(1));
@@ -1024,8 +1024,8 @@ fn pool_invalid_idle_replacement_and_discard_keep_canonical_cleanup_errors()
     let program: Effect<(), usize, Env> = effect_scope! {storage:&scope_storage,execution:&scope_memory.execution,
     body: |scope| {
             effect! {
-                let scope=scope.clone();
-                let pool=pool! { scope: scope.clone(), capacity: PoolCapacity::Bounded(NonZeroUsize::MIN), idle_ttl: None, create: effect_sync! { body: ||(), }, validate: |_|effect_sync! { body: ||true, }, dispose: |_|effect_try_sync! { body: { let __dsl_error = ||7; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, },  }?;
+                let scope=scope.try_clone().expect("test clone");
+                let pool=pool! { scope: scope.try_clone().expect("test clone"), capacity: PoolCapacity::Bounded(NonZeroUsize::MIN), idle_ttl: None, create: effect_sync! { body: ||(), }, validate: |_|effect_sync! { body: ||true, }, dispose: |_|effect_try_sync! { body: { let __dsl_error = ||7; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, },  }?;
                 let lease=pool.acquire(scope)?;
                 let status=lease.discard()?;
                 assert_eq!(status,PoolEndStatus::Failed);
@@ -1133,8 +1133,8 @@ fn abandoned_pool_scope_invalidates_lease_closes_admission_and_recovery_drains_r
             let exposed = Arc::clone(&exposed);
             let disposed = Arc::clone(&disposed);
             effect! {
-                let scope=scope.clone(); let exposed=Arc::clone(&exposed); let disposed=Arc::clone(&disposed);
-                let pool=pool! { scope: scope.clone(), capacity: PoolCapacity::Bounded(NonZeroUsize::MIN), idle_ttl: None, create: effect_sync! { body: ||7usize, }, validate: |_|effect_sync! { body: ||true, }, dispose: move |_| { let disposed=Arc::clone(&disposed); effect_sync! { body: move|| { disposed.fetch_add(1,Ordering::SeqCst); }, } },  }?;
+                let scope=scope.try_clone().expect("test clone"); let exposed=Arc::clone(&exposed); let disposed=Arc::clone(&disposed);
+                let pool=pool! { scope: scope.try_clone().expect("test clone"), capacity: PoolCapacity::Bounded(NonZeroUsize::MIN), idle_ttl: None, create: effect_sync! { body: ||7usize, }, validate: |_|effect_sync! { body: ||true, }, dispose: move |_| { let disposed=Arc::clone(&disposed); effect_sync! { body: move|| { disposed.fetch_add(1,Ordering::SeqCst); }, } },  }?;
                 let lease=pool.acquire(scope)?;
                 *exposed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some((pool,lease));
                 effect_future! { body: |_|std::future::pending::<()>(), }?;
@@ -1232,7 +1232,7 @@ fn abandoned_cache_and_live_weak_association_reject_new_work_and_can_be_drained(
     body: move |scope| {
             let exposed = Arc::clone(&exposed);
             effect! {
-                let scope=scope.clone(); let exposed=Arc::clone(&exposed);
+                let scope=scope.try_clone().expect("test clone"); let exposed=Arc::clone(&exposed);
                 let cache=WeakCache::make(scope)?;
                 let key=Arc::new(String::from("live"));
                 let value=weak_cache! { cache: cache, key: &key, load: ||effect_sync! { body: ||7usize, }, }?;
@@ -1282,7 +1282,7 @@ fn dependency_cache_observes_retention_sets_and_fences_dependencies()
                 let loads = Arc::clone(&loads);
                 effect! {
                     let loads=Arc::clone(&loads);
-                    let cache=dependency_cache! { scope: scope.clone(), policy: DependencyCachePolicy{retention:nz(2),maximum_active:nz(1),maximum_dependencies:nz(1),key_equal:Arc::new(|left:&usize,right|left==right),dependency_equal:Arc::new(|left:&usize,right|left==right),cache_failure:Arc::new(|_:&()|false),ttl:CacheTtl::Fixed(None)}, load: move |key|{let key=*key;let loads=Arc::clone(&loads);effect_sync! { body: move ||{loads.fetch_add(1,Ordering::SeqCst);(key,vec![key])}, }}, }?;
+                    let cache=dependency_cache! { scope: scope.try_clone().expect("test clone"), policy: DependencyCachePolicy{retention:nz(2),maximum_active:nz(1),maximum_dependencies:nz(1),key_equal:Arc::new(|left:&usize,right|left==right),dependency_equal:Arc::new(|left:&usize,right|left==right),cache_failure:Arc::new(|_:&()|false),ttl:CacheTtl::Fixed(None)}, load: move |key|{let key=*key;let loads=Arc::clone(&loads);effect_sync! { body: move ||{loads.fetch_add(1,Ordering::SeqCst);(key,vec![key])}, }}, }?;
                     let observed=cache.get_observed(1)?;assert_eq!(observed.observation,CacheObservation::Loaded);
                     let observed=cache.get_observed(1)?;assert_eq!(observed.observation,CacheObservation::Retained);
                     cache.set(1,7,vec![2])?;let value=cache.try_get(1)?;assert_eq!(value.as_ref().map(|value|value.with(|value|*value)),Some(Ok(7)));
@@ -1353,9 +1353,9 @@ fn bounded_cache_admission_rejects_before_dispatch_and_recovers_after_retirement
             let started = started.clone();
             let released = released.clone();
             effect! {
-                let scope=scope.clone();let loaded=Arc::clone(&loaded);let started=started.clone();let released=released.clone();
+                let scope=scope.try_clone().expect("test clone");let loaded=Arc::clone(&loaded);let started=started.clone();let released=released.clone();
                 let load_started=started.clone();let load_released=released.clone();
-                let cache=cache! { scope: scope.clone(), config: CacheConfig{equal:Arc::new(|a:&usize,b|a==b),ttl:None,capacity:CacheCapacity::NoRetention,cache_failure:Arc::new(|_|false)}, options: CacheOptions{ttl:CacheTtl::Fixed(None),admission:CacheAdmission::Bounded{maximum:nz(1),capacity_error:Arc::new(||"full")}}, load: move |_|{let loaded=Arc::clone(&loaded);let started=load_started.clone();let released=load_released.clone();effect!{let loaded=Arc::clone(&loaded);let started=started.clone();let released=released.clone();effect_sync! { body: move||{loaded.fetch_add(1,Ordering::SeqCst);}, }?;started.open()?;released.await_open()?;7usize}}, }?;
+                let cache=cache! { scope: scope.try_clone().expect("test clone"), config: CacheConfig{equal:Arc::new(|a:&usize,b|a==b),ttl:None,capacity:CacheCapacity::NoRetention,cache_failure:Arc::new(|_|false)}, options: CacheOptions{ttl:CacheTtl::Fixed(None),admission:CacheAdmission::Bounded{maximum:nz(1),capacity_error:Arc::new(||"full")}}, load: move |_|{let loaded=Arc::clone(&loaded);let started=load_started.clone();let released=load_released.clone();effect!{let loaded=Arc::clone(&loaded);let started=started.clone();let released=released.clone();effect_sync! { body: move||{loaded.fetch_add(1,Ordering::SeqCst);}, }?;started.open()?;released.await_open()?;7usize}}, }?;
                 let first=scope.fork(cache.get_observed(1))?;started.await_open()?;
                 let denied=cache.get_observed(2).either()?;assert!(matches!(denied,Err(error) if error.with(|error|*error)==Ok("full")));
                 released.open()?;let observed=first.join()?;assert_eq!(observed.observation,CacheObservation::Loaded);

@@ -102,7 +102,9 @@ pub fn lowercase(bytes: &[u8]) -> String {
                 if character.is_ascii() {
                     output.push(character.to_ascii_lowercase());
                 } else {
-                    output.push(character.to_lowercase().next().unwrap_or(character));
+                    for lower in character.to_lowercase().take(1) {
+                        output.push(lower);
+                    }
                 }
             }
         }

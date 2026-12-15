@@ -14,6 +14,7 @@ from ..encoding.bytes import PreparedBytePool, PreparedBytes
 from ..encoding.owned import EncodingBytes
 from ..encoding.text import RegionalText
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     SharedSlot,
@@ -600,8 +601,8 @@ struct PreparedMetricError(
     Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable
 ):
     var kind: Int
-    var _metric: Optional[MetricError]
-    var _memory: Optional[MemoryError]
+    var _metric: MetricError
+    var _memory: MemoryError
     comptime Metric = 1
     comptime Memory = 2
     comptime Formatter = 3
@@ -615,32 +616,36 @@ struct PreparedMetricError(
     def __init__(out self, error: MetricError):
         self.kind = Self.Metric
         self._metric = error
-        self._memory = None
+        self._memory = MemoryError(0)
 
     def __init__(out self, error: MemoryError):
         self.kind = Self.Memory
-        self._metric = None
+        self._metric = MetricError(0)
         self._memory = error.copy()
 
     def __init__(out self, *, kind: Int):
         self.kind = kind
-        self._metric = None
-        self._memory = None
+        self._metric = MetricError(0)
+        self._memory = MemoryError(0)
 
     def metric(self) -> Optional[MetricError]:
-        return self._metric.copy()
+        if self.kind != Self.Metric:
+            return None
+        return self._metric
 
     def memory(self) -> Optional[MemoryError]:
+        if self.kind != Self.Memory:
+            return None
         return self._memory.copy()
 
     def __eq__(self, other: Self) -> Bool:
         if self.kind != other.kind:
             return False
         if self.kind == Self.Metric:
-            return self._metric.value() == other._metric.value()
+            return self._metric == other._metric
         if self.kind == Self.Memory:
-            ref left = self._memory.value()
-            ref right = other._memory.value()
+            ref left = self._memory
+            ref right = other._memory
             return (
                 left.code == right.code
                 and left.requested == right.requested
@@ -654,9 +659,9 @@ struct PreparedMetricError(
 
     def write_to(self, mut writer: Some[Writer]):
         if self.kind == Self.Metric:
-            writer.write("Metric(", self._metric.value(), ")")
+            writer.write("Metric(", self._metric, ")")
         elif self.kind == Self.Memory:
-            writer.write("Memory(", self._memory.value(), ")")
+            writer.write("Memory(", self._memory, ")")
         elif self.kind == Self.Formatter:
             writer.write("Formatter")
         else:
@@ -1155,10 +1160,15 @@ struct PreparedMetricRecorder[series: Int, labels: Int](
         self._limit = limit
         self._label_limit = label_limit
 
-    def with_capacity(deinit self, capacity: MetricCapacity) -> Self:
-        self._limit = Self.series if capacity.limit < 0 else min(
-            Self.series, capacity.limit
-        )
+    def with_capacity(
+        deinit self, capacity: MetricCapacity
+    ) raises MemoryError -> Self:
+        capacity.validate()
+        if capacity.limit > Self.series:
+            raise MemoryError(
+                MemoryError.CapacityExceeded, capacity.limit, Self.series
+            )
+        self._limit = Self.series if capacity.limit == -1 else capacity.limit
         return self^
 
     def _reserve_series[
@@ -1452,6 +1462,11 @@ struct MetricCapacity(Equatable, ImplicitlyCopyable, Movable):
             raise MemoryError(MemoryError.InvalidLayout)
         return Self(limit)
 
+    def validate(self) raises MemoryError:
+        if self.limit == -1 or self.limit > 0:
+            return
+        raise MemoryError(MemoryError.InvalidRange, self.limit, 1)
+
     def __eq__(self, other: Self) -> Bool:
         return self.limit == other.limit
 
@@ -1490,7 +1505,7 @@ struct _MemoryMetrics(Movable, UnsafeAuditedCapture):
 struct MemoryMetricRecorder(HasMetricRecorder, MetricRecorder):
     """Ordinary growing semantics over explicit R-selected typed storage."""
 
-    comptime Error = MetricError
+    comptime Error = PreparedMetricError
     comptime Recorder = Self
 
     def metric_recorder(ref self) -> ref[self] Self:
@@ -1506,6 +1521,7 @@ struct MemoryMetricRecorder(HasMetricRecorder, MetricRecorder):
         controls: PreparedMemory,
         values: PreparedMemory,
     ) raises MemoryError:
+        capacity.validate()
         self._values = values.try_clone()
         self._state = (
             controls.reserve[_MemoryMetrics]()
@@ -1532,8 +1548,11 @@ struct MemoryMetricRecorder(HasMetricRecorder, MetricRecorder):
             capacity=self._capacity,
         )
 
-    def record(self, sample: MetricSample) raises MetricError:
-        _validate(sample.descriptor.kind, sample.value)
+    def record(self, sample: MetricSample) raises PreparedMetricError:
+        try:
+            _validate(sample.descriptor.kind, sample.value)
+        except error:
+            raise PreparedMetricError(error)
         var pointer = self._state._unsafe_mut_pointer()
         ref state = pointer[]
         var lock = _MetricLock(Pointer(to=self._state), Pointer(to=state.gate))
@@ -1544,15 +1563,20 @@ struct MemoryMetricRecorder(HasMetricRecorder, MetricRecorder):
                     existing.descriptor == sample.descriptor
                     and existing.labels == sample.labels
                 ):
-                    existing.aggregate.add(sample.value)
+                    try:
+                        existing.aggregate.add(sample.value)
+                    except error:
+                        raise PreparedMetricError(error)
                     return
             if (
                 self._capacity.limit >= 0
                 and len(state.entries) >= self._capacity.limit
             ):
-                raise MetricError(MetricError.CapacityReached)
+                raise PreparedMetricError(
+                    MetricError(MetricError.CapacityReached)
+                )
             if len(state.entries) == Int.max:
-                raise MetricError(MetricError.Overflow)
+                raise PreparedMetricError(MetricError(MetricError.Overflow))
             var entry: MetricSeries
             try:
                 entry = MetricSeries(
@@ -1561,15 +1585,31 @@ struct MemoryMetricRecorder(HasMetricRecorder, MetricRecorder):
                     MetricAggregate.first(sample.value),
                 )
                 if len(state.entries) == state.entries.capacity():
-                    var next_capacity = max(1, state.entries.capacity())
-                    if next_capacity <= Int.max // 2:
-                        next_capacity *= 2
-                    else:
-                        next_capacity = Int.max
-                    state.entries.reserve_capacity(self._values, next_capacity)
+                    var current = state.entries.capacity()
+                    var required = len(state.entries) + 1
+                    var next_capacity = (
+                        max(required, current * 2) if current
+                        <= Int.max // 2 else required
+                    )
+                    if (
+                        self._capacity.limit >= 0
+                        and next_capacity > self._capacity.limit
+                    ):
+                        next_capacity = self._capacity.limit
+                    try:
+                        state.entries.reserve_capacity(
+                            self._values, next_capacity
+                        )
+                    except error:
+                        if next_capacity > required:
+                            state.entries.reserve_capacity(
+                                self._values, required
+                            )
+                        else:
+                            raise error^
                 state.entries.append(entry^)
-            except:
-                raise MetricError(MetricError.CapacityReached)
+            except error:
+                raise PreparedMetricError(error)
 
     def series_count(self) -> Int:
         var pointer = self._state._unsafe_mut_pointer()
@@ -1635,7 +1675,7 @@ struct PreparedMetricCapacity(Equatable, ImplicitlyCopyable, Movable, Writable):
 
     def storage_bytes[
         series: Int, labels: Int
-    ](self, alignment: Int = 64) raises MemoryError -> Int:
+    ](self, alignment: Int = CACHE_LINE_ALIGNMENT) raises MemoryError -> Int:
         """Demand for matching independent component shapes.
 
         The actual enclosing MemoryPlan and shared control-region geometry

@@ -30,7 +30,10 @@ fn prepared_metrics_output_charges_and_retires_its_mapper() -> Result<(), Box<dy
     let mapper = move |error| (Arc::clone(&capture), error);
     let output_bytes = Bytes::new(256);
     let required = PreparedMetricsOutput::storage_bytes(2, output_bytes, &mapper)?;
+    let demand = PreparedMetricsOutput::partition_demand(2, output_bytes, &mapper)?;
+    assert!(demand.bytes.get() >= required.get());
     let output = PreparedMetricsOutput::prepare(&memory, region, 2, output_bytes, mapper)?;
+    assert_eq!(output.buffer_capacity(), output_bytes.get());
     assert_eq!(
         memory.usage(region)?.active_payload,
         initial.checked_add(required)?,
@@ -40,6 +43,104 @@ fn prepared_metrics_output_charges_and_retires_its_mapper() -> Result<(), Box<dy
     drop(output);
     assert!(weak.upgrade().is_none());
     assert_eq!(memory.usage(region)?.active_payload, initial);
+    Ok(())
+}
+
+#[cfg(feature = "prometheus")]
+#[test]
+fn prepared_prometheus_host_rejects_maximum_bytes_above_buffer_capacity()
+-> Result<(), Box<dyn std::error::Error>> {
+    use effect::memory::MemoryError;
+    use effect::{Cancellation, HasCancellation, HasTaskSpawner};
+    use effect_server::{
+        BodyPolicy, HasTokio, HostPolicy, HttpProtocols, ServerError, ServerPolicy, reply, server,
+    };
+    use effect_server_web::management::{
+        LoopbackExposure, PreparedMetricsOutput, with_prepared_prometheus_host,
+    };
+    use effect_tokio::TokioTasks;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    struct HostEnv {
+        /// Tokio runtime handle backing the test server.
+        runtime: tokio::runtime::Handle,
+        /// Cancellation capability for the test host.
+        cancellation: Cancellation,
+        /// Bounded Tokio task provider.
+        tasks: TokioTasks,
+    }
+    impl HasTokio for HostEnv {
+        fn tokio(&self) -> &tokio::runtime::Handle {
+            &self.runtime
+        }
+    }
+    impl HasCancellation for HostEnv {
+        fn cancellation(&self) -> &Cancellation {
+            &self.cancellation
+        }
+    }
+    impl HasTaskSpawner for HostEnv {
+        type Tasks = TokioTasks;
+        fn task_spawner(&self) -> &Self::Tasks {
+            &self.tasks
+        }
+    }
+
+    let region = RegionId::named("prom-cap-mismatch");
+    let output_bytes = Bytes::new(128);
+    let mapper = |error: MemoryError| format!("{error:?}");
+    let demand = PreparedMetricsOutput::partition_demand(1, output_bytes, &mapper)?;
+    let capacity = demand.bytes.checked_add(Bytes::new(4096))?;
+    let memory = MemoryPlan::new(
+        capacity,
+        &[Partition {
+            id: region,
+            capacity,
+        }],
+    )?
+    .metadata(region)?
+    .alignment(demand.alignment)?
+    .prepare()?;
+    let output = PreparedMetricsOutput::prepare(&memory, region, 1, output_bytes, mapper)?;
+    assert_eq!(output.buffer_capacity(), 128);
+
+    let fixture = scope_memory::ScopeMemory::prepare(1, 1)?;
+    let storage = fixture.construction::<HostEnv>(|error| format!("{error:?}"))?;
+    let policy: ServerPolicy<String, HostEnv> = server! {
+        policy;
+        body_policy: BodyPolicy {
+            frames: NonZeroUsize::MIN,
+            chunk_bytes: NonZeroUsize::new(256).ok_or("nonzero")?,
+        },
+        host_policy: HostPolicy {
+            drain: Duration::from_millis(50),
+        },
+        native_error: |error: ServerError| error.to_string(),
+        on_error: |_| effect::effect_sync! { body: || reply! { empty() }, },
+    };
+    let exposure = LoopbackExposure::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+    let oversized = NonZeroUsize::new(256).ok_or("nonzero")?;
+    let result = with_prepared_prometheus_host(
+        &storage,
+        &fixture.execution,
+        policy,
+        exposure,
+        HttpProtocols::Http1,
+        "/metrics",
+        (prometheus::Registry::new(), oversized, output),
+        |error| error.to_string(),
+        |_| effect::effect_sync! { body: || (), },
+    );
+    assert!(matches!(
+        result,
+        Err(ServerError::Memory(MemoryError::ValueTooLarge {
+            requested,
+            capacity,
+        })) if requested == Bytes::new(256) && capacity == Bytes::new(128)
+    ));
+    let _memory = memory.seal();
     Ok(())
 }
 
@@ -64,6 +165,8 @@ fn prepared_dashboard_outputs_retire_with_the_same_regional_session_owner()
     let page_bytes = Bytes::new(256);
     let frame_bytes = Bytes::new(128);
     let required = PreparedDashboardOutput::storage_bytes(2, page_bytes, 3, frame_bytes)?;
+    let demand = PreparedDashboardOutput::partition_demand(2, page_bytes, 3, frame_bytes)?;
+    assert!(demand.bytes.get() >= required.get());
     let output = PreparedDashboardOutput::prepare(
         &memory,
         region,
@@ -73,13 +176,82 @@ fn prepared_dashboard_outputs_retire_with_the_same_regional_session_owner()
         frame_bytes,
         NonZeroUsize::MIN,
     )?;
+    assert_eq!(output.page_capacity(), page_bytes);
+    assert_eq!(output.frame_capacity(), frame_bytes);
+    assert_eq!(output.session_capacity(), NonZeroUsize::MIN);
     assert_eq!(
         memory.usage(region)?.active_payload,
         initial.checked_add(required)?,
     );
+    let cloned = output.try_clone()?;
+    drop(cloned);
     let memory = memory.seal();
     drop(output);
     assert_eq!(memory.usage(region)?.active_payload, initial);
+    Ok(())
+}
+
+#[test]
+fn prepared_admission_and_availability_demands_fund_exact_partitions()
+-> Result<(), Box<dyn std::error::Error>> {
+    use effect_server_web::admission::{
+        Maintenance, MaintenanceMode, RetryAfter, SessionAdmission,
+    };
+    use effect_server_web::availability::PreparedAvailability;
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    let region = RegionId::named("demand-exact-fit");
+    let maint_demand = Maintenance::partition_demand()?;
+    let sess_demand = SessionAdmission::partition_demand(2)?;
+    let avail_demand = PreparedAvailability::<()>::partition_demand(
+        NonZeroUsize::MIN,
+        NonZeroUsize::new(2).ok_or("nonzero")?,
+        Bytes::new(256),
+    )?;
+    let combined = maint_demand
+        .checked_add(sess_demand)?
+        .checked_add(avail_demand)?;
+    let metadata = Bytes::new(64 * 1024);
+    let total = combined.bytes.checked_add(metadata)?;
+    let meta_region = RegionId::named("demand-meta");
+    let memory = MemoryPlan::new(
+        total,
+        &[
+            Partition {
+                id: meta_region,
+                capacity: metadata,
+            },
+            Partition {
+                id: region,
+                capacity: combined.bytes,
+            },
+        ],
+    )?
+    .metadata(meta_region)?
+    .alignment(combined.alignment)?
+    .prepare()?;
+    let maint = Maintenance::prepare(
+        &memory,
+        region,
+        MaintenanceMode::Open,
+        RetryAfter::seconds(NonZeroU64::MIN),
+    )?;
+    assert_eq!(maint.mode(), MaintenanceMode::Open);
+    let maint_clone = maint.try_clone()?;
+    assert_eq!(maint_clone.mode(), MaintenanceMode::Open);
+    let sessions = SessionAdmission::prepare(&memory, region, NonZeroUsize::MIN, 2)?;
+    assert_eq!(sessions.active(), 0);
+    let avail = PreparedAvailability::<()>::prepare(
+        &memory,
+        region,
+        NonZeroUsize::MIN,
+        NonZeroUsize::new(2).ok_or("nonzero")?,
+        Bytes::new(256),
+    )?;
+    let avail_clone = avail.try_clone()?;
+    let memory = memory.seal();
+    drop((maint, maint_clone, sessions, avail, avail_clone));
+    assert_eq!(memory.usage(region)?.active_payload, Bytes::new(0));
     Ok(())
 }
 
@@ -92,18 +264,18 @@ async fn scoped_operation_tracking_holds_the_permit_until_release()
 
     let fixture = scope_memory::ScopeMemory::prepare(1, 1)?;
     let storage = fixture.construction::<()>(std::convert::identity)?;
-    let tracker = OperationTracker::new();
-    let observed = tracker.clone();
+    let tracker = Arc::new(OperationTracker::new());
+    let observed = Arc::clone(&tracker);
     let program: Effect<usize, MemoryError> = effect_scope! {
         storage: &storage, execution: &fixture.execution,
         body: move |scope| {
-            let tracked = observed.scoped(scope, |_| MemoryError::NoSlot);
-            let observed = observed.clone();
+            let scoped_op = observed.scoped(scope, |_| MemoryError::NoSlot);
+            let observed = Arc::clone(&observed);
             effect! {
                 bind;
-                program: tracked,
+                program: scoped_op,
                 body: move |()| {
-                    let observed = observed.clone();
+                    let observed = Arc::clone(&observed);
                     effect::effect_sync! { once; body: move || observed.current(), }
                 },
             }
@@ -120,6 +292,7 @@ async fn scoped_operation_tracking_holds_the_permit_until_release()
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn samplers_refresh_on_the_selected_clock_and_release_readers() -> Result<(), String> {
     use effect::{
         AdmissionCapacity, Effect, Exit, HasClock, HasTaskSpawner, effect, effect_future,
@@ -240,7 +413,8 @@ fn samplers_refresh_on_the_selected_clock_and_release_readers() -> Result<(), St
             let observe_calls = Arc::clone(&calls);
             let source = move || {
                 let next = source_calls.fetch_add(1, Ordering::SeqCst);
-                snapshot(47 + u32::try_from(next).unwrap())
+                let delta = u32::try_from(next).unwrap_or(u32::MAX);
+                snapshot(47_u32.saturating_add(delta))
             };
             let interval = Duration::from_millis(5);
             let sampler = if runs.fetch_add(1, Ordering::SeqCst) < 2 {
@@ -250,19 +424,32 @@ fn samplers_refresh_on_the_selected_clock_and_release_readers() -> Result<(), St
             } else {
                 RuntimeSampler::scoped(&body_storage, scope, interval, subscribers, source)
             };
+            let status_storage = body_storage.try_clone();
             effect! {
                 bind; storage: &body_storage,
                 program: sampler,
                 body: move |sampler| {
                     let calls = Arc::clone(&observe_calls);
+                    let status_storage = status_storage
+                        .as_ref()
+                        .map_err(|error| *error)
+                        .and_then(effect::EffectConstruction::try_clone);
                     effect_future! {
                         exit_with_context;
                         body: move |env: Arc<Environment>, context| {
                             let sampler = sampler.try_clone();
+                            let status_storage = status_storage
+                                .as_ref()
+                                .map_err(|error| *error)
+                                .and_then(effect::EffectConstruction::try_clone);
                             let calls = Arc::clone(&calls);
                             async move {
                                 let sampler = match sampler {
                                     Ok(sampler) => sampler,
+                                    Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
+                                };
+                                let status_storage = match status_storage {
+                                    Ok(storage) => storage,
                                     Err(error) => return Exit::Fail(DiagnosticsError::Memory(error)),
                                 };
                                 while calls.load(Ordering::SeqCst) < next_sample {
@@ -272,7 +459,7 @@ fn samplers_refresh_on_the_selected_clock_and_release_readers() -> Result<(), St
                                     let first = match effect! {
                                         run_in_context;
                                         context: context,
-                                        program: sampler.status(),
+                                        program: sampler.status(&status_storage),
                                         environment: Arc::clone(&env),
                                     }.await.into_failure() {
                                         Ok(first) => first,
@@ -281,7 +468,7 @@ fn samplers_refresh_on_the_selected_clock_and_release_readers() -> Result<(), St
                                     let second = match effect! {
                                         run_in_context;
                                         context: context,
-                                        program: sampler.status(),
+                                        program: sampler.status(&status_storage),
                                         environment: Arc::clone(&env),
                                     }.await.into_failure() {
                                         Ok(second) => second,
@@ -322,8 +509,7 @@ fn samplers_refresh_on_the_selected_clock_and_release_readers() -> Result<(), St
         })?;
         assert!(status.sample.process_id >= 47);
     }
-    runtime
-        .block_on(env.tasks.stop().wait())
-        .expect("provider drains");
+    let drain = env.tasks.stop().map_err(memory_error)?;
+    runtime.block_on(drain.wait()).map_err(memory_error)?;
     Ok(())
 }

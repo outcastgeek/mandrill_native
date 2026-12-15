@@ -130,7 +130,7 @@ struct AsgiError(
             and self.available == other.available
         )
 
-    def write_to[W: Writer](self, mut writer: W):
+    def write_to(self, mut writer: Some[Writer]):
         if self.code == Self.Invalid:
             writer.write("AsgiError.Invalid")
         elif self.code == Self.MemoryNoSlot:

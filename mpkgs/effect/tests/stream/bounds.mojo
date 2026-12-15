@@ -1,13 +1,16 @@
 from runtime import Source, Env, Item, Policy, on_memory, probe
 from effect.stream.pull import collect_stream, take_stream, StreamBatch
+from effect.core.defect import LibraryDefect
 from effect.memory.storage import PreparedMemory
 from std.testing import assert_equal
 
 
 def collection[capacity: Int](count: Int, success: Bool, drops: Int) raises:
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
-    var env = Env(PreparedMemory(16, 1024), PreparedMemory(4), seen.try_clone())
+    var env = Env(
+        PreparedMemory(16, 1024), PreparedMemory(4, 512), seen.try_clone()
+    )
     var construction = PreparedMemory(2, 1024)
     var recipe = collect_stream[
         Int, Source, Env, capacity, source_factory, on_memory
@@ -24,7 +27,7 @@ def collection[capacity: Int](count: Int, success: Bool, drops: Int) raises:
             lambda (value: StreamBatch[Item, capacity]) -> Int: 0,
             lambda (error: Int) -> Int: error,
         )
-        assert_equal(code, -7102)
+        assert_equal(code, -LibraryDefect.StreamCollectionLimitExceeded.code())
     assert_equal(seen._unsafe_mut_pointer()[].drops.load(), Int64(drops))
     assert_equal(seen._unsafe_mut_pointer()[].sources.load(), 1)
     assert_equal(env.payloads.usage().active, 0)
@@ -38,9 +41,11 @@ def main() raises:
     collection[0](1, False, 1)
     collection[1](1, True, 1)
     collection[1](2, False, 2)
-    var records = PreparedMemory(1)
+    var records = PreparedMemory(1, 512)
     var seen = probe(records)
-    var env = Env(PreparedMemory(16, 1024), PreparedMemory(4), seen.try_clone())
+    var env = Env(
+        PreparedMemory(16, 1024), PreparedMemory(4, 512), seen.try_clone()
+    )
     var construction = PreparedMemory(6, 1024)
     var cold = collect_stream[Int, Source, Env, 2, source_factory, on_memory](
         100, construction

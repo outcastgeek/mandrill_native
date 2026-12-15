@@ -206,9 +206,7 @@ struct _OrdinaryAccumulator(Movable):
         out self, memory: PreparedMemory, policy: ParsePolicy
     ) raises MemoryError:
         self.memory = memory.try_clone()
-        self.issues = PreparedValues[SchemaIssue](
-            memory, min(2, policy.limits.issues)
-        )
+        self.issues = PreparedValues[SchemaIssue]()
         self.policy = policy
         self.nodes = 0
         self.stopped = False

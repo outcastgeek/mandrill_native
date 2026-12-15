@@ -2,6 +2,7 @@
 from ...core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..layout import MemoryLayout
 from ..storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     MemoryPlan,
     MemoryUsage,
@@ -9,6 +10,7 @@ from ..storage import (
     Partition,
     Region,
     SlotPool,
+    _validate_alignment,
 )
 from .storage import _PayloadCell, _PayloadOwner
 from .handles import PreparedPayloadReservation
@@ -49,25 +51,26 @@ struct PreparedPayloadPool[T: Movable & Deinitable](
 
     @staticmethod
     def storage_bytes(
-        count: Int, alignment: Int = 64
+        count: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         """Complete typed pool partition geometry, including control and padding.
         """
-        if alignment <= 0 or alignment & (alignment - 1) != 0:
-            raise MemoryError(MemoryError.InvalidLayout)
         var layout = Self.layout()
-        return PreparedMemory.storage_bytes(
-            count, layout.size(), max(alignment, layout.alignment())
-        )
+        _validate_alignment(alignment, layout.alignment())
+        return PreparedMemory.storage_bytes(count, layout.size(), alignment)
 
     @staticmethod
-    def prepare(plan: MemoryPlan, count: Int) raises MemoryError -> Self:
+    def prepare(
+        plan: MemoryPlan,
+        count: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
+    ) raises MemoryError -> Self:
         require_owned_capture[Self.T]()
-        _ = Self.storage_bytes(count)
+        _ = Self.storage_bytes(count, alignment)
         var layout = Self.layout()
         var cells = plan.partition(
             Partition[_PayloadRegion[Self.T]](
-                count, layout.size(), alignment=max(64, layout.alignment())
+                count, layout.size(), alignment=alignment
             )
         )
         return Self.prepare(cells^)

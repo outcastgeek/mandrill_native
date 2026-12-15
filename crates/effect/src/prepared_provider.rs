@@ -667,8 +667,14 @@ where
                     ));
                 }
             };
-            let context = match catch_unwind(AssertUnwindSafe(|| context.clone())) {
-                Ok(context) => context,
+            let context = match catch_unwind(AssertUnwindSafe(|| context.try_clone())) {
+                Ok(Ok(context)) => context,
+                Ok(Err(error)) => {
+                    return Err(ProviderStartupError::DuringStartup(
+                        error.into(),
+                        rollback.fail(),
+                    ));
+                }
                 Err(payload) => {
                     return Err(ProviderStartupError::Context(payload, rollback.fail()));
                 }

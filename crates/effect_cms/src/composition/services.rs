@@ -7,8 +7,8 @@ use crate::{
 };
 use effect::memory::{MemoryError, PreparedMemory, RegionId};
 use effect::{Effect, effect_map_error};
-use effect_server::{ByteFormPolicy, Request, ServerError};
-use std::{error::Error, sync::Arc};
+use effect_server::{Request, ServerError};
+use std::{error::Error, num::NonZeroUsize, sync::Arc};
 /// Shared consumer-facing resource definition registry used throughout the service graph.
 pub type ResourceRegistry = Arc<dyn definitions::Registry + Send + Sync>;
 /// Form service specialized with the CMS request and validation-translation context.
@@ -51,6 +51,7 @@ pub struct PreparedDefinitionServices<E> {
 impl<E: Send + 'static> PreparedDefinitionServices<E> {
     /// Bind the shared CMS storage and the consumer's typed capacity mapper.
     /// `memory` supplies validation, query, and publication workspaces. `command` supplies command working storage.
+    #[must_use]
     pub fn new(
         memory: Arc<PreparedCmsMemory>,
         input: PreparedDefinitionInputLimits,
@@ -192,8 +193,12 @@ pub struct DefinitionServiceSetOptions<E: Send + 'static, R: Send + Sync + 'stat
     pub resources: Option<ResourceRegistry>,
     /// Resource declarations used when no explicit registry is selected.
     pub definitions: Vec<definitions::ResourceDefinition>,
-    /// Default page size supplied to query admission.
-    pub default_page_size: i64,
+    /// Strictly positive default page size supplied to query admission.
+    pub default_page_size: NonZeroUsize,
+    /// Optional explicit upper bound on multi-value filter items; `None` imposes no artificial cap.
+    pub max_filter_values: Option<NonZeroUsize>,
+    /// Optional explicit upper bound on encoded query segments examined per request.
+    pub max_query_segments: Option<NonZeroUsize>,
     /// Optional parser for named page query parameters.
     pub parse_named_page: Option<queries::ParseNamedPageFunc>,
     /// Optional resolver for the request language.
@@ -222,19 +227,21 @@ pub struct DefinitionServiceSetOptions<E: Send + 'static, R: Send + Sync + 'stat
     pub validation_paths: validation::Catalog,
     /// Consumer boundary validators installed on the corresponding services.
     pub validators: DefinitionServiceValidators<E>,
-    /// Consumer-supplied URL-encoded form bounds for action validation.
-    pub form_policy: ByteFormPolicy,
+    /// Consumer-supplied URL-encoded form and segment bounds for action validation.
+    pub form_policy: validation::ActionFormPolicy,
     /// Optional validation message translator captured by CMS request contexts.
     pub validation_translate: Option<ValidationMessageTranslator>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> DefinitionServiceSetOptions<E, R> {
     #[must_use]
-    /// Create unbound service options retaining the consumer's required form policy.
-    pub fn new(form_policy: ByteFormPolicy) -> Self {
+    /// Create unbound service options retaining the consumer's required form policy and default page size.
+    pub fn new(form_policy: validation::ActionFormPolicy, default_page_size: NonZeroUsize) -> Self {
         Self {
             resources: None,
             definitions: Vec::new(),
-            default_page_size: 0,
+            default_page_size,
+            max_filter_values: None,
+            max_query_segments: None,
             parse_named_page: None,
             request_language: None,
             validation_bindings: validation::Bindings::default(),
@@ -283,6 +290,8 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Clone for DefinitionServiceSet
             resources: self.resources.clone(),
             definitions: self.definitions.clone(),
             default_page_size: self.default_page_size,
+            max_filter_values: self.max_filter_values,
+            max_query_segments: self.max_query_segments,
             parse_named_page: self.parse_named_page.clone(),
             request_language: self.request_language.clone(),
             validation_bindings: self.validation_bindings.clone(),
@@ -367,36 +376,27 @@ pub(super) fn build_definition_service_set<E: Error + Send + 'static, R: Send + 
     prepared: Option<&PreparedDefinitionServices<E>>,
 ) -> DefinitionServiceSet<E, R> {
     let resources = definition_service_resources(options.resources, options.definitions);
-    let queries = definition_query_service(
+    let queries = queries::new_query_service(
         resources.clone(),
-        options.default_page_size,
-        options.parse_named_page,
-        options.request_language,
-        options.canonical_params.clone(),
+        queries::Options {
+            default_page_size: options.default_page_size,
+            max_filter_values: options.max_filter_values,
+            max_query_segments: options.max_query_segments,
+            parse_named_page: options.parse_named_page,
+            request_language: options.request_language,
+            detail_params: options.canonical_params.clone(),
+        },
     );
-    let validation = ValidationService::new(
+    let (validation, commands) = build_validation_and_commands(
         resources.clone(),
-        Some(queries.clone()),
+        queries.clone(),
         options.form_policy,
-        validation::Options {
-            bindings: options.validation_bindings,
-            validators: validation::Validators {
-                command_input: options.validators.command_input.clone(),
-                validation_result: options.validators.validation,
-            },
-            path_catalog: validation::Catalog::default(),
-        },
+        options.validation_bindings,
+        options.command_bindings,
+        options.action_label,
+        &options.validators,
+        prepared,
     );
-    let commands = commands::CommandService::new(
-        resources.clone(),
-        commands::Options {
-            resolve_action_label: options.action_label,
-            validate_command_input: options.validators.command_input,
-            validate_mutation_result: options.validators.mutation,
-            executors: options.command_bindings,
-        },
-    );
-    let (validation, commands) = apply_prepared_definition_work(validation, commands, prepared);
     let canonical = options.canonical_route_path.or_else(|| {
         Some(default_canonical_route_path(
             options.route_path.as_ref(),
@@ -415,19 +415,15 @@ pub(super) fn build_definition_service_set<E: Error + Send + 'static, R: Send + 
     );
     let [title_key, breadcrumb_key, field_key] = translation_keys(options.translate_key.as_ref());
     let breadcrumb = management_breadcrumb_builder(breadcrumb_key);
-    let forms = forms::Service::new(
+    let forms = definition_forms_service(
         resources.clone(),
         commands.clone(),
-        forms::Options {
-            resource_mode_title: Some(Arc::new(move |request, definition, mode| {
-                routing::resource_mode_title(request, definition, mode, title_key.as_ref())
-            })),
-            breadcrumb: Some(breadcrumb.clone()),
-            route_set_for_request: options.route_set_for_request.clone(),
-            translate_key: field_key.map(form_label_translator),
-            validation_path_catalog: options.validation_paths,
-            validate_page: options.validators.form_page,
-        },
+        title_key,
+        breadcrumb.clone(),
+        options.route_set_for_request.clone(),
+        field_key,
+        options.validation_paths,
+        options.validators.form_page,
     );
     let rendering = rendering::new_definition_rendering_service(
         resources.clone(),
@@ -442,6 +438,7 @@ pub(super) fn build_definition_service_set<E: Error + Send + 'static, R: Send + 
             validate_list_page: options.validators.list_page,
             validate_detail_page: options.validators.detail_page,
             validate_dashboard_page: options.validators.dashboard_page.clone(),
+            max_filter_values: options.max_filter_values,
         },
     );
     let dashboards = dashboards::DashboardService::new(
@@ -466,21 +463,68 @@ pub(super) fn build_definition_service_set<E: Error + Send + 'static, R: Send + 
         validation_translate: options.validation_translate,
     }
 }
-/// Bind the shared registry, page parsing, language lookup, and canonical parameter names into query admission.
-fn definition_query_service(
+
+/// Build the validation and command services and install prepared work owners when present.
+#[allow(clippy::too_many_arguments)]
+fn build_validation_and_commands<E: Error + Send + 'static, R: Send + Sync + 'static>(
     resources: ResourceRegistry,
-    default_page_size: i64,
-    parse_named_page: Option<queries::ParseNamedPageFunc>,
-    request_language: Option<queries::RequestLanguageFunc>,
-    detail_params: queries::CanonicalRouteParams,
-) -> queries::QueryService {
-    queries::new_query_service(
+    queries: queries::QueryService,
+    form_policy: validation::ActionFormPolicy,
+    validation_bindings: validation::Bindings<commands::CommandInput, E, R>,
+    command_bindings: commands::ResourceCommandBindings<E, R>,
+    action_label: Option<commands::ActionLabelResolver>,
+    validators: &DefinitionServiceValidators<E>,
+    prepared: Option<&PreparedDefinitionServices<E>>,
+) -> (ValidationService<E, R>, commands::CommandService<E, R>) {
+    let validation = ValidationService::new(
+        resources.clone(),
+        Some(queries),
+        form_policy,
+        validation::Options {
+            bindings: validation_bindings,
+            validators: validation::Validators {
+                command_input: validators.command_input.clone(),
+                validation_result: validators.validation.clone(),
+            },
+            path_catalog: validation::Catalog::default(),
+        },
+    );
+    let commands = commands::CommandService::new(
         resources,
-        queries::Options {
-            default_page_size,
-            parse_named_page,
-            request_language,
-            detail_params,
+        commands::Options {
+            resolve_action_label: action_label,
+            validate_command_input: validators.command_input.clone(),
+            validate_mutation_result: validators.mutation.clone(),
+            executors: command_bindings,
+        },
+    );
+    apply_prepared_definition_work(validation, commands, prepared)
+}
+
+/// Compose the form service over shared registry, commands, and translation hooks.
+#[allow(clippy::too_many_arguments)]
+fn definition_forms_service<E: Send + 'static, R: Send + Sync + 'static>(
+    resources: ResourceRegistry,
+    commands: commands::CommandService<E, R>,
+    title_key: Option<TranslateKeyFunc<Request>>,
+    breadcrumb: routing::ManagementBreadcrumbBuilder,
+    route_set_for_request: Option<routing::RouteSetForRequestResolver>,
+    field_key: Option<TranslateKeyFunc<Request>>,
+    validation_path_catalog: validation::Catalog,
+    validate_page: Option<forms::FormPageValidator<E>>,
+) -> FormService<E, R> {
+    forms::Service::new(
+        resources,
+        commands,
+        forms::Options {
+            resource_mode_title: Some(Arc::new(move |request, definition, mode| {
+                routing::resource_mode_title(request, definition, mode, title_key.as_ref())
+            })),
+            breadcrumb: Some(breadcrumb),
+            route_set_for_request,
+            translate_key: field_key.map(form_label_translator),
+            validation_path_catalog,
+            validate_page,
         },
     )
 }
@@ -490,7 +534,9 @@ fn definition_service_resources(
     resources: Option<ResourceRegistry>,
     definitions: Vec<definitions::ResourceDefinition>,
 ) -> ResourceRegistry {
-    resources.unwrap_or_else(|| Arc::new(definitions::new_definition_registry(definitions)))
+    resources.unwrap_or_else(|| {
+        Arc::new(definitions::new_definition_registry(definitions)) as ResourceRegistry
+    })
 }
 
 /// Install prepared validation input and command work when supplied, mapping memory refusal through the consumer callback.
@@ -559,6 +605,8 @@ fn form_label_translator(key: TranslateKeyFunc<Request>) -> TranslateKeyFunc<CMS
 }
 
 impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionServiceSet<E, R> {
+    /// Capture a request and this service set's validation translator into a CMS form context.
+    ///
     /// # Errors
     /// Returns a memory error if retaining the request fails.
     pub fn context(
@@ -572,6 +620,7 @@ impl<E: Error + Send + 'static, R: Send + Sync + 'static> DefinitionServiceSet<E
     }
 }
 /// Reuse a selected validation service, otherwise bind the supplied validators and compose one.
+#[must_use]
 pub fn resolve_definition_validation_service<
     E: Error + Send + 'static,
     R: Send + Sync + 'static,
@@ -587,6 +636,7 @@ pub fn resolve_definition_validation_service<
     (crate::cms! { definition_services; options: options, }).validation
 }
 /// Reuse a selected command service, otherwise bind the supplied command executors and compose one.
+#[must_use]
 pub fn resolve_definition_command_service<E: Error + Send + 'static, R: Send + Sync + 'static>(
     current: Option<commands::CommandService<E, R>>,
     mut options: DefinitionServiceSetOptions<E, R>,

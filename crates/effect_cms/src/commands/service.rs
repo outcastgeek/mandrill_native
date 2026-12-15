@@ -25,6 +25,7 @@ use super::actions::{ActionLabelResolver, SubmitActionVM};
 use super::bindings::ResourceCommandBindings;
 use super::work::PreparedCommandWork;
 
+/// Preprovisioned command admission storage paired with the caller's memory-error mapper.
 type SelectedWork<E> = (
     Arc<PreparedCommandWork>,
     Arc<dyn Fn(MemoryError) -> E + Send + Sync>,
@@ -372,8 +373,11 @@ where
     E: Send + 'static,
     R: Send + Sync + 'static,
 {
+    /// Shared definition registry supplying resource action declarations.
     resources: Arc<dyn Registry + Send + Sync>,
+    /// Retained action label, validator, and executor configuration.
     options: Options<E, R>,
+    /// Optional region-backed command work admission and capacity mapper.
     work: Option<SelectedWork<E>>,
 }
 
@@ -417,6 +421,7 @@ where
         self
     }
 
+    /// Wrap a command effect with optional prepared-work admission and request-size checks.
     pub(crate) fn with_work<A: Send + 'static, O: Send + 'static>(
         &self,
         request: &Request,
@@ -448,6 +453,7 @@ where
         }
     }
 
+    /// Check `input` against prepared command-work bounds when configured.
     fn check_work_input(&self, input: &CommandInput) -> Result<(), CommandError<E>> {
         if let Some((work, on_capacity)) = &self.work {
             work.check_input(input)
@@ -456,6 +462,31 @@ where
         Ok(())
     }
 
+    /// Resolve the supported executor for `value` after enforcing prepared-work bounds.
+    fn select_executor(&self, value: &CommandInput) -> Result<Executor<E, R>, CommandError<E>> {
+        self.check_work_input(value)?;
+        if !self.supports(&value.kind, &value.action) {
+            return Err(CommandError::unsupported_action(value.action.clone()));
+        }
+        self.options
+            .executors
+            .resolve(&value.kind, &value.action)
+            .ok_or_else(|| {
+                if self.options.executors.has_kind(&value.kind) {
+                    CommandError::invalid_request(format!(
+                        "missing executor for {}/{}",
+                        value.kind, value.action
+                    ))
+                } else {
+                    CommandError::invalid_request(format!(
+                        "missing command binding for {}",
+                        value.kind
+                    ))
+                }
+            })
+    }
+
+    /// Build a preflight check effect when prepared command work is configured.
     pub(crate) fn preflight_input(
         &self,
         input: &CommandInputHandle,
@@ -569,6 +600,7 @@ where
         )
     }
 
+    /// Execute a command after request admission has already succeeded.
     pub(crate) fn execute_admitted(
         &self,
         request: &Request,
@@ -607,31 +639,7 @@ where
             let prepare_input = input.clone();
             let selection = prepare_input
                 .with::<Result<Executor<E, R>, CommandError<E>>, CommandError<E>, R>(move |value| {
-                    service_for_prepare.check_work_input(value)?;
-                    if !service_for_prepare.supports(&value.kind, &value.action) {
-                        return Err(CommandError::unsupported_action(value.action.clone()));
-                    }
-                    service_for_prepare
-                        .options
-                        .executors
-                        .resolve(&value.kind, &value.action)
-                        .ok_or_else(|| {
-                            if service_for_prepare
-                                .options
-                                .executors
-                                .has_kind(&value.kind)
-                            {
-                                CommandError::invalid_request(format!(
-                                    "missing executor for {}/{}",
-                                    value.kind, value.action
-                                ))
-                            } else {
-                                CommandError::invalid_request(format!(
-                                    "missing command binding for {}",
-                                    value.kind
-                                ))
-                            }
-                        })
+                    service_for_prepare.select_executor(value)
                 })?;
             let executor = effect_try_sync! {
                 once;
@@ -701,7 +709,8 @@ fn resolve_available_actions(
     label: Option<&ActionLabelResolver>,
 ) -> Vec<SubmitActionVM> {
     let action_count = definition.actions.len();
-    let mut out = Vec::with_capacity(action_count + 1);
+    let has_translate = !definition.widgets.is_empty();
+    let mut out = Vec::with_capacity(action_count.saturating_add(usize::from(has_translate)));
     for index in 0..action_count {
         // Capture the current element after the preceding callback. Release the
         // shared-list read lock before invoking consumer code.

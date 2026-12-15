@@ -5,6 +5,7 @@ from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from ..core.capture import UnsafeAuditedCapture
 from ..memory.layout import MemoryLayout
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     BorrowedMemory,
     MemoryError,
@@ -82,7 +83,7 @@ struct Notification(Movable, UnsafeAuditedCapture):
     @staticmethod
     def listener_storage_bytes(listeners: Int) raises MemoryError -> Int:
         return PreparedMemory.storage_bytes(
-            listeners, size_of[_NotificationListener](), 64
+            listeners, size_of[_NotificationListener](), CACHE_LINE_ALIGNMENT
         )
 
     @staticmethod
@@ -91,12 +92,16 @@ struct Notification(Movable, UnsafeAuditedCapture):
     ) raises MemoryError -> Self:
         var width = Self.listener_storage_bytes(listeners)
         var state = memory.reserve[_NotificationState]()
-        var bytes = memory.allocate_bytes(width, 64)
+        var bytes = memory.allocate_bytes(width, CACHE_LINE_ALIGNMENT)
         var pointer = Pointer[UInt8, MutUntrackedOrigin](
             unsafe_from_address=bytes.address()
         )
         var borrowed = BorrowedMemory[MutUntrackedOrigin](
-            pointer, len(bytes), listeners, size_of[_NotificationListener](), 64
+            pointer,
+            len(bytes),
+            listeners,
+            size_of[_NotificationListener](),
+            CACHE_LINE_ALIGNMENT,
         )
         var backing = borrowed^._unsafe_into_memory()
         bytes^._unsafe_transfer_to_plan(backing._unsafe_header)

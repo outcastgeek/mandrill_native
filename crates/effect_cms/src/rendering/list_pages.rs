@@ -7,24 +7,27 @@
 //! resolves the list render props and alternate-language links before delegating to
 //! the page builder; the items variant builds the supplied items/sections first.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use effect::{Effect, effect, effect_ref, effect_sync};
+use effect::{Effect, effect, effect_map_error, effect_ref, effect_sync, effect_try_sync};
 use effect_server::Request;
 
 use crate::definitions::{Registry, ResourceKind, ResourceRouteSet};
 use crate::localization::TranslateKeyFunc;
 use crate::queries::{
-    PAGE_QUERY_PARAM, ResourceListQuery, append_encoded_query, first_non_blank, request_query_map,
+    PAGE_QUERY_PARAM, QueryError, ResourceListQuery, append_encoded_query, first_non_blank,
+    request_query_map,
 };
 use crate::routing::{RoutePathBuilder, optional_route_path};
 
 use super::contracts::{
     DefinitionResourcePageBuilderOptions, FrameBuilderOptions, PageBuilderOptions, SEOView,
 };
+use super::error::PaginationError;
 use super::list_items::{
-    ResourceListItemState, ResourceListState, build_resource_list_items_for_kind,
-    build_resource_list_sections_for_kind,
+    FeaturedSectionSplit, ResourceListItemState, ResourceListState,
+    build_resource_list_items_for_kind, build_resource_list_sections_for_kind,
 };
 use super::list_vms::{
     ListFiltersVM, ListPageLinkVM, ListPaginationVM, ResourceListPageVM, ResourceListSectionVM,
@@ -41,7 +44,7 @@ pub struct ResourceListPageContext<'a> {
     pub manage: bool,
     /// Requested page.
     pub page: i64,
-    /// Requested page size, or a non-positive value for the configured default.
+    /// Requested page size, or zero to select the configured default page size.
     pub page_size: i64,
     /// Total item count.
     pub total: i64,
@@ -93,7 +96,7 @@ pub fn build_resource_list_frame<E, R>(
     options: FrameBuilderOptions<E, R>,
 ) -> Effect<ResourceListFrame, E, R>
 where
-    E: Send + 'static,
+    E: From<PaginationError> + From<QueryError> + Send + 'static,
     R: Send + Sync + 'static,
 {
     let ResourceListPageContext {
@@ -104,11 +107,7 @@ where
         page_size,
         total,
     } = *context;
-    let page_size = if page_size <= 0 {
-        options.default_page_size
-    } else {
-        page_size
-    };
+    let default_page_size = options.default_page_size;
     let queries = options.queries;
     let rendering = options
         .rendering
@@ -128,7 +127,10 @@ where
         let request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
         let query_program = queries.as_ref().map_or_else(|| effect_sync! {
             body { ResourceListQuery::default() }
-        }, |source| source.list_query::<E, R>(&request, &kind));
+        }, |source| effect_map_error! {
+            program: source.list_query::<R>(&request, &kind),
+            map: E::from,
+        });
         let query = query_program?;
         let render_program = rendering.as_ref().map(|source| source(&request, &kind, query));
         let mut page_vm = match render_program {
@@ -143,18 +145,30 @@ where
             }
             None => ResourceListPageVM::default(),
         };
-        page_vm.pagination = build_resource_list_pagination(
-            &request,
-            &page_vm.routes,
-            page,
-            page_size,
-            total,
-            route_path.as_ref(),
-        );
+        let pagination_request = match request.try_clone() { Ok(request) => request, Err(error) => effect::effect_die! { defect: effect::Defect::from(error), }? };
+        let pagination_routes = page_vm.routes.clone();
+        let pagination_route_path = route_path.clone();
+        let pagination = effect_try_sync! {
+            once;
+            body: move || {
+                let effective_page_size = resolve_effective_page_size(page_size, default_page_size)?;
+                build_resource_list_pagination(
+                    &pagination_request,
+                    &pagination_routes,
+                    page,
+                    effective_page_size,
+                    total,
+                    pagination_route_path.as_ref(),
+                )
+            },
+            on_error: E::from,
+        }?;
+        let total_pages = pagination.total_pages;
+        page_vm.pagination = pagination;
         ResourceListFrame {
             page_vm,
             page,
-            total_pages: calc_total_pages(total, page_size),
+            total_pages,
             total,
             is_logged_in,
             can_create,
@@ -169,7 +183,7 @@ pub fn build_resource_list_page<E, R>(
     options: PageBuilderOptions<E, R>,
 ) -> Effect<ResourceListPageVM, E, R>
 where
-    E: Send + 'static,
+    E: From<PaginationError> + From<QueryError> + Send + 'static,
     R: Send + Sync + 'static,
 {
     let ResourceListPageContext {
@@ -227,7 +241,7 @@ pub fn build_definition_list_page<E, R>(
     options: DefinitionResourcePageBuilderOptions<E, R>,
 ) -> Effect<ResourceListPageVM, E, R>
 where
-    E: Send + 'static,
+    E: From<PaginationError> + From<QueryError> + Send + 'static,
     R: Send + Sync + 'static,
 {
     let ResourceListPageContext {
@@ -346,13 +360,13 @@ pub fn build_definition_list_page_with_items<E, R>(
     context: &ResourceListPageContext<'_>,
     resources: Arc<dyn Registry + Send + Sync>,
     items: Vec<ResourceListItemState>,
-    highlight_leading: bool,
+    featured_split: Option<FeaturedSectionSplit>,
     state: ResourceListPageState,
     translate_key: Option<TranslateKeyFunc<Request>>,
     options: DefinitionResourcePageBuilderOptions<E, R>,
 ) -> Effect<ResourceListPageVM, E, R>
 where
-    E: Send + 'static,
+    E: From<PaginationError> + From<QueryError> + Send + 'static,
     R: Send + Sync + 'static,
 {
     let ResourceListPageContext {
@@ -391,7 +405,7 @@ where
                         &request_for_sections,
                         translate_for_sections.as_ref(),
                     ),
-                    highlight_leading,
+                    featured_split,
                     sections: std::collections::BTreeMap::new(),
                 };
                 build_resource_list_sections_for_kind(
@@ -420,26 +434,35 @@ where
     }
 }
 
-/// Resolve the requested page from an offset and page size.
-#[must_use]
+/// Resolve the 1-based requested page from a non-negative offset and positive page size.
+///
+/// # Errors
+///
+/// Returns [`PaginationError::NonPositivePageSize`] when `page_size <= 0`,
+/// [`PaginationError::NegativeOffset`] when `offset < 0`, or
+/// [`PaginationError::Overflow`] if adding one overflows `i64`.
 pub const fn resource_list_current_page(
     offset: i64,
     page_size: i64,
-    fallback_page_size: i64,
-) -> i64 {
-    let page_size = if page_size <= 0 {
-        fallback_page_size
-    } else {
-        page_size
-    };
-    if page_size <= 0 || offset <= 0 {
-        return 1;
+) -> Result<i64, PaginationError> {
+    if page_size <= 0 {
+        return Err(PaginationError::NonPositivePageSize { page_size });
     }
-    (offset / page_size).saturating_add(1)
+    if offset < 0 {
+        return Err(PaginationError::NegativeOffset { offset });
+    }
+    match (offset / page_size).checked_add(1) {
+        Some(page) => Ok(page),
+        None => Err(PaginationError::Overflow),
+    }
 }
 
-/// Build the pagination value with clamped page and query-preserving links.
-#[must_use]
+/// Build the pagination value with validated page bounds and query-preserving links.
+///
+/// # Errors
+///
+/// Returns [`PaginationError`] when `page_size <= 0`, `total < 0`, `page` is outside
+/// `1..=total_pages`, or page-count arithmetic overflows `i64`.
 pub fn build_resource_list_pagination(
     request: &Request,
     routes: &ResourceRouteSet,
@@ -447,9 +470,14 @@ pub fn build_resource_list_pagination(
     page_size: i64,
     total: i64,
     route_path: Option<&RoutePathBuilder>,
-) -> ListPaginationVM {
-    let pages = calc_total_pages(total, page_size).max(1);
-    let page = page.clamp(1, pages);
+) -> Result<ListPaginationVM, PaginationError> {
+    let pages = calc_total_pages(total, page_size)?;
+    if page < 1 || page > pages {
+        return Err(PaginationError::PageOutOfRange {
+            page,
+            total_pages: pages,
+        });
+    }
     let mut links = Vec::new();
     for current in 1..=pages {
         links.push(ListPageLinkVM {
@@ -468,7 +496,7 @@ pub fn build_resource_list_pagination(
     } else {
         String::new()
     };
-    ListPaginationVM {
+    Ok(ListPaginationVM {
         page,
         page_size,
         total_items: total,
@@ -478,7 +506,7 @@ pub fn build_resource_list_pagination(
         prev_href: previous,
         next_href: next,
         links: Some(crate::definitions::SharedList::new(links)),
-    }
+    })
 }
 
 /// Build one list page target.
@@ -498,19 +526,42 @@ pub fn resource_list_page_href(
     append_encoded_query(&base, &query)
 }
 
-/// Count pages with the source's at-least-one rule.
-fn calc_total_pages(total: i64, page_size: i64) -> i64 {
-    if total <= 0 || page_size <= 0 {
-        return 1;
+/// Compute exact page count for non-negative `total` and positive `page_size`.
+pub const fn calc_total_pages(total: i64, page_size: i64) -> Result<i64, PaginationError> {
+    if page_size <= 0 {
+        return Err(PaginationError::NonPositivePageSize { page_size });
     }
-    let pages = total / page_size;
+    if total < 0 {
+        return Err(PaginationError::NegativeTotal { total });
+    }
+    if total == 0 {
+        return Ok(1);
+    }
+    let quotient = total / page_size;
     if total % page_size != 0 {
-        pages.saturating_add(1).max(1)
+        match quotient.checked_add(1) {
+            Some(pages) => Ok(pages),
+            None => Err(PaginationError::Overflow),
+        }
     } else {
-        pages.max(1)
+        Ok(quotient)
     }
 }
 
+/// Resolve the effective page size from a context value and optional fallback default.
+fn resolve_effective_page_size(
+    page_size: i64,
+    default_page_size: Option<NonZeroUsize>,
+) -> Result<i64, PaginationError> {
+    if page_size != 0 {
+        return Ok(page_size);
+    }
+    let configured =
+        default_page_size.ok_or(PaginationError::NonPositivePageSize { page_size: 0 })?;
+    i64::try_from(configured.get()).map_err(|_| PaginationError::Overflow)
+}
+
+/// Strip management filter state from a rendered list page when not in management view.
 fn page_with_management_filters(rendered: ResourceListPageVM, manage: bool) -> ResourceListPageVM {
     let mut rendered = rendered;
     if !manage {

@@ -42,6 +42,8 @@ pub use effect::{
 
 /// Charge the span context’s retained trace-state text against the ingress envelope.
 mod context;
+/// Exact fresh-partition demand accounting over `RegionAllocator::fresh_partition_capacity`.
+mod demand;
 /// Metric registration, identity validation, and bounded series admission for native OpenTelemetry instruments.
 mod metrics;
 /// Owned and borrowed SDK provider lifecycle with ordered acquisition and shutdown reporting.
@@ -56,6 +58,7 @@ pub use context::{
     OtelContext, PreparedPropagationCapacity, PreparedPropagationCarriers, PropagatingTransport,
     Propagation,
 };
+pub use demand::PartitionDemand;
 /// Describe a lazy span on the same lifetime path as `effect::span!`.
 ///
 /// Required `name: Into<Arc<str>>` and exactly one `body { ... }` or
@@ -92,6 +95,7 @@ pub use signals::{
     PreparedAttributeWriter, PreparedOtelRedaction, PreparedOtelSignalCapacity, Redaction,
     SpanOptions,
 };
+pub use tracing::Level;
 
 /// Hygienic macro lowering support; not an alternate application interpreter.
 #[doc(hidden)]

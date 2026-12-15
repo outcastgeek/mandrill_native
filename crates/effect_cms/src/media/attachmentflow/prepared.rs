@@ -237,7 +237,9 @@ where
                                     caption: InputBytes::from(input.caption),
                                     alt_override: InputBytes::from(input.alt_override),
                                 };
-                                if let Some(item) = build_item(index, asset.clone(), record) {
+                                if let Some(item) = build_item(index, asset.clone(), record)
+                                    .map_err(|error| media_to_memory_error(&error))?
+                                {
                                     retained = retained.checked_add(item_metadata(&item)?)
                                         .ok_or(MemoryError::ArithmeticOverflow)?;
                                     check_metadata(retained, metadata_bytes)?;
@@ -252,6 +254,21 @@ where
             }
             _ => output,
         }
+    }
+}
+
+/// Map a media conversion or overflow error into the prepared memory error family.
+const fn media_to_memory_error(error: &crate::media::MediaError) -> MemoryError {
+    match *error {
+        crate::media::MediaError::Memory(memory) => memory,
+        crate::media::MediaError::Overflow(_) => MemoryError::ArithmeticOverflow,
+        crate::media::MediaError::InvalidPageSize(_)
+        | crate::media::MediaError::InvalidPage(_)
+        | crate::media::MediaError::NegativeOffset(_)
+        | crate::media::MediaError::InvalidPagination(_)
+        | crate::media::MediaError::MissingIdGenerator
+        | crate::media::MediaError::MissingClock
+        | crate::media::MediaError::InvalidStatus(_) => MemoryError::InvalidLayout,
     }
 }
 
@@ -369,7 +386,7 @@ where
                     once;
                     body: move || {
                         let mut records = records;
-                        if rows.len() > records.rows.capacity().min(output.rows.capacity()) {
+                        if rows.len() > records.rows.capacity() || rows.len() > output.rows.capacity() {
                             return Err(MemoryError::NoSlot);
                         }
                         let mut bytes = 0usize;
@@ -404,7 +421,10 @@ where
                             let mut retained = 0usize;
                             for (index, record) in records.as_slice().iter().enumerate() {
                                 let Some(asset) = assets.get(&record.media_asset_id) else { continue };
-                                if let Some(item) = build_item(index, asset.clone(), record.clone()) {
+                                if let Some(item) =
+                                    build_item(index, asset.clone(), record.clone())
+                                        .map_err(|error| media_to_memory_error(&error))?
+                                {
                                     retained = retained.checked_add(item_metadata(&item)?)
                                         .ok_or(MemoryError::ArithmeticOverflow)?;
                                     check_metadata(retained, metadata_bytes)?;

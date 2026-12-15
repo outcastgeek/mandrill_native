@@ -333,21 +333,21 @@ fn ordinary_named_payload(
         quote!(let #field = #codec.decode_ref(
             object.get(stringify!(#field)).ok_or_else(||
                 #effect::SchemaIssue::new(
-                    #effect::SchemaIssueKind::MissingField(
-                        ::std::sync::Arc::from(stringify!(#field)),
+                    #effect::SchemaIssueKind::StaticMissingField(
+                        stringify!(#field),
                     )
                 )
             )?
-        ).map_err(|issue| issue.at(#effect::IssueSegment::Field(
-            ::std::sync::Arc::from(stringify!(#field)),
+        ).map_err(|issue| issue.at(#effect::IssueSegment::StaticField(
+            stringify!(#field),
         )))?;)
     });
     let encoded = field_names.iter().zip(&codecs).map(|(field, codec)| {
         quote!(#object_map.insert(
             stringify!(#field).into(),
             #codec.encode_ref(#field).map_err(|issue|
-                issue.at(#effect::IssueSegment::Field(
-                    ::std::sync::Arc::from(stringify!(#field)),
+                issue.at(#effect::IssueSegment::StaticField(
+                    stringify!(#field),
                 ))
             )?,
         );)
@@ -528,32 +528,6 @@ fn prepared_named_payload(
         .enumerate()
         .map(|(i, _)| format_ident!("__effect_enum_wr_{i}", span = Span::mixed_site()))
         .collect();
-    let name_handles: Vec<_> = names
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format_ident!("__effect_enum_name_{i}", span = Span::mixed_site()))
-        .collect();
-    let decode_names: Vec<_> = names
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format_ident!("__effect_enum_decode_name_{i}", span = Span::mixed_site()))
-        .collect();
-    let encode_names: Vec<_> = names
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format_ident!("__effect_enum_encode_name_{i}", span = Span::mixed_site()))
-        .collect();
-    let validate_names: Vec<_> = names
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format_ident!("__effect_enum_validate_name_{i}", span = Span::mixed_site()))
-        .collect();
-    let write_names: Vec<_> = names
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format_ident!("__effect_enum_write_name_{i}", span = Span::mixed_site()))
-        .collect();
-    let name_bindings = names.iter().zip(&name_handles).zip(&decode_names).zip(&encode_names).zip(&validate_names).zip(&write_names).map(|(((((name,base),decode),encode),validate),write)| quote!(let #base: ::std::sync::Arc<str> = ::std::sync::Arc::from(stringify!(#name)); let #decode=::std::sync::Arc::clone(&#base); let #encode=::std::sync::Arc::clone(&#base); let #validate=::std::sync::Arc::clone(&#base); let #write=::std::sync::Arc::clone(&#base);));
     let properties=names.iter().zip(codecs).map(|(n,c)|quote_spanned!(Span::mixed_site()=>#effect::SchemaProperty::new(stringify!(#n),#c.ast().clone(),true,None)?));
     let dec_clones = dec
         .iter()
@@ -567,16 +541,16 @@ fn prepared_named_payload(
         .iter()
         .zip(codecs)
         .map(|(a, b)| quote!(let #a=#b.clone();));
-    let decode=names.iter().zip(&dec).zip(&decode_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>let #n = {let __child = __encoded.try_get(stringify!(#n)).map_err(|e|#effect::SchemaIssue::new(#effect::SchemaIssueKind::Memory(e)))?.ok_or_else(||#effect::SchemaIssue::new(#effect::SchemaIssueKind::MissingField(::std::sync::Arc::clone(&#name))))?;let __context = __context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.decode_in_ref(&__child,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?};));
-    let encode=names.iter().zip(codecs).zip(&encode_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>__object.insert(stringify!(#n),||{let __context=__context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.encode_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))})?;));
-    let validate=names.iter().zip(&val).zip(&validate_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>{let __context=__context.map(|c|c.child(#effect::IssueSegment::Field(::std::sync::Arc::clone(&#name)))).transpose()?;#c.validate_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?;}));
-    let write_fields=names.iter().zip(&wr).zip(&write_names).map(|((n,c),name)|quote_spanned!(Span::mixed_site()=>__writer.property(stringify!(#n))?;#c.write_into(#n,__writer).map_err(|e|__writer.issue_at(e, #effect::IssueSegment::Field(::std::sync::Arc::clone(&#name))))?;));
+    let decode=names.iter().zip(&dec).map(|(n,c)|quote_spanned!(Span::mixed_site()=>let #n = {let __child = __encoded.try_get(stringify!(#n)).map_err(|e|#effect::SchemaIssue::new(#effect::SchemaIssueKind::Memory(e)))?.ok_or_else(||#effect::SchemaIssue::new(#effect::SchemaIssueKind::StaticMissingField(stringify!(#n))))?;let __context = __context.map(|c|c.child(#effect::IssueSegment::StaticField(stringify!(#n)))).transpose()?;#c.decode_in_ref(&__child,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::StaticField(stringify!(#n))))?};));
+    let encode=names.iter().zip(codecs).map(|(n,c)|quote_spanned!(Span::mixed_site()=>__object.insert(stringify!(#n),||{let __context=__context.map(|c|c.child(#effect::IssueSegment::StaticField(stringify!(#n)))).transpose()?;#c.encode_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::StaticField(stringify!(#n))))})?;));
+    let validate=names.iter().zip(&val).map(|(n,c)|quote_spanned!(Span::mixed_site()=>{let __context=__context.map(|c|c.child(#effect::IssueSegment::StaticField(stringify!(#n)))).transpose()?;#c.validate_in_ref(#n,__context.as_ref()).map_err(|e|#effect::prepared_issue_at(__context.as_ref(), e, #effect::IssueSegment::StaticField(stringify!(#n))))?;}));
+    let write_fields=names.iter().zip(&wr).map(|(n,c)|quote_spanned!(Span::mixed_site()=>__writer.property(stringify!(#n))?;#c.write_into(#n,__writer).map_err(|e|__writer.issue_at(e, #effect::IssueSegment::StaticField(stringify!(#n))))?;));
     let unknown_check = prepared_unknown_check(&names, effect);
     let prep = quote_spanned! {Span::mixed_site()=>
         let __ast=#effect::SchemaAst::object(vec![#(#properties),*],#policy.unknown_fields)?;
         let __has_validator=true #(&& #codecs.has_type_validator())*;
         let __has_writer=true #(&& #codecs.has_writer())*;
-        #(#dec_clones)* #(#val_clones)* #(#wr_clones)* #(#name_bindings)*
+        #(#dec_clones)* #(#val_clones)* #(#wr_clones)*
         let __output=#output.clone();
         let __decode_output=#output.clone();
         let __codec=#effect::PureCodec::with_context_ast(__ast,move|__encoded: &#effect::SharedPreparedJsonValue,__context|{

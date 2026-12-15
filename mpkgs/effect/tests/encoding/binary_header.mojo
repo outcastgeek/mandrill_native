@@ -26,6 +26,7 @@ from effect.core.outcome import (
     FailurePolicy,
     Refusal,
     Defect,
+    LibraryDefect,
     ProviderFailure,
     Finalization,
 )
@@ -756,7 +757,7 @@ def main() raises:
     try:
         _ = encode_description.run(environment, CodecErrors()).take()
     except error:
-        assert_equal(error, 1401)
+        assert_equal(error, 400 + LibraryDefect.SyncCallbackConsumed.code())
     var busy_a = codec_buffers.checkout()
     var busy_b = codec_buffers.checkout()
     var busy_c = codec_buffers.checkout()

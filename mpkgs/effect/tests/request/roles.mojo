@@ -55,7 +55,7 @@ def check_input(
 
 def batch_input() raises:
     var memory = PreparedMemory(64, 2048)
-    var payloads = PreparedMemory(2)
+    var payloads = PreparedMemory(2, 512)
 
     def request(
         value: Int,

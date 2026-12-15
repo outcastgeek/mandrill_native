@@ -3,11 +3,13 @@ from std.sys import size_of, align_of
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.outcome import RuntimeErrorMapTarget, CleanupRecord
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryPlan,
     Partition,
     MemoryError,
     BufferLease,
+    _validate_alignment,
 )
 from ..memory.cleanup import PreparedCleanupPool
 from ._request_roles import RequestResolverError
@@ -42,7 +44,10 @@ def _mul(left: Int, right: Int) raises MemoryError -> Int:
 
 
 def _partition_charge(
-    total: Int, count: Int, width: Int, alignment: Int = 64
+    total: Int,
+    count: Int,
+    width: Int,
+    alignment: Int = CACHE_LINE_ALIGNMENT,
 ) raises MemoryError -> Int:
     # Each child begins at the plan's selected alignment; include worst-case
     # inter-partition padding in the advertised sufficient physical budget.
@@ -70,7 +75,7 @@ struct _PreparedPools[A: Movable & Deinitable, E: Movable & Deinitable](
     @staticmethod
     def cleanup_alignment() -> Int:
         return max(
-            64,
+            CACHE_LINE_ALIGNMENT,
             max(
                 align_of[CleanupRecord[RequestResolverError[Self.E]]](),
                 max(
@@ -96,9 +101,11 @@ struct _PreparedPools[A: Movable & Deinitable, E: Movable & Deinitable](
         invocations: Int,
         result_bytes: Int,
         scratch_bytes: Int,
-        result_alignment: Int = 64,
-        scratch_alignment: Int = 64,
+        result_alignment: Int = CACHE_LINE_ALIGNMENT,
+        scratch_alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Int:
+        _validate_alignment(result_alignment, 1)
+        _validate_alignment(scratch_alignment, 1)
         var alignment = max(
             max(
                 Self.cleanup_alignment(),
@@ -111,22 +118,25 @@ struct _PreparedPools[A: Movable & Deinitable, E: Movable & Deinitable](
             total,
             values,
             max(1, size_of[Self.A]()),
-            max(64, align_of[Self.A]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[Self.A]()),
         )
         total = _partition_charge(
             total,
             _mul(values, _add(retained, 2)),
             max(1, size_of[Self.E]()),
-            max(64, align_of[Self.E]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[Self.E]()),
         )
         total = _partition_charge(
-            total, invocations, max(1, result_bytes), max(64, result_alignment)
+            total,
+            invocations,
+            max(1, result_bytes),
+            max(CACHE_LINE_ALIGNMENT, result_alignment),
         )
         total = _partition_charge(
             total,
             _mul(invocations, 8),
             max(1, scratch_bytes),
-            max(64, scratch_alignment),
+            max(CACHE_LINE_ALIGNMENT, scratch_alignment),
         )
         # The canonical cleanup pool partitions its byte and owner domains.
         # Preserve the same two worst-case alignment charges as the plan.
@@ -149,8 +159,8 @@ struct _PreparedPools[A: Movable & Deinitable, E: Movable & Deinitable](
         invocations: Int,
         result_bytes: Int,
         scratch_bytes: Int,
-        result_alignment: Int = 64,
-        scratch_alignment: Int = 64,
+        result_alignment: Int = CACHE_LINE_ALIGNMENT,
+        scratch_alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError:
         Self.audit_capture()
         var total = Self.storage_bytes(
@@ -176,26 +186,30 @@ struct _PreparedPools[A: Movable & Deinitable, E: Movable & Deinitable](
         )
         var value_region = plan.partition(
             Partition[_ValueTag](
-                values, max(1, size_of[Self.A]()), max(64, align_of[Self.A]())
+                values,
+                max(1, size_of[Self.A]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[Self.A]()),
             )
         )
         var error_region = plan.partition(
             Partition[_ErrorTag](
                 _mul(values, _add(retained, 2)),
                 max(1, size_of[Self.E]()),
-                max(64, align_of[Self.E]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[Self.E]()),
             )
         )
         var result_region = plan.partition(
             Partition[_ResultTag](
-                invocations, max(1, result_bytes), max(64, result_alignment)
+                invocations,
+                max(1, result_bytes),
+                max(CACHE_LINE_ALIGNMENT, result_alignment),
             )
         )
         var scratch_region = plan.partition(
             Partition[_ScratchTag](
                 _mul(invocations, 8),
                 max(1, scratch_bytes),
-                max(64, scratch_alignment),
+                max(CACHE_LINE_ALIGNMENT, scratch_alignment),
             )
         )
         self.values = value_region^._seal_backing()

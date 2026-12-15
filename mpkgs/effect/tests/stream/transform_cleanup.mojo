@@ -115,15 +115,15 @@ def drive[
 
 
 def exercise[mode: Int]() raises:
-    var records = PreparedMemory(2)
+    var records = PreparedMemory(2, 512)
     var seen = probe(records)
     var gate = (
         records.reserve[Gate]()
         .initialize(Gate(Atomic[Int64](0), Atomic[Int64](0), Atomic[Int64](0)))
         .share()
     )
-    var payloads = PreparedMemory(1)
-    var stage = PreparedMemory(1)
+    var payloads = PreparedMemory(1, 512)
+    var stage = PreparedMemory(1, 512)
     var env = Env(
         BaseEnv(
             PreparedMemory(16, 1024),

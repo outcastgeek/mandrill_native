@@ -1,0 +1,26 @@
+[workspace]
+name = "effect_server_identity"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
+
+# Thin delegating manifest: reuses the workspace root Pixi environment (Mojo 1.3 + Zig 0.17).
+[tasks]
+package-deps = { cmd = "pixi run --manifest-path pixi.toml package effect && pixi run --manifest-path pixi.toml package asgi && pixi run --manifest-path pixi.toml package effect_sql", cwd = "../..", description = "Precompile upstream dist/mojo/{effect,asgi,effect_sql}.mojoc" }
+package = { cmd = "pixi run --manifest-path pixi.toml package effect_server_identity", cwd = "../..", depends-on = ["package-deps"], description = "Precompile portable dist/mojo/effect_server_identity.mojoc" }
+build-identity-backend = { cmd = "pixi run --manifest-path ../../pixi.toml zig build effect-identity-backend -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], description = "Build the host Rust effect_server_identity_bridge static archive" }
+
+check-sources = { cmd = "pixi run --manifest-path ../../pixi.toml zig build check-sources -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Compile all positive effect_server_identity Mojo sources and tests" }
+check-negative = { cmd = "pixi run --manifest-path ../../pixi.toml zig build check-negative -j4", depends-on = ["package"], description = "Verify all compile-fail negative tests exit 1 with Mojo 1.3" }
+build-unit-tests = { cmd = "pixi run --manifest-path ../../pixi.toml zig build build-unit-tests -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Build runnable Mojo effect_server_identity runtime + ASGI test binaries via rust.addBundle" }
+build-unit-tests-release = { cmd = "pixi run --manifest-path ../../pixi.toml zig build build-unit-tests -j4 -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast Mojo effect_server_identity runtime + ASGI test binaries" }
+test-identity-runtime = { cmd = "./zig-out/bin/test_identity_runtime", depends-on = ["build-unit-tests"], description = "Run compiled Mojo Identity runtime + ASGI verification binary" }
+test-mojo = { depends-on = ["check-sources", "check-negative", "test-identity-runtime"], description = "Run all Mojo compile, negative, and runtime Identity tests" }
+
+test-rust-clippy = { cmd = "cargo clippy --offline --manifest-path mpkgs/effect_server_identity/rust/Cargo.toml --no-default-features --all-targets -- -D warnings && cargo clippy --offline --manifest-path mpkgs/effect_server_identity/rust/Cargo.toml --all-targets -- -D warnings", cwd = "../..", description = "Run strict clippy across effect_server_identity_bridge (store-agnostic and sqlx-turso)" }
+test-rust-memory = { cmd = "cargo test --offline --manifest-path mpkgs/effect_server_identity/rust/Cargo.toml --no-default-features", cwd = "../..", description = "Run Rust Identity bridge tests in store-agnostic mode (--no-default-features)" }
+test-rust-sqlx = { cmd = "cargo test --offline --manifest-path mpkgs/effect_server_identity/rust/Cargo.toml", cwd = "../..", description = "Run Rust Identity bridge tests with shared SqlKernel (sqlx-turso)" }
+
+fmt-rust = { cmd = "cargo fmt --manifest-path mpkgs/effect_server_identity/rust/Cargo.toml", cwd = "../..", description = "Format Rust Identity bridge crate" }
+fmt-mojo = { cmd = "pixi run --manifest-path pixi.toml mojo format mpkgs/effect_server_identity", cwd = "../..", description = "Format Mojo effect_server_identity sources and tests" }
+check = { depends-on = ["check-sources", "check-negative", "test-rust-clippy"], description = "Run compile-only Mojo checks, negative tests, and Rust clippy" }
+test = { depends-on = ["check", "test-rust-memory", "test-rust-sqlx", "test-identity-runtime"], description = "Run the complete effect_server_identity verification suite" }

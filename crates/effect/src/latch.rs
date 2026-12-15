@@ -95,8 +95,13 @@ impl Latch {
                         return runtime::finish(finish, Exit::Success(()));
                     }
                     let changed = pin!(changed);
-                    let cancelled = pin!(context.cancellation.cancelled());
-                    let _ = select(changed, cancelled).await;
+                    let cancelled = match context.cancellation.try_cancelled() {
+                        Ok(cancelled) => cancelled,
+                        Err(error) => {
+                            return runtime::finish(finish, Exit::Die(crate::Defect::from(error)));
+                        }
+                    };
+                    let _ = select(changed, pin!(cancelled)).await;
                 }
             }))
         })

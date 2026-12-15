@@ -1,6 +1,6 @@
 //! Fixed-size resource-vector admission. One prepared coordinator reserves the
 //! complete vector atomically; no partial acquisition waits on another pool.
-use super::{MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease};
+use super::{Bytes, MemoryError, PreparedMemory, RegionId, SharedSlot, SlotLease, SlotPool};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -126,6 +126,13 @@ pub struct Admission<'a, const N: usize> {
     state: SharedSlot<'a, State<N>>,
 }
 impl<'a, const N: usize> Admission<'a, N> {
+    /// Checked regional storage demand for one `Admission<N>` coordinator, excluding allocator headers and padding.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the coordinator slot pool cannot be sized.
+    pub fn storage_bytes() -> Result<Bytes, MemoryError> {
+        SlotPool::<State<N>>::storage_bytes(1)
+    }
     ///
     /// # Errors
     /// Returns the actual layout, arithmetic, region-selection, allocation, or ownership refusal while preparing the selected backing.

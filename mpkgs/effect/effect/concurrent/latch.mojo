@@ -4,6 +4,7 @@ from ..memory.admission import BoundedFailureReason
 from ..core.capture import UnsafeAuditedCapture
 from ..core.computation import Effect, HasMemory, Exit
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     PreparedMemory,
     MemoryPlan,
@@ -59,7 +60,7 @@ struct PreparedLatch(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def storage_bytes(
-        capacity: Int, alignment: Int = 64
+        capacity: Int, alignment: Int = CACHE_LINE_ALIGNMENT
     ) raises MemoryError -> Int:
         """Physical nested-plan demand, including both regions and metadata."""
         var root = PreparedMemory.storage_bytes(0, 0, alignment)
@@ -73,7 +74,9 @@ struct PreparedLatch(Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def prepare(
-        memory: PreparedMemory, capacity: Int, alignment: Int = 64
+        memory: PreparedMemory,
+        capacity: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
         """Fund all flag/listener storage from one selected R allocation."""
         var plan = MemoryPlan(
@@ -265,7 +268,7 @@ def _interrupted[E: Movable & Deinitable]() -> BoundedFailureReason[E, 0]:
 
 def _driver_lost[E: Movable & Deinitable]() -> BoundedFailureReason[E, 0]:
     return BoundedFailureReason[E, 0].defected(
-        Defect.library(LibraryDefect.RunDriverDropped, code=1)
+        Defect.library(LibraryDefect.RunDriverDropped)
     )
 
 

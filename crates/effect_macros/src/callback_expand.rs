@@ -563,6 +563,14 @@ fn collection(fields: &mut Fields) -> syn::Result<TokenStream> {
                 "items assembly must be braced",
             ));
         };
+        let static_items = block
+            .block
+            .stmts
+            .iter()
+            .filter(
+                |stmt| matches!(stmt, syn::Stmt::Macro(marker) if marker.mac.path.is_ident("item")),
+            )
+            .count();
         let values = Ident::new("__effect_items", Span::mixed_site());
         let mut lower = Assemble {
             values: values.clone(),
@@ -572,7 +580,12 @@ fn collection(fields: &mut Fields) -> syn::Result<TokenStream> {
         if let Some(error) = lower.error {
             return Err(error);
         }
-        Ok(quote!({let mut #values = ::std::vec::Vec::new(); #block #values}))
+        let init = if static_items > 0 {
+            quote!(::std::vec::Vec::with_capacity(#static_items))
+        } else {
+            quote!(::std::vec::Vec::new())
+        };
+        Ok(quote!({let mut #values = #init; #block #values}))
     })
 }
 /// Lower transforms and policies through existing typed operators, retaining cleanup and cancellation.

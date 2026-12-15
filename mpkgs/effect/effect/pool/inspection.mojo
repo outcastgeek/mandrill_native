@@ -5,6 +5,7 @@ from ..core.capture import UnsafeAuditedCapture, require_owned_capture
 from ..core.computation import Effect, HasMemory
 from ..core.outcome import Outcome, FailureReason, Refusal
 from ..memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     PreparedMemory,
     MemoryError,
     SharedSlot,
@@ -300,7 +301,9 @@ struct PreparedPoolSnapshots[T: Movable & Deinitable, E: Movable & Deinitable](
 
     @staticmethod
     def storage_bytes(
-        simultaneous: Int, entries_per_snapshot: Int, alignment: Int = 64
+        simultaneous: Int,
+        entries_per_snapshot: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Int:
         """Snapshot inventory and entry payload; enclosing allocator padding is additional.
         """

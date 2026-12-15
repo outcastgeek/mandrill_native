@@ -1,36 +1,37 @@
 //! Prepared unit-result cohorts for bounded indexed operations.
 
-use crate::cancellation::PreparedCancellationBank;
+use crate::cancellation::{OwnedCancellationWait, PreparedCancellationBank};
+use crate::cleanup_failures::CleanupFailures;
 use crate::execution::{PreparedTaskCompletion, TaskSpawner};
 use crate::internal::runtime::{
     self, Context, Finish, ParallelContextReservation, PreparedNestedReservation, Step,
 };
-use crate::internal::runtime_storage::{ReservedOnce, ReservedOnceReservation};
+use crate::internal::runtime_storage::{FutureReservation, ReservedOnce, ReservedOnceReservation};
 use crate::memory::{
     Bytes, FixedVector, FramePool, FrameVacancy, MemoryError, PreparedMemory, PreparedUnitFuture,
-    RegionId, SharedRuntimeFrame, SharedSlot, SlotPool, prepared_notification,
+    RegionId, SharedFrameValue, SharedRuntimeFrame, SharedSlot, SlotPool, prepared_notification,
 };
 use crate::{
-    Cancellation, Defect, Effect, Exit, Finalization, HasTaskSpawner, LibraryDefect,
-    PreparedCleanupAccumulator, PreparedCleanupConfig, PreparedCleanupPool, PrimaryOutcome,
-    ScheduledTask,
+    Cancellation, Defect, Effect, EffectConstruction, Exit, Finalization, HasTaskSpawner,
+    LibraryDefect, PreparedCleanupAccumulator, PreparedCleanupConfig, PreparedCleanupPool,
+    PrimaryOutcome, ScheduledTask,
 };
-use futures_util::future::{Either, select};
 use std::alloc::Layout;
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::pin;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context as TaskContext, Poll};
 
 /// Typed job factory input retained for the entire prepared worker cohort.
-struct BuildInput<R, F, E> {
+struct BuildInput<R, F: Send + Sync + 'static, E> {
     /// Environment shared by every admitted worker.
     env: Arc<R>,
-    /// Job factory invoked by workers using each claimed input index.
-    job: Arc<F>,
+    /// Job factory retained in caller-provided recipe storage.
+    job: SharedFrameValue<F>,
     /// Maps regional admission failures to the operation's expected error.
-    on_capacity: Arc<dyn Fn(MemoryError) -> E + Send + Sync>,
+    on_capacity: fn(MemoryError) -> E,
 }
 
 /// Erased owner and invocation callback for the selected job factory.
@@ -46,8 +47,8 @@ impl<E: Send + 'static> Build<E> {
     fn reserve<R, F>(
         frames: &FramePool<'static>,
         env: Arc<R>,
-        job: Arc<F>,
-        on_capacity: Arc<dyn Fn(MemoryError) -> E + Send + Sync>,
+        job: SharedFrameValue<F>,
+        on_capacity: fn(MemoryError) -> E,
     ) -> Result<Self, MemoryError>
     where
         R: Send + Sync + 'static,
@@ -65,7 +66,7 @@ impl<E: Send + 'static> Build<E> {
             R: Send + Sync + 'static,
             F: Fn(usize) -> Effect<(), E, R> + Send + Sync + 'static,
         {
-            // SAFETY: reserve pairs this shim with the same typed BuildInput<R,F>.
+            // SAFETY: reserve pairs this shim with the same typed BuildInput<R,F,E>.
             // The shared frame remains alive and initialized throughout the borrow.
             let input = unsafe { input.pointer().cast::<BuildInput<R, F, E>>().as_ref() };
             let context = match context.try_capture() {
@@ -74,7 +75,7 @@ impl<E: Send + 'static> Build<E> {
                     return runtime::finish(finish, Exit::Fail((input.on_capacity)(error)));
                 }
             };
-            (input.job)(index).execute(input.env.clone(), context, finish)
+            (input.job.value())(index).execute(input.env.clone(), context, finish)
         }
         Ok(Self {
             input: frames.reserve::<BuildInput<R, F, E>>()?.share(BuildInput {
@@ -472,17 +473,129 @@ fn table_bytes<T>(count: usize, width: usize) -> Result<Bytes, MemoryError> {
     Bytes::new(bytes).checked_mul(count)
 }
 
+/// Cancel a cohort when its waiting coordinator future drops before settlement.
+#[allow(clippy::needless_pass_by_value)]
+fn cancel_cohort<E: Send + 'static>(cohort: CohortLoan<E>) {
+    cohort.cancel();
+}
+
+/// Drop guard cancelling a cohort loan if its waiting coordinator drops early.
+type CohortGuard<E> = std::mem::DropGuard<CohortLoan<E>, fn(CohortLoan<E>)>;
+
+/// Named coordinator settlement future stored directly inside `PreparedUnitCohorts::frames`.
+struct CohortWait<E: Send + 'static> {
+    /// Guarded cohort handle that cancels staged workers if dropped early.
+    coordinator: Option<CohortGuard<E>>,
+    /// Prepared notification listener waking the coordinator after worker settlement.
+    listener: Option<prepared_notification::Registration>,
+    /// Pre-admitted cancellation observer for the caller context.
+    cancelled: OwnedCancellationWait,
+    /// Pre-admitted cleanup aggregation backing released at settlement.
+    cleanup: Option<CleanupFailures<E>>,
+    /// Whether external cancellation has already triggered cohort cancellation.
+    interrupted: bool,
+    /// Caller cancellation token inspected once all workers settle cleanly.
+    context_cancellation: Cancellation,
+}
+
+// `CohortWait` stores only owned handles and never structurally pins any field.
+impl<E: Send + 'static> Unpin for CohortWait<E> {}
+
+impl<E: Send + 'static> Future for CohortWait<E> {
+    type Output = Exit<(), E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let (Some(coordinator), Some(listener)) =
+            (this.coordinator.as_ref(), this.listener.as_ref())
+        else {
+            return Poll::Ready(Exit::Die(LibraryDefect::PreparedConstructionUnbound.into()));
+        };
+        loop {
+            listener.reset();
+            {
+                let mut state = coordinator.state();
+                if state.active == 0 {
+                    state.failures.as_mut_slice().reverse();
+                    drop(state);
+                    break;
+                }
+                drop(state);
+            }
+            if !this.interrupted && this.cancelled.poll_wait(cx).is_ready() {
+                this.interrupted = true;
+                coordinator.cancel();
+                continue;
+            }
+            match listener.poll(cx) {
+                Poll::Ready(()) => {}
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let (Some(coordinator), Some(cleanup)) = (this.coordinator.take(), this.cleanup.take())
+        else {
+            return Poll::Ready(Exit::Die(LibraryDefect::PreparedConstructionUnbound.into()));
+        };
+        let pop_failure = || coordinator.state().failures.pop();
+        let primary = pop_failure().map_or_else(
+            || {
+                if this.interrupted || this.context_cancellation.is_requested() {
+                    Exit::Interrupted
+                } else {
+                    Exit::Success(())
+                }
+            },
+            |failure| failure.outcome,
+        );
+        let mut cleanup = PreparedCleanupAccumulator::from_reserved(primary, cleanup);
+        append_cohort_failures(&coordinator, &mut cleanup);
+        drop(this.listener.take());
+        let _ = std::mem::DropGuard::dismiss(coordinator);
+        Poll::Ready(cleanup.finish())
+    }
+}
+
+/// Frames per indexed item in `PreparedNestedReservation<(), E>` (value + finish).
+const NESTED_EVALUATION_FRAMES_PER_ITEM: usize = 2;
+/// Frames per active worker (`Worker` future + `Notice` completion + `ParallelContextReservation`).
+const WORKER_FRAMES_PER_WORKER: usize = 3;
+/// Shared `BuildInput` factory frame retained per concurrent cohort call.
+const BUILD_INPUT_FRAMES_PER_CALL: usize = 1;
+/// Frames per cohort call for `FutureReservation<CohortWait<E>, (), E>` (pending + completion).
+const COORDINATOR_WAIT_FRAMES_PER_CALL: usize = 2;
+/// Maximum failure records per worker (one job outcome + one submission/infrastructure failure).
+const FAILURE_RECORDS_PER_WORKER: usize = 2;
+
 impl<E: Send + 'static> PreparedUnitCohorts<E> {
-    /// Calculate frame demand for workers, job evaluators, contexts, and shared factory input.
+    /// Retain another handle to this prepared cohort pool without allocating.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::OwnerLimit` if any underlying regional pool cannot retain another handle.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            states: self.states.try_clone()?,
+            launches: self.launches.try_clone()?,
+            frames: self.frames.try_clone()?,
+            cancellation: self.cancellation.try_clone()?,
+            cleanup: self.cleanup.try_clone()?,
+            items: self.items,
+            workers: self.workers,
+        })
+    }
+
+    /// Calculate frame demand for workers, job evaluators, contexts, coordinator wait, and shared factory input.
     fn frame_demand(
         calls: usize,
         items: usize,
         workers: usize,
     ) -> Result<(usize, Layout), MemoryError> {
         let (value, finish) = PreparedNestedReservation::<(), E>::layouts();
+        let (wait_pending, wait_completion) = FutureReservation::<CohortWait<E>, (), E>::layouts();
         let layouts = [
             value,
             finish,
+            wait_pending,
+            wait_completion,
             Worker::<E>::layout(),
             ReservedOnce::<PreparedTaskCompletion, ()>::layout::<Notice<E>>(),
             ParallelContextReservation::layout(),
@@ -491,13 +604,14 @@ impl<E: Send + 'static> PreparedUnitCohorts<E> {
         let size = layouts.iter().map(Layout::size).max().unwrap_or_default();
         let align = layouts.iter().map(Layout::align).max().unwrap_or(1);
         let count = items
-            .checked_mul(2)
+            .checked_mul(NESTED_EVALUATION_FRAMES_PER_ITEM)
             .and_then(|items| {
                 workers
-                    .checked_mul(3)
+                    .checked_mul(WORKER_FRAMES_PER_WORKER)
                     .and_then(|workers| workers.checked_add(items))
             })
-            .and_then(|each| each.checked_add(1))
+            .and_then(|each| each.checked_add(BUILD_INPUT_FRAMES_PER_CALL))
+            .and_then(|each| each.checked_add(COORDINATOR_WAIT_FRAMES_PER_CALL))
             .and_then(|each| each.checked_mul(calls))
             .ok_or(MemoryError::ArithmeticOverflow)?;
         Ok((
@@ -522,7 +636,7 @@ impl<E: Send + 'static> PreparedUnitCohorts<E> {
             .ok_or(MemoryError::ArithmeticOverflow)?;
         let failures = workers
             .get()
-            .checked_mul(2)
+            .checked_mul(FAILURE_RECORDS_PER_WORKER)
             .ok_or(MemoryError::ArithmeticOverflow)?;
         SlotPool::<Cohort<E>>::storage_bytes(calls.get())?
             .checked_add(SlotPool::<Launches<E>>::storage_bytes(calls.get())?)?
@@ -565,7 +679,7 @@ impl<E: Send + 'static> PreparedUnitCohorts<E> {
             .ok_or(MemoryError::ArithmeticOverflow)?;
         let failures = workers
             .get()
-            .checked_mul(2)
+            .checked_mul(FAILURE_RECORDS_PER_WORKER)
             .ok_or(MemoryError::ArithmeticOverflow)?;
         Ok(Self {
             states: memory.slots(region, calls.get(), |_| {
@@ -599,55 +713,69 @@ impl<E: Send + 'static> PreparedUnitCohorts<E> {
         })
     }
 
-    /// Run lazily constructed unit operations using a caller-selected worker bound.
-    /// All physical owners are admitted before the first worker or callback starts.
-    pub fn run<R: HasTaskSpawner + Send + Sync + 'static>(
-        self: &Arc<Self>,
+    /// Run lazily constructed unit operations using caller-prepared recipe storage and a worker bound.
+    /// All physical owners are admitted in regional storage before the first worker or callback starts.
+    pub fn run<R, F>(
+        &self,
+        storage: &EffectConstruction<R, E>,
         count: usize,
         parallelism: NonZeroUsize,
-        on_capacity: impl Fn(MemoryError) -> E + Send + Sync + 'static,
-        job: impl Fn(usize) -> Effect<(), E, R> + Send + Sync + 'static,
-    ) -> Effect<(), E, R> {
-        let pool = self.clone();
-        let on_capacity = Arc::new(on_capacity);
-        let job = Arc::new(job);
-        crate::effect_future! {
-            exit_with_context; body: move |env: Arc<R>, context| {
-                let pool = pool.clone();
-                let on_capacity = on_capacity.clone();
-                let job = job.clone();
-                async move {
-                    let context = match context.into_admitted() {Ok(context)=>context,Err(error)=>return Exit::Fail(on_capacity(error))};
-                    pool.coordinate(count, parallelism, &env, &context, on_capacity, job).await
-                }
-            },
-        }
+        job: F,
+    ) -> Effect<(), E, R>
+    where
+        R: HasTaskSpawner + Send + Sync + 'static,
+        F: Fn(usize) -> Effect<(), E, R> + Send + Sync + 'static,
+    {
+        let pool = match self.try_clone() {
+            Ok(pool) => pool,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let job = match storage.capture(job) {
+            Ok(job) => job,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let on_capacity = storage.on_capacity_fn();
+        Effect::new_in(storage, move |env, context, finish| {
+            let job = match job.try_clone() {
+                Ok(job) => job,
+                Err(error) => return runtime::finish(finish, Exit::Fail(on_capacity(error))),
+            };
+            pool.execute_cohort(count, parallelism, &env, &context, finish, on_capacity, job)
+        })
     }
 
-    /// Admit the complete cohort, dispatch workers, and await settlement before publishing its outcome.
-    async fn coordinate<R: HasTaskSpawner + Send + Sync + 'static>(
+    /// Admit the complete cohort synchronously, dispatch workers, and suspend on a regional `CohortWait` future.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_cohort<R, F>(
         &self,
         count: usize,
         parallelism: NonZeroUsize,
         env: &Arc<R>,
         context: &Context,
-        on_capacity: Arc<dyn Fn(MemoryError) -> E + Send + Sync>,
-        job: Arc<impl Fn(usize) -> Effect<(), E, R> + Send + Sync + 'static>,
-    ) -> Exit<(), E> {
-        let workers = count.min(parallelism.get());
+        finish: Finish<(), E>,
+        on_capacity: fn(MemoryError) -> E,
+        job: SharedFrameValue<F>,
+    ) -> Step
+    where
+        R: HasTaskSpawner + Send + Sync + 'static,
+        F: Fn(usize) -> Effect<(), E, R> + Send + Sync + 'static,
+    {
         if count == 0 {
-            return Exit::Success(());
+            return runtime::finish(finish, Exit::Success(()));
         }
+        let workers = count.min(parallelism.get());
         if count > self.items.get() || workers > self.workers.get() {
-            return Exit::Fail(on_capacity(MemoryError::NoSlot));
+            return runtime::finish(finish, Exit::Fail(on_capacity(MemoryError::NoSlot)));
         }
         let admitted = (|| {
+            let wait = FutureReservation::<CohortWait<E>, (), E>::reserve(&self.frames)?;
             let cohort = CohortLoan::new(self.states.checkout()?.share());
             let listener = cohort.slot().changed.listen()?;
             let launches = self.launches.checkout()?;
             let mut launches = std::mem::DropGuard::new(launches, |mut launches| launches.clear());
             let cleanup = self.cleanup.reserve_failures()?;
-            let cancelled = context.cancellation.try_cancelled()?;
+            let cancelled = context.cancellation.reserve_prepared_wait_owned()?;
+            let context_cancellation = context.cancellation.try_clone()?;
             {
                 let mut state = cohort.state();
                 state.stopped = false;
@@ -671,68 +799,50 @@ impl<E: Send + 'static> PreparedUnitCohorts<E> {
                     });
                 }
             }
-            let build = Build::reserve(&self.frames, env.clone(), job, Arc::clone(&on_capacity))?;
-            Ok((cohort, listener, launches, cleanup, cancelled, build))
+            let build = Build::reserve(&self.frames, env.clone(), job, on_capacity)?;
+            Ok((
+                wait,
+                cohort,
+                listener,
+                launches,
+                cleanup,
+                cancelled,
+                context_cancellation,
+                build,
+            ))
         })();
-        let (cohort, listener, mut launches, cleanup, cancelled, build) = match admitted {
-            Ok(admitted) => admitted,
-            Err(error) => return Exit::Fail(on_capacity(error)),
-        };
-        // A dropped provider future requests cancellation while the workers'
+        let (wait, cohort, listener, mut launches, cleanup, cancelled, context_cancellation, build) =
+            match admitted {
+                Ok(admitted) => admitted,
+                Err(error) => return runtime::finish(finish, Exit::Fail(on_capacity(error))),
+            };
+        // A dropped coordinator future requests cancellation while the workers'
         // own handles retain the physical cohort until scheduler settlement.
-        let coordinator = std::mem::DropGuard::new(cohort, |cohort| cohort.cancel());
+        let coordinator = std::mem::DropGuard::new(cohort, cancel_cohort::<E> as fn(CohortLoan<E>));
         submit_workers(
             &mut launches,
             &coordinator,
             &build,
             env,
             context,
-            &on_capacity,
+            on_capacity,
         );
         drop(launches);
-        let mut cancelled = pin!(cancelled);
-        let mut interrupted = context.cancelled();
+        let interrupted = context.cancelled();
         if interrupted {
             coordinator.cancel();
         }
-        loop {
-            listener.reset();
-            {
-                let mut state = coordinator.state();
-                if state.active == 0 {
-                    state.failures.as_mut_slice().reverse();
-                    drop(state);
-                    break;
-                }
-                drop(state);
-            }
-            let change = poll_fn(|cx| listener.poll(cx));
-            if interrupted {
-                change.await;
-            } else if matches!(
-                select(pin!(change), cancelled.as_mut()).await,
-                Either::Right(_)
-            ) {
-                interrupted = true;
-                coordinator.cancel();
-            }
-        }
-        let pop_failure = || coordinator.state().failures.pop();
-        let primary = pop_failure().map_or_else(
-            || {
-                if interrupted || context.cancelled() {
-                    Exit::Interrupted
-                } else {
-                    Exit::Success(())
-                }
+        wait.start(
+            move || CohortWait {
+                coordinator: Some(coordinator),
+                listener: Some(listener),
+                cancelled,
+                cleanup: Some(cleanup),
+                interrupted,
+                context_cancellation,
             },
-            |failure| failure.outcome,
-        );
-        let mut cleanup = PreparedCleanupAccumulator::from_reserved(primary, cleanup);
-        append_cohort_failures(&coordinator, &mut cleanup);
-        drop(listener);
-        let _ = std::mem::DropGuard::dismiss(coordinator);
-        cleanup.finish()
+            finish,
+        )
     }
 }
 
@@ -743,7 +853,7 @@ fn submit_workers<E: Send + 'static, R: HasTaskSpawner + Send + Sync + 'static>(
     build: &Build<E>,
     env: &Arc<R>,
     context: &Context,
-    on_capacity: &Arc<dyn Fn(MemoryError) -> E + Send + Sync>,
+    on_capacity: fn(MemoryError) -> E,
 ) {
     for (index, launch) in launches.drain().enumerate() {
         if context.cancelled() {

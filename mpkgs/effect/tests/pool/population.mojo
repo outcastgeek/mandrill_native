@@ -4,8 +4,15 @@ from prepared import map_memory
 from effect.pool.resource import Pool
 from effect.pool.population import EnsureSizeOperation, ensure_size
 from effect.core.computation import Exit, Effect, HasMemory, _GraphState
-from effect.core.outcome import PrimaryOutcome, ProviderFailure, Refusal, Defect
+from effect.core.outcome import (
+    PrimaryOutcome,
+    ProviderFailure,
+    Refusal,
+    Defect,
+    Finalization,
+)
 from effect.memory.storage import (
+    MemoryError,
     MemoryPlan,
     Partition,
     RegionKey,
@@ -186,6 +193,31 @@ def exercise[closing: Bool, rejecting: Bool = False]() raises:
         assert_equal(pool._idle_count(), 2)
         assert_equal(stats.value().creates.load(), 2)
         assert_equal(stats.value().drops.load(), 0)
+        var over_limit = ensure_size[Resource, Int, Env, map_memory](
+            pool, 3, construction
+        )
+        var over_task = create_raising_task(
+            drive_recipe(over_limit, env, context)
+        )
+        var over_result = over_task^.wait()
+        assert_true(over_result.is_failure())
+        var over_refused = False
+        try:
+            _ = over_result^.take()
+        except reason:
+            over_refused = reason.visit[Bool](
+                lambda (e: Int) -> Bool: False,
+                lambda (r: Refusal) -> Bool: r.code
+                == MemoryError.CapacityExceeded
+                and r.requested_bytes == 3
+                and r.available_bytes == 2,
+                lambda () -> Bool: False,
+                lambda (p: ProviderFailure) -> Bool: False,
+                lambda (d: Defect) -> Bool: False,
+                lambda (f: Finalization[Int]) -> Bool: False,
+            )
+        assert_true(over_refused)
+        _ = over_limit^
         stats._unsafe_mut_pointer()[].allow_dispose.store(1)
         _ = recipe^
         _ = env^

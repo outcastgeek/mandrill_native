@@ -300,10 +300,7 @@ impl BorrowedProviders {
                 .map(SpanAdmission::Prepared)
                 .map_err(|error| match error {
                     PreparedAdmissionError::Admission(error) => Self::admission_error(error),
-                    // This admission path only retains already-prepared count state.
-                    PreparedAdmissionError::Memory(_) => {
-                        Self::admission_error(effect::AdmissionError::Overflow)
-                    }
+                    PreparedAdmissionError::Memory(error) => NativeError::Memory(error),
                 }),
         }
     }
@@ -395,13 +392,11 @@ pub struct ProviderFactories {
     admission: effect::AdmissionCapacity,
 }
 impl ProviderFactories {
-    /// Supply all native SDK hooks; factories execute only on Effect acquisition.
+    /// Supply explicit admission capacity and all native SDK hooks; factories
+    /// execute only on Effect acquisition.
     #[must_use]
-    ///
-    /// # Errors
-    /// Returns the actual memory refusal if the independent admission owner
-    /// cannot be allocated.
     pub fn new(
+        admission: effect::AdmissionCapacity,
         trace: impl Fn(TracerProviderBuilder) -> Result<SdkTracerProvider, NativeError>
         + Send
         + Sync
@@ -419,7 +414,7 @@ impl ProviderFactories {
             trace: Arc::new(trace),
             meter: Arc::new(meter),
             logger: Arc::new(logger),
-            admission: effect::AdmissionCapacity::Unbounded,
+            admission,
         }
     }
 }

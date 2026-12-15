@@ -1,54 +1,85 @@
 [workspace]
 authors = ["outcastgeek <outcastgeek+git@gmail.com>"]
-channels = ["https://conda.modular.com/max", "conda-forge"]
-name = "mojo_hello"
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+name = "mandrill_native"
 # `platforms` specifies the HOST machines where Pixi resolves Conda packages
-# (the Modular channel only publishes `mojo` and `max` compilers for `osx-arm64`,
-# `linux-aarch64`, and `linux-64`). It does NOT restrict what target OSes or CPU
-# architectures our binaries can be cross-compiled for—`mojo build --target-triple`
-# and `zig cc -target` are multi-target cross-compilers that emit macOS, iOS,
-# Linux, Android, and Windows binaries from any of these three host platforms.
+# (the Modular channel only publishes `mojo` and `max-core` for `osx-arm64`,
+# `linux-aarch64`, and `linux-64`). It does NOT restrict cross-compilation
+# targets emitted by `mojo build --target-triple` and `zig cc -target`.
 platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
 version = "0.1.0"
 
 [dependencies]
-max = ">=26.7.0,<27"
-mojo = ">=1.2.0,<2"
+mojo = "==1.3.0.dev2026120405"
+max-core = "==26.8.0.dev2026120405"
 zig = ">=0.17.1,<0.18"
 
+[activation.env]
+MODULAR_CRASH_REPORTING_ENABLED = "0"
+CARGO_INCREMENTAL = "0"
+ZIG_GLOBAL_CACHE_DIR = "$PIXI_PROJECT_ROOT/.zig-cache/global"
+
 [tasks]
-clean = { cmd = "rm -rf dist .zig-cache zig-out", description = "Clean build artifacts and Zig cache" }
-fmt = { cmd = "mojo format mpkgs", description = "Format all the Mojo files" }
-list = { cmd = "zig build list", description = "List registered apps, targets, and target groups" }
+# ============================================================================
+# Workspace Housekeeping & Formatting
+# ============================================================================
+clean = { cmd = "rm -rf dist .zig-cache zig-out mpkgs/*/.zig-cache mpkgs/*/zig-out examples/*/.zig-cache examples/*/zig-out", description = "Clean Zig build outputs and caches" }
+fmt = { cmd = "mojo format mpkgs/effect mpkgs/asgi mpkgs/effect_tracing mpkgs/effect_otel mpkgs/effect_sql mpkgs/effect_server_identity mpkgs/effect_html mpkgs/effect_server_web examples/full_stack_cafe", description = "Format all Mojo packages and examples" }
+list = { cmd = "zig build list", description = "List registered apps, libraries, targets, and target groups" }
 
 # ============================================================================
-# Parameterized Build & Pure QEMU Execution Tasks (Powered by build.zig)
-# To add a new executable: add its name once to `apps` in build.zig.
+# Mojo Package Precompilation & Native Library Builds (Powered by build.zig)
 # ============================================================================
+package = { cmd = "zig build -j4 -p dist packages -Dlibrary={{ library }}", args = [
+  { arg = "library", default = "all" },
+], description = "Precompile one or all portable Mojo packages into dist/mojo/" }
+
+build-libraries = { cmd = "zig build -p dist libraries -j4 -Dlibrary={{ library }} -Dtarget-name={{ target }} -Doptimize={{ optimize }}", args = [
+  { arg = "library", default = "all" },
+  { arg = "target", default = "macos-arm64" },
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Build native static libraries into dist/<target>/" }
+
 build = { cmd = "zig build -p dist -Dapp={{ app }} -Dtarget-name={{ target }}", args = [
   { arg = "app", default = "all" },
   { arg = "target", default = "all" },
-], description = "Build one or all apps for one target, group, or all targets (parallel + cached)" }
-
-package = { cmd = "zig build -p dist packages -Dlibrary={{ library }}", args = [
-  { arg = "library", default = "all" },
-], description = "Build portable Mojo packages" }
-
-build-libraries = { cmd = "zig build -p dist libraries -Dlibrary={{ library }} -Dtarget-name={{ target }}", args = [
-  { arg = "library", default = "all" },
-  { arg = "target", default = "all" },
-], description = "Build native static libraries" }
+], description = "Build one or all root apps for one target, group, or all targets" }
 
 run-qemu = { cmd = "zig build run-qemu -p dist -Dapp={{ app }} -Dtarget-name={{ target }}", args = [
   { arg = "app", default = "all" },
   { arg = "target", default = "all" },
-], description = "Build and run one or all apps via pure QEMU / native" }
+], description = "Build and run one or all root apps via pure QEMU / native" }
 
-# One-time setup tasks for pure QEMU guest images (auto-invoked by run-qemu)
 qemu-setup-aarch64 = { cmd = "zig build qemu-setup-aarch64", description = "Provision pure qemu-system-aarch64 guest image" }
 qemu-setup-x86_64 = { cmd = "zig build qemu-setup-x86_64", description = "Provision pure qemu-system-x86_64 guest image" }
 
-# Convenience aliases
+# ============================================================================
+# Full-Stack Cafe Example (`examples/full_stack_cafe/`)
+# Pipeline: Vite (`cafe-assets`) + 8 Mojo packages (`package`) -> Zig/Mojo embed (`cafe-build`)
+# ============================================================================
+cafe-assets = { cmd = "bun install && bun run build", cwd = "examples/full_stack_cafe/client", description = "Build Cafe CSS/JS static assets and manifest.json with Vite into public/static/" }
+
+cafe-check = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig check -j4 -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package", "cafe-assets"], description = "Compile-check examples/full_stack_cafe without linking" }
+
+cafe-build = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig -j4 -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "ReleaseFast" },
+], depends-on = ["package", "cafe-assets"], description = "Build examples/full_stack_cafe binary (Vite assets + 8 .mojoc packages + embedded static assets)" }
+
+cafe-run = { cmd = "./examples/full_stack_cafe/zig-out/bin/full_stack_cafe --host {{ host }} --port {{ port }} --metrics-port {{ metrics_port }} --memory-mb {{ memory_mb }} --db-path {{ db_path }}", args = [
+  { arg = "port", default = "8080" },
+  { arg = "metrics_port", default = "9091" },
+  { arg = "memory_mb", default = "512" },
+  { arg = "host", default = "127.0.0.1" },
+  { arg = "db_path", default = ":memory:" },
+], depends-on = ["cafe-build"], description = "Build and launch the Full-Stack Cafe web app (open http://127.0.0.1:8080)" }
+
+cafe-test = { cmd = "python3 examples/full_stack_cafe/tests/verify_full_stack_cafe.py --binary examples/full_stack_cafe/zig-out/bin/full_stack_cafe", depends-on = ["cafe-build"], description = "Build and run the full end-to-end black-box Cafe integration suite" }
+
+# ============================================================================
+# Convenience Aliases
+# ============================================================================
 build-all = { cmd = "zig build -p dist packages libraries install", description = "Build all Mojo packages, static libraries, and executables" }
 build-macos = { depends-on = [{ task = "build", args = ["all", "macos"] }] }
 build-ios = { depends-on = [{ task = "build", args = ["all", "ios"] }] }

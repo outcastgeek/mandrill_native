@@ -1,6 +1,10 @@
 //! Native feature integration contracts exercised through the `SQLx` adapter.
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "test fixtures retain native database handles until assertions finish"
+)]
 /// Database builder feature flags and native operations exercised through `SQLx`.
 mod tests {
     use sqlx_core::{
@@ -13,7 +17,7 @@ mod tests {
     use crate::{Turso, TursoConnectOptions, TursoEncryptionOptions, TursoExperimentalFeature};
 
     #[tokio::test]
-    /// Verify the enabled native generated-column builder flag is visible through SQLx queries.
+    /// Verify the enabled native generated-column builder flag is visible through `SQLx` queries.
     async fn supports_generated_columns_when_enabled() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new()
             .experimental_feature(TursoExperimentalFeature::GeneratedColumns, true)
@@ -67,7 +71,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify enabled ATTACH shares the active native connection namespace with SQLx.
+    /// Verify enabled ATTACH shares the active native connection namespace with `SQLx`.
     async fn supports_attach_when_enabled() -> sqlx_core::Result<()> {
         let path =
             std::env::temp_dir().join(format!("sqlx-turso-attached-{}.db", std::process::id()));
@@ -196,20 +200,17 @@ mod tests {
             std::env::temp_dir().join(format!("sqlx-turso-autovacuum-{}.db", std::process::id()));
         remove_database_sidecars(&path);
 
-        let error = match TursoConnectOptions::new()
+        let Err(error) = TursoConnectOptions::new()
             .filename(&path)
             .create_if_missing(true)
             .pragma("auto_vacuum", Some("FULL".to_owned()))
             .experimental_feature(TursoExperimentalFeature::Vacuum, true)
             .connect()
             .await
-        {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(sqlx_core::Error::Protocol(
-                    "autovacuum unexpectedly succeeded".to_owned(),
-                ));
-            }
+        else {
+            return Err(sqlx_core::Error::Protocol(
+                "autovacuum unexpectedly succeeded".to_owned(),
+            ));
         };
         assert!(error.to_string().contains("Autovacuum is not enabled"));
 
@@ -420,7 +421,7 @@ mod tests {
         ));
         remove_database_sidecars(&path);
 
-        let error = match TursoConnectOptions::new()
+        let Err(error) = TursoConnectOptions::new()
             .filename(&path)
             .create_if_missing(true)
             .custom_io(std::sync::Arc::new(turso::core::MemoryIO::new()))
@@ -429,13 +430,10 @@ mod tests {
             )
             .connect()
             .await
-        {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(sqlx_core::Error::Protocol(
-                    "sync custom IO unexpectedly succeeded".to_owned(),
-                ));
-            }
+        else {
+            return Err(sqlx_core::Error::Protocol(
+                "sync custom IO unexpectedly succeeded".to_owned(),
+            ));
         };
         assert!(
             error
@@ -456,14 +454,14 @@ mod tests {
             .fetch_one("SELECT vector_extract(vector32('[1.0, 2.0]')) AS vector")
             .await?;
         let value = row.try_get::<String, _>("vector")?;
-        assert!(value.contains("1"));
-        assert!(value.contains("2"));
+        assert!(value.contains('1'));
+        assert!(value.contains('2'));
 
         Ok(())
     }
 
     #[tokio::test]
-    /// Verify native triggers and strict table validation remain active through SQLx execution.
+    /// Verify native triggers and strict table validation remain active through `SQLx` execution.
     async fn triggers_and_strict_tables_work_through_sqlx() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -492,7 +490,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify native batch calls see SQLx state and retain structured failures after partial execution.
+    /// Verify native batch calls see `SQLx` state and retain structured failures after partial execution.
     async fn native_batches_share_sqlx_state_and_preserve_failure_details() -> sqlx_core::Result<()>
     {
         let mut connection = TursoConnectOptions::new().connect().await?;
@@ -590,7 +588,11 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify prepared statements, native PRAGMAs, and SQLx statement caching use the same connection state.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential native statement, pragma, and statement-cache contract"
+    )]
+    /// Verify prepared statements, native PRAGMAs, and `SQLx` statement caching use the same connection state.
     async fn native_statements_pragmas_and_cache_share_sqlx_state() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
         (&mut connection)

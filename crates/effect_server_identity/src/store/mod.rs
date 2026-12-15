@@ -31,6 +31,7 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 
 /// Explicit store capacity and UTC callable selected by application configuration.
+///
 /// The native challenge API has no `now`/capacity arguments, so these are retained
 /// at installation; they are never reacquired from a hidden default/global clock.
 #[derive(Clone, Copy)]
@@ -46,7 +47,7 @@ pub struct IdentityStoragePolicy {
 /// Construction is private: copies share a configuration, never one-use authority.
 pub(crate) use crate::capabilities::StorageIdentity;
 
-/// Actual native replacement store over the local shared SQLx pool.
+/// Actual native replacement store over the local shared `SQLx` pool.
 #[derive(Clone)]
 pub struct SqlxIdentityStore {
     /// Kernel is responsible for authoritative writes and terminal settlement.
@@ -65,8 +66,12 @@ pub struct SqlxIdentityStore {
     security_scope: schema::SecurityScope,
 }
 impl SqlxIdentityStore {
-    /// Select an authoritative local pool and explicit policy without I/O. Apply
-    /// the catalog before accepting traffic; this constructor creates no schema.
+    /// Select an authoritative local pool and explicit policy without I/O.
+    ///
+    /// Apply the catalog before accepting traffic; this constructor creates no schema.
+    ///
+    /// # Errors
+    /// Returns a SQL configuration error if the pool is non-authoritative or disables foreign keys.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -75,6 +80,9 @@ impl SqlxIdentityStore {
         Self::from_kernel(SqlKernel::new(pool), policy)
     }
     /// Retain an application's existing kernel; no nested runtime/pool is created.
+    ///
+    /// # Errors
+    /// Returns a SQL configuration error if the kernel is non-authoritative or disables foreign keys.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -113,9 +121,24 @@ impl SqlxIdentityStore {
     pub fn shared_backend(&self) -> Self {
         self.clone()
     }
-    /// Borrow the actual kernel for checked SQLx interoperability and migration composition.
+    /// Fallibly share an already-admitted invocation backend without allocating a new carrier.
+    pub(crate) fn try_reuse_invocation(&self) -> Result<Option<Self>, effect::memory::MemoryError> {
+        let Some(invocation) = &self.invocation else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            kernel: self.kernel.clone(),
+            policy: self.policy,
+            identity: self.identity.clone(),
+            invocation: Some(invocation.try_clone()?),
+            invocations: self.invocations.clone(),
+            security: self.security.clone(),
+            security_scope: self.security_scope.try_clone()?,
+        }))
+    }
+    /// Borrow the actual kernel for checked `SQLx` interoperability and migration composition.
     #[must_use]
-    pub fn kernel(&self) -> &SqlKernel {
+    pub const fn kernel(&self) -> &SqlKernel {
         &self.kernel
     }
     /// Retain this provider's private composition identity for neutral capability selection.
@@ -131,7 +154,7 @@ impl SqlxIdentityStore {
     pub fn invocation(&self) -> invocation::StoreInvocation {
         invocation::StoreInvocation::new(self)
     }
-    /// Select startup-backed diagnostics for fallible NativeBackend scopes.
+    /// Select startup-backed diagnostics for fallible `NativeBackend` scopes.
     #[must_use]
     pub fn with_prepared_invocations(
         mut self,
@@ -154,14 +177,17 @@ impl SqlxIdentityStore {
     }
 
     /// Admit the diagnostic carrier before a selected workflow constructs its native manager.
+    ///
+    /// # Errors
+    /// Returns a memory error if the prepared diagnostic or security-record pool has no free slot.
     pub fn try_invocation(
         &self,
     ) -> Result<invocation::StoreInvocation, effect::memory::MemoryError> {
         let security = self.try_security_scope()?;
-        let invocation = match &self.invocations {
-            Some(pool) => invocation::StoreInvocation::new_prepared(self, pool),
-            None => Ok(self.invocation()),
-        }?;
+        let invocation = self.invocations.as_ref().map_or_else(
+            || Ok(self.invocation()),
+            |pool| invocation::StoreInvocation::new_prepared(self, pool),
+        )?;
         Ok(invocation.with_security(security))
     }
 
@@ -171,10 +197,10 @@ impl SqlxIdentityStore {
         if self.security_scope.is_prepared() {
             return self.security_scope.try_clone();
         }
-        match &self.security {
-            Some(records) => records.reserve(),
-            None => Ok(schema::SecurityScope::default()),
-        }
+        self.security.as_ref().map_or_else(
+            || Ok(schema::SecurityScope::default()),
+            |records| records.reserve(),
+        )
     }
 
     /// Acquire security backing and retain any complete memory refusal before narrowing
@@ -193,7 +219,7 @@ impl SqlxIdentityStore {
         category
     }
     /// Return this schema's catalog entry for composition with application steps
-    /// in the same SQLx journal. Identity does not own a parallel migration history.
+    /// in the same `SQLx` journal. Identity does not own a parallel migration history.
     pub fn migration_step() -> MigrationStep {
         MigrationStep::transactional(
             schema::SCHEMA_MIGRATION_VERSION,
@@ -202,8 +228,13 @@ impl SqlxIdentityStore {
             Rollback::Irreversible,
         )
     }
-    /// Build the standalone Identity catalog. Applications sharing a journal with
-    /// business SQL should instead include migration_step in their complete catalog.
+    /// Build the standalone Identity catalog.
+    ///
+    /// Applications sharing a journal with business SQL should instead include
+    /// `migration_step` in their complete catalog.
+    ///
+    /// # Errors
+    /// Returns a SQL error if the migration catalog fails validation.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -211,8 +242,12 @@ impl SqlxIdentityStore {
     pub fn migration_catalog() -> Result<MigrationCatalog, SqlError> {
         MigrationCatalog::new(SQLX_JOURNAL, vec![Self::migration_step()])
     }
-    /// Apply only the standalone catalog through the shared SQLx journal/authority.
+    /// Apply only the standalone catalog through the shared `SQLx` journal/authority.
+    ///
     /// Rejection/dirty history/commit uncertainty is returned without automatic replay.
+    ///
+    /// # Errors
+    /// Returns a SQL error if migration initialization or execution fails.
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
@@ -222,6 +257,7 @@ impl SqlxIdentityStore {
             sql! { migrator; kernel: self.kernel.clone(), catalog: Self::migration_catalog()?, }?;
         sql! { migrate_initialize; migrator: migrator, }.await?;
         sql! { migrate_up; migrator: migrator, }.await?;
+        drop(migrator);
         Ok(())
     }
 }
@@ -229,18 +265,18 @@ impl SqlxIdentityStore {
 /// Server-backed browser store retaining the exact account backend generation.
 #[derive(Clone)]
 pub struct SqlxBrowserContextStore {
-    /// Same SQLx store; browser CAS uses its operation-owned transaction path.
+    /// Same `SQLx` store; browser CAS uses its operation-owned transaction path.
     backend: SqlxIdentityStore,
 }
 impl SqlxBrowserContextStore {
     /// Select the existing backend without creating another native provider.
     #[must_use]
-    pub fn new(backend: SqlxIdentityStore) -> Self {
+    pub const fn new(backend: SqlxIdentityStore) -> Self {
         Self { backend }
     }
     /// Borrow native interoperation for selected browser request-security services.
     #[must_use]
-    pub fn backend(&self) -> &SqlxIdentityStore {
+    pub const fn backend(&self) -> &SqlxIdentityStore {
         &self.backend
     }
 }

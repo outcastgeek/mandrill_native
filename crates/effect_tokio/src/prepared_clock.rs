@@ -1,19 +1,17 @@
 //! Typed region storage for the selected Tokio timer payload.
 
+use crate::{RuntimeOwner, WeakRuntimeOwner};
 use effect::__private::prepared_graph::FutureContext;
 use effect::memory::{
     Bytes, FramePool, FrameReservation, MemoryError, PinnedValue, PreparedMemory, RegionId,
 };
 use effect::{ClockError, ClockTick};
-use futures_util::future::{Either, select};
 use std::alloc::Layout;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::pin::{Pin, pin};
-use std::sync::{Arc, Weak};
+use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::runtime::Runtime;
 use tokio::time::{Instant as TokioInstant, Sleep};
 
 /// Refusal at the physical frame or clock-provider boundary.
@@ -48,7 +46,7 @@ pub struct PreparedTokioClock {
     /// Prepared frame pool storing real pinned Tokio Sleep payloads.
     timers: FramePool<'static>,
     /// Selected native runtime owner; its lifetime covers admitted work and timer retirement.
-    runtime: Arc<Runtime>,
+    runtime: RuntimeOwner,
     /// Monotonic origin used to report elapsed time from adapter construction.
     origin: Instant,
 }
@@ -58,8 +56,8 @@ pub struct PreparedTokioClock {
 pub struct PreparedTokioDeadline {
     /// Opaque deadline instant in the supplying Tokio runtime’s time domain.
     instant: TokioInstant,
-    /// Selected native runtime owner; its lifetime covers admitted work and timer retirement.
-    runtime: Weak<Runtime>,
+    /// Non-owning identity handle for the supplying runtime.
+    runtime: WeakRuntimeOwner,
 }
 
 impl PreparedTokioDeadline {
@@ -85,7 +83,7 @@ impl PreparedTokioClock {
 
     /// Provision fixed native timer frames in the selected region and establish this clock’s monotonic origin.
     pub(super) fn prepare(
-        runtime: Arc<Runtime>,
+        runtime: RuntimeOwner,
         memory: &PreparedMemory<'static>,
         region: RegionId,
         timers: NonZeroUsize,
@@ -109,16 +107,18 @@ impl PreparedTokioClock {
     /// A paused runtime's time advances only as Tokio drives or advances it.
     ///
     /// # Errors
-    /// Returns [`ClockError::Overflow`] if the deadline cannot be represented.
-    pub fn deadline_after(&self, duration: Duration) -> Result<PreparedTokioDeadline, ClockError> {
+    /// Returns [`ClockError::Overflow`] if the deadline cannot be represented,
+    /// or a [`MemoryError`] if a regional runtime owner cannot create a weak handle.
+    pub fn deadline_after(
+        &self,
+        duration: Duration,
+    ) -> Result<PreparedTokioDeadline, PreparedTokioClockError> {
+        let runtime = self.runtime.downgrade()?;
         let _entered = self.runtime.enter();
         let instant = TokioInstant::now()
             .checked_add(duration)
             .ok_or(ClockError::Overflow)?;
-        Ok(PreparedTokioDeadline {
-            instant,
-            runtime: Arc::downgrade(&self.runtime),
-        })
+        Ok(PreparedTokioDeadline { instant, runtime })
     }
 
     /// Reserve the actual native timer frame. Polling establishes the deadline
@@ -146,9 +146,7 @@ impl PreparedTokioClock {
         &self,
         deadline: &PreparedTokioDeadline,
     ) -> Result<PreparedTokioSleep, PreparedTokioClockError> {
-        // The Weak keeps the Arc allocation from being reused even after the
-        // original runtime has shut down. No runtime is retained by the token.
-        if !std::ptr::eq(deadline.runtime.as_ptr(), Arc::as_ptr(&self.runtime)) {
+        if !deadline.runtime.matches_owner(&self.runtime) {
             return Err(MemoryError::UnsupportedRunContract.into());
         }
         self.reserve_wait(WaitDeadline::Absolute(deadline.instant))
@@ -159,10 +157,11 @@ impl PreparedTokioClock {
         &self,
         deadline: WaitDeadline,
     ) -> Result<PreparedTokioSleep, PreparedTokioClockError> {
+        let runtime = self.runtime.try_clone()?;
         let frame = self.timers.reserve::<Sleep>()?;
         Ok(PreparedTokioSleep {
             timer: Timer::Reserved(frame),
-            runtime: Some(Arc::clone(&self.runtime)),
+            runtime: Some(runtime),
             deadline,
         })
     }
@@ -203,7 +202,7 @@ pub struct PreparedTokioSleep {
     /// Reserved, running, or retired native timer frame.
     timer: Timer,
     /// Selected native runtime owner; its lifetime covers admitted work and timer retirement.
-    runtime: Option<Arc<Runtime>>,
+    runtime: Option<RuntimeOwner>,
     /// Relative or absolute deadline used when initializing the native timer.
     deadline: WaitDeadline,
 }
@@ -211,36 +210,54 @@ pub struct PreparedTokioSleep {
 // Moving the wait moves only an empty reservation or a pinned storage handle.
 impl Unpin for PreparedTokioSleep {}
 
+/// Named future driving a `PreparedTokioSleep` against an enclosing `FutureContext`.
+#[must_use = "drive or retire the prepared Tokio wait"]
+pub struct PreparedTokioSleepWithContext<'a, E: Send + 'static> {
+    /// Reserved or running Tokio timer retired immediately upon cancellation or completion.
+    sleep: Option<PreparedTokioSleep>,
+    /// Enclosing prepared graph context lending its pre-admitted cancellation listener.
+    context: &'a mut FutureContext<E>,
+}
+
+impl<E: Send + 'static> Unpin for PreparedTokioSleepWithContext<'_, E> {}
+
+impl<E: Send + 'static> Future for PreparedTokioSleepWithContext<'_, E> {
+    type Output = Result<ClockTick, PreparedTokioClockError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.context.is_requested() || this.context.poll_cancelled(cx).is_ready() {
+            drop(this.sleep.take());
+            return Poll::Ready(Err(ClockError::Interrupted.into()));
+        }
+        let Some(sleep) = this.sleep.as_mut() else {
+            return Poll::Ready(Err(MemoryError::UnsupportedRunContract.into()));
+        };
+        match Pin::new(sleep).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(outcome) => {
+                drop(this.sleep.take());
+                if outcome.is_ok() && this.context.is_requested() {
+                    Poll::Ready(Err(ClockError::Interrupted.into()))
+                } else {
+                    Poll::Ready(outcome)
+                }
+            }
+        }
+    }
+}
+
 impl PreparedTokioSleep {
     /// Wait using the enclosing prepared graph's admitted cancellation listener.
     /// Cancellation wins both before attempting native work and if it races
     /// with a ready timer. The graph lends the listener for this wait.
-    ///
-    /// # Errors
-    /// Returns `ClockError::Interrupted` on cancellation, `ClockError::Overflow`
-    /// if a relative deadline cannot be represented, or a memory error if the
-    /// timer's reserved state is invalid.
-    pub async fn with_context<E: Send + 'static>(
+    pub const fn with_context<E: Send + 'static>(
         self,
         context: &mut FutureContext<E>,
-    ) -> Result<ClockTick, PreparedTokioClockError> {
-        if context.is_requested() {
-            return Err(ClockError::Interrupted.into());
-        }
-        let outcome = {
-            let cancelled = pin!(context.cancelled());
-            match select(cancelled, self).await {
-                Either::Left((_, timer)) => {
-                    drop(timer);
-                    return Err(ClockError::Interrupted.into());
-                }
-                Either::Right((outcome, _)) => outcome,
-            }
-        };
-        if outcome.is_ok() && context.is_requested() {
-            Err(ClockError::Interrupted.into())
-        } else {
-            outcome
+    ) -> PreparedTokioSleepWithContext<'_, E> {
+        PreparedTokioSleepWithContext {
+            sleep: Some(self),
+            context,
         }
     }
 

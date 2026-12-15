@@ -22,6 +22,10 @@ pub struct Database {
     directory: PathBuf,
 }
 impl Database {
+    #[expect(
+        clippy::result_large_err,
+        reason = "fixture retains unboxed native SqlError"
+    )]
     /// Acquire an isolated real native database using the declared finite scenario policy.
     pub async fn open(recipes: effect::memory::FramePool<'static>) -> Result<Self, SqlError> {
         let stamp = SystemTime::now()
@@ -49,6 +53,10 @@ impl Database {
             directory,
         })
     }
+    #[expect(
+        clippy::result_large_err,
+        reason = "fixture retains unboxed native SqlError"
+    )]
     /// Await native disposal before deleting only this fixture's owned files.
     pub async fn close(self) -> Result<(), SqlError> {
         self.pool.close().await;

@@ -39,7 +39,7 @@ def wait_for_registration(waiter: DeferredWait[Int, Int]) -> Bool:
 
 
 def main() raises:
-    var memory = PreparedMemory(8)
+    var memory = PreparedMemory(8, 512)
     var deferred = Deferred[Int, Int].prepare(memory)
     var waiter = deferred.wait(memory)
     var task = create_raising_task(observe(waiter))

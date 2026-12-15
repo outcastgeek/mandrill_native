@@ -5,6 +5,7 @@ from ..pub_sub_value import PubSubValue
 from ..pub_sub_capacity import PubSubShutdownCapacity, native_count
 from .shutdown_rows import _ShutdownRow
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     Partition,
     SlotPool,
@@ -45,7 +46,9 @@ struct PubSubShutdownMemory[T: Movable & Deinitable](
             Partition[_ShutdownRows](
                 operations,
                 size_of[_BoundShutdownRow[Self.T]](),
-                max(64, align_of[_BoundShutdownRow[Self.T]]()),
+                max(
+                    CACHE_LINE_ALIGNMENT, align_of[_BoundShutdownRow[Self.T]]()
+                ),
             )
         )
 

@@ -5,11 +5,15 @@
 //! exclusive-maintenance provider; a filesystem lock is never distributed authority.
 
 use crate::effect_future;
-use crate::{Identifier, MigrationPhase, SqlError, SqlKernel};
-use effect::{Defect, Effect, Exit};
+use crate::{
+    Identifier, MigrationPhase, PreparedSqlOperationDemand, PreparedSqlRecipeDemand, SqlError,
+    SqlKernel, demand_math,
+};
+use effect::memory::{ErasedSharedFrame, MemoryError, SharedFrameValue};
+use effect::{Defect, Effect, EffectConstruction, Exit};
 use futures_util::{FutureExt, TryStreamExt};
 use sqlx::{AssertSqlSafe, Row, SqlSafeStr, TursoConnection};
-use std::{borrow::Cow, sync::Arc, time::Instant};
+use std::{alloc::Layout, borrow::Cow, sync::Arc, time::Instant};
 
 /// `SQLx`'s established journal identity, reused rather than creating parallel history.
 pub const SQLX_JOURNAL: &str = "_sqlx_migrations";
@@ -648,230 +652,208 @@ impl SqlMigrator {
         .await
         .map_err(annotate_terminal)
     }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlMigrator::initialize_effect`].
+    #[must_use]
+    pub fn initialize_effect_demand<R: Send + Sync + 'static>() -> PreparedSqlOperationDemand {
+        let factory = build_initialize_factory::<R>(None);
+        let (outer_pending, outer_completion) =
+            Effect::<(), SqlError, R>::stored_exit_future_with_context_layouts(&factory);
+        let recipe = PreparedSqlRecipeDemand::new(
+            1,
+            demand_math::context_future_recipe_layout::<_, SqlError>(&factory),
+        );
+        PreparedSqlOperationDemand {
+            outer_pending,
+            outer_completion,
+            recipe,
+        }
+    }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlMigrator::plan_up_effect`].
+    #[must_use]
+    pub fn plan_up_effect_demand<R: Send + Sync + 'static>() -> PreparedSqlOperationDemand {
+        let factory = build_plan_up_factory::<R>(None);
+        let (outer_pending, outer_completion) =
+            Effect::<Vec<i64>, SqlError, R>::stored_exit_future_with_context_layouts(&factory);
+        let recipe = PreparedSqlRecipeDemand::new(
+            1,
+            demand_math::context_future_recipe_layout::<_, SqlError>(&factory),
+        );
+        PreparedSqlOperationDemand {
+            outer_pending,
+            outer_completion,
+            recipe,
+        }
+    }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlMigrator::plan_down_effect`].
+    #[must_use]
+    pub fn plan_down_effect_demand<R: Send + Sync + 'static>() -> PreparedSqlOperationDemand {
+        let factory = build_plan_down_factory::<R>(None);
+        let (outer_pending, outer_completion) =
+            Effect::<DownPlan, SqlError, R>::stored_exit_future_with_context_layouts(&factory);
+        let recipe = PreparedSqlRecipeDemand::new(
+            1,
+            demand_math::context_future_recipe_layout::<_, SqlError>(&factory),
+        );
+        PreparedSqlOperationDemand {
+            outer_pending,
+            outer_completion,
+            recipe,
+        }
+    }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlMigrator::up_effect`].
+    #[must_use]
+    pub fn up_effect_demand<R: Send + Sync + 'static>() -> PreparedSqlOperationDemand {
+        let factory = build_up_factory::<R>(None);
+        let (outer_pending, outer_completion) =
+            Effect::<usize, SqlError, R>::stored_exit_future_with_context_layouts(&factory);
+        let recipe = PreparedSqlRecipeDemand::new(
+            1,
+            demand_math::context_future_recipe_layout::<_, SqlError>(&factory),
+        );
+        PreparedSqlOperationDemand {
+            outer_pending,
+            outer_completion,
+            recipe,
+        }
+    }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlMigrator::down_effect`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn down_effect_demand<R: Send + Sync + 'static>()
+    -> Result<PreparedSqlOperationDemand, MemoryError> {
+        let factory = build_down_factory::<R>(None);
+        let (outer_pending, outer_completion) =
+            Effect::<usize, SqlError, R>::stored_exit_future_with_context_layouts(&factory);
+        let capture_layout = Layout::new::<std::sync::Mutex<Option<DownPlan>>>();
+        let recipe_layout = demand_math::context_future_recipe_layout::<_, SqlError>(&factory);
+        let recipe = PreparedSqlRecipeDemand::new(
+            2,
+            demand_math::max_layout(capture_layout, recipe_layout)?,
+        );
+        Ok(PreparedSqlOperationDemand {
+            outer_pending,
+            outer_completion,
+            recipe,
+        })
+    }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlMigrator::inspect_dirty_effect`].
+    #[must_use]
+    pub fn inspect_dirty_effect_demand<R: Send + Sync + 'static>() -> PreparedSqlOperationDemand {
+        let factory = build_inspect_dirty_factory::<R>(None);
+        let (outer_pending, outer_completion) =
+            Effect::<Option<DirtyMigration>, SqlError, R>::stored_exit_future_with_context_layouts(
+                &factory,
+            );
+        let recipe = PreparedSqlRecipeDemand::new(
+            1,
+            demand_math::context_future_recipe_layout::<_, SqlError>(&factory),
+        );
+        PreparedSqlOperationDemand {
+            outer_pending,
+            outer_completion,
+            recipe,
+        }
+    }
+    /// Exact upfront work-frame and recipe-frame demand for [`SqlMigrator::recover_effect`].
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined capture and recipe layout overflows.
+    pub fn recover_effect_demand<F, R>() -> Result<PreparedSqlOperationDemand, MemoryError>
+    where
+        F: Fn(DirtyMigration, crate::SqlTransaction) -> Effect<RecoveryDecision, SqlError, R>
+            + Send
+            + Sync
+            + 'static,
+        R: Send + Sync + 'static,
+    {
+        let factory = build_recover_factory::<R>(None);
+        let (outer_pending, outer_completion) =
+            Effect::<(), SqlError, R>::stored_exit_future_with_context_layouts(&factory);
+        let capture_layout = Layout::new::<F>();
+        let recipe_layout = demand_math::context_future_recipe_layout::<_, SqlError>(&factory);
+        let recipe = PreparedSqlRecipeDemand::new(
+            2,
+            demand_math::max_layout(capture_layout, recipe_layout)?,
+        );
+        Ok(PreparedSqlOperationDemand {
+            outer_pending,
+            outer_completion,
+            recipe,
+        })
+    }
     /// Lift initialization lazily, restoring complete native invocation failures.
-    pub fn initialize_effect<R: Send + Sync + 'static>(&self) -> Effect<(), SqlError, R> {
-        let this = self.clone();
-        effect_future! {
-            exit_with_context; body: move |_, context| {
-            let this = this.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                native_exit(crate::sql! { migrate_initialize; migrator: this, }.await)
-            }
-        }, }
+    pub fn initialize_effect<R: Send + Sync + 'static>(
+        &self,
+        storage: &EffectConstruction<R, SqlError>,
+    ) -> Effect<(), SqlError, R> {
+        let factory = build_initialize_factory::<R>(Some(self.clone()));
+        effect_future! { exit_with_context; storage: storage, body: factory, }
     }
     /// Preflight pending versions lazily in the caller's environment without a nested runtime.
-    pub fn plan_up_effect<R: Send + Sync + 'static>(&self) -> Effect<Vec<i64>, SqlError, R> {
-        let this = self.clone();
-        effect_future! {
-            exit_with_context; body: move |_, context| {
-            let this = this.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                native_exit(this.plan_up().await)
-            }
-        }, }
+    pub fn plan_up_effect<R: Send + Sync + 'static>(
+        &self,
+        storage: &EffectConstruction<R, SqlError>,
+    ) -> Effect<Vec<i64>, SqlError, R> {
+        let factory = build_plan_up_factory::<R>(Some(self.clone()));
+        effect_future! { exit_with_context; storage: storage, body: factory, }
     }
     /// Capture a reversible plan lazily, preserving native failure and cleanup channels.
     pub fn plan_down_effect<R: Send + Sync + 'static>(
         &self,
+        storage: &EffectConstruction<R, SqlError>,
         count: usize,
     ) -> Effect<DownPlan, SqlError, R> {
-        let this = self.clone();
-        effect_future! {
-            exit_with_context; body: move |_, context| {
-            let this = this.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                native_exit(this.plan_down(count).await)
-            }
-        }, }
+        let factory = build_plan_down_factory::<R>(Some((self.clone(), count)));
+        effect_future! { exit_with_context; storage: storage, body: factory, }
     }
     /// Lift native up lazily into any selected Effect environment without a nested runtime.
     /// Once started, migration settlement is awaited; a dropped future is not acknowledgment.
-    pub fn up_effect<R: Send + Sync + 'static>(&self) -> Effect<usize, SqlError, R> {
-        let this = self.clone();
-        effect_future! {
-            exit_with_context; body: move |_, context| {
-            let this = this.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                native_exit(crate::sql! { migrate_up; migrator: this, }.await)
-            }
-        }, }
+    pub fn up_effect<R: Send + Sync + 'static>(
+        &self,
+        storage: &EffectConstruction<R, SqlError>,
+    ) -> Effect<usize, SqlError, R> {
+        let factory = build_up_factory::<R>(Some(self.clone()));
+        effect_future! { exit_with_context; storage: storage, body: factory, }
     }
     /// Apply one transferred opaque plan; subsequent executions report consumption.
     pub fn down_effect<R: Send + Sync + 'static>(
         &self,
+        storage: &EffectConstruction<R, SqlError>,
         plan: DownPlan,
     ) -> Effect<usize, SqlError, R> {
-        let this = self.clone();
-        let plan = Arc::new(std::sync::Mutex::new(Some(plan)));
-        effect_future! {
-            exit_with_context; body: move |_, context| {
-            let this = this.clone();
-            let plan = plan.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let plan = plan
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                match plan {
-                    Some(plan) => native_exit(this.down(plan).await),
-                    None => Exit::Fail(SqlError::Consumed),
-                }
-            }
-        }, }
+        let factory = {
+            let plan = match storage.capture(std::sync::Mutex::new(Some(plan))) {
+                Ok(plan) => plan,
+                Err(error) => return Effect::construction_refused(storage, error),
+            };
+            build_down_factory::<R>(Some((self.clone(), plan)))
+        };
+        effect_future! { exit_with_context; storage: storage, body: factory, }
     }
     /// Lift dirty inspection while preserving the caller's typed environment and full exit.
     pub fn inspect_dirty_effect<R: Send + Sync + 'static>(
         &self,
+        storage: &EffectConstruction<R, SqlError>,
     ) -> Effect<Option<DirtyMigration>, SqlError, R> {
-        let this = self.clone();
-        effect_future! {
-            exit_with_context; body: move |_, context| {
-            let this = this.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                native_exit(this.inspect_dirty().await)
-            }
-        }, }
+        let factory = build_inspect_dirty_factory::<R>(Some(self.clone()));
+        effect_future! { exit_with_context; storage: storage, body: factory, }
     }
     /// Effectful recovery evaluates the selected assessment through the current interpreter context.
     pub fn recover_effect<R: Send + Sync + 'static>(
         &self,
+        storage: &EffectConstruction<R, SqlError>,
         assess: impl Fn(DirtyMigration, crate::SqlTransaction) -> Effect<RecoveryDecision, SqlError, R>
         + Send
         + Sync
         + 'static,
     ) -> Effect<(), SqlError, R> {
-        let this = self.clone();
-        let assess = Arc::new(assess);
-        effect_future! {
-            exit_with_context; body: move |env, context| {
-            let this = this.clone();
-            let assess = assess.clone();
-            async move {
-                let cancellation = match context.cancellation() {
-                    Ok(cancellation) => cancellation,
-                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
-                };
-                if cancellation.is_requested() {
-                    return Exit::Interrupted;
-                }
-                let session = match this.kernel.session().await {
-                    Ok(session) => session,
-                    Err(error) => return error.into_exit(),
-                };
-                let tx = match session.begin().await {
-                    Ok(tx) => tx,
-                    Err(error) => {
-                        return crate::client::append_cleanup(
-                            error.into_exit(),
-                            session.close().await,
-                        );
-                    }
-                };
-                let outcome = std::panic::AssertUnwindSafe(async {
-                    let catalog = this.catalog.clone();
-                    let dirty = match crate::sql! {
-                        session_native;
-                        session: tx,
-                        body: move |connection| {
-                            Box::pin(async move {
-                                ensure(connection, &catalog).await?;
-                                let dirty =
-                                    dirty(connection, &catalog).await?.ok_or_else(stale_plan)?;
-                                adopt_native_dirty(connection, &catalog, &dirty).await?;
-                                let current = recovery_history(connection, &catalog).await?;
-                                let index = catalog
-                                    .steps
-                                    .iter()
-                                    .position(|step| step.up.version == dirty.version)
-                                    .ok_or_else(stale_plan)?;
-                                if current != index && current != index + 1 {
-                                    return Err(stale_plan());
-                                }
-                                Ok(dirty)
-                            })
-                        },
-                    }.await
-                    {
-                        Ok(dirty) => dirty,
-                        Err(error) => return error.into_exit(),
-                    };
-                    let version = dirty.version;
-                    let direction = dirty.direction;
-                    let decision = match effect::effect! {
-                            run_in_context; context: context,
-                            program: assess(dirty, crate::SqlTransaction::from_native(tx.clone())),
-                            environment: env,
-                        }.await.into_failure::<()>() {
-                        Ok(decision) => decision,
-                        Err(exit) => return exit,
-                    };
-                    let catalog = this.catalog.clone();
-                    let repair = crate::sql! {
-                        session_native;
-                        session: tx,
-                        body: move |connection| {
-                            Box::pin(async move {
-                                repair_recovery(connection, &catalog, version, direction, decision)
-                                    .await
-                            })
-                        },
-                    }.await;
-                    match repair {
-                        Ok(()) => match tx.commit().await {
-                            Ok(()) => Exit::Success(()),
-                            Err(error) => error.into_exit(),
-                        },
-                        Err(error) => error.into_exit(),
-                    }
-                })
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
-                crate::client::append_cleanup(outcome, session.close().await)
-            }
-        }, }
+        let assess = match CapturedRecoveryAssess::capture(storage, assess) {
+            Ok(assess) => assess,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let factory = build_recover_factory::<R>(Some((self.clone(), assess)));
+        effect_future! { exit_with_context; storage: storage, body: factory, }
     }
     /// Acquire external maintenance once and retain it across nontransactional schema execution.
     #[expect(
@@ -1614,4 +1596,329 @@ async fn release_maintenance(guard: Box<dyn MaintenanceGuard>) -> Result<(), Sql
             .catch_unwind()
             .await,
     )
+}
+
+/// Erased function pointer invoking a captured effectful recovery assessment callback.
+type RecoveryAssessFn<R> = fn(
+    &ErasedSharedFrame,
+    DirtyMigration,
+    crate::SqlTransaction,
+) -> Option<Effect<RecoveryDecision, SqlError, R>>;
+
+/// Erased regional capture of an effectful recovery assessment callback (zero global-heap `Arc`).
+struct CapturedRecoveryAssess<R: Send + Sync + 'static> {
+    /// Regional frame owning the concrete assessment closure.
+    owner: ErasedSharedFrame,
+    /// Invoke the concrete closure stored in `owner`.
+    invoke: RecoveryAssessFn<R>,
+}
+
+impl<R: Send + Sync + 'static> CapturedRecoveryAssess<R> {
+    /// Capture the recovery assessment callback in caller-selected recipe storage.
+    fn capture<F>(storage: &EffectConstruction<R, SqlError>, assess: F) -> Result<Self, MemoryError>
+    where
+        F: Fn(DirtyMigration, crate::SqlTransaction) -> Effect<RecoveryDecision, SqlError, R>
+            + Send
+            + Sync
+            + 'static,
+    {
+        /// Invoke the concrete assessment closure retained in `owner`.
+        fn invoke<R, F>(
+            owner: &ErasedSharedFrame,
+            dirty: DirtyMigration,
+            tx: crate::SqlTransaction,
+        ) -> Option<Effect<RecoveryDecision, SqlError, R>>
+        where
+            R: Send + Sync + 'static,
+            F: Fn(DirtyMigration, crate::SqlTransaction) -> Effect<RecoveryDecision, SqlError, R>
+                + Send
+                + Sync
+                + 'static,
+        {
+            owner.downcast_ref::<F>().map(|assess| assess(dirty, tx))
+        }
+        let owner = storage.capture(assess)?.into_erased();
+        Ok(Self {
+            owner,
+            invoke: invoke::<R, F>,
+        })
+    }
+
+    /// Retain another owner of the regional assessment callback.
+    fn try_clone(&self) -> Result<Self, MemoryError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
+            invoke: self.invoke,
+        })
+    }
+}
+
+/// Shared factory builder for [`SqlMigrator::initialize_effect`] and its demand calculator.
+fn build_initialize_factory<R: Send + Sync + 'static>(
+    migrator: Option<SqlMigrator>,
+) -> impl demand_math::ContextFutureFactory<(), SqlError, R> {
+    move |_, context| {
+        let this = migrator.clone();
+        async move {
+            let Some(this) = this else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            native_exit(crate::sql! { migrate_initialize; migrator: this, }.await)
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlMigrator::plan_up_effect`] and its demand calculator.
+fn build_plan_up_factory<R: Send + Sync + 'static>(
+    migrator: Option<SqlMigrator>,
+) -> impl demand_math::ContextFutureFactory<Vec<i64>, SqlError, R> {
+    move |_, context| {
+        let this = migrator.clone();
+        async move {
+            let Some(this) = this else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            native_exit(this.plan_up().await)
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlMigrator::plan_down_effect`] and its demand calculator.
+fn build_plan_down_factory<R: Send + Sync + 'static>(
+    state: Option<(SqlMigrator, usize)>,
+) -> impl demand_math::ContextFutureFactory<DownPlan, SqlError, R> {
+    move |_, context| {
+        let prepared = state.as_ref().map(|(this, count)| (this.clone(), *count));
+        async move {
+            let Some((this, count)) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            native_exit(this.plan_down(count).await)
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlMigrator::up_effect`] and its demand calculator.
+fn build_up_factory<R: Send + Sync + 'static>(
+    migrator: Option<SqlMigrator>,
+) -> impl demand_math::ContextFutureFactory<usize, SqlError, R> {
+    move |_, context| {
+        let this = migrator.clone();
+        async move {
+            let Some(this) = this else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            native_exit(crate::sql! { migrate_up; migrator: this, }.await)
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlMigrator::down_effect`] and its demand calculator.
+fn build_down_factory<R: Send + Sync + 'static>(
+    state: Option<(
+        SqlMigrator,
+        SharedFrameValue<std::sync::Mutex<Option<DownPlan>>>,
+    )>,
+) -> impl demand_math::ContextFutureFactory<usize, SqlError, R> {
+    move |_, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(this, plan)| plan.try_clone().map(|plan| (this.clone(), plan)));
+        async move {
+            let Some(prepared) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let (this, plan) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            let plan = match plan.value().lock() {
+                Ok(mut guard) => guard.take(),
+                Err(error) => error.into_inner().take(),
+            };
+            match plan {
+                Some(plan) => native_exit(this.down(plan).await),
+                None => Exit::Fail(SqlError::Consumed),
+            }
+        }
+    }
+}
+
+/// Shared factory builder for [`SqlMigrator::inspect_dirty_effect`] and its demand calculator.
+fn build_inspect_dirty_factory<R: Send + Sync + 'static>(
+    migrator: Option<SqlMigrator>,
+) -> impl demand_math::ContextFutureFactory<Option<DirtyMigration>, SqlError, R> {
+    move |_, context| {
+        let this = migrator.clone();
+        async move {
+            let Some(this) = this else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let cancellation = match context.cancellation() {
+                Ok(cancellation) => cancellation,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            if cancellation.is_requested() {
+                return Exit::Interrupted;
+            }
+            native_exit(this.inspect_dirty().await)
+        }
+    }
+}
+
+/// Execute an effectful migration recovery assessment and journal repair inside one write transaction.
+async fn run_recover_effect<R: Send + Sync + 'static>(
+    this: SqlMigrator,
+    assess: CapturedRecoveryAssess<R>,
+    env: Arc<R>,
+    context: effect::NativeContext,
+) -> Exit<(), SqlError> {
+    let cancellation = match context.cancellation() {
+        Ok(cancellation) => cancellation,
+        Err(error) => return Exit::Fail(SqlError::Memory(error)),
+    };
+    if cancellation.is_requested() {
+        return Exit::Interrupted;
+    }
+    let session = match this.kernel.session().await {
+        Ok(session) => session,
+        Err(error) => return error.into_exit(),
+    };
+    let tx = match session.begin().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            return crate::client::append_cleanup(error.into_exit(), session.close().await);
+        }
+    };
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let catalog = this.catalog.clone();
+        let dirty = match crate::sql! {
+            session_native;
+            session: tx,
+            body: move |connection| {
+                Box::pin(async move {
+                    ensure(connection, &catalog).await?;
+                    let dirty = dirty(connection, &catalog).await?.ok_or_else(stale_plan)?;
+                    adopt_native_dirty(connection, &catalog, &dirty).await?;
+                    let current = recovery_history(connection, &catalog).await?;
+                    let index = catalog
+                        .steps
+                        .iter()
+                        .position(|step| step.up.version == dirty.version)
+                        .ok_or_else(stale_plan)?;
+                    if current != index && current != index + 1 {
+                        return Err(stale_plan());
+                    }
+                    Ok(dirty)
+                })
+            },
+        }
+        .await
+        {
+            Ok(dirty) => dirty,
+            Err(error) => return error.into_exit(),
+        };
+        let version = dirty.version;
+        let direction = dirty.direction;
+        let tx_session = match tx.try_clone() {
+            Ok(session) => session,
+            Err(error) => return Exit::Fail(SqlError::Memory(error)),
+        };
+        let Some(assessment) = (assess.invoke)(
+            &assess.owner,
+            dirty,
+            crate::SqlTransaction::from_native(tx_session),
+        ) else {
+            return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+        };
+        let decision = match effect::effect! {
+            run_in_context; context: context,
+            program: assessment,
+            environment: env,
+        }
+        .await
+        .into_failure::<()>()
+        {
+            Ok(decision) => decision,
+            Err(exit) => return exit,
+        };
+        let catalog = this.catalog.clone();
+        let repair = crate::sql! {
+            session_native;
+            session: tx,
+            body: move |connection| {
+                Box::pin(async move {
+                    repair_recovery(connection, &catalog, version, direction, decision).await
+                })
+            },
+        }
+        .await;
+        match repair {
+            Ok(()) => match tx.commit().await {
+                Ok(()) => Exit::Success(()),
+                Err(error) => error.into_exit(),
+            },
+            Err(error) => error.into_exit(),
+        }
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|panic| Exit::Die(Defect::from_panic(panic)));
+    crate::client::append_cleanup(outcome, session.close().await)
+}
+
+/// Shared factory builder for [`SqlMigrator::recover_effect`] and its demand calculator.
+fn build_recover_factory<R: Send + Sync + 'static>(
+    state: Option<(SqlMigrator, CapturedRecoveryAssess<R>)>,
+) -> impl demand_math::ContextFutureFactory<(), SqlError, R> {
+    move |env, context| {
+        let prepared = state
+            .as_ref()
+            .map(|(this, assess)| assess.try_clone().map(|assess| (this.clone(), assess)));
+        async move {
+            let Some(prepared) = prepared else {
+                return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
+            };
+            let (this, assess) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => return Exit::Fail(SqlError::Memory(error)),
+            };
+            run_recover_effect(this, assess, env, context).await
+        }
+    }
 }

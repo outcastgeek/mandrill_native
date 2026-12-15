@@ -1,6 +1,12 @@
 """Checked demand for one payload in a fresh Mojo fixed-cell region."""
 from .layout import MemoryLayout
-from .storage import PreparedMemory, MemoryError, _aligned, _checked_mul
+from .storage import (
+    CACHE_LINE_ALIGNMENT,
+    PreparedMemory,
+    MemoryError,
+    _aligned,
+    _checked_mul,
+)
 
 
 struct RegionAllocationDemand(ImplicitlyCopyable, Movable):
@@ -19,8 +25,8 @@ struct RegionAllocationDemand(ImplicitlyCopyable, Movable):
     def __init__(
         out self,
         layout: MemoryLayout,
-        slot_bytes: Int = 256,
-        alignment: Int = 64,
+        slot_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError:
         # The storage helper validates the selected region's supported alignment
         # and cell size using the same header geometry as actual preparation.
@@ -52,8 +58,8 @@ struct RegionAllocationDemand(ImplicitlyCopyable, Movable):
     @staticmethod
     def for_layout(
         layout: MemoryLayout,
-        slot_bytes: Int = 256,
-        alignment: Int = 64,
+        slot_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MemoryError -> Self:
         """Derive fresh-region demand; fragmented existing space may refuse."""
         return Self(layout, slot_bytes, alignment)

@@ -133,7 +133,7 @@ pub use self::shortcode::{
     ShortcodeToken, shortcode_arg,
 };
 pub use self::text::{
-    delimited_json_text_pairs, json_text_object_pointer, json_text_object_value,
+    SlugTooLongError, delimited_json_text_pairs, json_text_object_pointer, json_text_object_value,
     json_text_pair_values, optional_string, ptr_or_empty, sanitize_html, slug_filename, slugify,
     split_delimited_values, string_value, tags_from_json, tags_to_json, tags_to_string,
 };

@@ -210,7 +210,7 @@ def sealing_policy() raises:
 
 def demand_error(layout: MemoryLayout) raises -> Int:
     try:
-        _ = RegionAllocationDemand.for_layout(layout)
+        _ = RegionAllocationDemand.for_layout(layout, 256, 64)
     except error:
         return error.code
     raise Error("expected regional demand refusal")
@@ -226,7 +226,7 @@ def demand() raises:
     assert_equal(
         measured.storage_bytes(), PreparedMemory.storage_bytes(1, 256, 64)
     )
-    var empty = RegionAllocationDemand.for_layout(MemoryLayout(0, 64))
+    var empty = RegionAllocationDemand.for_layout(MemoryLayout(0, 64), 256, 64)
     assert_equal(empty.cells(), 0)
     assert_equal(empty.charged_bytes(), 0)
     assert_equal(demand_error(MemoryLayout(-1, 1)), MemoryError.InvalidLayout)

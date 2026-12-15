@@ -158,7 +158,7 @@ where
                     }?;
                     recover_mutation_outcome(outcome, recovery)
                 }
-                _ => missing_standard_progress::<(Option<MutationResult>, bool), MutationFailure<E>, R>()?,
+                None => missing_standard_progress::<(Option<MutationResult>, bool), MutationFailure<E>, R>()?,
             },
         };
         if handled {

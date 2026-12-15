@@ -60,6 +60,55 @@ impl<A: Send + Sync + 'static> SubscriptionRefOperations<A> {
     }
 }
 impl<A: Send + Sync + 'static> SubscriptionRefMemory<A> {
+    /// Checked regional storage demand for `SubscriptionRefMemory::prepare`, excluding allocator
+    /// headers, alignment padding, and caller-supplied recipe/cleanup pools.
+    ///
+    /// # Errors
+    /// Returns a pub-sub error if options are invalid or any hub, subscription, publication, or shutdown pool overflows.
+    pub fn storage_bytes(
+        capacity: NonZeroUsize,
+        overflow: PubSubOverflow,
+        limits: SubscriptionRefMemoryCapacity,
+    ) -> Result<crate::memory::Bytes, PubSubError> {
+        let subscriptions = limits
+            .instances
+            .checked_mul(limits.hub.subscriptions)
+            .ok_or(PubSubError::Memory(
+                crate::memory::MemoryError::ArithmeticOverflow,
+            ))?;
+        let hubs = crate::pub_sub::PubSubConstruction::<A>::storage_bytes(
+            crate::PubSubOptions {
+                capacity,
+                overflow,
+                replay: crate::ReplayPolicy::None,
+            },
+            limits.hub,
+            limits.instances,
+        )?;
+        let rest = (|| -> Result<crate::memory::Bytes, crate::memory::MemoryError> {
+            crate::memory::FramePool::storage_bytes(
+                subscriptions,
+                PubSub::<A>::subscription_layout(),
+            )?
+            .checked_add(crate::memory::SlotPool::<
+                crate::memory::FixedVector<'static, crate::PubSubValue<A>>,
+            >::storage_bytes(subscriptions)?)?
+            .checked_add(
+                crate::memory::FixedVector::<'_, crate::PubSubValue<A>>::storage_bytes(
+                    capacity.get(),
+                )?
+                .checked_mul(subscriptions)?,
+            )?
+            .checked_add(crate::pub_sub::PubSubPublicationMemory::<A>::storage_bytes(
+                limits.publications,
+            )?)?
+            .checked_add(crate::pub_sub::PubSubShutdownMemory::<A>::storage_bytes(
+                limits.shutdown,
+            )?)
+        })()
+        .map_err(PubSubError::Memory)?;
+        hubs.checked_add(rest).map_err(PubSubError::Memory)
+    }
     /// Prepare every control, delivery, payload and cleanup slot before sealing.
     /// Runtime construction checks out these capabilities without an allocator.
     ///

@@ -69,6 +69,15 @@ pub struct FixedVector<'a, T> {
 }
 
 impl<'a, T> FixedVector<'a, T> {
+    /// Checked byte footprint of the backing array for `capacity` elements, excluding allocator headers and alignment.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the element array layout overflows.
+    pub fn storage_bytes(capacity: usize) -> Result<super::Bytes, MemoryError> {
+        Layout::array::<T>(capacity)
+            .map(|layout| super::Bytes::new(layout.size()))
+            .map_err(|_| MemoryError::InvalidLayout)
+    }
     ///
     /// # Errors
     /// Returns the actual invalid-layout or collection-reservation refusal for the fixed capacity.

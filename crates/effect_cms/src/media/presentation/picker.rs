@@ -33,34 +33,48 @@ pub const MEDIA_PICKER_SORT_ALPHA: &str = "alpha";
 /// Build the picker page from explicit options.
 ///
 /// # Errors
-/// Returns a memory error if the optional request cannot be retained before building the view model.
+/// Returns [`crate::media::MediaError::Memory`] if the optional request cannot be retained,
+/// [`crate::media::MediaError::InvalidPageSize`] if no strictly positive page size is configured or
+/// a negative limit was supplied, or [`crate::media::MediaError::NegativeOffset`] if `query.offset < 0`.
 pub fn build_media_picker_page_vm(
     options: &MediaPickerPageOptions,
-) -> Result<MediaPickerPageVM, effect::memory::MemoryError> {
+) -> Result<MediaPickerPageVM, crate::media::MediaError> {
     let request = options
         .request
         .as_ref()
         .map(effect_server::Request::try_clone)
         .transpose()?;
-    Ok(build_media_picker_page_ready(options, request))
+    build_media_picker_page_ready(options, request)
 }
 
 /// Apply surface, page-size, signal, filter, and element-ID defaults to admitted picker options.
 fn build_media_picker_page_ready(
     options: &MediaPickerPageOptions,
     request: Option<effect_server::Request>,
-) -> MediaPickerPageVM {
+) -> Result<MediaPickerPageVM, crate::media::MediaError> {
+    if options.query.limit < 0 {
+        return Err(crate::media::MediaError::InvalidPageSize(
+            options.query.limit,
+        ));
+    }
+    if options.query.offset < 0 {
+        return Err(crate::media::MediaError::NegativeOffset(
+            options.query.offset,
+        ));
+    }
+    let limit = if options.query.limit > 0 {
+        options.query.limit
+    } else if options.default_page_size > 0 {
+        options.default_page_size
+    } else {
+        return Err(crate::media::MediaError::InvalidPageSize(
+            options.default_page_size,
+        ));
+    };
     let mut surface = options.surface.clone();
     surface.root_id = first_input(&surface.root_id, &options.default_root_id);
     surface.create_root_id = first_input(&surface.create_root_id, &options.default_create_root_id);
     surface.role = first_input(&surface.role, &options.default_role);
-    let mut limit = options.query.limit;
-    if limit <= 0 {
-        limit = options.default_page_size;
-    }
-    if limit <= 0 {
-        limit = 1;
-    }
     let total_pages = options
         .total_pages
         .as_ref()
@@ -81,7 +95,7 @@ fn build_media_picker_page_ready(
             )
         },
     );
-    MediaPickerPageVM {
+    Ok(MediaPickerPageVM {
         root_id: view_text(&surface.root_id),
         create_root_id: view_text(&surface.create_root_id),
         scope: view_text(&surface.scope),
@@ -108,21 +122,22 @@ fn build_media_picker_page_ready(
         filter_pills: pills,
         items: options.items.clone(),
         current_attachments: options.current_attachments.clone(),
-        page: resource_list_current_page(options.query.offset, limit, options.default_page_size),
+        page: resource_list_current_page(options.query.offset, limit)?,
         page_size: limit,
         total: options.total,
         pages: total_pages,
         request,
-    }
+    })
 }
 
 /// Build the picker page from state options.
 ///
 /// # Errors
-/// Returns a memory error if the optional request cannot be retained before building the view model.
+/// Returns [`crate::media::MediaError`] if the optional request cannot be retained or pagination
+/// parameters are invalid.
 pub fn build_media_picker_page_from_state(
     options: &MediaPickerPageStateOptions,
-) -> Result<MediaPickerPageVM, effect::memory::MemoryError> {
+) -> Result<MediaPickerPageVM, crate::media::MediaError> {
     let request = options
         .request
         .as_ref()
@@ -130,13 +145,16 @@ pub fn build_media_picker_page_from_state(
         .transpose()?;
     let mut selected = picker_options_from_state(options, request);
     let request = selected.request.take();
-    Ok(build_media_picker_page_ready(&selected, request))
+    build_media_picker_page_ready(&selected, request)
 }
 
 /// Move the optional retained request out of owned state and build picker props without another request clone.
+///
+/// # Errors
+/// Returns [`crate::media::MediaError`] if pagination parameters are invalid.
 pub fn build_media_picker_page_from_owned_state(
     mut options: MediaPickerPageStateOptions,
-) -> MediaPickerPageVM {
+) -> Result<MediaPickerPageVM, crate::media::MediaError> {
     let request = options.request.take();
     let mut selected = picker_options_from_state(&options, request);
     let request = selected.request.take();
@@ -539,24 +557,28 @@ pub fn media_asset_list_item_states(
 }
 
 /// Build pagination props from a picker page.
-#[must_use]
+///
+/// # Errors
+/// Returns [`crate::media::MediaError::Overflow`] if `page.items.len()` exceeds `i64::MAX`.
 pub fn media_picker_pagination_props(
     page: &MediaPickerPageVM,
     previous_label: &str,
     next_label: &str,
     class: &str,
-) -> MediaPickerPaginationProps {
-    MediaPickerPaginationProps {
+) -> Result<MediaPickerPaginationProps, crate::media::MediaError> {
+    let item_count = i64::try_from(page.items.len())
+        .map_err(|_| crate::media::MediaError::Overflow("picker item count"))?;
+    Ok(MediaPickerPaginationProps {
         form_id: page.filter_form_id.clone(),
         page: page.page,
         page_size: page.page_size,
         total: page.total,
         pages: page.pages,
-        item_count: i64::try_from(page.items.len()).unwrap_or(i64::MAX),
+        item_count,
         previous_label: previous_label.to_owned(),
         next_label: next_label.to_owned(),
         class: class.to_owned(),
-    }
+    })
 }
 
 /// Resolve a form-or-query value from a decoded form and request.
@@ -632,13 +654,15 @@ pub fn default_media_picker_render_options<'a>(
     }
 }
 /// Render the picker with the canonical library components.
-#[must_use]
+///
+/// # Errors
+/// Returns [`crate::media::MediaError`] if item count conversion or pagination rendering fails.
 pub fn default_media_picker(
     context: super::MediaRenderContext<'_>,
     page: &MediaPickerPageVM,
     token: &str,
     field: &str,
-) -> maud::Markup {
+) -> Result<maud::Markup, crate::media::MediaError> {
     super::media_picker(
         context,
         page,

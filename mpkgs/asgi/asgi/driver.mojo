@@ -16,8 +16,16 @@ from effect import (
     SharedSlot,
     start_raw_effect,
 )
+from effect.memory.ffi_bridge import (
+    RustWakeSlot,
+    notify_rust_wake_slot,
+    pin_in_memory,
+    pinned_ptr,
+    unpin_and_drop,
+)
 from effect.memory.frames import RunFrames
 from effect.memory.storage import ReturnWaker
+from effect.runtime.ffi_runner import FFI_POLL_TURN_BUDGET
 from .capabilities import HasAsgiRequestBinding
 from .errors import AsgiError
 from .ffi import (
@@ -39,9 +47,7 @@ from .ffi import (
     ffi_bridge_send_ws_close,
     ffi_invocation_is_committed,
 )
-from .memory import pin_in_memory, pinned_ptr, unpin_and_drop
 from .policy import AsgiPolicy
-from .runtime import _RustWakeSlot, _notify_rust_wake_slot
 from .types import AsgiConnection, AsgiScope
 
 comptime _PHASE_APP = UInt8(0)
@@ -96,7 +102,7 @@ struct _MojoInvocationDriver[
         RunDriver[RawEffectOperation[NoneType, Self.E, Self.R]]
     ]
     var observer: Optional[RunObserver[NoneType, FailureReason[Self.E]]]
-    var wake_slot: SharedSlot[_RustWakeSlot]
+    var wake_slot: SharedSlot[RustWakeSlot]
     var cancel: RunCancellation
 
     def __init__(
@@ -108,7 +114,7 @@ struct _MojoInvocationDriver[
         phase: UInt8,
         var driver: RunDriver[RawEffectOperation[NoneType, Self.E, Self.R]],
         var observer: RunObserver[NoneType, FailureReason[Self.E]],
-        var wake_slot: SharedSlot[_RustWakeSlot],
+        var wake_slot: SharedSlot[RustWakeSlot],
         var cancel: RunCancellation,
     ):
         self.app_ctx = app_ctx
@@ -122,7 +128,7 @@ struct _MojoInvocationDriver[
         self.cancel = cancel^
 
     def __deinit__(deinit self):
-        self.wake_slot._unsafe_mut_pointer()[].clear_target()
+        self.wake_slot.value().clear_target()
         _ = self.driver^
         _ = self.observer^
         _ = self.cancel^
@@ -150,7 +156,7 @@ def _register_driver_waker[
     if drv.driver:
         try:
             var waker = ReturnWaker.from_shared[
-                _RustWakeSlot, _notify_rust_wake_slot
+                RustWakeSlot, notify_rust_wake_slot
             ](drv.wake_slot.try_clone())
             _ = drv.driver.value().register_waker(waker^)
         except:
@@ -193,7 +199,7 @@ def _trampoline_start_with_view[
 
         # Stack-polled fast path for ordinary Effect apps: if the Effect (and any synchronous
         # `on_error` recovery) settles immediately, avoid pinning `_MojoInvocationDriver`,
-        # `_RustWakeSlot`, `ReturnWaker`, `vtable.poll`, and `vtable.destroy` altogether!
+        # `RustWakeSlot`, `ReturnWaker`, `vtable.poll`, and `vtable.destroy` altogether!
         var cur_phase = _PHASE_APP
         var cur_driver: Optional[
             RunDriver[RawEffectOperation[NoneType, E, R]]
@@ -201,7 +207,7 @@ def _trampoline_start_with_view[
         var cur_observer: Optional[RunObserver[NoneType, FailureReason[E]]] = (
             observer^
         )
-        for _ in range(32):
+        for _ in range(FFI_POLL_TURN_BUDGET):
             if not cur_driver:
                 out_driver[] = c_size_t(0)
                 return ASGI_OK
@@ -240,12 +246,12 @@ def _trampoline_start_with_view[
             return ASGI_OK
 
         var wake_slot = (
-            ctx.driver_memory.reserve[_RustWakeSlot]()
-            .initialize(_RustWakeSlot(rust_wake_ctx, rust_wake_fn))
+            ctx.driver_memory.reserve[RustWakeSlot]()
+            .initialize(RustWakeSlot(rust_wake_ctx, rust_wake_fn))
             .share()
         )
         var waker = ReturnWaker.from_shared[
-            _RustWakeSlot, _notify_rust_wake_slot
+            RustWakeSlot, notify_rust_wake_slot
         ](wake_slot.try_clone())
         var final_driver = cur_driver.take()
         var final_observer = cur_observer.take()
@@ -677,7 +683,7 @@ def _trampoline_poll[
         return ASGI_OK
     ref ctx = pinned_ptr[_MojoAppContext[E, R]](drv.app_ctx)[]
 
-    for _ in range(128):
+    for _ in range(FFI_POLL_TURN_BUDGET):
         if not drv.driver:
             drv.phase = _PHASE_DONE
             return ASGI_OK

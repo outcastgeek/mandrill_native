@@ -6,8 +6,7 @@ use super::{
     },
     render_helpers::{
         first, resource_attributes, resource_field_display_value, resource_field_id,
-        resource_field_name, resource_field_rows, resource_has_visible_fields,
-        resource_select_options, text,
+        resource_field_name, resource_has_visible_fields, resource_select_options, text,
     },
 };
 use crate::{
@@ -52,9 +51,11 @@ pub fn management_form_submit_actions(
         (web_components::components::unstyled::button::ButtonWithLeadingIcon(&web_components::components::unstyled::button::ButtonProps{button_type:"submit",variant:action.variant,size:shared::SIZE_MD,attributes:localized_submit_control_attributes([("name".into(),action.name.clone()),("value".into(),action.value.clone())].into()),..Default::default()},management_form_action_icon_component(&action.icon),html!{(&action.label)}))
     }}}}}
 }
+/// Render all visible and hidden resource form sections.
 ///
 /// # Errors
-/// Returns a missing typed-editor error from any rendered section.
+/// Returns [`super::ResourceRenderError`] when a typed-value field has no prepared editor or a
+/// textarea/collection field has neither positive `rows` nor `options.default_textarea_rows`.
 pub fn resource_form_sections(
     c: ResourceRenderContext<'_>,
     sections: &[ResourceFormSectionVM],
@@ -62,9 +63,10 @@ pub fn resource_form_sections(
 ) -> Result<Markup, super::ResourceRenderError> {
     Ok(html! {@for section in sections {(resource_form_section_view(c,section,options)?)}})
 }
+/// Render one resource form section including its hidden and visible fields.
 ///
 /// # Errors
-/// Returns a missing typed-editor error from any visible field.
+/// Returns [`super::ResourceRenderError`] when a visible field lacks a prepared editor or textarea row count.
 pub fn resource_form_section_view(
     c: ResourceRenderContext<'_>,
     s: &ResourceFormSectionVM,
@@ -79,9 +81,12 @@ pub fn resource_form_section_view(
         },
     )
 }
+/// Render one resource form field according to its declared kind.
 ///
 /// # Errors
-/// Returns a missing typed-editor error when a typed-value field has no prepared editor.
+/// Returns [`super::ResourceRenderError::MissingTypedEditor`] when a typed-value field has no
+/// prepared editor, or [`super::ResourceRenderError::MissingTextareaRows`] when a textarea or
+/// collection field has `rows <= 0` and `o.default_textarea_rows` is `None`.
 pub fn resource_form_field_view(
     c: ResourceRenderContext<'_>,
     f: &ResourceFieldVM,
@@ -107,7 +112,16 @@ pub fn resource_form_field_view(
             input::CommaSeparatedInputWithLabel(&input_props, &f.label, help)
         }
         RESOURCE_FIELD_KIND_TEXT_AREA | RESOURCE_FIELD_KIND_COLLECTION => {
-            input::TextAreaWithLabel(&input_props, &f.label, help, resource_field_rows(f, 6))
+            let rows = if f.rows > 0 {
+                f.rows
+            } else if let Some(default_rows) = o.default_textarea_rows {
+                i64::from(default_rows.get())
+            } else {
+                return Err(super::ResourceRenderError::MissingTextareaRows(
+                    resource_field_name(f),
+                ));
+            };
+            input::TextAreaWithLabel(&input_props, &f.label, help, rows)
         }
         RESOURCE_FIELD_KIND_SELECT => {
             select::SelectWithLabel(&resource_select_props(f), &f.label, help)
@@ -118,64 +132,71 @@ pub fn resource_form_field_view(
         RESOURCE_FIELD_KIND_MEDIA => {
             html! {@if let (Some(manager),Some(render))=(&f.media_manager,&o.media_attachment_manager){(render(manager.as_ref()))(resource_field_error_message(f))}}
         }
-        RESOURCE_FIELD_KIND_DATE_TIME => datetimepicker::DateTimePickerWithLabel(
-            &datetimepicker::DateTimePickerProps {
-                id: resource_field_id(f),
-                name: resource_field_name(f),
-                value: text(&f.value),
-                time_zone_name: first(&[&f.secondary_name, "time_zone"]).into(),
-                time_zone_value: f.secondary_value.clone(),
-                size: shared::SIZE_MD,
-                interaction: input::InputInteraction {
-                    required: f.required,
-                    ..Default::default()
-                },
-                feedback: input::InputFeedback {
-                    error: f.error,
-                    ..Default::default()
-                },
-                error_message: f.error_message.clone(),
-                full_width: true,
-                locale_preferences: datetimepicker::DateTimeLocalePreferences {
-                    locale_aware_use_24_hour: true,
-                    locale_aware_week_starts_on: true,
-                },
-                attributes: resource_attributes(&f.attrs),
-                ..Default::default()
-            }
-            .with_locale_preferences(
-                c.t("component.datetimepicker.use_24_hour") != "false",
-                resource_week_starts_on(&c.t("component.datetimepicker.week_starts_on")),
-            ),
-            &f.label,
-            help,
-        ),
-        RESOURCE_FIELD_KIND_DURATION => durationpicker::DurationPickerWithLabel(
-            &durationpicker::DurationPickerProps {
-                id: resource_field_id(f),
-                name: resource_field_name(f),
-                value: text(&f.value),
-                display_value: resource_field_display_value(f),
-                placeholder: f.placeholder.clone(),
-                helper_text: help.into(),
-                interaction: input::InputInteraction {
-                    required: f.required,
-                    ..Default::default()
-                },
-                feedback: input::InputFeedback {
-                    error: f.error,
-                    ..Default::default()
-                },
-                error_message: f.error_message.clone(),
-                size: shared::SIZE_MD,
-                full_width: true,
-                ..Default::default()
-            },
-            &f.label,
-            "",
-        ),
+        RESOURCE_FIELD_KIND_DATE_TIME => {
+            datetimepicker::DateTimePickerWithLabel(&resource_datetime_props(c, f), &f.label, help)
+        }
+        RESOURCE_FIELD_KIND_DURATION => {
+            durationpicker::DurationPickerWithLabel(&resource_duration_props(f, help), &f.label, "")
+        }
         _ => input::InputWithLabel(&input_props, &f.label, help),
     })
+}
+/// Project a date-time resource field into date-time picker props with locale preferences.
+fn resource_datetime_props(
+    c: ResourceRenderContext<'_>,
+    f: &ResourceFieldVM,
+) -> datetimepicker::DateTimePickerProps {
+    datetimepicker::DateTimePickerProps {
+        id: resource_field_id(f),
+        name: resource_field_name(f),
+        value: text(&f.value),
+        time_zone_name: first(&[&f.secondary_name, "time_zone"]).into(),
+        time_zone_value: f.secondary_value.clone(),
+        size: shared::SIZE_MD,
+        interaction: input::InputInteraction {
+            required: f.required,
+            ..Default::default()
+        },
+        feedback: input::InputFeedback {
+            error: f.error,
+            ..Default::default()
+        },
+        error_message: f.error_message.clone(),
+        full_width: true,
+        locale_preferences: datetimepicker::DateTimeLocalePreferences {
+            locale_aware_use_24_hour: true,
+            locale_aware_week_starts_on: true,
+        },
+        attributes: resource_attributes(&f.attrs),
+        ..Default::default()
+    }
+    .with_locale_preferences(
+        c.t("component.datetimepicker.use_24_hour") != "false",
+        resource_week_starts_on(&c.t("component.datetimepicker.week_starts_on")),
+    )
+}
+/// Project a duration resource field into duration picker props.
+fn resource_duration_props(f: &ResourceFieldVM, help: &str) -> durationpicker::DurationPickerProps {
+    durationpicker::DurationPickerProps {
+        id: resource_field_id(f),
+        name: resource_field_name(f),
+        value: text(&f.value),
+        display_value: resource_field_display_value(f),
+        placeholder: f.placeholder.clone(),
+        helper_text: help.into(),
+        interaction: input::InputInteraction {
+            required: f.required,
+            ..Default::default()
+        },
+        feedback: input::InputFeedback {
+            error: f.error,
+            ..Default::default()
+        },
+        error_message: f.error_message.clone(),
+        size: shared::SIZE_MD,
+        full_width: true,
+        ..Default::default()
+    }
 }
 /// Project a resource field into select state, options, feedback, and filtered attributes.
 fn resource_select_props(f: &ResourceFieldVM) -> select::SelectProps {
@@ -249,9 +270,10 @@ pub fn resource_validation_summary(c: ResourceRenderContext<'_>, s: &FormStatusV
 pub fn resource_field_error_message(f: &ResourceFieldVM) -> Markup {
     html! {@if f.error&&!f.error_message.trim().is_empty(){p class="mt-1.5 text-xs leading-relaxed text-destructive" role="alert" {(&f.error_message)}}}
 }
+/// Render media resource form sections with responsive grid layout for identity and metadata fields.
 ///
 /// # Errors
-/// Returns a missing typed-editor error from any rendered media field.
+/// Returns [`super::ResourceRenderError`] when a rendered media field lacks a required editor or textarea rows.
 pub fn media_resource_form_sections(
     c: ResourceRenderContext<'_>,
     sections: &[ResourceFormSectionVM],

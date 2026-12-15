@@ -143,6 +143,7 @@ pub mod dashboards;
 
 /// Percent-style formatting for explicitly supplied string operands.
 mod text_format;
+pub use text_format::TextFormatError;
 
 #[cfg(doctest)]
 #[path = "../tests/core_contracts/type_contracts.rs"]

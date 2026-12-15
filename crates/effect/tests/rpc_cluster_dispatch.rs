@@ -715,7 +715,7 @@ fn configured_rpc_stream_histories_preserve_acknowledgement_and_scope()
                     let construction = construction.clone();
                     effect! {
                         storage: body_storage.as_ref(); scopes: body_scopes.as_ref();
-                        let client = client.clone(); let call = call.clone(); let scope = scope.clone(); let construction = construction.clone();
+                        let client = client.clone(); let call = call.clone(); let scope = scope.try_clone().expect("test clone"); let construction = construction.clone();
                         let storage = construction?;
                         let reader = client.open(&storage, &scope, 0, call, BTreeMap::new())?;
                         match choice {
@@ -995,7 +995,7 @@ fn interrupted_rpc_acknowledgement_closes_once_and_preserves_close_failure() -> 
                 effect_future! { body: move |cancel| {
                     entered.store(1, Ordering::SeqCst);
                     async move {
-                        cancel.cancelled().await;
+                        let _ = cancel.cancelled().await;
                     }
                 }, }
             } else {
@@ -1105,7 +1105,7 @@ fn interrupted_rpc_acknowledgement_closes_once_and_preserves_close_failure() -> 
         body: move |scope| {
             let client = client.clone(); let call = call.clone(); let construction = construction.clone();
             effect! {
-                let client = client.clone(); let call = call.clone(); let scope = scope.clone(); let construction = construction.clone();
+                let client = client.clone(); let call = call.clone(); let scope = scope.try_clone().expect("test clone"); let construction = construction.clone();
                 let storage = construction?;
                 let reader = client.open(&storage, &scope, 0, call, BTreeMap::new())?;
                 let acknowledge = effect::effect_from_result! { once; result: reader.try_clone().map_err(RpcStreamError::Memory), }?;

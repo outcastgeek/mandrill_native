@@ -6,6 +6,8 @@ use std::sync::Arc;
 pub enum IssueSegment {
     /// The issue is located at a named record field. Contains `Arc<str>`.
     Field(/** Field name as stored in the encoded record. */ Arc<str>),
+    /// The issue is located at a statically known field name without heap allocation.
+    StaticField(/** Compile-time static field name. */ &'static str),
     /// A field name retained in prepared text backing.
     PreparedField(/** Regional backing that retains the field name. */ PreparedDiagnosticText),
     /// The issue is located at a sequence index. Contains `usize`.
@@ -43,6 +45,7 @@ impl IssueSegment {
     fn view(&self) -> SegmentView<'_> {
         match self {
             Self::Field(v) => SegmentView::Field(v),
+            Self::StaticField(v) => SegmentView::Field(v),
             Self::PreparedField(v) => SegmentView::Field(v.as_str()),
             Self::Index(v) => SegmentView::Index(*v),
             Self::Variant(v) => SegmentView::Variant(v),
@@ -70,6 +73,7 @@ impl IssueSegment {
             Self::PreparedField(v) => Self::PreparedField(v.try_clone()?),
             Self::PreparedPropertyName(v) => Self::PreparedPropertyName(v.try_clone()?),
             Self::Field(v) => Self::Field(Arc::clone(v)),
+            Self::StaticField(v) => Self::StaticField(v),
             Self::PropertyName(v) => Self::PropertyName(Arc::clone(v)),
             Self::Variant(v) => Self::Variant(Arc::clone(v)),
             Self::Index(v) => Self::Index(*v),
@@ -82,6 +86,7 @@ impl Clone for IssueSegment {
     fn clone(&self) -> Self {
         match self {
             Self::Field(v) => Self::Field(Arc::clone(v)),
+            Self::StaticField(v) => Self::StaticField(v),
             Self::PreparedField(v) => Self::Field(Arc::from(v.as_str())),
             Self::PropertyName(v) => Self::PropertyName(Arc::clone(v)),
             Self::PreparedPropertyName(v) => Self::PropertyName(Arc::from(v.as_str())),
@@ -144,6 +149,8 @@ pub enum SchemaIssueKind {
     },
     /// The required field is missing. Carries `Arc<str>`.
     MissingField(/** Required encoded field name. */ Arc<str>),
+    /// The statically named required field is missing without heap allocation.
+    StaticMissingField(/** Compile-time static required encoded field name. */ &'static str),
     /// The field is not recognized. Carries `Arc<str>`.
     UnknownField(/** Encoded field name absent from the schema. */ Arc<str>),
     /// Unknown field name retained in prepared text backing.
@@ -262,9 +269,9 @@ enum KindView<'a> {
         /** Exact physical admission or retained-owner refusal reason. */
         &'a crate::memory::MemoryError,
     ),
-    /// The required field is missing. Carries `Arc<str>`.
+    /// The required field is missing.
     MissingField(
-        /** Borrowed or shared original text retained for this value or diagnostic. */ &'a Arc<str>,
+        /** Borrowed or shared original text retained for this value or diagnostic. */ &'a str,
     ),
     /// The field is not recognized. Carries `Arc<str>`.
     UnknownField(
@@ -374,6 +381,7 @@ impl SchemaIssueKind {
         match self {
             Self::Memory(v) => KindView::Memory(v),
             Self::MissingField(v) => KindView::MissingField(v),
+            Self::StaticMissingField(v) => KindView::MissingField(v),
             Self::UnknownField(v) => KindView::UnknownField(v),
             Self::PreparedUnknownField(v) => KindView::UnknownField(v.as_str()),
             Self::DuplicateField(v) => KindView::DuplicateField(v),
@@ -453,6 +461,7 @@ impl SchemaIssueKind {
             Self::Memory(_)
             | Self::TypeMismatch { .. }
             | Self::MissingField(_)
+            | Self::StaticMissingField(_)
             | Self::UnknownField(_)
             | Self::DuplicateField(_)
             | Self::LiteralMismatch
@@ -487,6 +496,7 @@ impl Clone for SchemaIssueKind {
         match self {
             Self::Memory(v) => Self::Memory(*v),
             Self::MissingField(v) => Self::MissingField(v.clone()),
+            Self::StaticMissingField(v) => Self::StaticMissingField(v),
             Self::UnknownField(v) => Self::UnknownField(v.clone()),
             Self::DuplicateField(v) => Self::DuplicateField(v.clone()),
             Self::PreparedUnknownField(v) => Self::UnknownField(Arc::from(v.as_str())),
@@ -1365,6 +1375,7 @@ impl SchemaIssue {
             other @ (SchemaIssueKind::Memory(_)
             | SchemaIssueKind::TypeMismatch { .. }
             | SchemaIssueKind::MissingField(_)
+            | SchemaIssueKind::StaticMissingField(_)
             | SchemaIssueKind::UnknownField(_)
             | SchemaIssueKind::DuplicateField(_)
             | SchemaIssueKind::PreparedUnknownField(_)

@@ -1,6 +1,9 @@
 use super::*;
 use effect::memory::{MemoryPlan, Partition};
-use effect::{DiagnosticCapacity, DiagnosticOverflow, SpanOutcome};
+use effect::{
+    DiagnosticCapacity, DiagnosticOverflow, PreparedDiagnosticCapacity, PreparedTraceCapacity,
+    SharedAnnotations, SpanOutcome,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +44,7 @@ fn counted<T>(operation: impl FnOnce() -> T) -> (T, usize) {
     let value = operation();
     (
         value,
-        ALLOCATIONS.with(|count| count.replace(None).unwrap()),
+        ALLOCATIONS.with(|count| count.replace(None).unwrap_or(usize::MAX)),
     )
 }
 
@@ -104,30 +107,44 @@ impl tracing::Subscriber for Subscriber {
     }
 }
 
+/// Exercise ordinary poll-scope entry, zero-allocation polling, and unwind restoration.
+fn verify_ordinary_poll_scope_and_unwind(
+    backend: &TracingBackend,
+    counts: &Counts,
+    span_id: &SpanId,
+) {
+    let trace = effect::TraceContext {
+        span: Some(span_id.clone()),
+        ..Default::default()
+    };
+    let hook: &dyn PollInstrumentation = backend;
+    let mut polls = 0;
+    let (poll_result, poll_allocations) = counted(|| {
+        hook.with_scope(&trace, &mut || {
+            assert_eq!(counts.entered.load(Ordering::SeqCst), 1);
+            polls += 1;
+        })
+    });
+    assert!(poll_result.is_ok());
+    assert_eq!(polls, 1);
+    assert_eq!(poll_allocations, 0);
+    assert_eq!(counts.entered.load(Ordering::SeqCst), 0);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        hook.with_scope(&trace, &mut || {
+            std::panic::resume_unwind(Box::new("poll unwound"))
+        })
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(counts.entered.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 /// Verify that ordinary span owner and index use caller storage.
-fn ordinary_span_owner_and_index_use_caller_storage() {
+fn ordinary_span_owner_and_index_use_caller_storage() -> Result<(), Box<dyn std::error::Error>> {
     let (_, positive) = counted(|| std::hint::black_box(Box::new(17)));
     assert!(positive > 0);
-    let region = RegionId::named("tracing-storage-allocation");
-    let bytes = Bytes::new(1024 * 1024);
-    let memory = MemoryPlan::new(
-        bytes,
-        &[Partition {
-            id: region,
-            capacity: bytes,
-        }],
-    )
-    .unwrap()
-    .metadata(region)
-    .unwrap()
-    .alignment(64)
-    .unwrap()
-    .prepare()
-    .unwrap();
-    let controls = memory
-        .frames(region, 4, Layout::from_size_align(4096, 64).unwrap())
-        .unwrap();
+    let (region, memory) = test_memory("tracing-storage-allocation")?;
+    let controls = memory.frames(region, 4, Layout::from_size_align(4096, 64)?)?;
     let counts = Arc::new(Counts::default());
     let dispatch = tracing::Dispatch::new(Subscriber(Arc::clone(&counts)));
     let diagnostics = Diagnostics::new(
@@ -141,10 +158,10 @@ fn ordinary_span_owner_and_index_use_caller_storage() {
             region,
             NonZeroUsize::MIN.saturating_add(1),
         )?;
-        TracingBackend::new(dispatch, &storage, diagnostics)
+        TracingBackend::new(dispatch, &storage, diagnostics, tracing::Level::INFO)
     });
     assert_eq!(allocations, 0, "creating the span owner and fixed index");
-    let backend = backend.unwrap();
+    let backend = backend?;
     assert_eq!(controls.active(), 1);
     let (active, allocations) = counted(|| backend.active());
     assert_eq!(active, 0);
@@ -168,42 +185,35 @@ fn ordinary_span_owner_and_index_use_caller_storage() {
         )
     };
     // Warm the third-party tracing callsite before measuring backend traffic.
-    finish(start().unwrap().unwrap()).unwrap();
+    let warmup = start()
+        .map_err(|defect| defect.message().to_owned())?
+        .ok_or("missing warmup span id")?;
+    finish(warmup).map_err(|defect| defect.message().to_owned())?;
     let (first, first_allocations) = counted(start);
     let (second, growth_allocations) = counted(start);
     assert_eq!(first_allocations, 0, "first live entry");
     assert_eq!(growth_allocations, 0, "second live entry");
     assert_eq!(backend.active(), 2);
-    assert!(start().is_err());
+    assert!(matches!(
+        start(),
+        Err(ref defect) if defect.memory_error() == Some(MemoryError::NoSlot)
+    ));
     assert_eq!(counts.created.load(Ordering::SeqCst), 3);
-    let first = first.unwrap().unwrap();
-    let trace = effect::TraceContext {
-        span: Some(first.clone()),
-        ..Default::default()
-    };
-    let hook: &dyn PollInstrumentation = &backend;
-    let mut polls = 0;
-    let (poll_result, poll_allocations) = counted(|| {
-        hook.with_scope(&trace, &mut || {
-            assert_eq!(counts.entered.load(Ordering::SeqCst), 1);
-            polls += 1;
-        })
-    });
-    assert!(poll_result.is_ok());
-    assert_eq!(polls, 1);
-    assert_eq!(poll_allocations, 0);
-    assert_eq!(counts.entered.load(Ordering::SeqCst), 0);
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        hook.with_scope(&trace, &mut || panic!("poll unwound"))
-    }));
-    assert!(unwound.is_err());
-    assert_eq!(counts.entered.load(Ordering::SeqCst), 0);
+    let first = first
+        .map_err(|defect| defect.message().to_owned())?
+        .ok_or("missing first span id")?;
+    verify_ordinary_poll_scope_and_unwind(&backend, &counts, &first);
     let (closed, close_allocations) = counted(|| finish(first));
-    closed.unwrap();
+    closed.map_err(|defect| defect.message().to_owned())?;
     assert_eq!(close_allocations, 0);
-    let reused = start().unwrap().unwrap();
-    finish(second.unwrap().unwrap()).unwrap();
-    finish(reused).unwrap();
+    let reused = start()
+        .map_err(|defect| defect.message().to_owned())?
+        .ok_or("missing reused span id")?;
+    let second = second
+        .map_err(|defect| defect.message().to_owned())?
+        .ok_or("missing second span id")?;
+    finish(second).map_err(|defect| defect.message().to_owned())?;
+    finish(reused).map_err(|defect| defect.message().to_owned())?;
     assert_eq!(backend.active(), 0);
     let clones = counts.cloned.load(Ordering::SeqCst);
     let created = counts.created.load(Ordering::SeqCst);
@@ -212,11 +222,12 @@ fn ordinary_span_owner_and_index_use_caller_storage() {
     assert_eq!(counts.exit_calls.load(Ordering::SeqCst), 2);
     assert_eq!(created, 4);
     assert_eq!(counts.released.load(Ordering::SeqCst), created + clones);
-    let alias = backend.try_clone().unwrap();
+    let alias = backend.try_clone()?;
     drop(backend);
     assert_eq!(controls.active(), 1);
     drop(alias);
     assert_eq!(controls.active(), 0);
+    Ok(())
 }
 
 /// Test hook deliberately refusing native poll entry to exercise failure propagation.
@@ -279,7 +290,7 @@ fn explicit_enter_refusal_reaches_ordinary_and_prepared_results_and_restores_dis
     let ordinary: Effect<(), (), ()> = effect::effect! {
         poll_instrumentation;
         program: effect::effect_sync! { body: move || { ordinary_calls.fetch_add(1, Ordering::SeqCst); }, },
-        select: move |_: &()| Arc::clone(&hook),
+        select: move |(): &()| Arc::clone(&hook),
     };
     let ordinary = futures_executor::block_on(ordinary.run(Arc::new(())));
     assert!(
@@ -452,6 +463,7 @@ fn open_addressed_span_index_handles_full_load_collisions_and_backward_shift()
                 DiagnosticCapacity::Unbounded,
                 DiagnosticOverflow::DiscardOldest,
             ),
+            tracing::Level::INFO,
         )?;
         let info = SpanStart {
             name: Arc::from("hash-test"),
@@ -509,74 +521,24 @@ fn open_addressed_span_index_handles_full_load_collisions_and_backward_shift()
         }
         assert_eq!(backend.active(), raw_capacity);
         for id in live {
-            backend.finish_without_hook(&SpanFinish {
-                id,
-                outcome: SpanOutcome::Succeeded,
-                cleanup_failed: false,
-                time: Duration::ZERO,
-            });
+            backend
+                .finish_without_hook(&SpanFinish {
+                    id,
+                    outcome: SpanOutcome::Succeeded,
+                    cleanup_failed: false,
+                    time: Duration::ZERO,
+                })
+                .map_err(|defect| defect.message().to_owned())?;
         }
         assert_eq!(backend.active(), 0);
     }
     Ok(())
 }
 
-#[test]
-/// Verify prepared tracer skips `SpanStart` staging frames and caches `annotation_count`.
-fn prepared_tracer_skips_staging_frame_and_caches_annotation_count()
--> Result<(), Box<dyn std::error::Error>> {
-    let (region, memory) = test_memory("prepared-tracer-staging")?;
-    // Exactly 2 control frames: 1 for `Spans` and 1 for `Tracer` closures.
-    // Zero spare frames exist for redundant per-span `SpanStart` staging.
-    let controls = memory.frames(region, 2, Layout::from_size_align(4096, 64)?)?;
-    let counts = Arc::new(Counts::default());
-    let diagnostics = Diagnostics::new(
-        DiagnosticCapacity::Unbounded,
-        DiagnosticOverflow::DiscardOldest,
-    );
-    let capacity = PreparedTracingCapacity {
-        spans: NonZeroUsize::MIN,
-        name_bytes: Bytes::new(64),
-        annotations: 4,
-        annotation_bytes: Bytes::new(256),
-    };
-    let expected_storage = capacity.storage_bytes()?;
-    let before = memory.usage(region)?.active_payload;
-    let backend = TracingBackend::prepare(
-        tracing::Dispatch::new(Subscriber(Arc::clone(&counts))),
-        &controls,
-        &memory,
-        region,
-        capacity,
-        diagnostics.clone(),
-    )?;
-    let after = memory.usage(region)?.active_payload;
-    assert_eq!(after.get() - before.get(), expected_storage.get());
-    let tracer = backend.tracer(|annotations| Ok(annotations.clone()))?;
-    assert_eq!(controls.active(), 2);
-
-    let env = Arc::new(PreparedEnv {
-        clock: effect::TestClock::default(),
-        tracer,
-    });
-    let annotations = Annotations::from([
-        (Arc::from("k1"), Arc::from("v1")),
-        (Arc::from("k2"), Arc::from("v2")),
-    ]);
-    let program: Effect<(), (), PreparedEnv> = effect::span! {
-        annotations: annotations,
-        effect: effect::span! {
-            name: "prepared-no-staging",
-            effect: effect::effect_sync! { body: || {}, },
-        },
-    };
-    let exit = futures_executor::block_on(program.run(env));
-    assert_eq!(exit, effect::Exit::Success(()));
-    assert!(diagnostics.drain().is_empty());
-    assert_eq!(backend.active(), 0);
-    assert_eq!(counts.created.load(Ordering::SeqCst), 1);
-
-    // Also verify cached `Debug` formatting on `PreparedSpanStart`.
+/// Verify `PreparedSpanStart` caches `annotation_count` for `Debug` formatting.
+fn verify_prepared_span_debug_count(
+    backend: &TracingBackend,
+) -> Result<(), Box<dyn std::error::Error>> {
     let info = SpanStart {
         name: Arc::from("debug-count"),
         parent: None,
@@ -609,14 +571,92 @@ fn prepared_tracer_skips_staging_frame_and_caches_annotation_count()
         .map_err(|defect| defect.message().to_owned())?;
     assert!(observed.contains("annotations: 2"));
     let id = id.ok_or("missing prepared span id")?;
-    backend.finish_without_hook(&SpanFinish {
-        id,
-        outcome: SpanOutcome::Succeeded,
-        cleanup_failed: false,
-        time: Duration::ZERO,
-    });
+    backend
+        .finish_without_hook(&SpanFinish {
+            id,
+            outcome: SpanOutcome::Succeeded,
+            cleanup_failed: false,
+            time: Duration::ZERO,
+        })
+        .map_err(|defect| defect.message().to_owned())?;
     assert_eq!(backend.active(), 0);
     Ok(())
+}
+
+#[test]
+/// Verify prepared tracer skips `SpanStart` staging frames and caches `annotation_count`.
+fn prepared_tracer_skips_staging_frame_and_caches_annotation_count()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (region, memory) = test_memory("prepared-tracer-staging")?;
+    // Exactly 2 control frames: 1 for `Spans` and 1 for `Tracer` closures.
+    // Zero spare frames exist for redundant per-span `SpanStart` staging.
+    let controls = memory.frames(region, 2, Layout::from_size_align(4096, 64)?)?;
+    let counts = Arc::new(Counts::default());
+    let diagnostics = Diagnostics::new(
+        DiagnosticCapacity::Unbounded,
+        DiagnosticOverflow::DiscardOldest,
+    );
+    let capacity = PreparedTracingCapacity {
+        spans: NonZeroUsize::MIN,
+        name_bytes: Bytes::new(64),
+        annotations: 4,
+        annotation_bytes: Bytes::new(256),
+    };
+    let expected_storage = capacity.storage_bytes()?;
+    let before = memory.usage(region)?.active_payload;
+    let backend = TracingBackend::prepare(
+        tracing::Dispatch::new(Subscriber(Arc::clone(&counts))),
+        &controls,
+        &memory,
+        region,
+        capacity,
+        diagnostics.clone(),
+        tracing::Level::INFO,
+    )?;
+    let after = memory.usage(region)?.active_payload;
+    assert_eq!(after.get() - before.get(), expected_storage.get());
+    assert!(matches!(
+        backend.tracer(|annotations| Ok(annotations.clone())),
+        Err(MemoryError::UnsupportedRunContract)
+    ));
+    assert!(matches!(
+        backend.tracer_with_hooks(
+            |annotations| Ok(annotations.clone()),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        ),
+        Err(MemoryError::UnsupportedRunContract)
+    ));
+    let tracer = backend.tracer_prepared(|annotations, output| {
+        for (key, value) in annotations {
+            output.push(key, value).map_err(Defect::from)?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(controls.active(), 2);
+
+    let env = Arc::new(PreparedEnv {
+        clock: effect::TestClock::default(),
+        tracer,
+    });
+    let annotations = Annotations::from([
+        (Arc::from("k1"), Arc::from("v1")),
+        (Arc::from("k2"), Arc::from("v2")),
+    ]);
+    let program: Effect<(), (), PreparedEnv> = effect::span! {
+        annotations: annotations,
+        effect: effect::span! {
+            name: "prepared-no-staging",
+            effect: effect::effect_sync! { body: || {}, },
+        },
+    };
+    let exit = futures_executor::block_on(program.run(env));
+    assert_eq!(exit, effect::Exit::Success(()));
+    assert_eq!(diagnostics.drain(), [] as [Defect; 0]);
+    assert_eq!(backend.active(), 0);
+    assert_eq!(counts.created.load(Ordering::SeqCst), 1);
+
+    verify_prepared_span_debug_count(&backend)
 }
 
 #[test]
@@ -643,7 +683,12 @@ fn logger_respects_subscriber_max_level_hint() -> Result<(), Box<dyn std::error:
             DiagnosticCapacity::Unbounded,
             DiagnosticOverflow::DiscardOldest,
         );
-        let backend = TracingBackend::new(dispatch, &storage, diagnostics.clone())?;
+        let backend = TracingBackend::new(
+            dispatch,
+            &storage,
+            diagnostics.clone(),
+            tracing::Level::INFO,
+        )?;
         let logger = backend.logger(LogLevel::Debug, |annotations| Ok(annotations.clone()))?;
         for level in [
             LogLevel::Debug,
@@ -658,7 +703,799 @@ fn logger_respects_subscriber_max_level_hint() -> Result<(), Box<dyn std::error:
             });
         }
         assert_eq!(events.load(Ordering::SeqCst), expected_events);
-        assert!(diagnostics.drain().is_empty());
+        assert_eq!(diagnostics.drain(), [] as [Defect; 0]);
     }
+    Ok(())
+}
+
+/// Prepare a two-partition `PreparedMemory` with explicit control and span partition budgets.
+fn two_partition_memory(
+    controls_region: RegionId,
+    spans_region: RegionId,
+    controls_cap: Bytes,
+    spans_cap: Bytes,
+) -> Result<PreparedMemory<'static>, MemoryError> {
+    let total = controls_cap.checked_add(spans_cap)?;
+    MemoryPlan::new(
+        total,
+        &[
+            Partition {
+                id: controls_region,
+                capacity: controls_cap,
+            },
+            Partition {
+                id: spans_region,
+                capacity: spans_cap,
+            },
+        ],
+    )?
+    .metadata(controls_region)?
+    .alignment(64)?
+    .prepare()
+}
+
+/// Verify one capacity case funds exact partition backing and refuses one word smaller.
+fn assert_exact_partition_case(
+    capacity: PreparedTracingCapacity,
+    prepared: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let controls_region = RegionId::named("controls");
+    let spans_region = RegionId::named("spans");
+    let demand = if prepared {
+        capacity.partition_demand()?
+    } else {
+        let storage_demand = TracingStorage::partition_demand(capacity.spans)?;
+        assert_eq!(storage_demand, capacity.partition_demand()?);
+        assert_eq!(
+            TracingStorage::partition_bytes(capacity.spans)?,
+            storage_demand.partition_bytes
+        );
+        assert_eq!(
+            TracingStorage::storage_bytes(capacity.spans)?,
+            storage_demand.storage_bytes
+        );
+        assert_eq!(storage_demand.allocations, 2);
+        storage_demand
+    };
+    if prepared {
+        assert_eq!(demand.allocations, 2 + capacity.spans.get());
+    }
+    assert_eq!(demand.partition_bytes, capacity.partition_bytes()?);
+    assert_eq!(demand.storage_bytes, capacity.storage_bytes()?);
+    assert_eq!(
+        demand.control_frame_layout,
+        TracingStorage::control_frame_layout()
+    );
+
+    let controls_cap = Bytes::new(64 * 1024);
+    let memory = two_partition_memory(
+        controls_region,
+        spans_region,
+        controls_cap,
+        demand.partition_bytes,
+    )?;
+    let controls = memory.frames(controls_region, 1, demand.control_frame_layout)?;
+    let diagnostics = Diagnostics::new(
+        DiagnosticCapacity::Unbounded,
+        DiagnosticOverflow::DiscardOldest,
+    );
+    let counts = Arc::new(Counts::default());
+    let dispatch = tracing::Dispatch::new(Subscriber(Arc::clone(&counts)));
+    let _backend = if prepared {
+        TracingBackend::prepare(
+            dispatch,
+            &controls,
+            &memory,
+            spans_region,
+            capacity,
+            diagnostics,
+            tracing::Level::INFO,
+        )?
+    } else {
+        let storage = TracingStorage::prepare(&controls, &memory, spans_region, capacity.spans)?;
+        TracingBackend::new(dispatch, &storage, diagnostics, tracing::Level::INFO)?
+    };
+    let usage = memory.usage(spans_region)?;
+    assert_eq!(usage.active_payload, demand.storage_bytes);
+    assert_eq!(usage.active_backing, demand.partition_bytes);
+    assert_eq!(usage.active_allocations, demand.allocations);
+
+    let tight_spans = Bytes::new(
+        demand
+            .partition_bytes
+            .get()
+            .saturating_sub(std::mem::align_of::<usize>()),
+    );
+    let tight_memory =
+        two_partition_memory(controls_region, spans_region, controls_cap, tight_spans)?;
+    let tight_controls = tight_memory.frames(controls_region, 1, demand.control_frame_layout)?;
+    let tight_result = if prepared {
+        TracingBackend::prepare(
+            tracing::Dispatch::none(),
+            &tight_controls,
+            &tight_memory,
+            spans_region,
+            capacity,
+            Diagnostics::new(
+                DiagnosticCapacity::Unbounded,
+                DiagnosticOverflow::DiscardOldest,
+            ),
+            tracing::Level::INFO,
+        )
+        .map(|_| ())
+    } else {
+        TracingStorage::prepare(&tight_controls, &tight_memory, spans_region, capacity.spans)
+            .map(|_| ())
+    };
+    assert!(tight_result.is_err());
+    Ok(())
+}
+
+#[test]
+/// Verify exact `partition_demand` / `partition_bytes` fund `TracingStorage` and `TracingBackend` with zero slack.
+fn exact_partition_demand_funds_storage_and_prepared_backend_without_slack()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cases = [
+        (
+            PreparedTracingCapacity {
+                spans: NonZeroUsize::MIN,
+                name_bytes: Bytes::new(0),
+                annotations: 0,
+                annotation_bytes: Bytes::new(0),
+            },
+            false,
+        ),
+        (
+            PreparedTracingCapacity {
+                spans: NonZeroUsize::MIN.saturating_add(3),
+                name_bytes: Bytes::new(0),
+                annotations: 0,
+                annotation_bytes: Bytes::new(0),
+            },
+            false,
+        ),
+        (
+            PreparedTracingCapacity {
+                spans: NonZeroUsize::MIN,
+                name_bytes: Bytes::new(32),
+                annotations: 2,
+                annotation_bytes: Bytes::new(96),
+            },
+            true,
+        ),
+        (
+            PreparedTracingCapacity {
+                spans: NonZeroUsize::MIN.saturating_add(4),
+                name_bytes: Bytes::new(64),
+                annotations: 4,
+                annotation_bytes: Bytes::new(256),
+            },
+            true,
+        ),
+    ];
+    for (capacity, prepared) in cases {
+        assert_exact_partition_case(capacity, prepared)?;
+    }
+    Ok(())
+}
+
+/// Helper to test that a control-frame layout fits with zero slack and refuses 1-byte smaller frames.
+fn assert_exact_control_layout<T>(
+    exact: Layout,
+    build: impl Fn(&FramePool<'static>) -> Result<T, MemoryError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (region, memory) = test_memory("exact-control-layout")?;
+    let exact_pool = memory.frames(region, 1, exact)?;
+    let _built = build(&exact_pool)?;
+    assert_eq!(exact_pool.active(), 1);
+    if exact.size() > 0 {
+        let smaller = Layout::from_size_align(exact.size() - 1, exact.align())?;
+        let small_pool = memory.frames(region, 1, smaller)?;
+        assert!(matches!(
+            build(&small_pool),
+            Err(MemoryError::ValueTooLarge { .. })
+        ));
+    }
+    Ok(())
+}
+
+/// Build a `TracingBackend` bound to the supplied `storage` and override `controls` frame pool.
+fn backend_with_controls(
+    storage: &TracingStorage,
+    controls: &FramePool<'static>,
+    diagnostics: &Diagnostics,
+) -> Result<TracingBackend, MemoryError> {
+    Ok(TracingBackend {
+        spans: storage.spans.try_clone()?,
+        controls: controls.try_clone()?,
+        dispatch: tracing::Dispatch::none(),
+        capacity: storage.capacity,
+        span_level: tracing::Level::INFO,
+        diagnostics: diagnostics.clone(),
+        prepared_diagnostics: None,
+    })
+}
+
+#[test]
+/// Verify ordinary control-frame layout queries match `FramePool` reservations with zero slack.
+fn exact_control_frame_layouts_match_ordinary_constructors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (region, memory) = test_memory("ordinary-control-layouts")?;
+    let diagnostics = Diagnostics::new(
+        DiagnosticCapacity::Unbounded,
+        DiagnosticOverflow::DiscardOldest,
+    );
+    assert_exact_control_layout(TracingStorage::control_frame_layout(), |pool| {
+        TracingStorage::prepare(pool, &memory, region, NonZeroUsize::MIN)
+    })?;
+    let storage_pool = memory.frames(region, 1, TracingStorage::control_frame_layout())?;
+    let storage = TracingStorage::prepare(&storage_pool, &memory, region, NonZeroUsize::MIN)?;
+
+    let redact = |annotations: &Annotations| Ok(annotations.clone());
+    assert_exact_control_layout(
+        TracingBackend::logger_control_frame_layout(&redact),
+        |pool| backend_with_controls(&storage, pool, &diagnostics)?.logger(LogLevel::Info, redact),
+    )?;
+    assert_exact_control_layout(
+        TracingBackend::tracer_control_frame_layout(&redact),
+        |pool| backend_with_controls(&storage, pool, &diagnostics)?.tracer(redact),
+    )?;
+    let start_hook = |_: &tracing::Span, _: &SpanStart| Ok(());
+    let finish_hook = |_: &tracing::Span, _: &SpanFinish| Ok(());
+    assert_exact_control_layout(
+        TracingBackend::tracer_with_hooks_control_frame_layout(&redact, &start_hook, &finish_hook),
+        |pool| {
+            backend_with_controls(&storage, pool, &diagnostics)?.tracer_with_hooks(
+                redact,
+                start_hook,
+                finish_hook,
+            )
+        },
+    )?;
+    let admit = || -> Result<SpanAdmission, Defect> {
+        Err(Defect::from(MemoryError::UnsupportedRunContract))
+    };
+    assert_exact_control_layout(
+        TracingBackend::tracer_with_retained_hooks_control_frame_layout(
+            &redact,
+            &admit,
+            &start_hook,
+            &finish_hook,
+        ),
+        |pool| {
+            backend_with_controls(&storage, pool, &diagnostics)?.tracer_with_retained_hooks(
+                redact,
+                admit,
+                start_hook,
+                finish_hook,
+            )
+        },
+    )?;
+
+    // Ordinary backend rejects prepared tracer constructors up front.
+    let ordinary = backend_with_controls(&storage, &storage_pool, &diagnostics)?;
+    assert!(matches!(
+        ordinary.tracer_prepared(|_, _| Ok(())),
+        Err(MemoryError::UnsupportedRunContract)
+    ));
+    assert!(matches!(
+        ordinary.tracer_with_prepared_hooks(
+            |_, _| Ok(()),
+            |_| Ok(()),
+            |_, _, ()| Ok(()),
+            finish_hook
+        ),
+        Err(MemoryError::UnsupportedRunContract)
+    ));
+    assert!(matches!(
+        ordinary.tracer_with_prepared_retained_hooks(
+            |_, _| Ok(()),
+            |_| Err::<(SpanAdmission, ()), _>(Defect::from(MemoryError::UnsupportedRunContract)),
+            |_, _, ()| Ok(()),
+            finish_hook,
+        ),
+        Err(MemoryError::UnsupportedRunContract)
+    ));
+    Ok(())
+}
+
+#[test]
+/// Verify prepared control-frame layout queries match `FramePool` reservations with zero slack.
+fn exact_control_frame_layouts_match_prepared_constructors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (region, memory) = test_memory("prepared-control-layouts")?;
+    let diagnostics = Diagnostics::new(
+        DiagnosticCapacity::Unbounded,
+        DiagnosticOverflow::DiscardOldest,
+    );
+    let capacity = PreparedTracingCapacity {
+        spans: NonZeroUsize::MIN,
+        name_bytes: Bytes::new(32),
+        annotations: 2,
+        annotation_bytes: Bytes::new(64),
+    };
+    let trace_pool_cap = PreparedTraceCapacity {
+        snapshots: 2,
+        annotations: 2,
+        bytes_per_snapshot: Bytes::new(64),
+    };
+    let storage_pool = memory.frames(region, 1, TracingStorage::control_frame_layout())?;
+    let storage = TracingStorage::prepare_inner(&storage_pool, &memory, region, capacity, true)?;
+
+    let log_redact = |source: &PreparedTraceContext,
+                      output: &mut PreparedTraceAnnotations<'_>|
+     -> Result<(), Defect> {
+        for (k, v) in source.annotations() {
+            output.push(k, v).map_err(Defect::from)?;
+        }
+        Ok(())
+    };
+    assert_exact_control_layout(
+        TracingBackend::logger_prepared_control_frame_layout(&log_redact),
+        |pool| {
+            let trace_pool = PreparedTracePool::prepare(&memory, region, trace_pool_cap)?;
+            backend_with_controls(&storage, pool, &diagnostics)?.logger_prepared(
+                LogLevel::Info,
+                trace_pool,
+                log_redact,
+            )
+        },
+    )?;
+
+    let span_redact = |annotations: &Annotations,
+                       output: &mut PreparedSpanAnnotations<'_>|
+     -> Result<(), Defect> {
+        for (k, v) in annotations {
+            output.push(k, v).map_err(Defect::from)?;
+        }
+        Ok(())
+    };
+    assert_exact_control_layout(
+        TracingBackend::tracer_prepared_control_frame_layout(&span_redact),
+        |pool| backend_with_controls(&storage, pool, &diagnostics)?.tracer_prepared(span_redact),
+    )?;
+
+    let before = |_: &PreparedSpanStart<'_>| Ok(7_usize);
+    let start_hook = |_: &tracing::Span, _: &PreparedSpanStart<'_>, _: usize| Ok(());
+    let finish_hook = |_: &tracing::Span, _: &SpanFinish| Ok(());
+    assert_exact_control_layout(
+        TracingBackend::tracer_with_prepared_hooks_control_frame_layout(
+            &span_redact,
+            &before,
+            &start_hook,
+            &finish_hook,
+        ),
+        |pool| {
+            backend_with_controls(&storage, pool, &diagnostics)?.tracer_with_prepared_hooks(
+                span_redact,
+                before,
+                start_hook,
+                finish_hook,
+            )
+        },
+    )?;
+
+    let retained_before = |_: &PreparedSpanStart<'_>| -> Result<(SpanAdmission, usize), Defect> {
+        Err(Defect::from(MemoryError::UnsupportedRunContract))
+    };
+    assert_exact_control_layout(
+        TracingBackend::tracer_with_prepared_retained_hooks_control_frame_layout(
+            &span_redact,
+            &retained_before,
+            &start_hook,
+            &finish_hook,
+        ),
+        |pool| {
+            backend_with_controls(&storage, pool, &diagnostics)?
+                .tracer_with_prepared_retained_hooks(
+                    span_redact,
+                    retained_before,
+                    start_hook,
+                    finish_hook,
+                )
+        },
+    )?;
+    Ok(())
+}
+
+/// Subscriber recording the observed `tracing::Level` of each created span and parent-linked event.
+struct LevelRecordingSubscriber {
+    /// Observed native span levels in creation order.
+    span_levels: Arc<std::sync::Mutex<Vec<tracing::Level>>>,
+    /// Count of events linked to a live native parent span.
+    parented_events: Arc<AtomicU64>,
+    /// Monotonic native span identifier generator.
+    ids: AtomicU64,
+}
+
+impl tracing::Subscriber for LevelRecordingSubscriber {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+        self.span_levels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(*attrs.metadata().level());
+        Id::from_u64(self.ids.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.parent().is_some() {
+            self.parented_events.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+#[test]
+/// Verify explicit span levels work across all 5 `tracing::Level` values via `prepare` and `with_span_level`.
+fn span_level_is_configurable_across_all_tracing_levels() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (region, memory) = test_memory("span-levels")?;
+    let controls = memory.frames(region, 4, Layout::from_size_align(4096, 64)?)?;
+    let span_levels = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let parented_events = Arc::new(AtomicU64::new(0));
+    let dispatch = tracing::Dispatch::new(LevelRecordingSubscriber {
+        span_levels: Arc::clone(&span_levels),
+        parented_events,
+        ids: AtomicU64::new(0),
+    });
+    let capacity = PreparedTracingCapacity {
+        spans: NonZeroUsize::MIN,
+        name_bytes: Bytes::new(32),
+        annotations: 2,
+        annotation_bytes: Bytes::new(64),
+    };
+    let diagnostics = Diagnostics::new(
+        DiagnosticCapacity::Unbounded,
+        DiagnosticOverflow::DiscardOldest,
+    );
+    let levels = [
+        tracing::Level::TRACE,
+        tracing::Level::DEBUG,
+        tracing::Level::INFO,
+        tracing::Level::WARN,
+        tracing::Level::ERROR,
+    ];
+    let base = TracingBackend::prepare(
+        dispatch,
+        &controls,
+        &memory,
+        region,
+        capacity,
+        diagnostics,
+        tracing::Level::TRACE,
+    )?;
+    assert_eq!(base.span_level(), tracing::Level::TRACE);
+
+    for level in levels {
+        let leveled = base.try_clone()?.with_span_level(level);
+        assert_eq!(leveled.span_level(), level);
+        let id = leveled
+            .start_prepared_span("level-span", None, Duration::ZERO, |_| Ok(()))
+            .map_err(|defect| defect.message().to_owned())?
+            .ok_or("missing span id")?;
+        leveled
+            .finish_span(&SpanFinish {
+                id,
+                outcome: SpanOutcome::Succeeded,
+                cleanup_failed: false,
+                time: Duration::ZERO,
+            })
+            .map_err(|defect| defect.message().to_owned())?;
+    }
+
+    let observed = span_levels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(observed, levels);
+    Ok(())
+}
+
+#[test]
+/// Verify distinct `MemoryError` variants are preserved through `capacity_defect` without erasure.
+fn capacity_defect_preserves_distinct_memory_error_causes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (region, memory) = test_memory("memory-error-preservation")?;
+    let controls = memory.frames(region, 8, Layout::from_size_align(4096, 64)?)?;
+    let counts = Arc::new(Counts::default());
+    let dispatch = tracing::Dispatch::new(Subscriber(Arc::clone(&counts)));
+    let diagnostics = Diagnostics::new(
+        DiagnosticCapacity::Unbounded,
+        DiagnosticOverflow::DiscardOldest,
+    );
+
+    // 1. UnsupportedRunContract on ordinary backend calling start_prepared_span.
+    let ordinary_storage = TracingStorage::prepare(&controls, &memory, region, NonZeroUsize::MIN)?;
+    let ordinary = TracingBackend::new(
+        dispatch.clone(),
+        &ordinary_storage,
+        diagnostics.clone(),
+        tracing::Level::INFO,
+    )?;
+    let unsupported = ordinary.start_prepared_span("x", None, Duration::ZERO, |_| Ok(()));
+    assert!(matches!(
+        unsupported,
+        Err(ref defect) if defect.memory_error() == Some(MemoryError::UnsupportedRunContract)
+    ));
+
+    // 2. Prepared backend preserves ValueTooLarge, CollectionReservationFailed, and NoSlot.
+    let capacity = PreparedTracingCapacity {
+        spans: NonZeroUsize::MIN,
+        name_bytes: Bytes::new(4),
+        annotations: 1,
+        annotation_bytes: Bytes::new(24),
+    };
+    let prepared = TracingBackend::prepare(
+        dispatch,
+        &controls,
+        &memory,
+        region,
+        capacity,
+        diagnostics,
+        tracing::Level::INFO,
+    )?;
+
+    let name_too_long =
+        prepared.start_prepared_span("too-long-name", None, Duration::ZERO, |_| Ok(()));
+    assert!(matches!(
+        name_too_long,
+        Err(ref defect)
+            if matches!(
+                defect.memory_error(),
+                Some(MemoryError::ValueTooLarge {
+                    requested,
+                    capacity: cap,
+                }) if requested == Bytes::new(13) && cap == Bytes::new(4)
+            )
+    ));
+
+    let too_many_annotations = prepared.start_prepared_span("ok", None, Duration::ZERO, |output| {
+        let _ = output.push("a", "1");
+        let _ = output.push("b", "2");
+        Ok(())
+    });
+    assert!(matches!(
+        too_many_annotations,
+        Err(ref defect) if defect.memory_error() == Some(MemoryError::CollectionReservationFailed)
+    ));
+
+    let value_too_large = prepared.start_prepared_span("ok", None, Duration::ZERO, |output| {
+        let _ = output.push("key", "value-exceeding-24-bytes");
+        Ok(())
+    });
+    assert!(matches!(
+        value_too_large,
+        Err(ref defect) if matches!(defect.memory_error(), Some(MemoryError::ValueTooLarge { .. }))
+    ));
+
+    let live = prepared
+        .start_prepared_span("ok", None, Duration::ZERO, |output| {
+            output.push("k", "v").map_err(Defect::from)
+        })
+        .map_err(|defect| defect.message().to_owned())?
+        .ok_or("missing live span id")?;
+    let no_slot = prepared.start_prepared_span("ok", None, Duration::ZERO, |_| Ok(()));
+    assert!(matches!(
+        no_slot,
+        Err(ref defect) if defect.memory_error() == Some(MemoryError::NoSlot)
+    ));
+    prepared
+        .finish_span(&SpanFinish {
+            id: live,
+            outcome: SpanOutcome::Succeeded,
+            cleanup_failed: false,
+            time: Duration::ZERO,
+        })
+        .map_err(|defect| defect.message().to_owned())?;
+    Ok(())
+}
+
+/// Execute one prepared span + parent-linked prepared log + finish cycle.
+fn run_prepared_span_and_log(
+    backend: &TracingBackend,
+    logger: &Logger,
+    span_name: &str,
+    message: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let span_id = backend
+        .start_prepared_span(span_name, None, Duration::from_millis(5), |output| {
+            output.push("request", "ok").map_err(Defect::from)
+        })
+        .map_err(|defect| defect.message().to_owned())?
+        .ok_or("missing prepared span")?;
+    let ctx = effect::TraceContext {
+        span: Some(span_id.clone()),
+        annotations: SharedAnnotations::Empty,
+    };
+    logger.emit_prepared(
+        LogLevel::Info,
+        message,
+        Some(&ctx),
+        &[("k", "v"), ("secret", "redacted")],
+    )?;
+    backend
+        .finish_span(&SpanFinish {
+            id: span_id,
+            outcome: SpanOutcome::Succeeded,
+            cleanup_failed: false,
+            time: Duration::from_millis(10),
+        })
+        .map_err(|defect| defect.message().to_owned())?;
+    Ok(())
+}
+
+#[test]
+/// Verify `logger_prepared`, `PreparedDiagnostics::try_clone`, and `start_prepared_span` run with zero heap allocations.
+fn prepared_logger_and_span_hot_path_allocate_zero_heap_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (region, memory) = test_memory("prepared-logger-zero-alloc")?;
+    let prep_log_redact = |source: &PreparedTraceContext,
+                           output: &mut PreparedTraceAnnotations<'_>|
+     -> Result<(), Defect> {
+        for (key, value) in source.annotations() {
+            if key != "secret" {
+                output.push(key, value).map_err(Defect::from)?;
+            }
+        }
+        Ok(())
+    };
+    let storage_layout = TracingStorage::control_frame_layout();
+    let logger_layout = TracingBackend::logger_prepared_control_frame_layout(&prep_log_redact);
+    let frame_layout = Layout::from_size_align(
+        storage_layout.size().max(logger_layout.size()),
+        storage_layout.align().max(logger_layout.align()),
+    )?
+    .pad_to_align();
+    let controls = memory.frames(region, 2, frame_layout)?;
+    let prepared_diagnostics = PreparedDiagnostics::prepare(
+        &memory,
+        region,
+        PreparedDiagnosticCapacity {
+            entries: NonZeroUsize::MIN.saturating_add(3),
+            messages: NonZeroUsize::MIN.saturating_add(3),
+            bytes_per_message: Bytes::new(128),
+            snapshots: NonZeroUsize::MIN,
+        },
+        DiagnosticOverflow::DiscardOldest,
+    )?;
+    let trace_pool = PreparedTracePool::prepare(
+        &memory,
+        region,
+        PreparedTraceCapacity {
+            snapshots: 4,
+            annotations: 4,
+            bytes_per_snapshot: Bytes::new(128),
+        },
+    )?;
+    let counts = Arc::new(Counts::default());
+    let backend = TracingBackend::prepare(
+        tracing::Dispatch::new(Subscriber(Arc::clone(&counts))),
+        &controls,
+        &memory,
+        region,
+        PreparedTracingCapacity {
+            spans: NonZeroUsize::MIN.saturating_add(1),
+            name_bytes: Bytes::new(32),
+            annotations: 4,
+            annotation_bytes: Bytes::new(128),
+        },
+        Diagnostics::new(
+            DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
+            DiagnosticOverflow::DiscardOldest,
+        ),
+        tracing::Level::DEBUG,
+    )?
+    .with_prepared_diagnostics(prepared_diagnostics.try_clone()?);
+    let cloned_backend = backend.try_clone()?;
+    let logger = cloned_backend.logger_prepared(LogLevel::Info, trace_pool, prep_log_redact)?;
+    let _sealed = memory.seal();
+
+    // Warm static tracing callsites before measuring hot-path allocations.
+    run_prepared_span_and_log(&backend, &logger, "warm", "warm-msg")?;
+
+    let (hot_result, hot_allocations) =
+        counted(|| run_prepared_span_and_log(&backend, &logger, "hot-span", "hot-event"));
+    hot_result?;
+    assert_eq!(
+        hot_allocations, 0,
+        "prepared span + prepared logger hot path must allocate zero heap bytes"
+    );
+    assert_eq!(backend.active(), 0);
+    assert_eq!(prepared_diagnostics.try_drain()?.entries().len(), 0);
+    Ok(())
+}
+
+#[test]
+/// Verify `logger_prepared` links events to live spans and routes redactor defects into `PreparedDiagnostics`.
+fn prepared_logger_links_parent_span_and_routes_defects_to_prepared_diagnostics()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (region, memory) = test_memory("prepared-logger-parent-diag")?;
+    let controls = memory.frames(region, 4, Layout::from_size_align(4096, 64)?)?;
+    let prepared_diagnostics = PreparedDiagnostics::prepare(
+        &memory,
+        region,
+        PreparedDiagnosticCapacity {
+            entries: NonZeroUsize::MIN.saturating_add(3),
+            messages: NonZeroUsize::MIN.saturating_add(3),
+            bytes_per_message: Bytes::new(128),
+            snapshots: NonZeroUsize::MIN,
+        },
+        DiagnosticOverflow::DiscardOldest,
+    )?;
+    let trace_pool = PreparedTracePool::prepare(
+        &memory,
+        region,
+        PreparedTraceCapacity {
+            snapshots: 4,
+            annotations: 4,
+            bytes_per_snapshot: Bytes::new(128),
+        },
+    )?;
+    let span_levels = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let parented_events = Arc::new(AtomicU64::new(0));
+    let dispatch = tracing::Dispatch::new(LevelRecordingSubscriber {
+        span_levels,
+        parented_events: Arc::clone(&parented_events),
+        ids: AtomicU64::new(0),
+    });
+    let backend = TracingBackend::prepare(
+        dispatch,
+        &controls,
+        &memory,
+        region,
+        PreparedTracingCapacity {
+            spans: NonZeroUsize::MIN,
+            name_bytes: Bytes::new(32),
+            annotations: 2,
+            annotation_bytes: Bytes::new(64),
+        },
+        Diagnostics::new(
+            DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
+            DiagnosticOverflow::DiscardOldest,
+        ),
+        tracing::Level::INFO,
+    )?
+    .with_prepared_diagnostics(prepared_diagnostics.try_clone()?);
+    let logger = backend.logger_prepared(LogLevel::Info, trace_pool, |source, output| {
+        for (key, value) in source.annotations() {
+            if key == "boom" {
+                return Err(Defect::from(MemoryError::UnsupportedRunContract));
+            }
+            output.push(key, value).map_err(Defect::from)?;
+        }
+        Ok(())
+    })?;
+    let _sealed = memory.seal();
+
+    let span_id = backend
+        .start_prepared_span("parent", None, Duration::ZERO, |_| Ok(()))
+        .map_err(|defect| defect.message().to_owned())?
+        .ok_or("missing parent span")?;
+    let ctx = effect::TraceContext {
+        span: Some(span_id.clone()),
+        annotations: SharedAnnotations::Empty,
+    };
+    logger.emit_prepared(LogLevel::Info, "linked", Some(&ctx), &[("ok", "1")])?;
+    assert_eq!(parented_events.load(Ordering::SeqCst), 1);
+    assert_eq!(prepared_diagnostics.try_drain()?.entries().len(), 0);
+
+    // Trigger a redactor defect and verify isolation into PreparedDiagnostics.
+    logger.emit_prepared(LogLevel::Info, "refused", Some(&ctx), &[("boom", "1")])?;
+    assert_eq!(parented_events.load(Ordering::SeqCst), 1);
+    assert_eq!(prepared_diagnostics.try_drain()?.entries().len(), 1);
+
+    backend
+        .finish_span(&SpanFinish {
+            id: span_id,
+            outcome: SpanOutcome::Succeeded,
+            cleanup_failed: false,
+            time: Duration::ZERO,
+        })
+        .map_err(|defect| defect.message().to_owned())?;
     Ok(())
 }

@@ -26,6 +26,7 @@ fn baseline(environment: &Environment, expected: Bytes) -> Result<(), &'static s
         Err("native owners did not restore region baseline")
     }
 }
+#[allow(clippy::too_many_lines, clippy::large_stack_arrays)]
 fn main() -> Result<(), &'static str> {
     // Full reservation includes BACKING_BYTES plus entire bootstrap and adapter
     // objects. Fixed arrays below use the separately attributed thread stack.
@@ -93,12 +94,15 @@ fn main() -> Result<(), &'static str> {
         let mut compressor =
             zstd::bulk::Compressor::new(1).map_err(|_| "compressor setup failed")?;
         let written = compressor
-            .compress_to_buffer(&input, &mut compressed[..])
+            .compress_to_buffer(&input, compressed.as_mut_slice())
             .map_err(|_| "compression failed")?;
         let mut decompressor =
             zstd::bulk::Decompressor::new().map_err(|_| "decompressor setup failed")?;
+        let compressed_slice = compressed
+            .get(..written)
+            .ok_or("compressed output length out of bounds")?;
         let recovered = decompressor
-            .decompress_to_buffer(&compressed[..written], &mut restored[..])
+            .decompress_to_buffer(compressed_slice, restored.as_mut_slice())
             .map_err(|_| "decompression failed")?;
         if recovered != input.len() || restored != input {
             return Err("roundtrip changed input");
@@ -127,7 +131,7 @@ fn main() -> Result<(), &'static str> {
         .map_err(|_| "pressure refused")?;
     let before = GLOBAL.usage().refused_calls;
     let error = compressor
-        .compress_to_buffer(&input, &mut compressed[..])
+        .compress_to_buffer(&input, compressed.as_mut_slice())
         .err()
         .ok_or("compressor escaped pressure")?;
     if GLOBAL.usage().refused_calls <= before {
@@ -177,6 +181,7 @@ fn main() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn http_compression() -> Result<(), &'static str> {
     use axum::{
         Router,
@@ -221,7 +226,7 @@ async fn http_compression() -> Result<(), &'static str> {
         }
         if encoding == "zstd" {
             let mut decoded = [0; INPUT.len()];
-            let size = zstd::bulk::decompress_to_buffer(&encoded, &mut decoded[..])
+            let size = zstd::bulk::decompress_to_buffer(&encoded, decoded.as_mut_slice())
                 .map_err(|_| "HTTP zstd response did not decode")?;
             if size != INPUT.len() || decoded.as_slice() != INPUT {
                 return Err("HTTP zstd response changed the source bytes");
@@ -255,8 +260,11 @@ async fn http_compression() -> Result<(), &'static str> {
             let mut response = [0; 4096];
             let mut used = 0;
             while used < response.len() {
+                let tail = response
+                    .get_mut(used..)
+                    .ok_or("HTTP response slice out of bounds")?;
                 let read = stream
-                    .read(&mut response[used..])
+                    .read(tail)
                     .await
                     .map_err(|_| "HTTP response read failed")?;
                 if read == 0 {
@@ -264,7 +272,9 @@ async fn http_compression() -> Result<(), &'static str> {
                 }
                 used += read;
             }
-            let response = &response[..used];
+            let response = response
+                .get(..used)
+                .ok_or("HTTP response slice out of bounds")?;
             if !response.starts_with(b"HTTP/1.1 200")
                 || !response
                     .windows(b"content-encoding: zstd".len())
@@ -305,9 +315,12 @@ fn prometheus_scrape() -> Result<(), &'static str> {
     TextEncoder::new()
         .encode(&registry.gather(), &mut output)
         .map_err(|_| "Prometheus encoding exceeded the output bound")?;
-    let written = output.position() as usize;
+    let written = usize::try_from(output.position()).map_err(|_| "Prometheus length overflow")?;
     let marker = b"fixture_requests_total 1";
-    if !buffer[..written]
+    let written_slice = buffer
+        .get(..written)
+        .ok_or("Prometheus output slice out of bounds")?;
+    if !written_slice
         .windows(marker.len())
         .any(|window| window == marker)
     {

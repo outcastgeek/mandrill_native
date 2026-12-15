@@ -51,11 +51,11 @@ def time_memory(error: MemoryError) -> TimeError:
 
 
 def retained_read() raises:
-    var owners = PreparedMemory(2)
-    var recipes = PreparedMemory(2)
+    var owners = PreparedMemory(2, 512)
+    var recipes = PreparedMemory(2, 512)
     var clock = TestWallClock(owners, UtcMillis(10))
     var other = Environment[TestWallClock](
-        PreparedMemory(1), TestWallClock(owners, UtcMillis(90))
+        PreparedMemory(1, 512), TestWallClock(owners, UtcMillis(90))
     )
     var construction = EffectConstruction[
         TimeError, Environment[TestWallClock]
@@ -197,15 +197,15 @@ struct Policy(FailurePolicy):
 
 
 def selected_pending() raises:
-    var counters = PreparedMemory(1)
+    var counters = PreparedMemory(1, 512)
     var calls = counters.reserve[Int]().initialize(0).share()
-    var recipes = PreparedMemory(2)
+    var recipes = PreparedMemory(2, 512)
     var program = wall_now[Environment[PendingClock], capacity](recipes)
     var env = Environment[PendingClock](
         PreparedMemory(12, 2048), PendingClock(calls.try_clone(), 42, 0)
     )
     var starved = Environment[PendingClock](
-        PreparedMemory(0), PendingClock(calls.try_clone(), 99, 0)
+        PreparedMemory(0, 512), PendingClock(calls.try_clone(), 99, 0)
     )
     assert_equal(calls.value(), 0)
     var denied_context = RunContext()

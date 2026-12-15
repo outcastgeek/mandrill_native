@@ -4,8 +4,8 @@
 //! admission limits. Items retain their actual payload cells through every
 //! escaped owner; backing owned inside `T` remains the caller's responsibility.
 //! Offer factories run on first poll only after admission and a cancellation
-//! check. Scratch reserves at least one notification slot even with no
-//! producers or takers, for a pending operation's own withdrawal.
+//! check. Scratch capacities are derived directly from configured producer,
+//! taker, and buffer bounds without widening zero capacities.
 //!
 //! Cleanup buffers and panic diagnostics are supplied and reserved explicitly.
 //! Shutdown admits separate cleanup carriers for Drain and a later Discard;
@@ -874,13 +874,35 @@ pub struct PreparedQueueDemand {
     /// Separate cleanup buffers for a failing Drain followed by a failing Discard.
     pub shutdown_cleanup_buffers: usize,
 }
+/// Wake, drop, and cancellation-probe panic phases per retired taker control.
+const TAKER_RETIREMENT_PHASES: usize = 3;
+/// Wake, drop, cancellation-probe, and payload-discard panic phases per retired offer control.
+const OFFER_RETIREMENT_PHASES: usize = 4;
+/// Separate cleanup buffers for a failing Drain followed by a failing Discard.
+const SHUTDOWN_CLEANUP_BUFFERS: usize = 2;
+/// Concurrent live taker control aliases per physical taker (waiting queue entry + active future).
+const TAKER_ALIASES_PER_WAITER: usize = 2;
+/// Pool root handle retaining the taker slot pool.
+const TAKER_POOL_ROOT_OWNER: usize = 1;
+/// Serialized checkout transient owner held inside `reserve_taker`.
+const TAKER_CHECKOUT_TRANSIENT_OWNER: usize = 1;
+/// Rearm/rollback transient owner during wait registration transitions.
+const TAKER_REARM_TRANSIENT_OWNER: usize = 1;
+/// Drain-local control owner popped while delivering a notification.
+const TAKER_DRAIN_LOCAL_OWNER: usize = 1;
+/// Sum of fixed taker-pool alias owners outside notification scratch and live takers.
+const TAKER_FIXED_ALIAS_OWNERS: usize = TAKER_POOL_ROOT_OWNER
+    + TAKER_CHECKOUT_TRANSIENT_OWNER
+    + TAKER_REARM_TRANSIENT_OWNER
+    + TAKER_DRAIN_LOCAL_OWNER;
+
 /// Computes the offer diagnostic bound for the configured takers.
 fn offer_diagnostics(takers: usize) -> Result<usize, MemoryError> {
     // Three phases per removed taker, then an own withdrawal's three phases
     // and payload discard. A factory panic terminates before these changes.
     takers
-        .checked_mul(3)
-        .and_then(|n| n.checked_add(4))
+        .checked_mul(TAKER_RETIREMENT_PHASES)
+        .and_then(|n| n.checked_add(OFFER_RETIREMENT_PHASES))
         .ok_or(MemoryError::ArithmeticOverflow)
 }
 /// Computes the take diagnostic bound for the configured producers.
@@ -888,8 +910,8 @@ fn take_diagnostics(producers: usize) -> Result<usize, MemoryError> {
     // Three phases plus one discarded payload per removed offer, followed by
     // either own withdrawal's three phases or one returned-item destructor.
     producers
-        .checked_mul(4)
-        .and_then(|n| n.checked_add(3))
+        .checked_mul(OFFER_RETIREMENT_PHASES)
+        .and_then(|n| n.checked_add(TAKER_RETIREMENT_PHASES))
         .ok_or(MemoryError::ArithmeticOverflow)
 }
 impl<T: Send + 'static> PreparedQueue<T> {
@@ -948,54 +970,53 @@ impl<T: Send + 'static> PreparedQueue<T> {
             .producers
             .checked_add(capacity.takers)
             .ok_or(MemoryError::ArithmeticOverflow)?;
-        let aliases = operations
+        let notify = operations;
+        let scratch_count = operations
             .checked_add(1)
-            .and_then(|n| n.checked_mul(operations.max(1)))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        let aliases = scratch_count
+            .checked_mul(notify)
             .and_then(|n| {
                 capacity
                     .takers
-                    .checked_mul(2)
+                    .checked_mul(TAKER_ALIASES_PER_WAITER)
                     .and_then(|live| n.checked_add(live))
             })
-            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(TAKER_FIXED_ALIAS_OWNERS))
             .ok_or(MemoryError::ArithmeticOverflow)?;
         if aliases >= isize::MAX as usize {
             return Err(MemoryError::OwnerLimit);
         }
         let buffer_slots = match logical {
             QueueCapacity::Unbounded => capacity.payloads,
-            QueueCapacity::Bounded(limit) => capacity.payloads.min(limit.get()),
+            QueueCapacity::Bounded(limit) => {
+                if capacity.payloads < limit.get() {
+                    return Err(MemoryError::UnsupportedRunContract);
+                }
+                limit.get()
+            }
             QueueCapacity::Rendezvous => 0,
         };
         let offer_panic_slots = offer_diagnostics(capacity.takers)?;
         let take_panic_slots = take_diagnostics(capacity.producers)?;
         let shutdown_panic_slots = capacity
             .producers
-            .checked_mul(4)
+            .checked_mul(OFFER_RETIREMENT_PHASES)
             .and_then(|n| {
                 capacity
                     .takers
-                    .checked_mul(3)
+                    .checked_mul(TAKER_RETIREMENT_PHASES)
                     .and_then(|t| n.checked_add(t))
             })
             .and_then(|n| n.checked_add(buffer_slots))
             .ok_or(MemoryError::ArithmeticOverflow)?;
-        let operations = capacity
-            .producers
-            .checked_add(capacity.takers)
-            .ok_or(MemoryError::ArithmeticOverflow)?;
-        let notify = operations.max(1);
         let discard = capacity
             .producers
             .checked_add(buffer_slots)
-            .ok_or(MemoryError::ArithmeticOverflow)?
-            .max(1);
+            .ok_or(MemoryError::ArithmeticOverflow)?;
         let panic_slots = offer_panic_slots
             .max(take_panic_slots)
             .max(shutdown_panic_slots);
-        let scratch_count = operations
-            .checked_add(1)
-            .ok_or(MemoryError::ArithmeticOverflow)?;
         let scratch_arrays = array::<Notify<T>>(notify)?
             .checked_add(array::<PreparedQueueItem<T>>(discard)?)?
             .checked_add(array::<PreparedPanicReservation>(panic_slots)?)?
@@ -1023,7 +1044,7 @@ impl<T: Send + 'static> PreparedQueue<T> {
             offer_panic_slots,
             take_panic_slots,
             shutdown_panic_slots,
-            shutdown_cleanup_buffers: 2,
+            shutdown_cleanup_buffers: SHUTDOWN_CLEANUP_BUFFERS,
         })
     }
     /// Prepare real payload, waiter, scratch and independent shutdown backing.
@@ -1043,12 +1064,11 @@ impl<T: Send + 'static> PreparedQueue<T> {
             .producers
             .checked_add(capacity.takers)
             .ok_or(MemoryError::ArithmeticOverflow)?;
-        let notify = operations.max(1);
+        let notify = operations;
         let discard = capacity
             .producers
             .checked_add(demand.buffer_slots)
-            .ok_or(MemoryError::ArithmeticOverflow)?
-            .max(1);
+            .ok_or(MemoryError::ArithmeticOverflow)?;
         let panic_slots = demand
             .offer_panic_slots
             .max(demand.take_panic_slots)

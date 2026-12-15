@@ -9,13 +9,17 @@ from effect.core.capture import UnsafeAuditedCapture
 comptime ASGI_PROTOCOL_HTTP1 = UInt8(1)
 comptime ASGI_PROTOCOL_HTTP2 = UInt8(2)
 comptime ASGI_PROTOCOL_HTTP1_AND_HTTP2 = UInt8(3)
+# Multi-thread Tokio requires at least 2 worker threads so `block_in_place` never
+# starves concurrent I/O and timer polling (mirrors `mojo_effect_bridge::tokio_runtime::MIN_WORKER_THREADS`).
+comptime ASGI_TOKIO_MIN_WORKER_THREADS = UInt32(2)
 
 
 @fieldwise_init
 struct AsgiTokioConfig(
     Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
 ):
-    """Caller-explicit Tokio runtime & admission configuration."""
+    """Caller-explicit Tokio runtime, admission, and diagnostics configuration.
+    """
 
     var worker_threads: UInt32
     var max_blocking_threads: UInt32
@@ -23,10 +27,28 @@ struct AsgiTokioConfig(
     var blocking_admission_limit: UInt32
     var prepared_timers: UInt32
     var install_os_signal_cancel: Bool
+    var diag_entries: UInt32
+    var diag_messages: UInt32
+    var diag_bytes_per_message: UInt32
+    var diag_snapshots: UInt32
 
     @staticmethod
     def audit_capture():
         pass
+
+    def is_valid(self) -> Bool:
+        """Validate all required non-zero Tokio and diagnostic capacities (zero silent clamps).
+        """
+        return (
+            self.worker_threads >= ASGI_TOKIO_MIN_WORKER_THREADS
+            and self.max_blocking_threads > UInt32(0)
+            and self.task_admission_limit > UInt32(0)
+            and self.blocking_admission_limit > UInt32(0)
+            and self.diag_entries > UInt32(0)
+            and self.diag_messages > UInt32(0)
+            and self.diag_bytes_per_message > UInt32(0)
+            and self.diag_snapshots > UInt32(0)
+        )
 
 
 @fieldwise_init

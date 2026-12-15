@@ -107,16 +107,16 @@ def main() raises:
     checked(inf[.float64]())
     checked(nan[.float64]())
 
-    var construction = PreparedMemory(4)
+    var construction = PreparedMemory(4, 512)
     var sample = random_sample[Environment[PhiloxRandom], Int, on_memory](
         construction
     )
     var reference = Philox(seed=81)
     var first = Environment[PhiloxRandom](
-        PreparedMemory(1), PhiloxRandom(81), TestClock()
+        PreparedMemory(1, 512), PhiloxRandom(81), TestClock()
     )
     var second = Environment[PhiloxRandom](
-        PreparedMemory(1), PhiloxRandom(81), TestClock()
+        PreparedMemory(1, 512), PhiloxRandom(81), TestClock()
     )
     var expected = Float64(reference.step_uniform()[0])
     assert_equal(sample.run(first, Errors()).take().get(), expected)
@@ -131,7 +131,7 @@ def main() raises:
         construction
     )
     var exhausted = Environment[Scripted](
-        PreparedMemory(0), Scripted(0), TestClock()
+        PreparedMemory(0, 512), Scripted(0), TestClock()
     )
     var code = 0
     try:
@@ -141,7 +141,7 @@ def main() raises:
     assert_equal(code, MemoryError.NoSlot)
     assert_equal(exhausted.source.state, 0)
     var supplied = Environment[Scripted](
-        PreparedMemory(1), Scripted(0), TestClock()
+        PreparedMemory(1, 512), Scripted(0), TestClock()
     )
     assert_equal(scripted.run(supplied, Errors()).take().get(), 0.5)
     try:
@@ -173,7 +173,7 @@ def jitter() raises:
     assert_equal(invalid, ScheduleError.InvalidSchedulePolicy)
 
     var caller = Environment[Scripted](
-        PreparedMemory(0), Scripted(0), TestClock()
+        PreparedMemory(0, 512), Scripted(0), TestClock()
     )
     var stale: JitterDecision
     var decision: JitterDecision

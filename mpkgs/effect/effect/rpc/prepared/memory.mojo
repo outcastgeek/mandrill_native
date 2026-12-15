@@ -1,6 +1,7 @@
 """Affine unary admission owns separate fixed request and response backing."""
 from std.sys import size_of, align_of
 from ...memory.storage import (
+    CACHE_LINE_ALIGNMENT,
     MemoryPlan,
     Partition,
     PreparedMemory,
@@ -72,7 +73,7 @@ struct PreparedRpcMemory(Movable, UnsafeAuditedCapture):
         var total = PreparedMemory.storage_bytes(
             capacity.exchanges,
             size_of[_ExchangeSlot](),
-            max(64, align_of[_ExchangeSlot]()),
+            max(CACHE_LINE_ALIGNMENT, align_of[_ExchangeSlot]()),
         )
         total = _checked_add(
             total,
@@ -102,7 +103,7 @@ struct PreparedRpcMemory(Movable, UnsafeAuditedCapture):
             Partition[_Slots](
                 capacity.exchanges,
                 size_of[_ExchangeSlot](),
-                max(64, align_of[_ExchangeSlot]()),
+                max(CACHE_LINE_ALIGNMENT, align_of[_ExchangeSlot]()),
             )
         )
 

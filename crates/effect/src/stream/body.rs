@@ -3,16 +3,15 @@ use super::{Chunk, Stream};
 use crate::internal::destruction::MetadataLock;
 use crate::internal::macro_future::{AsyncBindable, MacroContext};
 use crate::internal::runtime;
-use crate::memory::{FramePool, MemoryError, PreparedMemory, RegionId, SharedFrameValue};
+use crate::memory::{Bytes, FramePool, MemoryError, PreparedMemory, RegionId, SharedFrameValue};
 use crate::{
-    Defect, EffectConstruction, Exit, PreparedCleanupConfig, PreparedPanicPool, PreparedScopePool,
-    PreparedTransportFuture, ResourceValue, Scope, TransportFuture,
+    Defect, EffectConstruction, Exit, LibraryDefect, PreparedCleanupConfig, PreparedPanicPool,
+    PreparedScopePool, PreparedTransportFuture, ResourceValue, Scope, TransportFuture,
 };
-use futures_util::FutureExt;
 use std::alloc::Layout;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -33,6 +32,36 @@ pub struct StreamBodyMemory<A: Send + 'static, E: Send + 'static> {
     item: std::marker::PhantomData<fn() -> A>,
 }
 impl<A: Send + 'static, E: Send + 'static> StreamBodyMemory<A, E> {
+    /// Exact frame layout reserved in `StreamBodyMemory` for one suspended producer `(M, F)`.
+    #[must_use]
+    pub const fn body_layout<M, F, R>() -> Layout
+    where
+        R: Send + Sync + 'static,
+        M: Fn(StreamContext<A, E, R>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<(), Exit<(), E>>> + Send + 'static,
+    {
+        PreparedTransportFuture::<
+            BodyInput<M, A, E, R>,
+            StartBodyFn<M, F, A, E, R>,
+            PreparedStreamBodyFuture<M, F, A, E, R>,
+            (),
+            BodyError<E>,
+        >::layout()
+    }
+    /// Checked regional storage demand for `instances` suspended stream bodies and emission cells,
+    /// excluding allocator headers and alignment padding. Caller-supplied cleanup, child-scope,
+    /// and panic pools are accounted for separately.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic-overflow error if the body or emission pools cannot be sized.
+    pub fn storage_bytes(
+        instances: NonZeroUsize,
+        body_layout: Layout,
+    ) -> Result<Bytes, MemoryError> {
+        FramePool::storage_bytes(instances.get(), body_layout)?.checked_add(
+            FramePool::storage_bytes(instances.get(), Layout::new::<EmissionState<A>>())?,
+        )
+    }
     ///
     /// # Errors
     ///
@@ -98,28 +127,170 @@ trait Starter<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static>: S
     /// Binds the reserved producer to its first pull's context.
     fn bind(self, context: StreamContext<A, E, R>) -> Body<E>;
 }
-/// Holds transport storage before a stream pull constructs the producer.
-struct PendingBody<
-    F: Send + 'static,
-    P: Send + 'static,
-    A: Send + 'static,
-    E: Send + 'static,
-    R: Send + Sync + 'static,
-> {
-    /// Pending future reservation specialized for the concrete body and context.
-    reservation: PreparedTransportFuture<StreamContext<A, E, R>, F, P, (), BodyError<E>>,
-}
-impl<F, P, A, E, R> Starter<A, E, R> for PendingBody<F, P, A, E, R>
+/// Bound input passed into the named stream-body future constructor.
+type BodyInput<M, A, E, R> = (
+    StreamContext<A, E, R>,
+    SharedFrameValue<M>,
+    crate::PreparedPanicReservation,
+);
+/// Concrete function pointer type constructing a named stream-body future.
+type StartBodyFn<M, F, A, E, R> =
+    fn(BodyInput<M, A, E, R>) -> PreparedStreamBodyFuture<M, F, A, E, R>;
+
+/// State machine driving a suspended stream body while capturing panics into prepared diagnostics.
+#[allow(clippy::large_enum_variant)]
+enum BodyFutureState<M, F, A, E, R>
 where
     A: Send + 'static,
     E: Send + 'static,
     R: Send + Sync + 'static,
-    F: FnOnce(StreamContext<A, E, R>) -> P + Send + 'static,
-    P: Future<Output = Result<(), BodyError<E>>> + Send + 'static,
+    M: Fn(StreamContext<A, E, R>) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<(), Exit<(), E>>> + Send + 'static,
+{
+    /// Unstarted producer waiting for its first poll to invoke the factory.
+    Init {
+        context: StreamContext<A, E, R>,
+        factory: SharedFrameValue<M>,
+    },
+    /// Active pinned producer future; `factory` remains live alongside it.
+    Running {
+        future: F,
+        _factory: SharedFrameValue<M>,
+    },
+    /// Terminal state after completion or panic capture.
+    Done,
+}
+
+/// Named future driving a prepared stream producer with exact nameable layout.
+struct PreparedStreamBodyFuture<M, F, A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    M: Fn(StreamContext<A, E, R>) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<(), Exit<(), E>>> + Send + 'static,
+{
+    state: BodyFutureState<M, F, A, E, R>,
+    panic: Option<crate::PreparedPanicReservation>,
+}
+
+impl<M, F, A, E, R> Future for PreparedStreamBodyFuture<M, F, A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    M: Fn(StreamContext<A, E, R>) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<(), Exit<(), E>>> + Send + 'static,
+{
+    type Output = Result<(), BodyError<E>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `state` is structurally pinned while in `Running`; `Init` and `Done`
+        // contain no self-references and `panic` is `Unpin`.
+        let this = unsafe { self.get_unchecked_mut() };
+        if matches!(this.state, BodyFutureState::Init { .. }) {
+            let BodyFutureState::Init { context, factory } =
+                std::mem::replace(&mut this.state, BodyFutureState::Done)
+            else {
+                return Poll::Ready(Err(BodyError(Exit::Die(Defect::from(
+                    LibraryDefect::FutureFactoryConsumed,
+                )))));
+            };
+            let future = match catch_unwind(AssertUnwindSafe(|| (factory.value())(context))) {
+                Ok(future) => future,
+                Err(payload) => {
+                    let defect = match this.panic.take() {
+                        Some(reservation) => reservation.capture(payload),
+                        None => Defect::from_panic(payload),
+                    };
+                    return Poll::Ready(Err(BodyError(Exit::Die(defect))));
+                }
+            };
+            // SAFETY: `this.state` is currently `Done` (no pinned future live) and is pinned in place.
+            unsafe { Pin::new_unchecked(&mut this.state) }.set(BodyFutureState::Running {
+                future,
+                _factory: factory,
+            });
+        }
+        let outcome = match &mut this.state {
+            BodyFutureState::Running { future, .. } => {
+                match catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: `future` lives at this stable address until `Pin::set(Done)` below.
+                    unsafe { Pin::new_unchecked(future) }.poll(cx)
+                })) {
+                    Ok(Poll::Pending) => return Poll::Pending,
+                    Ok(Poll::Ready(result)) => result.map_err(BodyError),
+                    Err(payload) => {
+                        let defect = match this.panic.take() {
+                            Some(reservation) => reservation.capture(payload),
+                            None => Defect::from_panic(payload),
+                        };
+                        Err(BodyError(Exit::Die(defect)))
+                    }
+                }
+            }
+            BodyFutureState::Init { .. } | BodyFutureState::Done => Err(BodyError(Exit::Die(
+                Defect::from(LibraryDefect::FutureFactoryConsumed),
+            ))),
+        };
+        // SAFETY: `Pin::set` drops `Running { future, .. }` in place before setting `Done`.
+        unsafe { Pin::new_unchecked(&mut this.state) }.set(BodyFutureState::Done);
+        Poll::Ready(outcome)
+    }
+}
+
+/// Construct a named stream-body future from its bound input.
+fn start_body<M, F, A, E, R>(
+    (context, factory, panic): BodyInput<M, A, E, R>,
+) -> PreparedStreamBodyFuture<M, F, A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    M: Fn(StreamContext<A, E, R>) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<(), Exit<(), E>>> + Send + 'static,
+{
+    PreparedStreamBodyFuture {
+        state: BodyFutureState::Init { context, factory },
+        panic: Some(panic),
+    }
+}
+
+/// Type alias for the concrete transport future reservation of a prepared stream body.
+type BodyTransportReservation<M, F, A, E, R> = PreparedTransportFuture<
+    BodyInput<M, A, E, R>,
+    StartBodyFn<M, F, A, E, R>,
+    PreparedStreamBodyFuture<M, F, A, E, R>,
+    (),
+    BodyError<E>,
+>;
+
+/// Holds transport storage before a stream pull constructs the producer.
+struct PendingBody<
+    M: Fn(StreamContext<A, E, R>) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<(), Exit<(), E>>> + Send + 'static,
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+> {
+    /// Pending future reservation specialized for the concrete named body future.
+    reservation: BodyTransportReservation<M, F, A, E, R>,
+    /// Retained factory moved into the reserved body on first pull.
+    factory: SharedFrameValue<M>,
+    /// Prepared panic diagnostic reservation moved into the reserved body on first pull.
+    panic: crate::PreparedPanicReservation,
+}
+impl<M, F, A, E, R> Starter<A, E, R> for PendingBody<M, F, A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+    M: Fn(StreamContext<A, E, R>) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<(), Exit<(), E>>> + Send + 'static,
 {
     /// Installs the execution context into the reserved transport.
     fn bind(self, context: StreamContext<A, E, R>) -> Body<E> {
-        self.reservation.bind(context)
+        self.reservation.bind((context, self.factory, self.panic))
     }
 }
 /// Reserves the transport before invoking the producer factory and captures polling panics in selected storage.
@@ -127,7 +298,7 @@ fn reserve_body<M, F, A, E, R>(
     frames: &FramePool<'static>,
     factory: SharedFrameValue<M>,
     panic: crate::PreparedPanicReservation,
-) -> Result<impl Starter<A, E, R> + use<M, F, A, E, R>, MemoryError>
+) -> Result<PendingBody<M, F, A, E, R>, MemoryError>
 where
     A: Send + 'static,
     E: Send + 'static,
@@ -137,16 +308,15 @@ where
 {
     // The existing provider-future owner reserves the exact concrete pending
     // layout before any factory invocation. It pins/destructs F in place.
-    let reservation = PreparedTransportFuture::reserve(frames, move |context| async move {
-        match AssertUnwindSafe(async move { (factory.value())(context).await })
-            .catch_unwind()
-            .await
-        {
-            Ok(result) => result.map_err(BodyError),
-            Err(payload) => Err(BodyError(Exit::Die(panic.capture(payload)))),
-        }
-    })?;
-    Ok(PendingBody { reservation })
+    let reservation = PreparedTransportFuture::reserve(
+        frames,
+        start_body::<M, F, A, E, R> as StartBodyFn<M, F, A, E, R>,
+    )?;
+    Ok(PendingBody {
+        reservation,
+        factory,
+        panic,
+    })
 }
 /// Owns the suspended body between calls to the stream reader.
 struct Machine<S: Send + 'static, A: Send + 'static, E: Send + 'static> {

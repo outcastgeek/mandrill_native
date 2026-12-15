@@ -1,0 +1,29 @@
+[workspace]
+name = "effect_sql"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
+
+# Thin delegating manifest: reuses the workspace root Pixi environment (Mojo 1.3 + Zig 0.17).
+[tasks]
+package-deps = { cmd = "pixi run --manifest-path pixi.toml package effect", cwd = "../..", description = "Precompile upstream dist/mojo/effect.mojoc" }
+package = { cmd = "pixi run --manifest-path pixi.toml package effect_sql", cwd = "../..", depends-on = ["package-deps"], description = "Precompile portable dist/mojo/effect_sql.mojoc" }
+build-sql-backend = { cmd = "pixi run --manifest-path ../../pixi.toml zig build effect-sql-backend -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], description = "Build the host Rust effect_sql_bridge static archive (libeffect_sql_bridge.a)" }
+build-aws-lc-allocator = { cmd = "pixi run --manifest-path ../../pixi.toml zig build effect-sql-aws-lc-allocator -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], description = "Build the optional executable-only AWS-LC allocator shim" }
+
+check-sources = { cmd = "pixi run --manifest-path ../../pixi.toml zig build check-sources -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Compile all positive effect_sql Mojo sources and tests" }
+check-negative = { cmd = "pixi run --manifest-path ../../pixi.toml zig build check-negative -j4", depends-on = ["package"], description = "Verify all compile-fail negative tests exit 1 with Mojo 1.3" }
+build-unit-tests = { cmd = "pixi run --manifest-path ../../pixi.toml zig build build-unit-tests -j4 -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], depends-on = ["package"], description = "Build runnable Mojo effect_sql runtime test binaries" }
+build-unit-tests-release = { cmd = "pixi run --manifest-path ../../pixi.toml zig build build-unit-tests -j4 -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast Mojo effect_sql runtime test binaries" }
+test-sql-runtime = { cmd = "./zig-out/bin/test_sql_runtime", depends-on = ["build-unit-tests"], description = "Run compiled Mojo SQL runtime verification binary" }
+test-mojo = { depends-on = ["check-sources", "check-negative", "test-sql-runtime"], description = "Run all Mojo compile, negative, and runtime SQL tests" }
+
+test-rust-clippy = { cmd = "cargo clippy --offline --manifest-path mpkgs/effect_sql/rust/Cargo.toml --all-targets -- -D warnings && cargo clippy --offline --manifest-path mpkgs/effect_sql/rust/Cargo.toml --features fts,sync --all-targets -- -D warnings && cargo clippy --offline --manifest-path mpkgs/effect_sql/rust_aws_lc_allocator/Cargo.toml --all-targets -- -D warnings", cwd = "../..", description = "Run strict clippy across effect_sql_bridge (default & fts,sync) and optional AWS-LC allocator shim" }
+test-rust = { cmd = "cargo test --offline --manifest-path mpkgs/effect_sql/rust/Cargo.toml", cwd = "../..", description = "Run Rust SQL bridge integration tests (default turso feature)" }
+test-rust-fts = { cmd = "cargo test --offline --manifest-path mpkgs/effect_sql/rust/Cargo.toml --features fts", cwd = "../..", description = "Run Rust SQL bridge integration tests with FTS5 enabled" }
+test-rust-sync = { cmd = "cargo test --offline --manifest-path mpkgs/effect_sql/rust/Cargo.toml --features sync", cwd = "../..", description = "Run Rust SQL bridge integration tests with Turso sync enabled" }
+test-rust-all-features = { cmd = "cargo test --offline --manifest-path mpkgs/effect_sql/rust/Cargo.toml --features fts,sync", cwd = "../..", description = "Run Rust SQL bridge integration tests with fts + sync enabled" }
+
+fmt-rust = { cmd = "cargo fmt --manifest-path mpkgs/effect_sql/rust/Cargo.toml && cargo fmt --manifest-path mpkgs/effect_sql/rust_aws_lc_allocator/Cargo.toml", cwd = "../..", description = "Format Rust SQL bridge crates" }
+fmt-mojo = { cmd = "pixi run --manifest-path pixi.toml mojo format mpkgs/effect_sql", cwd = "../..", description = "Format Mojo effect_sql sources and tests" }
+check = { depends-on = ["check-sources", "check-negative", "test-rust-clippy"], description = "Run compile-only Mojo checks, negative tests, and Rust clippy" }
+test = { depends-on = ["check", "test-rust", "test-rust-all-features", "test-sql-runtime"], description = "Run the complete effect_sql verification suite" }

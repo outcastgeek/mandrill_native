@@ -1,4 +1,5 @@
 """Scoped HTTP response ownership, exact read admission, and native retirement."""
+from ..core.defect import LibraryDefect
 from std.atomic import Atomic
 from std.utils.lock import BlockingSpinLock, BlockingScopedLock
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
@@ -92,10 +93,14 @@ struct HttpBodyRead[B: HttpBody, ErrorType: Movable & Deinitable](
         require_owned_capture[Self.ErrorType]()
 
     def cancelled(self) -> Self.E:
-        return Self.E.from_defect(Defect(5101, "HTTP read interrupted"))
+        return Self.E.from_defect(
+            Defect.library(LibraryDefect.HttpReadInterrupted)
+        )
 
     def driver_lost(self) -> Self.E:
-        return Self.E.from_defect(Defect(5102, "HTTP read driver lost"))
+        return Self.E.from_defect(
+            Defect.library(LibraryDefect.RunDriverDropped)
+        )
 
     def request_interrupt(mut self):
         if self._done:
@@ -409,7 +414,7 @@ struct HttpResponse[B: HttpBody, E: Movable & Deinitable](
         with BlockingScopedLock(state[].gate):
             if state[].phase.load() != 0:
                 initial = HttpBodyReadError.from_defect(
-                    Defect(5105, "HTTP reads closed")
+                    Defect.library(LibraryDefect.HttpReadsClosed)
                 )
             elif not state[].reads and state[].active.load() >= Int64(
                 state[].read_limit
@@ -424,7 +429,9 @@ struct HttpResponse[B: HttpBody, E: Movable & Deinitable](
                         except error:
                             if error.code == MemoryError.Closed:
                                 initial = HttpBodyReadError.from_defect(
-                                    Defect(5105, "HTTP reads closed")
+                                    Defect.library(
+                                        LibraryDefect.HttpReadsClosed
+                                    )
                                 )
                             else:
                                 failure = error^

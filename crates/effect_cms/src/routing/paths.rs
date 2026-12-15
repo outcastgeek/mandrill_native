@@ -176,6 +176,7 @@ pub fn management_breadcrumb(
     }
 }
 
+/// Project one definition's breadcrumb into page metadata.
 fn page_meta_for_definition(
     request: &Request,
     definition: &ResourceDefinition,

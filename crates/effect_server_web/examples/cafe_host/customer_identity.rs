@@ -93,6 +93,10 @@ pub(super) async fn configure(
         Arc<PreparedProviderAdmission>,
         Arc<PreparedIdentityInvocations>,
     ),
+    (request_storage, fixture_storage): (
+        &effect::EffectConstruction<Environment, CafeError>,
+        &effect::EffectConstruction<(), CafeError>,
+    ),
 ) -> Result<CustomerServices, Box<dyn std::error::Error>> {
     let capacity = policy.capacity;
     let cookie = policy.cookie;
@@ -157,10 +161,18 @@ pub(super) async fn configure(
         native_factory |backend, clock, _policies| {
             let users = UserManager::with_components_and_error_describer(
                 backend,
-                validator.clone(),
-                hasher.clone(),
-                passwords.clone(),
-                normalizer.clone(),
+                validator
+                    .try_clone()
+                    .map_err(|error| IdentityError::Admission(effect::PreparedAdmissionError::Memory(error)))?,
+                hasher
+                    .try_clone()
+                    .map_err(|error| IdentityError::Admission(effect::PreparedAdmissionError::Memory(error)))?,
+                passwords
+                    .try_clone()
+                    .map_err(|error| IdentityError::Admission(effect::PreparedAdmissionError::Memory(error)))?,
+                normalizer
+                    .try_clone()
+                    .map_err(|error| IdentityError::Admission(effect::PreparedAdmissionError::Memory(error)))?,
                 DefaultIdentityErrorDescriber,
             )
             .with_utc_now(clock.callable())
@@ -169,8 +181,16 @@ pub(super) async fn configure(
             .with_options(IdentityOptions::default())
             .map_err(IdentityError::Native)?;
             Ok(SignInManager::new(users)
-                .with_authenticator_token_provider(authenticator.clone())
-                .with_sign_in_policy(sign_in_policy.clone())
+                .with_authenticator_token_provider(
+                    authenticator
+                        .try_clone()
+                        .map_err(|error| IdentityError::Admission(effect::PreparedAdmissionError::Memory(error)))?,
+                )
+                .with_sign_in_policy(
+                    sign_in_policy
+                        .try_clone()
+                        .map_err(|error| IdentityError::Admission(effect::PreparedAdmissionError::Memory(error)))?,
+                )
                 .with_authentication_scheme("Cafe.Customer"))
 
         },
@@ -190,16 +210,17 @@ pub(super) async fn configure(
         }, on_error |error| { cafe_error(CafeProblem::Web(error)) }, }
         },
         authentication: {
-            let verify = identity! { identity: &definition, cookie_stage(), };
+            let verify = identity! { identity: &definition, storage: request_storage, cookie_stage(), };
             // Verify optional credentials globally. Route policies decide which groups require them.
             move |request| effect_map! { program: verify(request), map |_verified| { true }, }
         },
         header(http::header::X_CONTENT_TYPE_OPTIONS, http::HeaderValue::from_static("nosniff"));
     }?;
     let login_accounts = definition.clone();
+    let login_storage = request_storage.try_clone()?;
     let login_guard = move |_accounts, request: Request| {
         identity! {
-            identity: login_accounts.clone(), authorize_once(request),
+            identity: login_accounts.clone(), storage: &login_storage, authorize_once(request),
             authorize |request, authority, policies| {
                 let browser = policies.browser_security()?.bind_browser(authority.backend().clone(), authority.clock())?;
                 browser.authorize(request.headers()).await.map_err(IdentityError::Policy)?;
@@ -210,13 +231,22 @@ pub(super) async fn configure(
     // The request guard protects exactly the actor's pickup resource and action.
     // It revalidates browser proof for collection and fresh permission before SQL.
     let accounts = definition.clone();
-    let resource_guard = move |action: &'static str, collection: bool| {
+    let guard_storage = request_storage.try_clone()?;
+    let resource_guard = move |action: &'static str,
+                               collection: bool|
+          -> Result<Effect<(), CafeError, Environment>, MemoryError> {
         let accounts = accounts.clone();
+        let auth_storage = guard_storage.try_clone()?;
         let guard: Effect<(), CafeError, Environment> = effect! {
             let accounts = accounts.clone();
+            let auth_storage = auth_storage.try_clone();
             let request = server! { request; }?;
+            let auth_storage = effect::effect_from_result! {
+                once;
+                result: auth_storage.map_err(|error| cafe_error(CafeProblem::Web(WebError::Memory(error)))),
+            }?;
             identity! {
-                identity: accounts, authorize_once(request),
+                identity: accounts, storage: &auth_storage, authorize_once(request),
                 authorize |request, authority, policies| {
                     let actor = request.with_extensions(|extensions| extensions.get::<SelfGrant>().cloned()).ok_or(IdentityError::Unauthorized)?;
                     if collection {
@@ -247,15 +277,15 @@ pub(super) async fn configure(
                 },
             }?;
         };
-        guard
+        Ok(guard)
     };
-    let read_guard = resource_guard("pickup.read", false);
-    let collect_guard = resource_guard("pickup.collect", true);
+    let read_guard = resource_guard("pickup.read", false)?;
+    let collect_guard = resource_guard("pickup.collect", true)?;
     let show_sql = sql.clone();
     let collect_sql = sql.clone();
     let bytes = policy.bytes;
     let pickup_routes = identity_endpoints! {
-        identity: definition.clone(), prefix: "/",
+        identity: definition.clone(), storage: request_storage.try_clone()?, prefix: "/",
         route {
             method: http::Method::GET, path: "/pickup",
             policy: RoleClaimAuthorizationPolicy::require_permission("pickup.read"),
@@ -273,26 +303,30 @@ pub(super) async fn configure(
             render |response| { response },
         },
     }?;
-    let antiforgery = identity! { identity: &definition, selected_antiforgery_stage(), };
+    let antiforgery = identity! { identity: &definition, storage: request_storage, selected_antiforgery_stage(), };
     let pickup_routes = router! {
         source: pickup_routes,
         pipe_through(pipeline! {
             before: move |request| effect_map! { program: antiforgery(request), map |_verified| { () }, },
         }),
     }?;
+    let login_workflow_storage = Arc::new(request_storage.try_clone()?);
+    let csrf_workflow_storage = Arc::new(request_storage.try_clone()?);
     let routes = identity_endpoints! {
-        identity: definition.clone(), prefix: "/",
+        identity: definition.clone(), storage: request_storage.try_clone()?, prefix: "/",
         login {
             method: http::Method::POST, path: "/identity/login",
             guard: login_guard,
             input |_request| { pickup::credentials::<Environment>(bytes)? },
             workflow |accounts, submitted| {
+                let step_storage = login_workflow_storage.clone();
                 let outcome = identity! {
                     identity: &*accounts,
+                    storage: &*step_storage,
                     login(LoginInput { user_name: submitted.username, password: submitted.password, persistent: false, lockout_on_failure: true }),
                 }?;
                 if matches!(outcome, LoginOutcome::Completed { .. }) {
-                    let cookie = identity! { identity: &*accounts, sign_in_cookie(outcome), }?;
+                    let cookie = identity! { identity: &*accounts, storage: &*step_storage, sign_in_cookie(outcome), }?;
                     Some(cookie)
                 } else { None }
             },
@@ -302,7 +336,8 @@ pub(super) async fn configure(
             method: http::Method::GET, path: "/identity/csrf",
             input |request| { request.headers().clone() },
             workflow |accounts, headers| {
-                identity! { identity: &*accounts, issue_antiforgery(headers), }?
+                let step_storage = csrf_workflow_storage.clone();
+                identity! { identity: &*accounts, storage: &*step_storage, issue_antiforgery(headers), }?
             },
             render |response| { reply! { native(response) } },
         },
@@ -310,15 +345,21 @@ pub(super) async fn configure(
         get("/", endpoint! { effect(pickup::welcome::<Environment>()) });
     }?;
     // Seed real Identity accounts and pickup orders; ignore existing rows on restart.
+    let seed_storage = Arc::new(fixture_storage.try_clone()?);
     let fixture: Effect<(), CafeError> = effect! {
         let definition = definition.clone();
         let sql = sql.clone();
+        let seed_storage = seed_storage.clone();
         let account = move |name: &'static str| {
             let accounts = definition.clone();
+            let step_storage = seed_storage.clone();
             effect! {
                 let accounts = accounts.clone();
+                let step_storage = step_storage.clone();
+                let register_storage = step_storage.clone();
+                let claims_storage = step_storage.clone();
                 let existing = identity! {
-                    identity: accounts.clone(), invoke_once(name),
+                    identity: accounts.clone(), storage: &*step_storage, invoke_once(name),
                     native |native, name, _authority, _policies| {
                         let user = native.user_manager().find_by_name(name).await.map_err(IdentityError::Native)?;
                         Ok(user.map(|user| user.id()))
@@ -331,6 +372,7 @@ pub(super) async fn configure(
                         let name = effect_try_sync! { once; body { UserName::parse(name) }, on_error |_error| { cafe_error(CafeProblem::Identity(Box::new(IdentityError::Configuration("demo account name")))) }, }?;
                         let registered = identity! {
                             identity: register_accounts,
+                            storage: &*register_storage,
                             register(RegistrationInput {
                                 user: IdentityUser::with_user_name(name),
                                 password: pickup::DEMO_PASSWORD.to_owned(),
@@ -340,7 +382,7 @@ pub(super) async fn configure(
                     }
                 };
                 identity! {
-                    identity: accounts, invoke_once(id),
+                    identity: accounts, storage: &*claims_storage, invoke_once(id),
                     native |native, id, _authority, _policies| {
                         let users = native.user_manager();
                         let user = users.find_by_id(&id).await.map_err(IdentityError::Native)?.ok_or(IdentityError::Unauthorized)?;

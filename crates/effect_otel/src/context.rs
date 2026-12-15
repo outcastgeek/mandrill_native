@@ -115,6 +115,13 @@ pub struct Propagation {
 }
 
 impl Propagation {
+    /// Exact control-frame layout reserved from `frames` by [`Self::new`] for propagator `P`.
+    #[must_use]
+    pub const fn control_frame_layout<P: TextMapPropagator + Send + Sync + 'static>()
+    -> std::alloc::Layout {
+        std::alloc::Layout::new::<P>()
+    }
+
     /// Retain the selected native propagator in caller-provided construction storage.
     ///
     /// # Errors
@@ -406,87 +413,114 @@ mod http_header_tests {
             ))))
         }
     }
+    /// Prepared memory and HTTP response storage for one outbound header propagation test case.
+    struct OutboundFixture {
+        memory: effect::memory::PreparedMemory<'static>,
+        frames: effect::memory::FramePool<'static>,
+        headers: HttpHeadersMemory,
+        responses: HttpResponseMemory,
+        failures: effect::PreparedCleanupConfig<std::convert::Infallible>,
+    }
+
+    /// Prepare memory and HTTP response storage for one outbound header propagation test case.
+    fn prepare_outbound_fixture() -> Result<OutboundFixture, Box<dyn std::error::Error>> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(2 * 1024 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let frames = memory.frames(region, 16, std::alloc::Layout::from_size_align(4096, 64)?)?;
+        let headers = HttpHeadersMemory::prepare(
+            &memory,
+            region,
+            HttpHeadersCapacity {
+                tables: 2,
+                headers: 1,
+                key_bytes: 8,
+                value_bytes: 8,
+            },
+        )?;
+        let response_headers = HttpHeadersMemory::prepare(
+            &memory,
+            region,
+            HttpHeadersCapacity {
+                tables: 1,
+                headers: 1,
+                key_bytes: 8,
+                value_bytes: 8,
+            },
+        )?;
+        let response_panics = effect::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            effect::PreparedPanicConfig {
+                slots: 16,
+                bytes_per_message: Bytes::new(128),
+                overflow: effect::PanicMessageOverflow::Utf8Prefix,
+            },
+        )?;
+        let response_utf8 = effect::PreparedUtf8DiagnosticPool::prepare(&memory, region, 1)?;
+        let bodies = effect::http::HttpBodyMemory::prepare(
+            &memory,
+            region,
+            effect::http::HttpBodyMemoryCapacity {
+                retained_bodies: 1,
+                body_bytes: 256,
+            },
+        )?;
+        let responses = HttpResponseMemory::prepare(
+            &memory,
+            region,
+            HttpResponseMemoryCapacity {
+                responses: 1,
+                concurrent_reads: std::num::NonZeroUsize::MIN,
+                drain_listeners: 1,
+                cancellation_listeners: 1,
+            },
+            &response_headers,
+            &response_panics,
+            &response_utf8,
+            &bodies,
+        )?;
+        let failures = effect::PreparedCleanupConfig::new(
+            effect::PreparedCleanupPool::<std::convert::Infallible>::prepare(
+                &memory, region, 4, 4,
+            )?,
+            memory.frames(
+                region,
+                4,
+                effect::PreparedCleanupPool::<std::convert::Infallible>::frame_layout(),
+            )?,
+        );
+        Ok(OutboundFixture {
+            memory,
+            frames,
+            headers,
+            responses,
+            failures,
+        })
+    }
+
     #[test]
     /// Verify that outbound core headers commit once or refuse without changing original.
     fn outbound_core_headers_commit_once_or_refuse_without_changing_original()
     -> Result<(), Box<dyn std::error::Error>> {
+        let region = RegionId(0);
         for extra in [true, false] {
-            let region = RegionId(0);
-            let bytes = Bytes::new(2 * 1024 * 1024);
-            let memory = MemoryPlan::new(
-                bytes,
-                &[Partition {
-                    id: region,
-                    capacity: bytes,
-                }],
-            )?
-            .metadata(region)?
-            .alignment(64)?
-            .prepare()?;
-            let frames =
-                memory.frames(region, 16, std::alloc::Layout::from_size_align(4096, 64)?)?;
-            let headers = HttpHeadersMemory::prepare(
-                &memory,
-                region,
-                HttpHeadersCapacity {
-                    tables: 2,
-                    headers: 1,
-                    key_bytes: 8,
-                    value_bytes: 8,
-                },
-            )?;
-            let response_headers = HttpHeadersMemory::prepare(
-                &memory,
-                region,
-                HttpHeadersCapacity {
-                    tables: 1,
-                    headers: 1,
-                    key_bytes: 8,
-                    value_bytes: 8,
-                },
-            )?;
-            let response_panics = effect::PreparedPanicPool::prepare(
-                &memory,
-                region,
-                effect::PreparedPanicConfig {
-                    slots: 16,
-                    bytes_per_message: Bytes::new(128),
-                    overflow: effect::PanicMessageOverflow::Utf8Prefix,
-                },
-            )?;
-            let response_utf8 = effect::PreparedUtf8DiagnosticPool::prepare(&memory, region, 1)?;
-            let bodies = effect::http::HttpBodyMemory::prepare(
-                &memory,
-                region,
-                effect::http::HttpBodyMemoryCapacity {
-                    retained_bodies: 1,
-                    body_bytes: 256,
-                },
-            )?;
-            let responses = HttpResponseMemory::prepare(
-                &memory,
-                region,
-                HttpResponseMemoryCapacity {
-                    responses: 1,
-                    concurrent_reads: std::num::NonZeroUsize::MIN,
-                    drain_listeners: 1,
-                    cancellation_listeners: 1,
-                },
-                &response_headers,
-                &response_panics,
-                &response_utf8,
-                &bodies,
-            )?;
-            let failures = effect::PreparedCleanupConfig::new(
-                effect::PreparedCleanupPool::<std::convert::Infallible>::prepare(
-                    &memory, region, 4, 4,
-                )?,
-                memory.frames(
-                    region,
-                    4,
-                    effect::PreparedCleanupPool::<std::convert::Infallible>::frame_layout(),
-                )?,
-            );
+            let OutboundFixture {
+                memory,
+                frames,
+                headers,
+                responses,
+                failures,
+            } = prepare_outbound_fixture()?;
             let mut input = headers.builder()?;
             input.insert("original", "old")?;
             let original = input.finish()?;

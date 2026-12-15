@@ -224,7 +224,7 @@ fn abandoning_cold_stream_and_cancelling_pending_one_release_only_owned_items()
     let stream = stream! { map_effect; stream: cold, map_effect: |item: Item| {
         effect_future! { once; body: move |cancellation: Cancellation| async move {
             ENTERED.fetch_add(1, Ordering::SeqCst);
-            cancellation.cancelled().await;
+            let _ = cancellation.cancelled().await;
             let value = item.value;
             drop(item);
             value

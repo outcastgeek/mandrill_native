@@ -1,12 +1,13 @@
 //! Explicit SDK processor and reader limits with regional wire batch storage.
 
 use super::{ProviderFactories, Signal};
+use crate::demand::{PartitionDemand, buffer_pool_demand, frame_pool_demand};
 use effect::memory::{
     Buffer, Bytes, ErasedSharedFrame, FramePool, MemoryError, PreparedMemory, RegionId, SlotPool,
 };
 use futures_util::FutureExt;
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::logs::{self, BatchLogProcessor, LogBatch, LogExporter};
 use opentelemetry_sdk::metrics::{
     PeriodicReader, Stream, Temporality, data::ResourceMetrics, exporter::PushMetricExporter,
@@ -40,6 +41,13 @@ pub struct PreparedBatchLimits {
     pub record_bytes: Bytes,
     /// Configured scheduling interval for the native processor.
     pub interval: Duration,
+    /// Explicit maximum duration permitted for one batch export.
+    pub max_export_timeout: Duration,
+    /// Explicit maximum concurrent export operations configured for the batch processor.
+    ///
+    /// Note: `opentelemetry_sdk`'s `BatchLogProcessor` only exports serially, so log
+    /// batch limits must select `NonZeroUsize::MIN` (`1`).
+    pub max_concurrent_exports: NonZeroUsize,
 }
 
 /// Explicit limits for the selected SDK factories and interpreter access.
@@ -112,6 +120,63 @@ impl PreparedExportCapacity {
             1,
             Layout::new::<(Encode, SendBatch)>(),
         )?)
+    }
+
+    /// Exact callback-frame layout reserved by [`PreparedExport::prepare`] for
+    /// the supplied encoder and sender closures.
+    #[must_use]
+    pub const fn callback_frame_layout<Encode, SendBatch>(
+        _encode: &Encode,
+        _send: &SendBatch,
+    ) -> Layout {
+        Layout::new::<(Encode, SendBatch)>()
+    }
+
+    /// Exact fresh-partition demand for batch buffers alone (excluding the
+    /// encoder/sender callback frame pool).
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic refusal if batch backing cannot be represented.
+    pub fn partition_demand(self) -> Result<PartitionDemand, MemoryError> {
+        buffer_pool_demand(self.batches.get(), self.bytes_per_batch)
+    }
+
+    /// Exact fresh-partition byte capacity for batch buffers alone.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic refusal if batch backing cannot be represented.
+    pub fn partition_bytes(self) -> Result<Bytes, MemoryError> {
+        Ok(self.partition_demand()?.partition_bytes)
+    }
+
+    /// Exact fresh-partition demand for [`PreparedExport::prepare`], including both
+    /// batch buffers and the 1-frame encoder/sender callback pool with exact
+    /// region allocator headers, rounding, and alignment.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic refusal for batch backing or callback frame storage.
+    pub fn partition_demand_with_callbacks<Encode, SendBatch>(
+        self,
+        encode: &Encode,
+        send: &SendBatch,
+    ) -> Result<PartitionDemand, MemoryError> {
+        frame_pool_demand(1, Self::callback_frame_layout(encode, send))?
+            .checked_add(self.partition_demand()?)
+    }
+
+    /// Exact fresh-partition byte capacity for [`PreparedExport::prepare`],
+    /// including both batch buffers and the encoder/sender callback frame pool.
+    ///
+    /// # Errors
+    /// Returns a layout or arithmetic refusal for batch backing or callback frame storage.
+    pub fn partition_bytes_with_callbacks<Encode, SendBatch>(
+        self,
+        encode: &Encode,
+        send: &SendBatch,
+    ) -> Result<Bytes, MemoryError> {
+        Ok(self
+            .partition_demand_with_callbacks(encode, send)?
+            .partition_bytes)
     }
 }
 
@@ -295,15 +360,25 @@ impl PreparedExport {
     ) -> OTelSdkResult {
         if records > limit.get() {
             self.discard_batch(signal);
-            return Ok(());
+            return Err(OTelSdkError::InternalFailure(format!(
+                "prepared {signal:?} export batch exceeded record limit ({records} > {})",
+                limit.get()
+            )));
         }
         let Some((encode, send)) = (self.select_callbacks)(&self.callbacks) else {
             self.discard_batch(signal);
-            return Ok(());
+            return Err(OTelSdkError::InternalFailure(format!(
+                "prepared {signal:?} export callbacks unavailable"
+            )));
         };
-        let Ok(mut bytes) = self.bytes.checkout() else {
-            self.discard_batch(signal);
-            return Ok(());
+        let mut bytes = match self.bytes.checkout() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.discard_batch(signal);
+                return Err(OTelSdkError::InternalFailure(format!(
+                    "prepared {signal:?} export buffer checkout refused: {error}"
+                )));
+            }
         };
         bytes.clear();
         let mut writer = ExportBuffer {
@@ -311,20 +386,34 @@ impl PreparedExport {
             refusal: None,
         };
         let outcome = catch_unwind(AssertUnwindSafe(|| encode(batch, &mut writer)));
-        if writer.refusal.is_some() {
+        if let Some(error) = writer.refusal {
             self.discard_batch(signal);
-            return Ok(());
+            return Err(OTelSdkError::InternalFailure(format!(
+                "prepared {signal:?} export buffer write refused: {error}"
+            )));
         }
-        if let Ok(result) = outcome {
-            result?;
-        } else {
-            self.discard_batch(signal);
-            return Ok(());
+        match outcome {
+            Ok(result) => result?,
+            Err(panic) => {
+                let defect = effect::Defect::from_panic(panic);
+                self.discard_batch(signal);
+                return Err(OTelSdkError::InternalFailure(format!(
+                    "prepared {signal:?} export encoder panicked: {}",
+                    defect.message()
+                )));
+            }
         }
-        catch_unwind(AssertUnwindSafe(|| send(signal, bytes.as_slice()))).unwrap_or_else(|_| {
-            self.discard_batch(signal);
-            Ok(())
-        })
+        match catch_unwind(AssertUnwindSafe(|| send(signal, bytes.as_slice()))) {
+            Ok(result) => result,
+            Err(panic) => {
+                let defect = effect::Defect::from_panic(panic);
+                self.discard_batch(signal);
+                Err(OTelSdkError::InternalFailure(format!(
+                    "prepared {signal:?} export sender panicked: {}",
+                    defect.message()
+                )))
+            }
+        }
     }
 }
 
@@ -466,10 +555,14 @@ impl ProviderFactories {
         for (signal, batch) in [(Signal::Traces, limits.traces), (Signal::Logs, limits.logs)] {
             if batch.batch > batch.queue
                 || batch.interval.is_zero()
+                || batch.max_export_timeout.is_zero()
                 || batch.record_bytes.get() == 0
             {
                 return Err(ExportConfigurationError::Batch(signal));
             }
+        }
+        if limits.logs.max_concurrent_exports != NonZeroUsize::MIN {
+            return Err(ExportConfigurationError::Batch(Signal::Logs));
         }
         if limits.metric_interval.is_zero() || limits.metric_series.get() == usize::MAX {
             return Err(ExportConfigurationError::Metrics);
@@ -478,12 +571,15 @@ impl ProviderFactories {
         let metric_resource = resource.clone();
         let trace_export = Arc::clone(&export);
         let metric_export = Arc::clone(&export);
-        let mut factories = Self::new(
+        let factories = Self::new(
+            effect::AdmissionCapacity::Bounded(limits.native_access),
             move |builder| {
                 let configuration = trace::BatchConfigBuilder::default()
                     .with_max_queue_size(limits.traces.queue.get())
                     .with_max_export_batch_size(limits.traces.batch.get())
                     .with_scheduled_delay(limits.traces.interval)
+                    .with_max_export_timeout(limits.traces.max_export_timeout)
+                    .with_max_concurrent_exports(limits.traces.max_concurrent_exports.get())
                     .build();
                 let processor = BatchSpanProcessor::builder(SdkExport {
                     inner: Arc::clone(&trace_export),
@@ -532,6 +628,7 @@ impl ProviderFactories {
                     .with_max_queue_size(limits.logs.queue.get())
                     .with_max_export_batch_size(limits.logs.batch.get())
                     .with_scheduled_delay(limits.logs.interval)
+                    .with_max_export_timeout(limits.logs.max_export_timeout)
                     .build();
                 let processor = BatchLogProcessor::builder(SdkExport {
                     inner: Arc::clone(&export),
@@ -552,7 +649,217 @@ impl ProviderFactories {
                     .build())
             },
         );
-        factories.admission = effect::AdmissionCapacity::Bounded(limits.native_access);
         Ok(factories)
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use effect::memory::{MemoryPlan, Partition};
+    use opentelemetry_sdk::Resource;
+    use opentelemetry_sdk::trace::{Sampler, SpanLimits};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn test_memory(
+        bytes: usize,
+    ) -> Result<(effect::memory::PreparedMemory<'static>, RegionId), MemoryError> {
+        let region = RegionId::named("export-unit-test");
+        let cap = Bytes::new(bytes);
+        let memory = MemoryPlan::new(
+            cap,
+            &[Partition {
+                id: region,
+                capacity: cap,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        Ok((memory, region))
+    }
+
+    #[test]
+    fn prepared_export_returns_errors_and_counts_discards_on_refusal_and_panics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let resource = Resource::builder_empty().build();
+        let (memory, region) = test_memory(128 * 1024)?;
+
+        // 1. Buffer write refusal returns Err(InternalFailure) and increments discarded_batches.
+        let overflow_export = PreparedExport::prepare(
+            &memory,
+            region,
+            PreparedExportCapacity {
+                batches: NonZeroUsize::MIN,
+                bytes_per_batch: Bytes::new(2),
+            },
+            |_, writer| {
+                let _ = writer.extend(b"too-wide");
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )?;
+        let result = overflow_export.export(
+            Signal::Traces,
+            PreparedExportBatch::Traces {
+                records: &[],
+                resource: &resource,
+            },
+            1,
+            NonZeroUsize::MIN,
+        );
+        assert!(matches!(result, Err(OTelSdkError::InternalFailure(_))));
+        assert_eq!(overflow_export.discarded_batches(Signal::Traces), 1);
+
+        // 2. Record-count overflow returns Err(InternalFailure) and increments discarded_batches.
+        let limit_result = overflow_export.export(
+            Signal::Logs,
+            PreparedExportBatch::Traces {
+                records: &[],
+                resource: &resource,
+            },
+            2,
+            NonZeroUsize::MIN,
+        );
+        assert!(matches!(
+            limit_result,
+            Err(OTelSdkError::InternalFailure(_))
+        ));
+        assert_eq!(overflow_export.discarded_batches(Signal::Logs), 1);
+
+        // 3. Encoder panic returns Err(InternalFailure) and increments discarded_batches.
+        let encode_panic_export = PreparedExport::prepare(
+            &memory,
+            region,
+            PreparedExportCapacity {
+                batches: NonZeroUsize::MIN,
+                bytes_per_batch: Bytes::new(16),
+            },
+            |_, _| std::panic::resume_unwind(Box::new("encoder fault")),
+            |_, _| Ok(()),
+        )?;
+        let encode_result = encode_panic_export.export(
+            Signal::Traces,
+            PreparedExportBatch::Traces {
+                records: &[],
+                resource: &resource,
+            },
+            1,
+            NonZeroUsize::MIN,
+        );
+        assert!(matches!(
+            encode_result,
+            Err(OTelSdkError::InternalFailure(_))
+        ));
+        assert_eq!(encode_panic_export.discarded_batches(Signal::Traces), 1);
+
+        // 4. Sender panic returns Err(InternalFailure) and increments discarded_batches.
+        let sent = Arc::new(AtomicBool::new(false));
+        let sent_flag = Arc::clone(&sent);
+        let send_panic_export = PreparedExport::prepare(
+            &memory,
+            region,
+            PreparedExportCapacity {
+                batches: NonZeroUsize::MIN,
+                bytes_per_batch: Bytes::new(16),
+            },
+            |_, writer| {
+                writer
+                    .extend(b"ok")
+                    .map_err(|error| OTelSdkError::InternalFailure(error.to_string()))
+            },
+            move |_, _| {
+                sent_flag.store(true, Ordering::SeqCst);
+                std::panic::resume_unwind(Box::new("sender fault"))
+            },
+        )?;
+        let send_result = send_panic_export.export(
+            Signal::Traces,
+            PreparedExportBatch::Traces {
+                records: &[],
+                resource: &resource,
+            },
+            1,
+            NonZeroUsize::MIN,
+        );
+        assert!(sent.load(Ordering::SeqCst));
+        assert!(matches!(send_result, Err(OTelSdkError::InternalFailure(_))));
+        assert_eq!(send_panic_export.discarded_batches(Signal::Traces), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_export_rejects_invalid_batch_timeout_and_log_concurrency()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let resource = Resource::builder_empty().build();
+        let (memory, region) = test_memory(128 * 1024)?;
+        let export = Arc::new(PreparedExport::prepare(
+            &memory,
+            region,
+            PreparedExportCapacity {
+                batches: NonZeroUsize::MIN,
+                bytes_per_batch: Bytes::new(16),
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )?);
+        let valid_batch = PreparedBatchLimits {
+            queue: NonZeroUsize::MIN.saturating_add(1),
+            batch: NonZeroUsize::MIN,
+            record_bytes: Bytes::new(256),
+            interval: Duration::from_secs(1),
+            max_export_timeout: Duration::from_secs(5),
+            max_concurrent_exports: NonZeroUsize::MIN,
+        };
+        let zero_timeout_traces = PreparedProviderLimits {
+            native_access: NonZeroUsize::MIN,
+            spans: SpanLimits::default(),
+            traces: PreparedBatchLimits {
+                max_export_timeout: Duration::ZERO,
+                ..valid_batch
+            },
+            logs: valid_batch,
+            log_nesting: 2,
+            metric_series: NonZeroUsize::MIN,
+            metrics_per_export: NonZeroUsize::MIN,
+            metric_interval: Duration::from_secs(5),
+            temporality: Temporality::Cumulative,
+        };
+        assert_eq!(
+            ProviderFactories::prepared_export(
+                zero_timeout_traces,
+                resource.clone(),
+                Sampler::AlwaysOn,
+                Arc::clone(&export),
+            )
+            .err(),
+            Some(ExportConfigurationError::Batch(Signal::Traces))
+        );
+
+        let concurrent_logs = PreparedProviderLimits {
+            native_access: NonZeroUsize::MIN,
+            spans: SpanLimits::default(),
+            traces: valid_batch,
+            logs: PreparedBatchLimits {
+                max_concurrent_exports: NonZeroUsize::MIN.saturating_add(1),
+                ..valid_batch
+            },
+            log_nesting: 2,
+            metric_series: NonZeroUsize::MIN,
+            metrics_per_export: NonZeroUsize::MIN,
+            metric_interval: Duration::from_secs(5),
+            temporality: Temporality::Cumulative,
+        };
+        assert_eq!(
+            ProviderFactories::prepared_export(
+                concurrent_logs,
+                resource,
+                Sampler::AlwaysOn,
+                export,
+            )
+            .err(),
+            Some(ExportConfigurationError::Batch(Signal::Logs))
+        );
+        Ok(())
     }
 }

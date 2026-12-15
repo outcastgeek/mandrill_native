@@ -16,10 +16,22 @@ static NATIVE_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn allocation_calls() -> usize {
     NATIVE_ALLOCATIONS.load(Ordering::Relaxed)
 }
-// This capability is limited to macOS aarch64/x86_64. Their C
-// max_align_t requirement is 16; 64 also covers our Header and region layouts.
-/// Payload alignment covering supported macOS C ABI requirements and private allocation headers.
-const ALIGNMENT: usize = 64;
+/// Authoritative C11 `alignof(max_align_t)` on macOS `aarch64` and `x86_64`
+/// (Apple ARM64 ABI / System V AMD64 ABI).
+///
+/// AWS-LC's `CRYPTO_set_mem_functions` (`aws-lc/crypto/mem.c`) requires standard C `malloc`
+/// alignment (its built-in `OPENSSL_malloc` returns `malloc(size + 8) + 8`).
+const MACOS_MAX_ALIGN_T: usize = 16;
+
+/// Payload alignment derived mathematically from `max(MACOS_MAX_ALIGN_T, align_of::<Header>())`.
+pub(super) const REQUIRED_ALIGNMENT: usize = {
+    let header_align = std::mem::align_of::<Header>();
+    if MACOS_MAX_ALIGN_T > header_align {
+        MACOS_MAX_ALIGN_T
+    } else {
+        header_align
+    }
+};
 #[derive(Clone, Copy)]
 /// Private prefix retaining allocation origin, exact layout, and payload bytes to clear on release.
 struct Header {
@@ -58,7 +70,7 @@ unsafe extern "C" fn allocate(size: usize, _file: *const c_char, _line: c_int) -
     if allocator.is_null() {
         return ptr::null_mut();
     }
-    let Ok(payload) = Layout::from_size_align(size.max(1), ALIGNMENT) else {
+    let Ok(payload) = Layout::from_size_align(size.max(1), REQUIRED_ALIGNMENT) else {
         return ptr::null_mut();
     };
     let Ok((layout, offset)) = Layout::new::<Header>().extend(payload) else {
@@ -72,6 +84,10 @@ unsafe extern "C" fn allocate(size: usize, _file: *const c_char, _line: c_int) -
     }
     NATIVE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: extend reserved aligned payload and a disjoint Header-sized prefix.
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "output is aligned to REQUIRED_ALIGNMENT >= align_of::<Header>() and size_of::<Header>() is a multiple of align_of::<Header>()"
+    )]
     unsafe {
         let output = base.add(offset);
         output
@@ -132,6 +148,10 @@ unsafe extern "C" fn deallocate(pointer: *mut c_void, _file: *const c_char, _lin
     let allocator = ALLOCATOR.load(Ordering::Acquire);
     // SAFETY: caller guarantees a live pointer from allocate; matching layout
     // and origin are retained in its private prefix, including zero-sized calls.
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "pointer was aligned to REQUIRED_ALIGNMENT >= align_of::<Header>() and size_of::<Header>() is a multiple of align_of::<Header>()"
+    )]
     let header = unsafe {
         pointer
             .cast::<u8>()
@@ -160,6 +180,10 @@ unsafe extern "C" fn reallocate(
         return unsafe { allocate(size, file, line) };
     }
     // SAFETY: caller supplies a live pointer returned by this adapter.
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "pointer was aligned to REQUIRED_ALIGNMENT >= align_of::<Header>() and size_of::<Header>() is a multiple of align_of::<Header>()"
+    )]
     let previous = unsafe {
         pointer
             .cast::<u8>()

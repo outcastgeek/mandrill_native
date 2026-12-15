@@ -18,6 +18,7 @@ from effect.core.outcome import (
     Refusal,
     ProviderFailure,
     Defect,
+    LibraryDefect,
     Finalization,
     CleanupRecord,
     ReadyCleanup,
@@ -182,7 +183,7 @@ struct Policy(Copyable, FailurePolicy, UnsafeAuditedCapture):
         )
         if (
             not reason.primary.is_defect()
-            or primary != 1
+            or primary != LibraryDefect.RunDriverDropped.code()
             or reason.cleanups.count() != 2
         ):
             self.counts[].invalid.store(1)
@@ -353,7 +354,9 @@ def exercise(memory: PreparedMemory) raises:
         try:
             _ = value^.take()
         except error:
-            assert_equal(error, 1_006_667)
+            assert_equal(
+                error, LibraryDefect.RunDriverDropped.code() * 1_000_000 + 6_667
+            )
     else:
         raise Error("missing driver-loss outcome")
     assert_equal(counters[].finalized.load(), 1)

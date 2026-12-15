@@ -19,7 +19,7 @@ from ...encoding.bytes import PreparedBytes
 from ...memory.storage import PreparedMemory, MemoryError
 from ...memory.buffer import PreparedValues
 from .array import at_index
-from ._context import retain_context, child_at, json_policy, unbounded_policy
+from ._context import retain_context, child_at, json_policy
 from std.builtin.rebind import rebind_var, rebind
 
 
@@ -62,7 +62,7 @@ struct JsonTuple2Codec[
         var second: Self.R,
         output: PreparedJsonParserPool,
         memory: PreparedMemory,
-        policy: Optional[ParsePolicy] = None,
+        policy: ParsePolicy,
     ) raises SchemaIssue:
         var selected: Optional[PreparedJsonParserPool] = None
         comptime if Self.managed:
@@ -73,12 +73,16 @@ struct JsonTuple2Codec[
         self = Self._new(first^, second^, selected^, memory, policy)
 
     def __init__(
-        out self, var first: Self.L, var second: Self.R, memory: PreparedMemory
+        out self,
+        var first: Self.L,
+        var second: Self.R,
+        memory: PreparedMemory,
+        policy: ParsePolicy,
     ) raises SchemaIssue:
         comptime assert (
             not Self.managed
         ), "prepared pair requires selected output documents"
-        self = Self._new(first^, second^, None, memory, None)
+        self = Self._new(first^, second^, None, memory, policy)
 
     @staticmethod
     def _new(
@@ -86,7 +90,7 @@ struct JsonTuple2Codec[
         var second: Self.R,
         var output: Optional[PreparedJsonParserPool],
         memory: PreparedMemory,
-        policy: Optional[ParsePolicy],
+        policy: ParsePolicy,
     ) raises SchemaIssue -> Self:
         Self.check_roles()
         var children: PreparedValues[SchemaProperty]
@@ -104,7 +108,7 @@ struct JsonTuple2Codec[
             second=second^,
             output=output^,
             memory=selected^,
-            policy=policy.value() if policy else unbounded_policy(),
+            policy=policy,
             ast=ast^,
         )
 
@@ -373,16 +377,20 @@ def json_tuple2[
     var second: R,
     output: PreparedJsonParserPool,
     memory: PreparedMemory,
+    policy: ParsePolicy,
 ) raises SchemaIssue -> JsonTuple2Codec[L, R]:
-    return JsonTuple2Codec[L, R](first^, second^, memory)
+    return JsonTuple2Codec[L, R](first^, second^, memory, policy)
 
 
 def json_tuple2[
     L: ReusablePureCodec & HasSchemaAst, R: ReusablePureCodec & HasSchemaAst
 ](
-    var first: L, var second: R, memory: PreparedMemory
+    var first: L,
+    var second: R,
+    memory: PreparedMemory,
+    policy: ParsePolicy,
 ) raises SchemaIssue -> JsonTuple2Codec[L, R]:
-    return JsonTuple2Codec[L, R](first^, second^, memory)
+    return JsonTuple2Codec[L, R](first^, second^, memory, policy)
 
 
 def json_prepared_tuple2[

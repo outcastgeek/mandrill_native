@@ -25,9 +25,13 @@ pub struct AccessWorkLimits {
 
 /// A region-backed guard admission shared by a management access policy.
 pub struct PreparedAccessWork<E> {
+    /// Active guard evaluation slots reserved from the consumer region.
     slots: SlotPool<'static, ()>,
+    /// Configured request, role, and principal byte limits.
     limits: AccessWorkLimits,
+    /// Retained regional frame keeping the capacity-error mapper alive.
     _mapper: ErasedSharedFrame,
+    /// Stable pointer to the mapper stored in `_mapper`.
     on_capacity: std::ptr::NonNull<dyn Fn(MemoryError) -> E + Send + Sync>,
 }
 
@@ -74,6 +78,7 @@ impl<E> PreparedAccessWork<E> {
         })
     }
 
+    /// Convert a prepared memory refusal into the caller's typed error family.
     pub(super) fn capacity_error(&self, error: MemoryError) -> E {
         // SAFETY: preparation creates this pointer from the exact typed payload
         // retained by self._mapper. Both fields are private and never replaced;
@@ -82,6 +87,7 @@ impl<E> PreparedAccessWork<E> {
         on_capacity(error)
     }
 
+    /// Admit one request under the configured target byte limit and active slot bound.
     pub(super) fn reserve(&self, request: &Request) -> Result<SlotLease<'static, ()>, MemoryError> {
         let target = request
             .uri()
@@ -91,6 +97,7 @@ impl<E> PreparedAccessWork<E> {
         self.slots.checkout()
     }
 
+    /// Verify that the resolved principal fits within the configured role and byte bounds.
     pub(super) fn check_principal(&self, principal: &AccessPrincipal) -> Result<(), MemoryError> {
         let roles = principal.roles();
         if roles.len() > self.limits.roles.get() {
@@ -112,6 +119,7 @@ impl<E> PreparedAccessWork<E> {
     }
 }
 
+/// Reject a byte count that exceeds the configured bound.
 const fn check_bytes(requested: Bytes, capacity: Bytes) -> Result<(), MemoryError> {
     if requested.get() > capacity.get() {
         return Err(MemoryError::ValueTooLarge {

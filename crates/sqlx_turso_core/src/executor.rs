@@ -78,20 +78,75 @@ fn ordinary_error(e: PreparedTursoCursorError) -> Error {
     }
 }
 
-/// Owned prepared cursor stream retaining row/result state with scalar backing failures.
-type PreparedCursorItems =
-    BoxStream<'static, Result<Either<TursoQueryResult, TursoRow>, PreparedTursoCursorError>>;
+/// Internal state of an unboxed prepared incremental cursor.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "intentionally unboxed to avoid global-heap allocation per prepared cursor"
+)]
+enum PreparedCursorState {
+    /// Active incremental statement/row traversal retaining prepared row backing.
+    Active(IncrementalState),
+    /// Prepared row backing error surfaced on the first pull without heap-boxing a stream.
+    DeferredError(Option<PreparedTursoCursorError>),
+    /// Exhausted or settled cursor state.
+    Done,
+}
 
-/// Return native open failures immediately while surfacing prepared capacity refusal as a stream item.
+/// Unboxed owned prepared cursor retaining row/result state and typed backing failures.
+///
+/// Unlike [`BoxStream`], polling through [`Self::try_next`] requires zero heap boxing per cursor.
+pub struct PreparedTursoCursorStream {
+    /// Active traversal state or deferred prepared backing refusal.
+    state: PreparedCursorState,
+}
+
+impl PreparedTursoCursorStream {
+    /// Pull the next statement result or prepared row without boxing the stream future.
+    ///
+    /// # Errors
+    /// Returns a native execution error or a typed prepared row backing refusal.
+    pub async fn try_next(
+        &mut self,
+    ) -> Result<Option<Either<TursoQueryResult, TursoRow>>, PreparedTursoCursorError> {
+        let state = std::mem::replace(&mut self.state, PreparedCursorState::Done);
+        match state {
+            PreparedCursorState::Done => Ok(None),
+            PreparedCursorState::DeferredError(error) => error.map_or(Ok(None), Err),
+            PreparedCursorState::Active(incremental) => match incremental.next().await? {
+                Some((item, next)) => {
+                    self.state = PreparedCursorState::Active(next);
+                    Ok(Some(item))
+                }
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// Wrap this unboxed cursor in an unboxed [`futures_core::Stream`] without heap boxing.
+    pub fn into_stream(
+        self,
+    ) -> impl futures_core::Stream<
+        Item = Result<Either<TursoQueryResult, TursoRow>, PreparedTursoCursorError>,
+    > + Send
+    + 'static {
+        stream::try_unfold(self, |mut cursor| async move {
+            Ok(cursor.try_next().await?.map(|item| (item, cursor)))
+        })
+    }
+}
+
+/// Return native open failures immediately while surfacing prepared capacity refusal on first pull.
 fn prepared_open(
     state: Result<IncrementalState, PreparedTursoCursorError>,
-) -> Result<PreparedCursorItems, Error> {
+) -> Result<PreparedTursoCursorStream, Error> {
     match state {
-        Ok(state) => Ok(stream::try_unfold(state, IncrementalState::next).boxed()),
+        Ok(state) => Ok(PreparedTursoCursorStream {
+            state: PreparedCursorState::Active(state),
+        }),
         Err(PreparedTursoCursorError::Native(error)) => Err(error),
-        Err(error @ PreparedTursoCursorError::Memory(_)) => {
-            Ok(stream::once(async move { Err(error) }).boxed())
-        }
+        Err(error @ PreparedTursoCursorError::Memory(_)) => Ok(PreparedTursoCursorStream {
+            state: PreparedCursorState::DeferredError(Some(error)),
+        }),
     }
 }
 
@@ -283,32 +338,26 @@ impl TursoConnection {
         .boxed())
     }
 
-    /// Reserve prepared backing and open a native incremental cursor against it.
+    /// Reserve prepared backing and open an unboxed native incremental cursor against it.
     pub(crate) async fn fetch_many_incremental_prepared(
         &mut self,
         sql: SqlStr,
         arguments: Option<TursoArguments>,
         pool: Arc<PreparedTursoRowsPool>,
-    ) -> Result<
-        BoxStream<'static, Result<Either<TursoQueryResult, TursoRow>, PreparedTursoCursorError>>,
-        Error,
-    > {
+    ) -> Result<PreparedTursoCursorStream, Error> {
         prepared_open(
             self.incremental_state(sql, arguments, Some((*pool).clone()), None)
                 .await,
         )
     }
 
-    /// Open incremental execution using a cursor reservation admitted before this call.
+    /// Open an unboxed incremental cursor using a reservation admitted before this call.
     pub(crate) async fn fetch_many_incremental_reserved(
         &mut self,
         sql: SqlStr,
         arguments: Option<TursoArguments>,
         reservation: PreparedTursoCursorReservation,
-    ) -> Result<
-        BoxStream<'static, Result<Either<TursoQueryResult, TursoRow>, PreparedTursoCursorError>>,
-        Error,
-    > {
+    ) -> Result<PreparedTursoCursorStream, Error> {
         let PreparedTursoCursorReservation { permit, pool } = reservation;
         prepared_open(
             self.incremental_state(sql, arguments, Some(pool), Some(permit))
@@ -407,14 +456,8 @@ impl TursoConnection {
             let columns = pool
                 .capture_columns(&native_columns, first)
                 .map_err(PreparedTursoCursorError::Memory)?;
-            if !from_cache && self.statement_cache_enabled() {
-                let entry = TursoStatement::with_raw(
-                    sql.clone(),
-                    ColumnStorage::ordinary(turso_columns(&native_columns)),
-                    statement.clone(),
-                );
-                self.insert_cached_statement(sql.as_str(), entry);
-            }
+            // Prepared incremental cursors resolve metadata exclusively from the prepared pool
+            // and never allocate ordinary heap `ColumnStorage` entries into `StatementCache`.
             return Ok((statement, columns));
         }
 
@@ -861,6 +904,10 @@ pub fn map_turso_error_with_options(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "test fixtures retain connections until assertions finish"
+)]
 /// Native query execution, binding, metadata, logging, and prepared cache contracts.
 mod tests {
     #[cfg(feature = "json")]
@@ -910,7 +957,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify ordinary literal execution returns values and completion metadata through SQLx.
+    /// Verify ordinary literal execution returns values and completion metadata through `SQLx`.
     async fn executes_literal_sql_and_fetches_rows() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -956,15 +1003,13 @@ mod tests {
         assert_eq!(result.rows_affected(), 1);
         assert_eq!(result.last_insert_rowid(), 41);
 
-        let overflow = match sqlx_core::query::query::<crate::Turso>(
-            "INSERT INTO test (id, value) VALUES (42, ?)",
-        )
-        .bind(u64::MAX)
-        .execute(&mut connection)
-        .await
-        {
-            Err(error) => error,
-            Ok(_) => return Err(Error::Protocol("oversized u64 was encoded".to_owned())),
+        let Err(overflow) =
+            sqlx_core::query::query::<crate::Turso>("INSERT INTO test (id, value) VALUES (42, ?)")
+                .bind(u64::MAX)
+                .execute(&mut connection)
+                .await
+        else {
+            return Err(Error::Protocol("oversized u64 was encoded".to_owned()));
         };
         assert!(matches!(overflow, sqlx_core::Error::Encode(_)));
         let count: (i64,) = sqlx_core::query_as::query_as("SELECT COUNT(*) FROM test")
@@ -1067,7 +1112,7 @@ mod tests {
     async fn batch_stops_at_failure_and_preserves_prior_effects() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
-        let error = match (&mut connection)
+        let Err(error) = (&mut connection)
             .execute(
                 "CREATE TABLE test (id INTEGER PRIMARY KEY, name TEXT); \
                  INSERT INTO test (name) VALUES ('alice'); \
@@ -1075,9 +1120,8 @@ mod tests {
                  INSERT INTO test (name) VALUES ('skipped')",
             )
             .await
-        {
-            Err(error) => error,
-            Ok(_) => return Err(Error::Protocol("failing batch succeeded".to_owned())),
+        else {
+            return Err(Error::Protocol("failing batch succeeded".to_owned()));
         };
         assert!(error.to_string().contains("statement 2"));
 
@@ -1320,7 +1364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify the native regexp operator remains available through ordinary SQLx queries.
+    /// Verify the native regexp operator remains available through ordinary `SQLx` queries.
     async fn supports_builtin_regexp_operator() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1333,7 +1377,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify structured native failures cross the SQLx database-error boundary.
+    /// Verify structured native failures cross the `SQLx` database-error boundary.
     async fn maps_turso_database_errors_to_sqlx_database_errors() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 
@@ -1344,16 +1388,13 @@ mod tests {
             .execute("INSERT INTO test (id) VALUES (1)")
             .await?;
 
-        let error = match (&mut connection)
+        let Err(error) = (&mut connection)
             .execute("INSERT INTO test (id) VALUES (1)")
             .await
-        {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(Error::Protocol(
-                    "duplicate primary key succeeded".to_owned(),
-                ));
-            }
+        else {
+            return Err(Error::Protocol(
+                "duplicate primary key succeeded".to_owned(),
+            ));
         };
 
         let database_error = error
@@ -1367,7 +1408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Verify constraint failures map to SQLx's precise constraint categories.
+    /// Verify constraint failures map to `SQLx`'s precise constraint categories.
     async fn classifies_all_sqlite_constraint_kinds() -> sqlx_core::Result<()> {
         let mut connection = TursoConnectOptions::new().connect().await?;
 

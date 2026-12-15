@@ -70,9 +70,9 @@ def main() raises:
     verify_opening()
     verify_listener_refusal()
     var construction = PreparedMemory(2, 1024)
-    var flags = PreparedMemory(1)
+    var flags = PreparedMemory(1, 512)
     var environment = Env(
-        PreparedMemory(8, 1024), PreparedMemory(1), PreparedLatch(flags)
+        PreparedMemory(8, 1024), PreparedMemory(1, 512), PreparedLatch(flags)
     )
     var recipe = await_latch[Env, Int, refused](construction)
     var started = start_effect(Errors(), recipe^, environment^)
@@ -95,7 +95,7 @@ def main() raises:
 
 def verify_driver_wake() raises:
     var memory = PreparedMemory(12, 1024)
-    var construction = PreparedMemory(2)
+    var construction = PreparedMemory(2, 512)
     var latch = PreparedLatch(memory)
     var environment = Env(
         memory.try_clone(), memory.try_clone(), latch.try_clone()
@@ -127,13 +127,13 @@ def verify_driver_wake() raises:
 
 
 def verify_opening() raises:
-    var construction = PreparedMemory(2)
-    var flags = PreparedMemory(1)
+    var construction = PreparedMemory(2, 512)
+    var flags = PreparedMemory(1, 512)
     var recipe = open_latch[Env, Int, refused](construction)
     var latch = PreparedLatch(flags)
     assert_equal(latch.is_open(), False)
     var insufficient = Env(
-        PreparedMemory(0), PreparedMemory(1), latch.try_clone()
+        PreparedMemory(0, 512), PreparedMemory(1, 512), latch.try_clone()
     )
     var error_code = 0
     try:
@@ -142,7 +142,9 @@ def verify_opening() raises:
         error_code = error
     assert_equal(error_code, MemoryError.NoSlot)
     assert_equal(latch.is_open(), False)
-    var ready = Env(PreparedMemory(1), PreparedMemory(1), latch.try_clone())
+    var ready = Env(
+        PreparedMemory(1, 512), PreparedMemory(1, 512), latch.try_clone()
+    )
     var first: Bool
     var repeated: Bool
     try:
@@ -221,10 +223,10 @@ def verify_ordinary() raises:
 
 
 def verify_listener_refusal() raises:
-    var construction = PreparedMemory(2)
-    var flags = PreparedMemory(1)
+    var construction = PreparedMemory(2, 512)
+    var flags = PreparedMemory(1, 512)
     var environment = Env(
-        PreparedMemory(8, 1024), PreparedMemory(0), PreparedLatch(flags)
+        PreparedMemory(8, 1024), PreparedMemory(0, 512), PreparedLatch(flags)
     )
     var recipe = await_latch[Env, Int, refused](construction)
     var error_code = 0

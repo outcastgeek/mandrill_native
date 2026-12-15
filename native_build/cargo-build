@@ -11,6 +11,14 @@ zig_target=$7
 rustup_exe=$8
 toolchain=$9
 shift 9
+case "$target_dir" in
+    /*) ;;
+    *) target_dir="$PWD/$target_dir" ;;
+esac
+case "$support_dir" in
+    /*) ;;
+    *) support_dir="$PWD/$support_dir" ;;
+esac
 export ZIG_RUST_TARGET="$rust_target" ZIG_RUST_ZIG="$zig_exe"
 if [ -n "$zig_target" ]; then
     export ZIG_RUST_ZIG_TARGET="$zig_target"

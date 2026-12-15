@@ -22,7 +22,7 @@ def mutate(mut value: State) -> Int:
 
 
 def main() raises:
-    var memory = PreparedMemory(1)
+    var memory = PreparedMemory(1, 512)
     var admitted = AtomicRef[State].prepare(memory, State(17))
     var reference: AtomicRef[State]
     try:
