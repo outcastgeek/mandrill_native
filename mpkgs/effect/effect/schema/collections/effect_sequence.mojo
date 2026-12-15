@@ -284,11 +284,11 @@ def _admit[
                         .json_depth
                     )
         var input: Optional[R.Cursor] = None
-        var values: Optional[PreparedJsonArray[C.A]] = None
+        var values: Optional[PreparedJsonArray[C.A]]
         var assembly: Optional[R.WriteAdmission] = None
         var writer: Optional[JsonWriter] = None
         var errors: Optional[PreparedJsonArrayBuilder[SchemaIssue]] = None
-        var count = 0
+        var count: Int
         comptime if direction == 0:
             input = data.representation.read(
                 rebind_var[R.Encoded](capture.input.take()), policy

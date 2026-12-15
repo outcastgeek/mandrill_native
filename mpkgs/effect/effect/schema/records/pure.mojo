@@ -648,7 +648,7 @@ struct RecordCodec[F: RecordFields, K: def(var F.Values) -> F.Record](
         self, value: JsonValue, mut context: ParseContext
     ) raises SchemaIssue -> Self.A:
         context.visit()
-        var selected: Optional[ParseContext] = None
+        var selected: Optional[ParseContext]
         try:
             selected = context.try_clone()
         except error:
@@ -713,7 +713,7 @@ struct RecordCodec[F: RecordFields, K: def(var F.Values) -> F.Record](
         self, value: Self.A, mut context: ParseContext
     ) raises SchemaIssue -> JsonValue:
         context.visit()
-        var selected: Optional[ParseContext] = None
+        var selected: Optional[ParseContext]
         try:
             selected = context.try_clone()
         except error:
@@ -755,7 +755,7 @@ struct RecordCodec[F: RecordFields, K: def(var F.Values) -> F.Record](
     def validate_ref(
         self, value: Self.A, mut context: ParseContext
     ) raises SchemaIssue:
-        var selected: Optional[ParseContext] = None
+        var selected: Optional[ParseContext]
         try:
             selected = context.try_clone()
         except error:
@@ -811,7 +811,7 @@ struct RecordCodec[F: RecordFields, K: def(var F.Values) -> F.Record](
         try:
             _append(output, "{".as_bytes(), context)
             var first = True
-            var selected: Optional[ParseContext] = None
+            var selected: Optional[ParseContext]
             try:
                 selected = context.try_clone()
             except error:

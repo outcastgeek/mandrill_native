@@ -1,5 +1,6 @@
 """Checked lower-bound demand calculator delegating directly to untouched `crates/effect_otel`."""
 
+from effect import CACHE_LINE_ALIGNMENT
 from effect.core.capture import UnsafeAuditedCapture
 from .config import OtelCapacity, OtelSegmentBudget
 from .errors import OtelError
@@ -10,6 +11,22 @@ from .ffi import (
     assert_otel_c_abi_layouts,
     ffi_otel_query_demand,
 )
+
+
+def _proportional_aligned_extra(
+    surplus: Int,
+    min_sub_bytes: Int,
+    active_min_sum: Int,
+    alignment: Int,
+) -> Int:
+    """Compute overflow-safe proportional surplus share aligned down to `alignment`.
+    """
+    if min_sub_bytes <= 0 or active_min_sum <= 0 or surplus <= 0:
+        return 0
+    var share = Int(
+        (Int128(surplus) * Int128(min_sub_bytes)) // Int128(active_min_sum)
+    )
+    return (share // alignment) * alignment
 
 
 @fieldwise_init
@@ -59,6 +76,91 @@ struct OtelDemand(
         if budget.sub_partition_sum() > budget.total_segment_bytes:
             return OtelError.from_status(OtelError.MemoryBudget)
         return None
+
+    def to_budget_for_segment(
+        self,
+        total_segment_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
+    ) raises OtelError -> OtelSegmentBudget:
+        """Build a checked `OtelSegmentBudget` for a consumer-chosen segment size.
+
+        Strictly validates `alignment` (power of two `>= required_alignment`) and
+        `total_segment_bytes >= min_total_bytes` without silent clamps, preserves exact
+        `MemoryPlan` root control + alignment overhead (`min_total_bytes - active_min_sum`),
+        and distributes usable surplus proportionally across all 6 active sub-partitions
+        aligned down to `alignment`.
+        """
+        if (
+            alignment <= 0
+            or (alignment & (alignment - 1)) != 0
+            or self.required_alignment <= 0
+            or alignment < self.required_alignment
+            or self.min_total_bytes < 0
+            or self.min_signals_bytes < 0
+            or self.min_metrics_bytes < 0
+            or self.min_carriers_bytes < 0
+            or self.min_export_bytes < 0
+            or self.min_lifecycle_bytes < 0
+            or self.min_shutdown_bytes < 0
+        ):
+            raise OtelError.invalid()
+        if total_segment_bytes < self.min_total_bytes:
+            raise OtelError.from_status(OtelError.MemoryBudget)
+        var surplus = total_segment_bytes - self.min_total_bytes
+        var active_min_sum_128 = (
+            Int128(self.min_signals_bytes)
+            + Int128(self.min_metrics_bytes)
+            + Int128(self.min_carriers_bytes)
+            + Int128(self.min_export_bytes)
+            + Int128(self.min_lifecycle_bytes)
+            + Int128(self.min_shutdown_bytes)
+        )
+        if active_min_sum_128 > Int128(self.min_total_bytes):
+            raise OtelError.from_status(OtelError.MemoryBudget)
+        var active_min_sum = Int(active_min_sum_128)
+        var extra_signals = _proportional_aligned_extra(
+            surplus, self.min_signals_bytes, active_min_sum, alignment
+        )
+        var extra_metrics = _proportional_aligned_extra(
+            surplus, self.min_metrics_bytes, active_min_sum, alignment
+        )
+        var extra_carriers = _proportional_aligned_extra(
+            surplus, self.min_carriers_bytes, active_min_sum, alignment
+        )
+        var extra_export = _proportional_aligned_extra(
+            surplus, self.min_export_bytes, active_min_sum, alignment
+        )
+        var extra_lifecycle = _proportional_aligned_extra(
+            surplus, self.min_lifecycle_bytes, active_min_sum, alignment
+        )
+        var extra_shutdown = _proportional_aligned_extra(
+            surplus, self.min_shutdown_bytes, active_min_sum, alignment
+        )
+        var used_extra = (
+            extra_signals
+            + extra_metrics
+            + extra_carriers
+            + extra_export
+            + extra_lifecycle
+            + extra_shutdown
+        )
+        if used_extra > surplus:
+            raise OtelError.from_status(OtelError.MemoryBudget)
+        var budget = OtelSegmentBudget(
+            total_segment_bytes,
+            alignment,
+            self.min_signals_bytes + extra_signals,
+            self.min_metrics_bytes + extra_metrics,
+            self.min_carriers_bytes + extra_carriers,
+            self.min_export_bytes + extra_export,
+            self.min_lifecycle_bytes + extra_lifecycle,
+            self.min_shutdown_bytes + extra_shutdown,
+        )
+        if budget.sub_partition_sum() > total_segment_bytes:
+            raise OtelError.from_status(OtelError.MemoryBudget)
+        if case .some(err) = self.validate_budget(budget):
+            raise err
+        return budget
 
     def __eq__(self, other: Self) -> Bool:
         return (

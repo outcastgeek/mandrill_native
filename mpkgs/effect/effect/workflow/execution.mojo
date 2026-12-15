@@ -930,7 +930,7 @@ struct _WorkflowExecution[
             _ = checked^.take()
         except reason:
             return .failure(reason^)
-        var state, outcome = capture^
+        var _, outcome = capture^
         return .success(Self.Result.completed(outcome^))
 
     @staticmethod

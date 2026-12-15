@@ -1344,6 +1344,7 @@ def _produce_entry[
                 previous = cell[].produced.take()
             cell[].produced = outcome^
             cell[].produced_ready = False
+    _ = previous^
     _ = entry
 
 
@@ -1444,6 +1445,7 @@ def _complete_entry[
             accepted = True
             if cell[].produced:
                 discarded = cell[].produced.take()
+    _ = discarded^
     if accepted:
         _settle_entry(entry, owner, pending.take())
     _ = entry
@@ -1480,6 +1482,7 @@ def _complete_shared_failure[
             if cell[].produced:
                 discarded = cell[].produced.take()
             cell[].produced_ready = False
+    _ = discarded^
     if accepted:
         var retained: Optional[Cache[K, A, E]] = None
         try:

@@ -1,0 +1,10 @@
+.{
+    .name = .mojo_mer_build,
+    .fingerprint = 0x42c304465c49ec0a,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "mer", "native.mojo", "tests" },
+}

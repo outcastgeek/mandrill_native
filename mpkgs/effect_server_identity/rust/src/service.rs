@@ -67,6 +67,7 @@ use effect_server_identity::capabilities::{IdentityStores, Missing, NativeBacken
 use effect_server_identity::components::{
     BrowserComponents, NativeCookiePolicy, NativePrincipalPolicy, NativeRoleComponents,
     NativeUserComponents, PlainUserStore, PreparedIdentityCrypto, PreparedPasswordWork,
+    PrincipalComponents, SessionIssuance,
 };
 use effect_server_identity::definition::{
     IdentityComponents, IdentityDefinition, LoginInput, LoginOutcome, RegistrationInput,
@@ -107,7 +108,8 @@ use effect_server_identity::native::identity::store::{
     UserPhoneNumberStore, UserRoleStore, UserTwoFactorRecoveryCodeStore, UserTwoFactorStore,
 };
 use effect_server_identity::native::identity::ticket::{
-    CookieSameSite, CookieSessionManager, CookieSessionOptions,
+    AuthenticationProperties, AuthenticationTicket, CookieSameSite, CookieSessionManager,
+    CookieSessionOptions,
 };
 use effect_server_identity::native::identity::tokens::data_protection::DataProtectionKeyRing;
 use effect_server_identity::native::identity::tokens::{
@@ -119,7 +121,9 @@ use effect_server_identity::native::identity::validation::{
 use effect_server_identity::native::identity::{
     IdentityOptions, IdentityResult, PendingAuthentication, SignInSession,
 };
-use effect_server_identity::policies::{BrowserSelection, IdentityPolicies, TokenSelection};
+use effect_server_identity::policies::{
+    BrowserSelection, IdentityPolicies, PrincipalSelection, TicketSelection, TokenSelection,
+};
 use effect_server_identity::services::{
     AccountSnapshot, AccountSnapshots, ConsentStore, DurableRequests, RequestDomain,
     StoredSessions, VersionedDocument,
@@ -545,7 +549,7 @@ pub type BridgeDefinition<B, Ac, Se, Ke, Co, De, No, Jo> = IdentityDefinition<
     BridgeErrorMap,
 >;
 
-type MemoryBridgeDefinition = BridgeDefinition<
+pub(crate) type MemoryBridgeDefinition = BridgeDefinition<
     MemoryNativeBackend,
     MemoryAccountSnapshots,
     MemorySessionStore,
@@ -557,7 +561,7 @@ type MemoryBridgeDefinition = BridgeDefinition<
 >;
 
 #[cfg(feature = "sqlx-turso")]
-type SqlxBridgeDefinition = BridgeDefinition<
+pub(crate) type SqlxBridgeDefinition = BridgeDefinition<
     SqlxIdentityStore,
     AtomicAccounts,
     SessionRepository<RotatingTicketFormat>,
@@ -1267,6 +1271,209 @@ where
     Ok(LoginOutcome::Rejected(Arc::new(session)))
 }
 
+/// Tuple payload matching `IdentityDefinition::store_session` for compiler-derived frame sizing.
+type StoreSessionWitnessInput<B, Ac, Se, Ke, Co, De, No, Jo> = (
+    Arc<BridgeStores<B, Ac, Se, Ke, Co, De, No, Jo>>,
+    LoginOutcome,
+    Uuid,
+);
+
+/// Exact workflow witness for `IdentityDefinition::store_session` (`invoke_non_password_once`
+/// over `(Arc<BridgeStores>, LoginOutcome, Uuid)` including `session_ticket` and `StoredSessions::store`).
+async fn witness_store_session_workflow<B, Ac, Se, Ke, Co, De, No, Jo>(
+    native: CombinedNativeManager<B>,
+    (bundle, outcome, id): StoreSessionWitnessInput<B, Ac, Se, Ke, Co, De, No, Jo>,
+    authority: IdentityAuthority<B>,
+    policies: Arc<BridgePolicies>,
+) -> Result<Uuid, IdentityError>
+where
+    B: NativeBackend
+        + BrowserContextStore
+        + UserClaimStore
+        + UserRoleStore
+        + UserTwoFactorStore
+        + UserAuthenticatorKeyStore
+        + UserLockoutStore
+        + UserEmailStore
+        + UserPhoneNumberStore
+        + QueryableRoleStore,
+    Ac: AccountSnapshots + 'static,
+    Se: StoredSessions + 'static,
+    Ke: Send + Sync + 'static,
+    Co: ConsentStore<Document = Vec<u8>> + 'static,
+    De: DurableRequests<Request = Vec<u8>> + 'static,
+    No: DurableRequests<Request = Vec<u8>> + 'static,
+    Jo: DurableRequests<Request = Vec<u8>> + 'static,
+    CombinedNativeManager<B>: SignInService,
+    <CombinedNativeManager<B> as SignInService>::UserManager: UserLifecycleManager,
+    NativePrincipalPolicy:
+        PrincipalComponents<<CombinedNativeManager<B> as SignInService>::UserManager>,
+{
+    let LoginOutcome::Completed { session, actor, .. } = outcome else {
+        return Err(IdentityError::Unauthorized);
+    };
+    let user = native
+        .user_manager()
+        .find_by_id(&actor.user_id())
+        .await
+        .map_err(IdentityError::Native)?
+        .ok_or(IdentityError::Unauthorized)?;
+    let original = session.ticket().ok_or(IdentityError::Unauthorized)?;
+    let principal = policies.principal_policy()?;
+    let settings = policies.ticket_service()?;
+    let claims = principal
+        .create(native.user_manager(), &user)
+        .await
+        .map_err(IdentityError::Native)?;
+    let issued = authority.clock().now();
+    let expires = issued
+        .checked_add(settings.lifetime())
+        .ok_or(IdentityError::Configuration("session expiry overflow"))?;
+    let ticket = AuthenticationTicket::with_scheme(claims, original.authentication_scheme())
+        .with_properties(
+            AuthenticationProperties::new()
+                .with_issued_utc(issued)
+                .with_expires_utc(expires)
+                .with_is_persistent(original.properties().is_persistent())
+                .with_allow_refresh(settings.allow_refresh()),
+        );
+    authority.revalidate(&actor).await?;
+    bundle
+        .sessions()?
+        .store(
+            user.id(),
+            id,
+            ticket
+                .properties()
+                .expires_utc()
+                .ok_or(IdentityError::Configuration("stored session expiry"))?,
+            &ticket,
+        )
+        .await
+}
+
+/// Decision closure payload matching `mutate_role_claim_effect` / `mutate_account_role_effect`.
+type BridgeDecisionPayload = (
+    Arc<str>,
+    Arc<str>,
+    PermissionOperation,
+    Uuid,
+    OffsetDateTime,
+    PermissionTarget,
+);
+
+/// Tuple payload matching `IdentityDefinition::administer_role` (`add_role_claim`).
+type AdministerRoleClaimInput = (
+    RoleGrant,
+    PermissionOperation,
+    IdentityClaim,
+    BridgeDecisionPayload,
+);
+
+/// Tuple payload matching `IdentityDefinition::administer_account_non_password` (`add_account_to_role`).
+type AdministerAccountRoleInput = (
+    PermissionGrant,
+    PermissionOperation,
+    Arc<str>,
+    Arc<str>,
+    UserId,
+    String,
+    BridgeDecisionPayload,
+);
+
+/// Tuple payload matching `IdentityDefinition::deliver` (`DurableRequests::accept`).
+type DeliverWitnessInput<B, Ac, Se, Ke, Co, De, No, Jo> = (
+    Arc<BridgeStores<B, Ac, Se, Ke, Co, De, No, Jo>>,
+    SelfGrant,
+    Uuid,
+    Option<OffsetDateTime>,
+    Vec<u8>,
+);
+
+/// Exact workflow witness for `IdentityDefinition::add_role_claim` (`administer_role`).
+async fn witness_administer_role_claim_workflow<B>(
+    native: CombinedNativeManager<B>,
+    (grant, op_kind, claim, dec): AdministerRoleClaimInput,
+    authority: IdentityAuthority<B>,
+    _policies: Arc<BridgePolicies>,
+) -> Result<(), IdentityError>
+where
+    B: NativeBackend + RoleClaimStore,
+    CombinedNativeManager<B>: RoleClaimManager,
+{
+    let (action, resource, op, rev, exp, target) = dec;
+    let role = authority
+        .revalidate_role(&grant, &op_kind, move |_actor, a, r| {
+            let ok = a == action && r == resource;
+            let op_c = op.clone();
+            let target_c = target.clone();
+            async move { Ok(make_decision(ok, rev, exp, target_c, op_c)) }
+        })
+        .await?;
+    let _ = native.add_claim(&role, claim).await;
+    Ok(())
+}
+
+/// Exact workflow witness for `IdentityDefinition::add_account_to_role` (`administer_account_non_password`).
+async fn witness_administer_account_role_workflow<B>(
+    native: CombinedNativeManager<B>,
+    (grant, op_kind, req_action, req_resource, target_user, role_name, dec): AdministerAccountRoleInput,
+    authority: IdentityAuthority<B>,
+    _policies: Arc<BridgePolicies>,
+) -> Result<(), IdentityError>
+where
+    B: NativeBackend + UserRoleStore,
+    CombinedNativeManager<B>: SignInService,
+    <CombinedNativeManager<B> as SignInService>::UserManager:
+        UserLifecycleManager + UserRoleManager,
+{
+    let (action, resource, op, rev, exp, target) = dec;
+    let _ = authority
+        .revalidate_permission(&grant, &req_action, &req_resource, move |_actor, a, r| {
+            let ok = a == action && r == resource;
+            let op_c = op.clone();
+            let target_c = target.clone();
+            async move { Ok(make_decision(ok, rev, exp, target_c, op_c)) }
+        })
+        .await?;
+    if grant.operation() != &op_kind {
+        return Err(IdentityError::Unauthorized);
+    }
+    let user = native
+        .user_manager()
+        .find_by_id(&target_user)
+        .await
+        .map_err(IdentityError::Native)?
+        .ok_or(IdentityError::Unauthorized)?;
+    let _ = native.user_manager().add_to_role(&user, &role_name).await;
+    Ok(())
+}
+
+/// Exact workflow witness for `IdentityDefinition::deliver` (`DurableRequests::accept`).
+async fn witness_deliver_workflow<B, Ac, Se, Ke, Co, De, No, Jo>(
+    _native: CombinedNativeManager<B>,
+    (bundle, grant, id, expires_at, payload): DeliverWitnessInput<B, Ac, Se, Ke, Co, De, No, Jo>,
+    authority: IdentityAuthority<B>,
+    _policies: Arc<BridgePolicies>,
+) -> Result<Uuid, IdentityError>
+where
+    B: NativeBackend,
+    Ac: AccountSnapshots + 'static,
+    Se: StoredSessions + 'static,
+    Ke: Send + Sync + 'static,
+    Co: ConsentStore<Document = Vec<u8>> + 'static,
+    De: DurableRequests<Request = Vec<u8>> + 'static,
+    No: DurableRequests<Request = Vec<u8>> + 'static,
+    Jo: DurableRequests<Request = Vec<u8>> + 'static,
+{
+    let user = authority.revalidate(&grant).await?;
+    let accepted = bundle
+        .delivery()?
+        .accept(user.id(), id, expires_at, payload)
+        .await?;
+    Ok(accepted.revision)
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_rotate_memory_keyring(
     (keys, xml, expected_revision): (MemoryKeyStore, String, Option<Uuid>),
@@ -1468,6 +1675,37 @@ where
     >()
 }
 
+fn invoke_non_password_once_demand_for<B, Ac, Se, Ke, Co, De, No, Jo, I, A, R, F, Fut>(
+    _: &F,
+) -> Result<IdentityOperationDemand, MemoryError>
+where
+    B: NativeBackend,
+    Ac: Send + Sync + 'static,
+    Se: Send + Sync + 'static,
+    Ke: Send + Sync + 'static,
+    Co: Send + Sync + 'static,
+    De: Send + Sync + 'static,
+    No: Send + Sync + 'static,
+    Jo: Send + Sync + 'static,
+    I: Send + 'static,
+    A: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Fn(CombinedNativeManager<B>, I, IdentityAuthority<B>, Arc<BridgePolicies>) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: Future<Output = Result<A, IdentityError>> + Send + 'static,
+{
+    BridgeDefinition::<B, Ac, Se, Ke, Co, De, No, Jo>::invoke_non_password_once_frame_demand::<
+        I,
+        A,
+        IdentityStatusOrError,
+        R,
+        F,
+        Fut,
+    >()
+}
+
 fn invoke_once_demand_for<B, Ac, Se, Ke, Co, De, No, Jo, I, A, R, F, Fut>(
     _: &F,
 ) -> Result<IdentityOperationDemand, MemoryError>
@@ -1545,13 +1783,14 @@ where
     )
 }
 
-fn stack_custom_operation_demand<B, Ac, Se, Ke, Co, De, No, Jo>()
+fn stack_custom_workflow_witness_demand<B, Ac, Se, Ke, Co, De, No, Jo>()
 -> Result<IdentityOperationDemand, MemoryError>
 where
     B: NativeBackend
         + BrowserContextStore
         + UserClaimStore
         + UserRoleStore
+        + RoleClaimStore
         + UserTwoFactorStore
         + UserAuthenticatorKeyStore
         + UserLockoutStore
@@ -1566,10 +1805,22 @@ where
     No: DurableRequests<Request = Vec<u8>> + 'static,
     Jo: DurableRequests<Request = Vec<u8>> + 'static,
 {
-    invoke_scoped_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
-        &run_authenticate_bearer::<B>,
-    )?
-    .union(invoke_scoped_demand_for::<
+    let d1 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_register_workflow::<B>,
+    )?;
+    let d2 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_login_workflow::<B>,
+    )?;
+    let d3 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_change_password_workflow::<B>,
+    )?;
+    let d4 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_assign_role_workflow::<B>,
+    )?;
+    let d5 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_two_factor_login_workflow::<B>,
+    )?;
+    let d6 = invoke_non_password_once_demand_for::<
         B,
         Ac,
         Se,
@@ -1583,8 +1834,8 @@ where
         IdentityEffectEnv,
         _,
         _,
-    >(&run_validate_antiforgery::<B>)?)?
-    .union(invoke_scoped_demand_for::<
+    >(&witness_store_session_workflow::<B, Ac, Se, Ke, Co, De, No, Jo>)?;
+    let d7 = invoke_non_password_once_demand_for::<
         B,
         Ac,
         Se,
@@ -1598,8 +1849,8 @@ where
         IdentityEffectEnv,
         _,
         _,
-    >(&run_authorize_permission::<B>)?)?
-    .union(invoke_once_demand_for::<
+    >(&witness_administer_role_claim_workflow::<B>)?;
+    let d8 = invoke_non_password_once_demand_for::<
         B,
         Ac,
         Se,
@@ -1613,8 +1864,8 @@ where
         IdentityEffectEnv,
         _,
         _,
-    >(&run_mutate_user_claim::<B>)?)?
-    .union(invoke_once_demand_for::<
+    >(&witness_administer_account_role_workflow::<B>)?;
+    let d9 = invoke_non_password_once_demand_for::<
         B,
         Ac,
         Se,
@@ -1628,82 +1879,59 @@ where
         IdentityEffectEnv,
         _,
         _,
-    >(&run_update_security_stamp::<B>)?)?
-    .union(invoke_once_demand_for::<
-        B,
-        Ac,
-        Se,
-        Ke,
-        Co,
-        De,
-        No,
-        Jo,
-        _,
-        _,
-        IdentityEffectEnv,
-        _,
-        _,
-    >(&witness_register_workflow::<B>)?)?
-    .union(invoke_once_demand_for::<
-        B,
-        Ac,
-        Se,
-        Ke,
-        Co,
-        De,
-        No,
-        Jo,
-        _,
-        _,
-        IdentityEffectEnv,
-        _,
-        _,
-    >(&witness_login_workflow::<B>)?)?
-    .union(invoke_once_demand_for::<
-        B,
-        Ac,
-        Se,
-        Ke,
-        Co,
-        De,
-        No,
-        Jo,
-        _,
-        _,
-        IdentityEffectEnv,
-        _,
-        _,
-    >(&witness_change_password_workflow::<B>)?)?
-    .union(invoke_once_demand_for::<
-        B,
-        Ac,
-        Se,
-        Ke,
-        Co,
-        De,
-        No,
-        Jo,
-        _,
-        _,
-        IdentityEffectEnv,
-        _,
-        _,
-    >(&witness_assign_role_workflow::<B>)?)?
-    .union(invoke_once_demand_for::<
-        B,
-        Ac,
-        Se,
-        Ke,
-        Co,
-        De,
-        No,
-        Jo,
-        _,
-        _,
-        IdentityEffectEnv,
-        _,
-        _,
-    >(&witness_two_factor_login_workflow::<B>)?)
+    >(&witness_deliver_workflow::<B, Ac, Se, Ke, Co, De, No, Jo>)?;
+    d1.union(d2)?
+        .union(d3)?
+        .union(d4)?
+        .union(d5)?
+        .union(d6)?
+        .union(d7)?
+        .union(d8)?
+        .union(d9)
+}
+
+fn stack_custom_operation_demand<B, Ac, Se, Ke, Co, De, No, Jo>()
+-> Result<IdentityOperationDemand, MemoryError>
+where
+    B: NativeBackend
+        + BrowserContextStore
+        + UserClaimStore
+        + UserRoleStore
+        + RoleClaimStore
+        + UserTwoFactorStore
+        + UserAuthenticatorKeyStore
+        + UserLockoutStore
+        + UserEmailStore
+        + UserPhoneNumberStore
+        + QueryableRoleStore,
+    Ac: AccountSnapshots + 'static,
+    Se: StoredSessions + 'static,
+    Ke: Send + Sync + 'static,
+    Co: ConsentStore<Document = Vec<u8>> + 'static,
+    De: DurableRequests<Request = Vec<u8>> + 'static,
+    No: DurableRequests<Request = Vec<u8>> + 'static,
+    Jo: DurableRequests<Request = Vec<u8>> + 'static,
+{
+    let d1 =
+        invoke_scoped_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+            &run_authenticate_bearer::<B>,
+        )?;
+    let d2 =
+        invoke_scoped_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+            &run_validate_antiforgery::<B>,
+        )?;
+    let d3 =
+        invoke_scoped_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+            &run_authorize_permission::<B>,
+        )?;
+    let d4 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &run_mutate_user_claim::<B>,
+    )?;
+    let d5 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &run_update_security_stamp::<B>,
+    )?;
+    let d6 = stack_custom_workflow_witness_demand::<B, Ac, Se, Ke, Co, De, No, Jo>()?;
+    d1.union(d2)?.union(d3)?.union(d4)?.union(d5)?.union(d6)
 }
 
 fn memory_keyring_operation_demand() -> Result<IdentityOperationDemand, MemoryError> {
@@ -1888,6 +2116,14 @@ fn identity_work_payload_layout() -> Result<Layout, MemoryError> {
 fn bridge_wrapper_recipe_layout() -> Result<Layout, MemoryError> {
     type AsgiStageArc =
         Arc<dyn Fn(Request) -> Effect<bool, IdentityStatusOrError, AsgiBridgeEnv> + Send + Sync>;
+    type AsgiAuthzStageArc = Arc<
+        dyn Fn(
+                Request,
+                RoleClaimAuthorizationPolicy,
+            ) -> Effect<(), IdentityStatusOrError, AsgiBridgeEnv>
+            + Send
+            + Sync,
+    >;
     let base = [
         try_sync_once_recipe_layout::<
             (EffectServices, u64, String, String, u8, [u8; 16], u8),
@@ -1915,6 +2151,26 @@ fn bridge_wrapper_recipe_layout() -> Result<Layout, MemoryError> {
         try_sync_once_recipe_layout::<(EffectServices, AccountView, String), IdentityStatusOrError>(
         ),
         try_sync_once_recipe_layout::<Result<(), AsgiBridgeError>, AsgiBridgeError>(),
+        composition_recipe_layout::<
+            (LoginOutcome, SelfGrant),
+            IdentityStatusOrError,
+            IdentityEffectEnv,
+            (MemoryBridgeDefinition, EffectServices, Uuid),
+        >(),
+        composition_recipe_layout::<
+            (
+                RoleGrant,
+                RoleId,
+                Arc<str>,
+                Arc<str>,
+                Uuid,
+                OffsetDateTime,
+                IdentityClaim,
+            ),
+            IdentityStatusOrError,
+            IdentityEffectEnv,
+            (MemoryBridgeDefinition, EffectServices, bool),
+        >(),
         composition_recipe_layout::<
             (
                 SelfGrant,
@@ -1968,12 +2224,45 @@ fn bridge_wrapper_recipe_layout() -> Result<Layout, MemoryError> {
                 bool,
             ),
         >(),
+        composition_recipe_layout::<
+            (),
+            AsgiBridgeError,
+            AsgiBridgeEnv,
+            (
+                EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
+                Request,
+                AsgiAuthzStageArc,
+                Arc<()>,
+                RoleClaimAuthorizationPolicy,
+                bool,
+            ),
+        >(),
     ];
     let combined = combine_layouts(&base)?;
     #[cfg(feature = "sqlx-turso")]
     {
         let sqlx_extra = [
             combined,
+            composition_recipe_layout::<
+                (LoginOutcome, SelfGrant),
+                IdentityStatusOrError,
+                IdentityEffectEnv,
+                (SqlxBridgeDefinition, EffectServices, Uuid),
+            >(),
+            composition_recipe_layout::<
+                (
+                    RoleGrant,
+                    RoleId,
+                    Arc<str>,
+                    Arc<str>,
+                    Uuid,
+                    OffsetDateTime,
+                    IdentityClaim,
+                ),
+                IdentityStatusOrError,
+                IdentityEffectEnv,
+                (SqlxBridgeDefinition, EffectServices, bool),
+            >(),
             composition_recipe_layout::<
                 (
                     SelfGrant,
@@ -2010,6 +2299,34 @@ fn bridge_wrapper_recipe_layout() -> Result<Layout, MemoryError> {
     {
         Ok(combined)
     }
+}
+
+/// Exact combined `IdentityDefinition::authorization_stage_demand` and `cookie_stage_demand`
+/// across all enabled bridge backends (used by D19 `endpoints_bridge` demand calculation).
+///
+/// # Errors
+/// Propagates `MemoryError` if any stage layout cannot be represented.
+pub(crate) fn authorization_and_cookie_stage_demand() -> Result<IdentityOperationDemand, MemoryError>
+{
+    let demand =
+        MemoryBridgeDefinition::cookie_stage_demand::<IdentityStatusOrError, AsgiBridgeEnv>()?
+            .union(MemoryBridgeDefinition::authorization_stage_demand::<
+                IdentityStatusOrError,
+                AsgiBridgeEnv,
+                RoleClaimAuthorizationPolicy,
+            >()?)?;
+    #[cfg(feature = "sqlx-turso")]
+    let demand = demand
+        .union(SqlxBridgeDefinition::cookie_stage_demand::<
+            IdentityStatusOrError,
+            AsgiBridgeEnv,
+        >()?)?
+        .union(SqlxBridgeDefinition::authorization_stage_demand::<
+            IdentityStatusOrError,
+            AsgiBridgeEnv,
+            RoleClaimAuthorizationPolicy,
+        >()?)?;
+    Ok(demand)
 }
 
 /// Exact fresh-partition demand for `IdentityDefinition::new_prepared` across enabled backends.
@@ -2051,7 +2368,7 @@ pub(crate) fn definition_prepared_demand() -> Result<PartitionDemand, MemoryErro
 /// # Errors
 /// Propagates `MemoryError` if any layout or frame count overflows.
 pub(crate) fn bridge_operation_demand() -> Result<IdentityOperationDemand, MemoryError> {
-    let mut asgi_demand = stack_asgi_stage_demand::<
+    let asgi_demand = stack_asgi_stage_demand::<
         MemoryNativeBackend,
         MemoryAccountSnapshots,
         MemorySessionStore,
@@ -2061,7 +2378,7 @@ pub(crate) fn bridge_operation_demand() -> Result<IdentityOperationDemand, Memor
         MemoryRequestStore,
         MemoryRequestStore,
     >()?;
-    let mut custom_demand = stack_custom_operation_demand::<
+    let custom_demand = stack_custom_operation_demand::<
         MemoryNativeBackend,
         MemoryAccountSnapshots,
         MemorySessionStore,
@@ -2074,11 +2391,13 @@ pub(crate) fn bridge_operation_demand() -> Result<IdentityOperationDemand, Memor
     .union(memory_keyring_operation_demand()?)?;
 
     #[cfg(feature = "sqlx-turso")]
-    {
+    let (asgi_demand, custom_demand) = {
         let (sqlx_asgi, sqlx_custom) = sqlx_backend_operation_demand()?;
-        asgi_demand = asgi_demand.union(sqlx_asgi)?;
-        custom_demand = custom_demand.union(sqlx_custom)?;
-    }
+        (
+            asgi_demand.union(sqlx_asgi)?,
+            custom_demand.union(sqlx_custom)?,
+        )
+    };
 
     let collect_demand = antiforgery_collect_demand()?;
     let wrapper_recipe = bridge_wrapper_recipe_layout()?;
@@ -8237,17 +8556,16 @@ impl IdentityBridgeHandle {
             .map_err(|e| IdentityStatus::from_identity_error(&e).0)?;
         let components = build_combined_components(&config, Arc::clone(&crypto))
             .map_err(|e| IdentityStatus::from_identity_error(&e).0)?;
-        let grant_policy = GrantPolicy {
-            self_lifetime: time::Duration::seconds(config.self_lifetime_secs),
-            recent_lifetime: time::Duration::seconds(config.recent_lifetime_secs),
-        };
         let def_admission = admission.try_clone().map_err(IdentityStatus::from_memory)?;
         let def_recipes = recipes.try_clone().map_err(IdentityStatus::from_memory)?;
         let definition = build_bridge_definition(
             stores,
             components,
             policy_parts,
-            grant_policy,
+            GrantPolicy {
+                self_lifetime: time::Duration::seconds(config.self_lifetime_secs),
+                recent_lifetime: time::Duration::seconds(config.recent_lifetime_secs),
+            },
             &memory,
             def_admission,
             def_recipes,
@@ -8366,17 +8684,16 @@ impl IdentityBridgeHandle {
             .map_err(|e| IdentityStatus::from_identity_error(&e).0)?;
         let components = build_combined_components(&config, Arc::clone(&crypto))
             .map_err(|e| IdentityStatus::from_identity_error(&e).0)?;
-        let grant_policy = GrantPolicy {
-            self_lifetime: time::Duration::seconds(config.self_lifetime_secs),
-            recent_lifetime: time::Duration::seconds(config.recent_lifetime_secs),
-        };
         let def_admission = admission.try_clone().map_err(IdentityStatus::from_memory)?;
         let def_recipes = recipes.try_clone().map_err(IdentityStatus::from_memory)?;
         let definition = build_bridge_definition(
             stores,
             components,
             policy_parts,
-            grant_policy,
+            GrantPolicy {
+                self_lifetime: time::Duration::seconds(config.self_lifetime_secs),
+                recent_lifetime: time::Duration::seconds(config.recent_lifetime_secs),
+            },
             &memory,
             def_admission,
             def_recipes,

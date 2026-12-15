@@ -227,14 +227,14 @@ __extension PreparedClusterClient:
             payload = store.reserve_prepared_payload()
             check_frame_storage(payload.capacity(), self.policy)
         except error:
-            raise PreparedClusterClientError.memory(error^)
+            raise PreparedClusterClientError.memory(error)
         var encoder: PreparedRpcEncoder
         try:
             encoder = self.wire.reserve_encode(
                 self.policy, self.operation.value().limits()
             )
         except error:
-            raise PreparedClusterClientError.memory(error^)
+            raise PreparedClusterClientError.memory(error)
         var header = PreparedRpcHeader[origin_of(self, input.call[])](
             self.operation.value().spec().id.as_str(),
             self.operation.value().spec().version,
@@ -252,7 +252,7 @@ __extension PreparedClusterClient:
             encoder^.encode(header, metadata, payload.buffer_mut(), write^)
         except error:
             raise _wire(error^, True)
-        var address, request, unused_request, unused_call, key, accepted_at, policy = (
+        var address, request, _, _, key, accepted_at, policy = (
             input^.into_parts()
         )
         var accepted = PreparedAcceptedRequest[_ErasedIdentity](
@@ -265,7 +265,7 @@ __extension PreparedClusterClient:
             policy,
         )
         try:
-            return store.accept_prepared_now(accepted^, payload^)
+            return store.accept_prepared_now(accepted, payload^)
         except error:
             raise _store(error^)
 
@@ -289,7 +289,7 @@ __extension PreparedClusterClient:
                 self.policy, self.operation.value().limits()
             )
         except error:
-            raise PreparedClusterClientError.memory(error^)
+            raise PreparedClusterClientError.memory(error)
         var observed: PreparedClusterObservation[chunks]
         try:
             observed = store.observe_prepared_now(

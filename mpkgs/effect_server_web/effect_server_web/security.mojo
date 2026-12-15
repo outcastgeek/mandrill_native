@@ -17,6 +17,7 @@ from effect import MemoryError, PreparedMemory, RegionAllocator, SharedSlot
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import EXT_WEB_FORWARDED, EXT_WEB_NONCE, AsgiExtensions, AsgiScope
 from .demand import (
+    WebAuthAdmissionConfig,
     WebCapacities,
     WebMemoryReport,
     WebSegmentBudget,
@@ -60,10 +61,14 @@ from .ffi import (
     CWebMemoryReport,
     CWebSecurityConfig,
     CWebSlice,
+    WEB_ERR_STATUS_MEMORY_TOO_LARGE,
+    WEB_HEX_NONCE_BYTES,
     WEB_OK,
     assert_web_c_abi_layouts,
+    ffi_web_csp_prepared_header_bytes,
     ffi_web_ensure_otel_backend,
     ffi_web_install_asgi_hook,
+    ffi_web_install_asgi_hook_with_runtime,
     ffi_web_memory_report,
     ffi_web_runtime_create,
     ffi_web_runtime_destroy,
@@ -551,6 +556,7 @@ struct WebSecurityConfig(Copyable, Movable, UnsafeAuditedCapture):
     var hsts_preload: Bool
 
     var custom_headers: List[WebHeaderEntry]
+    var auth_admission: WebAuthAdmissionConfig
 
     @staticmethod
     def audit_capture():
@@ -593,6 +599,7 @@ struct WebSecurityConfig(Copyable, Movable, UnsafeAuditedCapture):
         self.hsts_include_subdomains = False
         self.hsts_preload = False
         self.custom_headers = List[WebHeaderEntry]()
+        self.auth_admission = WebAuthAdmissionConfig.disabled()
 
     def __init__(out self, *, copy: Self):
         self.static_enabled = copy.static_enabled
@@ -635,6 +642,7 @@ struct WebSecurityConfig(Copyable, Movable, UnsafeAuditedCapture):
         self.hsts_include_subdomains = copy.hsts_include_subdomains
         self.hsts_preload = copy.hsts_preload
         self.custom_headers = copy.custom_headers.copy()
+        self.auth_admission = copy.auth_admission
 
     def with_static_assets(
         mut self,
@@ -743,6 +751,32 @@ struct WebSecurityConfig(Copyable, Movable, UnsafeAuditedCapture):
     def add_custom_header(mut self, var name: String, var value: String):
         self.custom_headers.append(WebHeaderEntry(name^, value^))
 
+    def with_auth_admission(
+        mut self,
+        auth_max_in_flight: UInt32,
+        auth_queue_limit: UInt32 = UInt32(0),
+    ):
+        """Configure regional `PreparedProviderAdmission` (and optional bounded waiter queue)
+        bounding `authentication`, `authorization`, and `antiforgery` security stages.
+        """
+        self.auth_admission = WebAuthAdmissionConfig(
+            auth_max_in_flight, auth_queue_limit
+        )
+
+    def with_auth_admission_config(mut self, config: WebAuthAdmissionConfig):
+        """Assign an explicit `WebAuthAdmissionConfig`."""
+        self.auth_admission = config
+
+    def prepared_csp_header_bytes(
+        self, nonce_bytes: Int = WEB_HEX_NONCE_BYTES
+    ) raises WebError -> Int:
+        """Query exact rendered CSP header byte length via untouched Rust
+        `Csp::prepared_header_bytes(nonce_bytes)` (returns `0` when CSP is disabled).
+        """
+        if not self.csp_enabled:
+            return 0
+        return query_csp_header_bytes(self.csp_directives, nonce_bytes)
+
 
 struct WebAsgiHook(Copyable, Movable, UnsafeAuditedCapture):
     """Composable `AsgiExtensionHook` wrapper for `WebSecurityConfig`."""
@@ -766,7 +800,7 @@ struct WebAsgiHook(Copyable, Movable, UnsafeAuditedCapture):
         self, runtime: WebRuntimeHandle, extensions: AsgiExtensions
     ) raises WebError:
         ensure_web_otel_backend(runtime, extensions)
-        install_web_hook(extensions, self.config)
+        install_web_hook_with_runtime(runtime, extensions, self.config)
 
 
 def ensure_web_otel_backend(
@@ -789,11 +823,120 @@ def _slices_from_strings(items: List[String]) -> List[CWebSlice]:
     return out^
 
 
-def install_web_hook(
-    extensions: AsgiExtensions, config: WebSecurityConfig
-) raises WebError:
-    """Install `WebAsgiHook` onto `AsgiExtensions` (Tower layers + pre-routing + universal `after_response`).
+def query_csp_header_bytes(
+    directives: List[WebCspDirectiveConfig],
+    nonce_bytes: Int = WEB_HEX_NONCE_BYTES,
+) raises WebError -> Int:
+    """Query exact rendered CSP header byte length via untouched Rust
+    `Csp::prepared_header_bytes(nonce_bytes)` (zero magic numbers, zero silent clamps).
     """
+    assert_web_c_abi_layouts()
+    if nonce_bytes < 0:
+        raise WebError.configuration(
+            String("CSP nonce_bytes cannot be negative")
+        )
+    var total_sources = 0
+    for i in range(len(directives)):
+        total_sources += len(directives[i].sources)
+    var flat_sources = List[CWebCspSource](capacity=total_sources)
+    var dir_offsets = List[Int](capacity=len(directives))
+    for i in range(len(directives)):
+        dir_offsets.append(len(flat_sources))
+        var m = len(directives[i].sources)
+        for j in range(m):
+            flat_sources.append(
+                CWebCspSource(
+                    CWebSlice.from_span(
+                        directives[i].sources[j].value.as_bytes()
+                    ),
+                    directives[i].sources[j].kind,
+                    UInt8(0),
+                    UInt8(0),
+                    UInt8(0),
+                    UInt8(0),
+                    UInt8(0),
+                    UInt8(0),
+                    UInt8(0),
+                )
+            )
+    var c_dirs = List[CWebCspDirective](capacity=len(directives))
+    for i in range(len(directives)):
+        var cnt = len(directives[i].sources)
+        var src_ptr = c_size_t(0)
+        if cnt > 0:
+            src_ptr = c_size_t(
+                Int(flat_sources.unsafe_ptr().unsafe_offset(dir_offsets[i]))
+            )
+        c_dirs.append(
+            CWebCspDirective(
+                src_ptr,
+                c_size_t(cnt),
+                directives[i].directive_id,
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+            )
+        )
+    var dirs_ptr = c_size_t(0)
+    if len(c_dirs) > 0:
+        dirs_ptr = c_size_t(Int(c_dirs.unsafe_ptr()))
+    var out_bytes = c_size_t(0)
+    var st = ffi_web_csp_prepared_header_bytes(
+        dirs_ptr, c_size_t(len(c_dirs)), c_size_t(nonce_bytes), out_bytes
+    )
+    _ = c_dirs^
+    _ = flat_sources^
+    _ = dir_offsets^
+    if st != WEB_OK:
+        raise WebError.from_status(st)
+    return Int(out_bytes)
+
+
+def validate_csp_response_header_sizing(
+    config: WebSecurityConfig,
+    response_header_buffers: Int,
+    response_header_bytes: Int,
+    nonce_bytes: Int = WEB_HEX_NONCE_BYTES,
+) raises WebError -> Int:
+    """Validate consumer `AsgiExtensions.enable_endpoint_byte_pools` response-header pool sizing
+    against exact `Csp::prepared_header_bytes` (zero magic numbers, zero silent clamps).
+
+    Returns exact required CSP header bytes (or `0` when CSP is disabled).
+    """
+    if response_header_buffers < 0 or response_header_bytes < 0:
+        raise WebError.configuration(
+            String(
+                "response_header_buffers and response_header_bytes cannot be"
+                " negative"
+            )
+        )
+    if (response_header_buffers == 0) != (response_header_bytes == 0):
+        raise WebError.configuration(
+            String(
+                "response_header_buffers and response_header_bytes must both be"
+                " zero or both positive"
+            )
+        )
+    var required = config.prepared_csp_header_bytes(nonce_bytes)
+    if (
+        response_header_buffers > 0
+        and required > 0
+        and response_header_bytes < required
+    ):
+        raise WebError.from_status(WEB_ERR_STATUS_MEMORY_TOO_LARGE)
+    return required
+
+
+def _install_web_hook_impl(
+    runtime_handle: c_size_t,
+    use_runtime: Bool,
+    extensions: AsgiExtensions,
+    config: WebSecurityConfig,
+) raises WebError:
     assert_web_c_abi_layouts()
     if (
         config.body_limit_bytes < 0
@@ -955,8 +1098,15 @@ def install_web_hook(
         1
     ) if config.hsts_include_subdomains else UInt8(0)
     raw.hsts_preload = UInt8(1) if config.hsts_preload else UInt8(0)
+    raw.auth_admission = config.auth_admission.to_c()
 
-    var st = ffi_web_install_asgi_hook(extensions.raw_handle(), raw)
+    var st: Int32
+    if use_runtime:
+        st = ffi_web_install_asgi_hook_with_runtime(
+            runtime_handle, extensions.raw_handle(), raw
+        )
+    else:
+        st = ffi_web_install_asgi_hook(extensions.raw_handle(), raw)
     # Keep backing lists alive strictly across the FFI call.
     _ = cors_origins_c^
     _ = cors_methods_c^
@@ -970,6 +1120,28 @@ def install_web_hook(
     _ = dir_offsets^
     if st != WEB_OK:
         raise WebError.from_status(st)
+
+
+def install_web_hook(
+    extensions: AsgiExtensions, config: WebSecurityConfig
+) raises WebError:
+    """Install `WebAsgiHook` onto `AsgiExtensions` (Tower layers + pre-routing + universal `after_response`).
+
+    When `config.auth_admission.is_enabled()` is True, use `install_web_hook_with_runtime`
+    so `PreparedProviderAdmission` is provisioned strictly inside `Region[WebSegment]`.
+    """
+    _install_web_hook_impl(c_size_t(0), False, extensions, config)
+
+
+def install_web_hook_with_runtime(
+    runtime: WebRuntimeHandle,
+    extensions: AsgiExtensions,
+    config: WebSecurityConfig,
+) raises WebError:
+    """Install `WebAsgiHook` backed by `runtime`'s `Region[WebSegment]` onto `AsgiExtensions`,
+    provisioning regional `PreparedProviderAdmission` when `config.auth_admission` is enabled.
+    """
+    _install_web_hook_impl(runtime.raw_handle(), True, extensions, config)
 
 
 # ---------------------------------------------------------------------------

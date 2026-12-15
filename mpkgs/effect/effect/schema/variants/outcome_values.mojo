@@ -317,9 +317,12 @@ def _refusal_diagnostic(
     """Runtime admission facts become diagnostics, never serialized live custody.
     """
     var text = EncodingBytes(memory)
-    t"Refusal(code={value.code}, requested_bytes={value.requested_bytes},"
-    t" available_bytes={value.available_bytes}, alignment={value.alignment},"
-    t" retained_source={value.has_source_cause()})".write_to(text)
+    text.write(
+        t"Refusal(code={value.code}, requested_bytes={value.requested_bytes},"
+    )
+    text.write(t" available_bytes={value.available_bytes},")
+    text.write(t" alignment={value.alignment},")
+    text.write(t" retained_source={value.has_source_cause()})")
     text.check_write()
     return StoredDefect(
         kind=DefectKind.Library(LibraryDefect.RuntimeStorageRefused),

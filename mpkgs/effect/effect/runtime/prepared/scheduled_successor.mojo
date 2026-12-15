@@ -223,7 +223,7 @@ struct _ScheduledOperation[
         var native_primary: PrimaryOutcome[Self.ErrorType]
         var native_cleanups = CleanupCustody[Self.ErrorType]()
         try:
-            native_primary = native_failure.take()^.into_primary()
+            native_primary = native_failure.take().into_primary()
         except compound:
             var original, earlier = compound^._take_parts()
             native_primary = original^
@@ -261,7 +261,7 @@ struct _ScheduledOperation[
                 return None
             self.launch = None
             try:
-                _ = joined.take()^.take()
+                _ = joined.take().take()
             except reason:
                 return self._launch_failed(reason^)
         ref state = self.state._unsafe_mut_pointer()[]

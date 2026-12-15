@@ -619,7 +619,7 @@ struct _DriverData[
         var completion_owner: SharedSlot[Self.Capture]
         var selected: PreparedMemory
         var root: NativePoolTasks[Self.S, SharedValue[Self.E]]
-        var producer = RunContext()
+        var producer: RunContext
         var producer_memory: PreparedMemory
         var ticket: NoticeTicket
         var cancellation: Cancellation

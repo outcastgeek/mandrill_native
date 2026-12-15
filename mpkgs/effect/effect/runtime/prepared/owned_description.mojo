@@ -122,4 +122,4 @@ struct OwnedBlocking[
             return Self.Operation(inner^, receiver^, parent^, retirement.take())
         else:
             var no_retirement = None
-            return Self.Operation(inner^, receiver^, parent^, no_retirement^)
+            return Self.Operation(inner^, receiver^, parent^, no_retirement)

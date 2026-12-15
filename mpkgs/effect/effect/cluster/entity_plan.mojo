@@ -92,8 +92,8 @@ struct EntityPlanContext[E: Movable & Deinitable, R: HasMemory & Deinitable](
         A, Self.E, Self.R
     ]:
         try:
-            var scope = self.graph.scope()
-            var owner = self._owner.try_clone()
+            _ = self.graph.scope()
+            _ = self._owner.try_clone()
             return self.graph.bind(program^)
         except error:
             return Binding[A, Self.E, Self.R].refused(
@@ -128,7 +128,7 @@ struct EntityPlanContext[E: Movable & Deinitable, R: HasMemory & Deinitable](
     ) -> Binding[ResourceValue[T], Self.E, Self.R]:
         try:
             var scope = self.graph.scope()
-            var owner = self._owner.try_clone()
+            _ = self._owner.try_clone()
             var converted = program.acquire_scoped_with_storage(
                 self.graph.construction, scope
             )

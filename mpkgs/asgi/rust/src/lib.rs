@@ -15,19 +15,26 @@ pub mod driver_future;
 pub mod extension_hooks;
 pub mod host_runner;
 pub mod http_bridge;
+pub mod http_extras;
+pub mod input_bridge;
 pub mod lifespan_bridge;
 pub mod memory_bridge;
+pub mod routing;
 pub mod server;
 pub mod tokio_runtime;
 pub mod wake_bridge;
 pub mod ws_bridge;
 
 use crate::abi::{
-    AsgiAllocatorVTable, AsgiAppVTable, AsgiBlockingJobFn, AsgiBoundAddr, AsgiDriverCancelFn,
-    AsgiDriverDestroyFn, AsgiDriverInstallWakerFn, AsgiDriverPollFn, AsgiExtensionEntry,
-    AsgiForeignBytes, AsgiHeaderPair, AsgiHostCapacities, AsgiMojoOwnedBytes, AsgiReceiveEvent,
-    AsgiRustDemand, AsgiRustMemoryReport, AsgiRustSegmentBudget, AsgiScopeHeaderView, AsgiSlice,
-    AsgiStatus, AsgiTokioConfig, AsgiWakeFn,
+    ASGI_INPUT_ERR_INVALID, ASGI_INPUT_ERR_NONE, AsgiAllocatorVTable, AsgiAppVTable,
+    AsgiBlockingJobFn, AsgiBoundAddr, AsgiDriverCancelFn, AsgiDriverDestroyFn,
+    AsgiDriverInstallWakerFn, AsgiDriverPollFn, AsgiExtensionEntry, AsgiForeignBytes,
+    AsgiHeaderPair, AsgiHostCapacities, AsgiMojoOwnedBytes, AsgiReceiveEvent, AsgiRustDemand,
+    AsgiRustMemoryReport, AsgiRustSegmentBudget, AsgiScopeHeaderView, AsgiSlice, AsgiStatus,
+    AsgiTokioConfig, AsgiWakeFn, CAsgiAccountedMultipartPolicy, CAsgiCookieSpec,
+    CAsgiFileRangeSpec, CAsgiFormPolicy, CAsgiMediaOffer, CAsgiMultipartPartInfo,
+    CAsgiMultipartPolicy, CAsgiParamPair, CAsgiProblemSpec, CAsgiRouteSpec, CAsgiSsePolicy,
+    CAsgiSseRecord, CAsgiValidationProblemSpec, CAsgiValidators,
 };
 use crate::bytes_bridge::{
     regional_as_mut, regional_as_ref, regional_from_raw, regional_into_raw, release_foreign_bytes,
@@ -35,9 +42,25 @@ use crate::bytes_bridge::{
 use crate::demand::{compute_rust_demand, map_config_or_memory};
 use crate::extension_hooks::{AsgiExtensionList, DemoHeaderTagHook};
 use crate::host_runner::{AsgiRustHost, run_mojo_effect_blocking};
-use crate::http_bridge::{AsgiInvocation, InvocationBody, InvocationTag, SyncFastInvocation};
+use crate::http_bridge::{
+    AsgiInvocation, HttpInvocation, InvocationBody, InvocationTag, SyncFastInvocation,
+};
+use crate::http_extras::{
+    encode_sse_record_to_buf, evaluate_validators_on_request, evaluate_validators_raw,
+    format_cookie_to_buf, negotiate_accept_on_headers, negotiate_accept_raw,
+    read_sse_cursor_to_buf, render_problem_to_buf, render_validation_problem_to_buf,
+    send_file_range_on_http, send_http_sse_event, validate_media_type_slice,
+};
+use crate::input_bridge::{
+    MultipartStreamHandle, compute_form_prepared_storage_bytes, decode_url_encoded_to_buf,
+    extract_request_field, poll_read_accounted_multipart_fields, poll_read_form, write_detail,
+};
 use crate::memory_bridge::{REGION_BRIDGE, REGION_TOKIO, snapshot_rust_memory};
+use crate::routing::{
+    AsgiRouteTable, copy_path_capture_to_buffer, decode_param_pairs, write_bytes_to_out_buf,
+};
 use crate::tokio_runtime::{AsgiRustBlocking, AsgiRustRuntime, AsgiRustTimer};
+use effect_server::Request;
 use native_interop::catch_ffi;
 use std::ffi::c_void;
 use std::net::SocketAddr;
@@ -770,6 +793,30 @@ unsafe fn as_live_invocation<'a>(rust_invocation: *mut c_void) -> Option<&'a Asg
     }
 }
 
+/// Borrow a live `&HttpInvocation` when `rust_invocation` is a live HTTP invocation.
+///
+/// # Safety
+/// `rust_invocation` must be non-null and point to a valid `AsgiInvocation` or `SyncFastInvocation`.
+#[inline]
+unsafe fn as_live_http<'a>(rust_invocation: *mut c_void) -> Option<&'a HttpInvocation> {
+    unsafe { as_live_invocation(rust_invocation) }.and_then(AsgiInvocation::http)
+}
+
+/// Borrow the real `&effect_server::Request` from either a live HTTP invocation or a stack-local
+/// `SyncFastInvocation`.
+///
+/// # Safety
+/// `rust_invocation` must be non-null and point to a valid `AsgiInvocation` or `SyncFastInvocation`.
+#[inline]
+unsafe fn as_invocation_request<'a>(rust_invocation: *mut c_void) -> Option<&'a Request> {
+    match unsafe { AsgiInvocation::read_tag(rust_invocation) } {
+        InvocationTag::Live => unsafe { &*rust_invocation.cast::<AsgiInvocation>() }.request(),
+        InvocationTag::SyncFast => {
+            Some(unsafe { &*rust_invocation.cast::<SyncFastInvocation<'_>>() }.request())
+        }
+    }
+}
+
 /// Read immutable scope metadata for a live or fast-sync invocation.
 ///
 /// # Safety
@@ -1328,4 +1375,919 @@ pub unsafe extern "C" fn asgi_foreign_bytes_release(lease_handle: *mut c_void) {
         unsafe { release_foreign_bytes(lease_handle) };
         Ok(())
     });
+}
+
+// ---------------------------------------------------------------------------
+// 9. Typed Reversible Routing (effect_server::Route / Router)
+// ---------------------------------------------------------------------------
+
+/// Create a new empty typed reversible route table (`AsgiRouteTable`).
+#[unsafe(no_mangle)]
+pub extern "C" fn asgi_route_table_new(enable_asgi_fallback: u8) -> *mut AsgiRouteTable {
+    let Some(ptr) = catch_ffi(|| {
+        Ok(Box::into_raw(Box::new(AsgiRouteTable::new(
+            enable_asgi_fallback != 0,
+        ))))
+    }) else {
+        return core::ptr::null_mut();
+    };
+    ptr
+}
+
+/// Compile and append one `CAsgiRouteSpec` backed by a real `effect_server::Route`.
+///
+/// # Safety
+/// `table` and `spec` (plus all inner segment/method slices) must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_route_table_add(
+    table: *mut AsgiRouteTable,
+    spec: *const CAsgiRouteSpec,
+) -> i32 {
+    catch_ffi(|| {
+        if table.is_null() || spec.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller holds exclusive mutable access to `table` and readable `spec`.
+        let status = match unsafe { (*table).add_spec(&*spec) } {
+            Ok(()) => AsgiStatus::Ok,
+            Err(st) => st,
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Return the number of compiled routes in `table` (or `0` if null).
+///
+/// # Safety
+/// `table` must be null or a live `AsgiRouteTable` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_route_table_count(table: *const AsgiRouteTable) -> usize {
+    catch_ffi(|| {
+        if table.is_null() {
+            return Ok(0);
+        }
+        // SAFETY: caller guarantees `table` is live while non-null.
+        Ok(unsafe { (*table).len() })
+    })
+    .unwrap_or(0)
+}
+
+/// Destroy an `AsgiRouteTable`.
+///
+/// # Safety
+/// `table` must be null or a unique pointer returned by `asgi_route_table_new`, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_route_table_destroy(table: *mut AsgiRouteTable) {
+    let _ = catch_ffi(|| {
+        if !table.is_null() {
+            // SAFETY: caller transfers sole ownership.
+            drop(unsafe { Box::from_raw(table) });
+        }
+        Ok(())
+    });
+}
+
+/// Attach a snapshot of `table` to `list` so `asgi_host_start` mounts all routes on
+/// `effect_server::Router`. Passing a null `table` clears any attached table.
+///
+/// # Safety
+/// `list` must be a valid mutable `AsgiExtensionList` pointer; `table` must be null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_extensions_set_route_table(
+    list: *mut AsgiExtensionList,
+    table: *const AsgiRouteTable,
+) -> i32 {
+    catch_ffi(|| {
+        if list.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        if table.is_null() {
+            // SAFETY: caller holds exclusive mutable access to `list` before `asgi_host_start`.
+            unsafe { (*list).clear_route_table() };
+        } else {
+            // SAFETY: caller guarantees `table` is live while non-null and holds exclusive
+            // mutable access to `list` before `asgi_host_start`.
+            let cloned = Arc::new(unsafe { (*table).clone() });
+            unsafe { (*list).set_route_table(cloned) };
+        }
+        Ok(AsgiStatus::Ok.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Build a reverse URL path for `route_id` via `effect_server::Route::path` (RFC 3986 escaping).
+///
+/// Always writes exact required byte length to `*out_len`; returns `ASGI_MEMORY_TOO_LARGE` when
+/// `out_ptr` is null or `out_cap < needed` (2-phase exact regional sizing).
+///
+/// # Safety
+/// `table`, `params_ptr` (when `params_len > 0`), `out_ptr` (when `out_cap > 0`), and `out_len`
+/// must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_route_build_path(
+    table: *const AsgiRouteTable,
+    route_id: u32,
+    params_ptr: *const CAsgiParamPair,
+    params_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_ffi(|| {
+        if table.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let params = match unsafe { decode_param_pairs(params_ptr, params_len) } {
+            Ok(p) => p,
+            Err(st) => return Ok(st.as_i32()),
+        };
+        // SAFETY: caller guarantees `table` is live for this synchronous call.
+        let path = match unsafe { (*table).build_path(route_id, &params) } {
+            Ok(p) => p,
+            Err(st) => return Ok(st.as_i32()),
+        };
+        let status = unsafe { write_bytes_to_out_buf(path.as_bytes(), out_ptr, out_cap, out_len) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Read a named percent-decoded path capture from `rust_invocation` via `effect_server::path_capture`.
+///
+/// # Safety
+/// `rust_invocation`, `name`, `out_ptr` (when `out_cap > 0`), and `out_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_invocation_path_capture(
+    rust_invocation: *mut c_void,
+    name: *const AsgiSlice,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || name.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(request) = (unsafe { as_invocation_request(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        // SAFETY: caller supplied readable `AsgiSlice`.
+        let Some(name_b) = (unsafe { (*name).as_bytes() }) else {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
+        let Ok(name_str) = core::str::from_utf8(name_b) else {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
+        let status =
+            unsafe { copy_path_capture_to_buffer(request, name_str, out_ptr, out_cap, out_len) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+// ---------------------------------------------------------------------------
+// 10. Structured Form, Field & Streaming Multipart
+// ---------------------------------------------------------------------------
+
+/// Compute exact prepared text-form regional storage bytes via `FormPolicy::prepared_storage_bytes`.
+///
+/// # Safety
+/// `policy` and `out_bytes` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_form_prepared_storage_bytes(
+    policy: *const CAsgiFormPolicy,
+    out_bytes: *mut usize,
+) -> i32 {
+    catch_ffi(|| {
+        if policy.is_null() || out_bytes.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null pointers.
+        match compute_form_prepared_storage_bytes(unsafe { &*policy }) {
+            Ok(bytes) => {
+                unsafe { out_bytes.write(bytes) };
+                Ok(AsgiStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Pure URL-encoded form/query decoder delegating directly to `effect_server::decode_url_encoded_pairs`.
+///
+/// # Safety
+/// `encoded`, `out_ptr` (when `out_cap > 0`), `out_len`, and `out_detail` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_decode_url_encoded(
+    encoded: *const AsgiSlice,
+    reject_raw_semicolons: u8,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if encoded.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let status = unsafe {
+            decode_url_encoded_to_buf(
+                *encoded,
+                reject_raw_semicolons != 0,
+                out_ptr,
+                out_cap,
+                out_len,
+                out_detail,
+            )
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Extract a strict typed `Field` from Query, Header, or Cookie on `rust_invocation`.
+///
+/// # Safety
+/// `rust_invocation`, `name`, and writable output pointers must be valid.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn asgi_bridge_extract_field(
+    rust_invocation: *mut c_void,
+    source_code: u8,
+    cardinality_code: u8,
+    name: *const AsgiSlice,
+    max_count: usize,
+    max_len: usize,
+    text_unit_code: u8,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_present: *mut u8,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || name.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(request) = (unsafe { as_invocation_request(rust_invocation) }) else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let status = unsafe {
+            extract_request_field(
+                request,
+                source_code,
+                cardinality_code,
+                *name,
+                max_count,
+                max_len,
+                text_unit_code,
+                out_ptr,
+                out_cap,
+                out_len,
+                out_present,
+                out_detail,
+            )
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Non-blocking structured URL-encoded form read delegating to
+/// `Request::read_byte_form[_rejecting_raw_semicolons]` inside a scoped child `Effect` task.
+///
+/// # Safety
+/// `rust_invocation`, `policy`, `out_ptr` (when `out_cap > 0`), `out_len`, and `out_detail` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_read_form(
+    rust_invocation: *mut c_void,
+    policy: *const CAsgiFormPolicy,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || policy.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(http) = (unsafe { as_live_http(rust_invocation) }) else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let status =
+            unsafe { poll_read_form(http, &*policy, out_ptr, out_cap, out_len, out_detail) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Non-blocking accounted multipart field collector delegating directly to
+/// `Request::read_accounted_multipart_into` inside a scoped child `Effect` task.
+///
+/// # Safety
+/// `rust_invocation`, `policy`, `out_ptr` (when `out_cap > 0`), `out_len`, and `out_detail` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_read_accounted_multipart_fields(
+    rust_invocation: *mut c_void,
+    policy: *const CAsgiAccountedMultipartPolicy,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || policy.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(http) = (unsafe { as_live_http(rust_invocation) }) else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let status = unsafe {
+            poll_read_accounted_multipart_fields(
+                http, &*policy, out_ptr, out_cap, out_len, out_detail,
+            )
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Open a streaming multipart reader backed by a scoped child `Effect` task running untouched
+/// `Request::with_multipart` with 1-slot backpressure channels. Allocated in `REGION_BRIDGE`.
+///
+/// # Safety
+/// `rust_invocation`, `policy`, and optional `out_status`/`out_detail` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_multipart_open(
+    rust_invocation: *mut c_void,
+    policy: *const CAsgiMultipartPolicy,
+    out_status: *mut i32,
+    out_detail: *mut u8,
+) -> *mut MultipartStreamHandle {
+    let write_status = |st: AsgiStatus, det: u8| {
+        if !out_status.is_null() {
+            unsafe { out_status.write(st.as_i32()) };
+        }
+        unsafe { write_detail(out_detail, det) };
+    };
+    catch_ffi(|| {
+        if rust_invocation.is_null() || policy.is_null() {
+            write_status(AsgiStatus::Invalid, ASGI_INPUT_ERR_INVALID);
+            return Ok(core::ptr::null_mut());
+        }
+        let Some(http) = (unsafe { as_live_http(rust_invocation) }) else {
+            write_status(AsgiStatus::Protocol, ASGI_INPUT_ERR_INVALID);
+            return Ok(core::ptr::null_mut());
+        };
+        match MultipartStreamHandle::open_raw(http, unsafe { &*policy }) {
+            Ok(ptr) => {
+                write_status(AsgiStatus::Ok, ASGI_INPUT_ERR_NONE);
+                Ok(ptr)
+            }
+            Err((st, det)) => {
+                write_status(st, det);
+                Ok(core::ptr::null_mut())
+            }
+        }
+    })
+    .unwrap_or_else(|| {
+        write_status(AsgiStatus::Defect, ASGI_INPUT_ERR_INVALID);
+        core::ptr::null_mut()
+    })
+}
+
+/// Poll until the streaming multipart reader validates headers/boundary and claims the body.
+///
+/// # Safety
+/// `reader` must be a live handle returned by `asgi_bridge_multipart_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_multipart_poll_open(
+    reader: *mut MultipartStreamHandle,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        unsafe { write_detail(out_detail, ASGI_INPUT_ERR_NONE) };
+        let Some(handle) = (unsafe { regional_as_mut::<MultipartStreamHandle>(reader.cast()) })
+        else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
+        match handle.poll_open() {
+            Ok(st) => Ok(st.as_i32()),
+            Err((st, det)) => {
+                unsafe { write_detail(out_detail, det) };
+                Ok(st.as_i32())
+            }
+        }
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Non-blocking advance to the next multipart part (draining any unread tail of the active part).
+///
+/// # Safety
+/// `reader`, `out_has_part`, and `out_info` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_multipart_next_part(
+    reader: *mut MultipartStreamHandle,
+    out_has_part: *mut u8,
+    out_info: *mut CAsgiMultipartPartInfo,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        unsafe { write_detail(out_detail, ASGI_INPUT_ERR_NONE) };
+        if out_has_part.is_null() || out_info.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(handle) = (unsafe { regional_as_mut::<MultipartStreamHandle>(reader.cast()) })
+        else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
+        match handle.poll_next_part() {
+            Ok(None) => Ok(AsgiStatus::Pending.as_i32()),
+            Ok(Some(None)) => {
+                unsafe {
+                    out_has_part.write(0);
+                    out_info.write(CAsgiMultipartPartInfo::empty());
+                }
+                Ok(AsgiStatus::Ok.as_i32())
+            }
+            Ok(Some(Some(info))) => {
+                unsafe {
+                    out_has_part.write(1);
+                    out_info.write(info);
+                }
+                Ok(AsgiStatus::Ok.as_i32())
+            }
+            Err((st, det)) => {
+                unsafe { write_detail(out_detail, det) };
+                Ok(st.as_i32())
+            }
+        }
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Non-blocking read of the next zero-copy chunk from the active multipart part.
+///
+/// # Safety
+/// `reader`, `out_has_chunk`, and `out_chunk` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_multipart_read_chunk(
+    reader: *mut MultipartStreamHandle,
+    out_has_chunk: *mut u8,
+    out_chunk: *mut AsgiForeignBytes,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        unsafe { write_detail(out_detail, ASGI_INPUT_ERR_NONE) };
+        if out_has_chunk.is_null() || out_chunk.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(handle) = (unsafe { regional_as_mut::<MultipartStreamHandle>(reader.cast()) })
+        else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
+        match handle.poll_read_chunk() {
+            Ok(None) => Ok(AsgiStatus::Pending.as_i32()),
+            Ok(Some(None)) => {
+                unsafe {
+                    out_has_chunk.write(0);
+                    out_chunk.write(AsgiForeignBytes::empty());
+                }
+                Ok(AsgiStatus::Ok.as_i32())
+            }
+            Ok(Some(Some(foreign))) => {
+                unsafe {
+                    out_has_chunk.write(1);
+                    out_chunk.write(foreign);
+                }
+                Ok(AsgiStatus::Ok.as_i32())
+            }
+            Err((st, det)) => {
+                unsafe { write_detail(out_detail, det) };
+                Ok(st.as_i32())
+            }
+        }
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Non-blocking drain of any remaining unread bytes in the active multipart part.
+///
+/// # Safety
+/// `reader` must be a live handle returned by `asgi_bridge_multipart_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_multipart_finish_part(
+    reader: *mut MultipartStreamHandle,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        unsafe { write_detail(out_detail, ASGI_INPUT_ERR_NONE) };
+        let Some(handle) = (unsafe { regional_as_mut::<MultipartStreamHandle>(reader.cast()) })
+        else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        };
+        match handle.poll_finish_part() {
+            Ok(st) => Ok(st.as_i32()),
+            Err((st, det)) => {
+                unsafe { write_detail(out_detail, det) };
+                Ok(st.as_i32())
+            }
+        }
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Close and reclaim a regional `MultipartStreamHandle` back to `REGION_BRIDGE`.
+///
+/// # Safety
+/// `reader` must be null or a unique handle returned by `asgi_bridge_multipart_open`, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_multipart_close(reader: *mut MultipartStreamHandle) {
+    let _ = catch_ffi(|| {
+        if !reader.is_null() {
+            // SAFETY: caller transfers sole ownership of the regional handle.
+            drop(unsafe { regional_from_raw::<MultipartStreamHandle>(reader.cast()) });
+        }
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 11. Validators, Negotiation, Cookies, RFC 9457 Problems, File Range & SSE
+// ---------------------------------------------------------------------------
+
+/// Evaluate RFC 9110 conditional validators on `rust_invocation` via `ResourceValidators::{evaluate, write}`.
+///
+/// # Safety
+/// `rust_invocation`, `validators`, `out_outcome`, and writable buffers must be valid.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn asgi_bridge_evaluate_validators(
+    rust_invocation: *mut c_void,
+    validators: *const CAsgiValidators,
+    out_outcome: *mut u8,
+    out_etag_ptr: *mut u8,
+    out_etag_cap: usize,
+    out_etag_len: *mut usize,
+    out_last_mod_ptr: *mut u8,
+    out_last_mod_cap: usize,
+    out_last_mod_len: *mut usize,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || validators.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(request) = (unsafe { as_invocation_request(rust_invocation) }) else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let status = unsafe {
+            evaluate_validators_on_request(
+                request,
+                &*validators,
+                out_outcome,
+                out_etag_ptr,
+                out_etag_cap,
+                out_etag_len,
+                out_last_mod_ptr,
+                out_last_mod_cap,
+                out_last_mod_len,
+                out_detail,
+            )
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Evaluate RFC 9110 conditional validators against raw method and header arrays (no socket).
+///
+/// # Safety
+/// `method`, `headers` (when `header_count > 0`), `validators`, and output pointers must be valid.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn asgi_bridge_evaluate_validators_raw(
+    method: *const AsgiSlice,
+    headers: *const AsgiHeaderPair,
+    header_count: usize,
+    validators: *const CAsgiValidators,
+    out_outcome: *mut u8,
+    out_etag_ptr: *mut u8,
+    out_etag_cap: usize,
+    out_etag_len: *mut usize,
+    out_last_mod_ptr: *mut u8,
+    out_last_mod_cap: usize,
+    out_last_mod_len: *mut usize,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if method.is_null() || validators.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let status = unsafe {
+            evaluate_validators_raw(
+                *method,
+                headers,
+                header_count,
+                &*validators,
+                out_outcome,
+                out_etag_ptr,
+                out_etag_cap,
+                out_etag_len,
+                out_last_mod_ptr,
+                out_last_mod_cap,
+                out_last_mod_len,
+                out_detail,
+            )
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Negotiate `Accept` / `Accept-Language` on `rust_invocation` via `select_representation_from_headers`.
+///
+/// # Safety
+/// `rust_invocation`, `offers` (`offers_len > 0`), `out_matched`, and `out_selected_idx` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_negotiate_accept(
+    rust_invocation: *mut c_void,
+    offers: *const CAsgiMediaOffer,
+    offers_len: usize,
+    out_matched: *mut u8,
+    out_selected_idx: *mut usize,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(request) = (unsafe { as_invocation_request(rust_invocation) }) else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let status = unsafe {
+            negotiate_accept_on_headers(
+                request.headers(),
+                offers,
+                offers_len,
+                out_matched,
+                out_selected_idx,
+                out_detail,
+            )
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Negotiate `Accept` / `Accept-Language` against raw header pairs (Tier-1 unit testing).
+///
+/// # Safety
+/// `headers` (when `header_count > 0`), `offers` (`offers_len > 0`), and output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_negotiate_accept_headers(
+    headers: *const AsgiHeaderPair,
+    header_count: usize,
+    offers: *const CAsgiMediaOffer,
+    offers_len: usize,
+    out_matched: *mut u8,
+    out_selected_idx: *mut usize,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        let status = unsafe {
+            negotiate_accept_raw(
+                headers,
+                header_count,
+                offers,
+                offers_len,
+                out_matched,
+                out_selected_idx,
+                out_detail,
+            )
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Validate a concrete MIME media type and parameters via `effect_server::media_parts`.
+///
+/// # Safety
+/// `media` must be a valid non-null `AsgiSlice` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_validate_media_type(
+    media: *const AsgiSlice,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if media.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let status = unsafe { validate_media_type_slice(*media, out_detail) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Format a validated `Set-Cookie` header value via `ReplyCookie::{new, deletion}`.
+///
+/// # Safety
+/// `spec`, `out_ptr` (when `out_cap > 0`), and `out_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_format_cookie(
+    spec: *const CAsgiCookieSpec,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_ffi(|| {
+        if spec.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let status = unsafe { format_cookie_to_buf(&*spec, out_ptr, out_cap, out_len) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Render an RFC 9457 JSON problem payload via `ProblemStatus::new` + `HttpProblem::write_json`.
+///
+/// # Safety
+/// `spec`, `out_ptr` (when `out_cap > 0`), and `out_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_render_problem(
+    spec: *const CAsgiProblemSpec,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_ffi(|| {
+        if spec.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let status = unsafe { render_problem_to_buf(&*spec, out_ptr, out_cap, out_len) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Render an RFC 9457 validation problem JSON payload via `ValidationProblem::write_json`.
+///
+/// # Safety
+/// `spec`, `out_ptr` (when `out_cap > 0`), and `out_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_render_validation_problem(
+    spec: *const CAsgiValidationProblemSpec,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_ffi(|| {
+        if spec.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let status = unsafe { render_validation_problem_to_buf(&*spec, out_ptr, out_cap, out_len) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Serve a file with RFC 9110 `Range` / `If-Range` / `206` / `416` / `HEAD` suppression /
+/// optional `ResourceValidators` directly via untouched `effect_server::Reply::file_path`.
+///
+/// # Safety
+/// `rust_invocation` and `spec` (plus inner slices/arrays/validators) must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_file_range(
+    rust_invocation: *mut c_void,
+    spec: *const CAsgiFileRangeSpec,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || spec.is_null() {
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(http) = (unsafe { as_live_http(rust_invocation) }) else {
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let status = unsafe { send_file_range_on_http(http, &*spec) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Read and validate `Last-Event-ID` on `rust_invocation` via `effect_server::sse_cursor`.
+///
+/// # Safety
+/// `rust_invocation`, `policy`, and writable output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_sse_cursor(
+    rust_invocation: *mut c_void,
+    policy: *const CAsgiSsePolicy,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_present: *mut u8,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || policy.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(request) = (unsafe { as_invocation_request(rust_invocation) }) else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let status = unsafe {
+            read_sse_cursor_to_buf(
+                request,
+                &*policy,
+                out_ptr,
+                out_cap,
+                out_len,
+                out_present,
+                out_detail,
+            )
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Encode an SSE record directly into caller's regional buffer via `SseRecord::{prepared_len, prepared_encode}`.
+///
+/// # Safety
+/// `record`, `policy`, `out_ptr` (when `out_cap > 0`), `out_len`, and `out_detail` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_encode_sse_record(
+    record: *const CAsgiSseRecord,
+    policy: *const CAsgiSsePolicy,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if record.is_null() || policy.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let status = unsafe {
+            encode_sse_record_to_buf(&*record, &*policy, out_ptr, out_cap, out_len, out_detail)
+        };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
+}
+
+/// Encode and send one SSE event over a streaming HTTP response via `SseRecord::{prepared_len, prepared_encode}`
+/// into consumer's `REGION_BODIES` / `PreparedNativeBytesPool`.
+///
+/// # Safety
+/// `rust_invocation`, `record`, `policy`, and optional `out_detail` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asgi_bridge_send_http_sse(
+    rust_invocation: *mut c_void,
+    record: *const CAsgiSseRecord,
+    policy: *const CAsgiSsePolicy,
+    more_body: u8,
+    out_detail: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if rust_invocation.is_null() || record.is_null() || policy.is_null() {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Invalid.as_i32());
+        }
+        let Some(http) = (unsafe { as_live_http(rust_invocation) }) else {
+            unsafe { write_detail(out_detail, ASGI_INPUT_ERR_INVALID) };
+            return Ok(AsgiStatus::Protocol.as_i32());
+        };
+        let status =
+            unsafe { send_http_sse_event(http, &*record, &*policy, more_body != 0, out_detail) };
+        Ok(status.as_i32())
+    })
+    .unwrap_or_else(|| AsgiStatus::Defect.as_i32())
 }

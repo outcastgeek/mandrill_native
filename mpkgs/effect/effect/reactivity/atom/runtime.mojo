@@ -336,7 +336,7 @@ struct Atom[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             var publication = EffectConstruction[PubSubError, Self.R](
                 selected.memory().try_clone(), publication_memory
             )
-            return self._status.read(publication)^.map_error_with_storage[
+            return self._status.read(publication).map_error_with_storage[
                 NoneType, AtomError[Self.E], publication_error[Self.E]
             ](selected, None)
         except error:

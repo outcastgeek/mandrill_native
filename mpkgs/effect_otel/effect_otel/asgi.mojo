@@ -6,6 +6,7 @@ and `effect-otel-mojo-bridge` (`features = ["server"]`) together via `rust.addBu
 """
 
 from std.collections import Array
+from std.collections.string import StringSpan
 from std.ffi import c_size_t
 from std.memory import unsafe_memcpy
 from std.sys import size_of
@@ -331,6 +332,34 @@ def install_otel_hook(
         extensions.raw_handle(),
         providers.raw_handle(),
         COtelSlice.from_static(span_prefix),
+        emit_completion_logs,
+        stats_handle,
+    )
+    if status != OTEL_OK or stats_handle == c_size_t(0):
+        raise OtelError.from_status(
+            status if status != OTEL_OK else OtelError.DefectCode
+        )
+    return OtelAsgiHook(owner=owner^, raw_stats=stats_handle)
+
+
+def install_otel_hook_with_span(
+    extensions: AsgiExtensions,
+    providers: PreparedOwnedProviders,
+    span_prefix: StringSpan,
+    emit_completion_logs: Bool,
+) raises OtelError -> OtelAsgiHook:
+    """Install `effect_otel::server::RequestHooks` onto `AsgiExtensions` with runtime `StringSpan` prefix.
+    """
+    var owner: SharedSlot[_OtelBridgeOwner]
+    try:
+        owner = providers._share_owner()
+    except err:
+        raise OtelError.from_memory(err)
+    var stats_handle = c_size_t(0)
+    var status = ffi_otel_install_asgi_hook(
+        extensions.raw_handle(),
+        providers.raw_handle(),
+        COtelSlice.from_span(span_prefix.as_bytes()),
         emit_completion_logs,
         stats_handle,
     )

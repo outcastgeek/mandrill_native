@@ -1,6 +1,7 @@
 const std = @import("std");
 const mojo = @import("native_build/mojo.zig");
 const rust = @import("native_build/rust.zig");
+const rust_floors = @import("native_build/rust_floors.zig");
 const asgi = @import("mpkgs/asgi/build.zig");
 const effect = @import("mpkgs/effect/build.zig");
 const effect_tracing = @import("mpkgs/effect_tracing/build.zig");
@@ -118,6 +119,82 @@ pub fn build(b: *std.Build) void {
         } else &.{},
         .targets = rust_supported_targets,
     };
+    const want_mer_pkg = mojo.matches(lib_filter, "mer");
+    const mer_staged: ?rust_floors.StagedMerPackage = if (want_mer_pkg) blk: {
+        const rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, b.path("native_build"));
+        const mer_bundle = rust.addBundle(rust_ctx, .{
+            .name = "mer-runtime-test-bundle",
+            .lockfile = "mpkgs/effect_server_web/rust/Cargo.lock",
+            .crates = &.{
+                .{
+                    .package = "asgi-server-core",
+                    .crate_name = "asgi_server",
+                    .path = "mpkgs/asgi/rust",
+                    .features = &.{"otel"},
+                },
+                .{
+                    .package = "effect-tracing-mojo-bridge",
+                    .crate_name = "effect_tracing_bridge",
+                    .path = "mpkgs/effect_tracing/rust",
+                },
+                .{
+                    .package = "effect-otel-mojo-bridge",
+                    .crate_name = "effect_otel_bridge",
+                    .path = "mpkgs/effect_otel/rust",
+                    .features = &.{"server"},
+                },
+                .{
+                    .package = "effect-sql-mojo-bridge",
+                    .crate_name = "effect_sql_bridge",
+                    .path = "mpkgs/effect_sql/rust",
+                },
+                .{
+                    .package = "effect-server-identity-mojo-bridge",
+                    .crate_name = "effect_server_identity_bridge",
+                    .path = "mpkgs/effect_server_identity/rust",
+                },
+                .{
+                    .package = "effect-server-web-mojo-bridge",
+                    .crate_name = "effect_server_web_bridge",
+                    .path = "mpkgs/effect_server_web/rust",
+                    .features = &.{ "identity", "otel", "sqlx-turso", "prometheus" },
+                },
+            },
+            .cargo_args = &.{"--offline"},
+        });
+        const probed = rust_floors.addProbedRustFloors(b, .{
+            .archive = mer_bundle.archive,
+            .archive_step = &mer_bundle.build.step,
+            .support_dir = b.path("native_build"),
+            .workspace_root = b.path("."),
+            .target = b.graph.host,
+        });
+        break :blk rust_floors.stageMerPackageWithNativeFloors(b, "mpkgs/mer/mer", probed);
+    } else null;
+    const mer_extra_inputs: []const std.Build.LazyPath = if (mer_staged) |s| blk: {
+        const arr = b.allocator.alloc(std.Build.LazyPath, 1) catch @panic("OOM");
+        arr[0] = s.floors_file;
+        break :blk arr;
+    } else &.{};
+
+    const mer_library: mojo.Library = .{
+        .name = "mer",
+        .src_dir = "mpkgs/mer",
+        .use_rt_shim = false,
+        .imports = &.{
+            "effect",
+            "asgi",
+            "effect_tracing",
+            "effect_otel",
+            "effect_sql",
+            "effect_html",
+            "effect_server_identity",
+            "effect_server_web",
+        },
+        .precompile_pkg_dir = if (mer_staged) |s| s.pkg_dir else null,
+        .precompile_dep_step = if (mer_staged) |s| s.step else null,
+        .precompile_extra_inputs = mer_extra_inputs,
+    };
     const apps: []const mojo.App = if (packages_only) &.{} else &.{
         .{
             .name = "runnable_program_example",
@@ -141,6 +218,7 @@ pub fn build(b: *std.Build) void {
             effect_otel_library,
             effect_server_identity_library,
             effect_server_web_library,
+            mer_library,
         },
     };
     mojo.configure(b, config);

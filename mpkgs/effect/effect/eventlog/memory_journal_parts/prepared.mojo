@@ -342,7 +342,7 @@ struct PreparedMemoryEventJournal(Movable, UnsafeAuditedCapture):
             raise PreparedJournalError.memory(
                 MemoryError(MemoryError.UnsupportedRunContract)
             )
-        var owner, payload, outcome, payload_header, outcome_header = (
+        var _, payload, outcome, payload_header, outcome_header = (
             bytes^.into_parts()
         )
         var encoded = EncodedBytes(

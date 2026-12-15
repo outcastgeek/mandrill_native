@@ -364,7 +364,7 @@ def _checked[
     try:
         var memory = env.memory().try_clone()
         var state = timed.request.cache._successful_at._unsafe_mut_pointer()
-        var cached: Optional[Tuple[UInt64, UtcMillis]] = None
+        var cached: Optional[Tuple[UInt64, UtcMillis]]
         with BlockingScopedLock(Pointer(to=state[].gate)):
             cached = state[].success.copy()
         var fresh = False

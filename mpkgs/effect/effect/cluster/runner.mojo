@@ -364,7 +364,7 @@ def run_claim[
     """
     try:
         # Move the complete claim before moving any interior ownership fields.
-        var token, payload, accepted = claim^.into_parts()
+        var token, payload, _ = claim^.into_parts()
         var state = (
             construction.memory()
             .reserve[_ClaimState[R.Store.Bytes]]()
@@ -736,7 +736,7 @@ def _claimed[
             env.memory(), claims.length
         )
         var result = PreparedValues[_RunResult[R]](env.memory(), claims.length)
-        for index in range(claims.length):
+        for _ in range(claims.length):
             output.append(None)
         for index in range(claims.length):
             var raw: _RawClaim[R.Store.Key, R.Store.Bytes]

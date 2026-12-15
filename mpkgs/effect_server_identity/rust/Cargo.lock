@@ -170,6 +170,7 @@ dependencies = [
 name = "asgi-server-core"
 version = "0.1.0"
 dependencies = [
+ "cookie",
  "effect",
  "effect-macros",
  "effect-server",
@@ -180,6 +181,7 @@ dependencies = [
  "mojo-effect-bridge",
  "native-interop",
  "percent-encoding",
+ "regex-automata",
  "tokio",
 ]
 

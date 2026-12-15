@@ -49,10 +49,10 @@ struct AppendReceipt(Movable, UnsafeAuditedCapture):
         self.decision = None
         if value.isa[_AcceptedReceipt]():
             self.kind = Self.Accepted
-            self.event = value^.unwrap[_AcceptedReceipt]()^.take()
+            self.event = value^.unwrap[_AcceptedReceipt]().take()
         else:
             self.kind = Self.Decided
-            self.decision = value^.unwrap[_DecidedReceipt]()^.take()
+            self.decision = value^.unwrap[_DecidedReceipt]().take()
 
     @staticmethod
     def accepted(var event: EventId) -> Self:

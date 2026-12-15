@@ -385,7 +385,7 @@ def _invoke[
                 rebind[
                     PreparedScopedExecution[RpcStreamServerError[E, S.Error]]
                 ](held.execution.value()),
-                session^,
+                session,
                 first^,
             )
         )
@@ -558,9 +558,7 @@ struct RpcStreamProtocol[
                 ),
             )
         if not envelope.kind.is_request():
-            var operation, version, call, kind, sequence, payload, metadata = (
-                envelope^.into_parts()
-            )
+            var _, _, _, kind, _, _, _ = envelope^.into_parts()
             return _close_after(
                 construction,
                 session,
@@ -581,9 +579,7 @@ struct RpcStreamProtocol[
                     )
                 except error:
                     return .construction_refused(construction, error^)
-        var operation, version, call, kind, sequence, payload, metadata = (
-            envelope^.into_parts()
-        )
+        var operation, version, _, _, _, _, _ = envelope^.into_parts()
         return _close_after(
             construction,
             session,

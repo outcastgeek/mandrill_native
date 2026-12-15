@@ -304,9 +304,9 @@ def _import_start[
     # Each original record rotates once. Only resolved indices are retained;
     # there is no mutation until the complete page has passed this boundary.
     var count = len(input.value())
-    for position in range(count):
+    for _ in range(count):
         var record = input.value().take_next()
-        var bytes, previous = record.take().into_parts()
+        var bytes, _ = record.take().into_parts()
         var index: Int
         try:
             index = bytes.with_bytes(

@@ -135,7 +135,7 @@ struct RpcServerError[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         return self._arm.isa[_Detail[SchemaIssue, 5]]()
 
     def take_handler(deinit self) -> Self.E:
-        return self._arm^.unwrap[_Detail[Self.E, 6]]()^.take()
+        return self._arm^.unwrap[_Detail[Self.E, 6]]().take()
 
 
 @fieldwise_init
@@ -314,7 +314,7 @@ struct RpcUnaryServer[
         var envelope: RpcEnvelope,
         var mapper: Optional[PreparedExitMapper[Self.Error]],
     ) raises Self.Error -> _Decoded[Self.Q, Self.Error]:
-        var operation, version, call, kind, sequence, payload, metadata = (
+        var operation, version, call, kind, _, payload, metadata = (
             envelope^.into_parts()
         )
         if (
@@ -475,7 +475,7 @@ struct RpcUnaryServer[
             operation = reply[].operation.spec().id.try_clone()
         except memory:
             return _capacity_exit[FrameParts, Self.Error](
-                reply[].on_memory, memory^
+                reply[].on_memory, memory
             )
         var envelope = RpcEnvelope(
             operation^,
@@ -520,7 +520,7 @@ struct RpcUnaryServer[
                 None,
                 Optional(Exit[FrameParts, Self.Error].failure(reason^)),
             )
-        var request, call, metadata, unused = value^.into_parts()
+        var request, call, metadata, _ = value^.into_parts()
         var reply = (
             reply_slot
             ^.initialize(

@@ -11,6 +11,9 @@ use mojo_effect_bridge::abi::{MojoRegionUsage, MojoSlice};
 /// FNV-1a 64-bit extension ID reused from `mojo_effect_bridge::allocator::extension_id_fnv1a`.
 pub use mojo_effect_bridge::allocator::extension_id_fnv1a;
 
+/// Exact ASCII hex byte length of a 128-bit CSP Level 3 §4.2 `ResponseNonce`.
+pub const WEB_HEX_NONCE_BYTES: usize = effect_server_web::csp::ResponseNonce::HEX_NONCE_BYTES;
+
 /// Exact extension ID matching `asgi.EXT_WEB_FORWARDED = extension_id("effect.web.forwarded")`.
 pub const EXT_WEB_FORWARDED: u64 = extension_id_fnv1a(b"effect.web.forwarded");
 /// Exact extension ID matching `asgi.EXT_WEB_NONCE = extension_id("effect.web.nonce")`.
@@ -181,6 +184,33 @@ impl WebStatus {
     }
 }
 
+/// Consumer-configured admission bounds for `WebAsgiHook` security stages
+/// (`authentication`, `authorization`, `antiforgery`).
+///
+/// - `auth_max_in_flight == 0`: disables admission bounding (requires `auth_queue_limit == 0`).
+/// - `auth_max_in_flight > 0`: provisions a regional `PreparedProviderAdmission` inside
+///   `Region[WebSegment]` (`web.host_ext`) and bounds security stages via
+///   `effect_server_web::identity::admitted_stage` (plus an optional bounded `PreparedSemaphore`
+///   waiter queue when `auth_queue_limit > 0`), returning `503 Service Unavailable` cleanly on
+///   exhaustion without unbounded queue growth.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WebAuthAdmissionConfig {
+    /// Maximum concurrent in-flight security stage executions (`0` disables admission bounding).
+    pub auth_max_in_flight: u32,
+    /// Maximum bounded queued waiters behind the in-flight permits (`0` = immediate try-admit
+    /// returning `503` on saturation; `> 0` requires `auth_max_in_flight > 0`).
+    pub auth_queue_limit: u32,
+}
+
+impl WebAuthAdmissionConfig {
+    /// Report whether security-stage admission bounding is enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        self.auth_max_in_flight > 0
+    }
+}
+
 /// Consumer-supplied explicit capacities for computing exact checked `WebDemand`
 /// (zero hidden library defaults, zero silent clamps).
 #[repr(C)]
@@ -220,6 +250,11 @@ pub struct WebCapacities {
     pub pad0: [u8; 3],
     /// Reserved flags (must be `0`).
     pub reserved_flags: u32,
+    /// Maximum concurrent in-flight security stage executions budgeted in `Region[WebSegment]`
+    /// (`0` disables `PreparedProviderAdmission` budgeting; requires `auth_queue_limit == 0`).
+    pub auth_max_in_flight: u32,
+    /// Maximum bounded queued waiters behind security-stage permits (`0` = immediate try-admit).
+    pub auth_queue_limit: u32,
 }
 
 /// Explicit consumer-supplied Prometheus host startup configuration passed to
@@ -283,6 +318,27 @@ pub struct WebDemand {
     pub method_override_form_bytes: usize,
     /// Exact `PreparedMetricsOutput::storage_bytes()` payload demand before allocator headers.
     pub prometheus_metrics_bytes: usize,
+    /// Exact `Web::prepared_hook_demand().startup_recipe_frames`.
+    pub hook_startup_recipe_frames: usize,
+    /// Exact `Web::prepared_hook_demand().per_request_recipe_frames`.
+    pub hook_per_request_recipe_frames: usize,
+    /// Exact `Web::prepared_hook_demand().recipe_frame_layout.size()`.
+    pub hook_recipe_frame_bytes: usize,
+    /// Exact `Web::prepared_hook_demand().recipe_frame_layout.align()`.
+    pub hook_recipe_frame_align: usize,
+    /// Exact `Web::prepared_hook_demand().work_frame_layout.size()`.
+    pub hook_work_frame_bytes: usize,
+    /// Exact `Web::prepared_hook_demand().work_frame_layout.align()`.
+    pub hook_work_frame_align: usize,
+    /// Exact per-request CSP response-header buffer bytes requested by consumer (`0` if unused).
+    pub csp_response_header_bytes: usize,
+    /// Exact `REGION_BODIES` backing bytes for `PreparedEndpointBytePools` response-header buffers
+    /// sized for `max_concurrent_requests` x `max_csp_header_bytes` (`0` if unused).
+    pub csp_response_header_pool_bytes: usize,
+    /// Exact `Region[WebSegment]` (`web.host_ext`) bytes reserved for `PreparedProviderAdmission`
+    /// (plus optional bounded `PreparedSemaphore` waiter queue and regional `EffectConstruction`
+    /// recipe frame pool; `0` when admission bounding is disabled).
+    pub auth_admission_bytes: usize,
 }
 
 /// Consumer-supplied physical byte budget for the 2 disjoint Rust partitions in `Region[WebSegment]`.
@@ -504,6 +560,9 @@ pub struct WebSecurityConfig {
     pub hsts_include_subdomains: u8,
     /// Non-zero appends `preload` to HSTS (requires `hsts_include_subdomains != 0`).
     pub hsts_preload: u8,
+    /// Consumer-configured admission bounds for `authentication`, `authorization`, and
+    /// `antiforgery` security stages (`0` = disabled).
+    pub auth_admission: WebAuthAdmissionConfig,
 }
 
 impl Default for WebSecurityConfig {
@@ -554,6 +613,7 @@ impl Default for WebSecurityConfig {
             hsts_enabled: 0,
             hsts_include_subdomains: 0,
             hsts_preload: 0,
+            auth_admission: WebAuthAdmissionConfig::default(),
         }
     }
 }
@@ -575,7 +635,12 @@ pub struct WebBoundAddr {
 // Compile-time ABI size, alignment, and field-offset locks matching `include/effect_server_web_bridge.h`
 // and Mojo `effect_server_web/ffi.mojo`.
 const _: () = {
-    assert!(size_of::<WebCapacities>() == 64);
+    assert!(size_of::<WebAuthAdmissionConfig>() == 8);
+    assert!(align_of::<WebAuthAdmissionConfig>() == 4);
+    assert!(offset_of!(WebAuthAdmissionConfig, auth_max_in_flight) == 0);
+    assert!(offset_of!(WebAuthAdmissionConfig, auth_queue_limit) == 4);
+
+    assert!(size_of::<WebCapacities>() == 72);
     assert!(align_of::<WebCapacities>() == 4);
     assert!(offset_of!(WebCapacities, method_override_form_bytes) == 0);
     assert!(offset_of!(WebCapacities, method_override_form_fields) == 4);
@@ -594,6 +659,8 @@ const _: () = {
     assert!(offset_of!(WebCapacities, prometheus_enabled) == 56);
     assert!(offset_of!(WebCapacities, pad0) == 57);
     assert!(offset_of!(WebCapacities, reserved_flags) == 60);
+    assert!(offset_of!(WebCapacities, auth_max_in_flight) == 64);
+    assert!(offset_of!(WebCapacities, auth_queue_limit) == 68);
 
     assert!(size_of::<WebPrometheusConfig>() == 96);
     assert!(align_of::<WebPrometheusConfig>() == 8);
@@ -608,8 +675,24 @@ const _: () = {
     assert!(offset_of!(WebPrometheusConfig, host_drain_timeout_ms) == 80);
     assert!(offset_of!(WebPrometheusConfig, panic_message_bytes) == 88);
 
-    assert!(size_of::<WebDemand>() == 48);
+    assert!(size_of::<WebDemand>() == 120);
     assert!(align_of::<WebDemand>() == 8);
+    assert!(offset_of!(WebDemand, min_total_segment_bytes) == 0);
+    assert!(offset_of!(WebDemand, required_alignment) == 8);
+    assert!(offset_of!(WebDemand, min_host_ext_bytes) == 16);
+    assert!(offset_of!(WebDemand, min_prometheus_out_bytes) == 24);
+    assert!(offset_of!(WebDemand, method_override_form_bytes) == 32);
+    assert!(offset_of!(WebDemand, prometheus_metrics_bytes) == 40);
+    assert!(offset_of!(WebDemand, hook_startup_recipe_frames) == 48);
+    assert!(offset_of!(WebDemand, hook_per_request_recipe_frames) == 56);
+    assert!(offset_of!(WebDemand, hook_recipe_frame_bytes) == 64);
+    assert!(offset_of!(WebDemand, hook_recipe_frame_align) == 72);
+    assert!(offset_of!(WebDemand, hook_work_frame_bytes) == 80);
+    assert!(offset_of!(WebDemand, hook_work_frame_align) == 88);
+    assert!(offset_of!(WebDemand, csp_response_header_bytes) == 96);
+    assert!(offset_of!(WebDemand, csp_response_header_pool_bytes) == 104);
+    assert!(offset_of!(WebDemand, auth_admission_bytes) == 112);
+
     assert!(size_of::<WebSegmentBudget>() == 32);
     assert!(align_of::<WebSegmentBudget>() == 8);
     assert!(size_of::<WebMemoryReport>() == 88);
@@ -624,8 +707,9 @@ const _: () = {
     assert!(align_of::<WebCspSource>() == 8);
     assert!(size_of::<WebCspDirective>() == 24);
     assert!(align_of::<WebCspDirective>() == 8);
-    assert!(size_of::<WebSecurityConfig>() == 288);
+    assert!(size_of::<WebSecurityConfig>() == 296);
     assert!(align_of::<WebSecurityConfig>() == 8);
+    assert!(offset_of!(WebSecurityConfig, auth_admission) == 288);
     assert!(size_of::<WebBoundAddr>() == 20);
     assert!(align_of::<WebBoundAddr>() == 2);
 };

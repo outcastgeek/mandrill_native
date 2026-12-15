@@ -26,6 +26,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "cookie",
  "effect",
  "effect-macros",
  "effect-otel",
@@ -45,6 +46,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "percent-encoding",
+ "regex-automata",
  "tokio",
  "tokio-tungstenite",
  "tower",

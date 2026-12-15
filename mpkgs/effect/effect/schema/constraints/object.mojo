@@ -525,7 +525,7 @@ struct ObjectConstraintsCodec[
                 budget.record(
                     initial, Int.max if nodes == Int.max else nodes + 1
                 )
-            raise errors.take()^.into_issue(SchemaIssueKind.multiple)
+            raise errors.take().into_issue(SchemaIssueKind.multiple)
         return output^
 
     def decode_in_ref(

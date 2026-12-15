@@ -79,7 +79,7 @@ struct _Each[
     def step(
         capture: Self, var item: Self.A, mut env: Self.R
     ) -> Effect[NoneType, Self.E, Self.R]:
-        return capture.body(capture.capture, item^)^._into_effect()
+        return capture.body(capture.capture, item^)._into_effect()
 
 
 def for_each[

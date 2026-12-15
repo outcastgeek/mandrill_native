@@ -665,7 +665,7 @@ struct ScopeCloseOperation[Error: Movable & Deinitable](
                 self._driver.activate()
         var depth = context.mask_depth
         context.mask_depth = max(depth, 1)
-        var status: Optional[ScopeCloseStatus] = None
+        var status: Optional[ScopeCloseStatus]
         try:
             status = self._wait._poll_status(context)
         except error:

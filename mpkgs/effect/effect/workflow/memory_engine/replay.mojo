@@ -37,7 +37,7 @@ def _restore_run[
     snapshot: WorkflowSnapshot[K, B], memory: PreparedMemory
 ) raises MemoryError -> _Run[K, B]:
     var head = snapshot.head()
-    var handle, compatibility, input, outcome, status, execution, revision, waiting, wake, deadline = (
+    var handle, compatibility, input, outcome, status, execution, _, waiting, wake, deadline = (
         head^.into_parts()
     )
     var result = _Run[K, B](handle^, input^, compatibility^, memory)

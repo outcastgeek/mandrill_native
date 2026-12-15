@@ -839,7 +839,7 @@ def _compensated[
     # Preserve both the original and entire unchanged reason in preadmitted
     # custody; no application error is fabricated and no ordered cause is lost.
     var preserved = (
-        rejected.take()^.initialize((original.take(), reason^))._unsafe_erase()
+        rejected.take().initialize((original.take(), reason^))._unsafe_erase()
     )
     return .failure(
         FailureReason[Failure].refused(

@@ -100,6 +100,83 @@ pub const PERM_OP_ROLE_CLAIM_REMOVE: u8 = 9;
 /// `PermissionOperation::Application` discriminant.
 pub const PERM_OP_APPLICATION: u8 = 10;
 
+/// HTTP method mask: match any HTTP method (`METHOD_ANY`).
+pub const METHOD_ANY: u16 = 0;
+/// HTTP method mask: match `GET` (`METHOD_GET`).
+pub const METHOD_GET: u16 = 1 << 0;
+/// HTTP method mask: match `HEAD` (`METHOD_HEAD`).
+pub const METHOD_HEAD: u16 = 1 << 1;
+/// HTTP method mask: match `POST` (`METHOD_POST`).
+pub const METHOD_POST: u16 = 1 << 2;
+/// HTTP method mask: match `PUT` (`METHOD_PUT`).
+pub const METHOD_PUT: u16 = 1 << 3;
+/// HTTP method mask: match `PATCH` (`METHOD_PATCH`).
+pub const METHOD_PATCH: u16 = 1 << 4;
+/// HTTP method mask: match `DELETE` (`METHOD_DELETE`).
+pub const METHOD_DELETE: u16 = 1 << 5;
+/// HTTP method mask: match `OPTIONS` (`METHOD_OPTIONS`).
+pub const METHOD_OPTIONS: u16 = 1 << 6;
+/// Bitwise OR of all recognized `METHOD_*` flags.
+pub const METHOD_MASK_ALL_KNOWN: u16 = METHOD_GET
+    | METHOD_HEAD
+    | METHOD_POST
+    | METHOD_PUT
+    | METHOD_PATCH
+    | METHOD_DELETE
+    | METHOD_OPTIONS;
+
+/// Route matching mode: segment-aware path prefix (`MATCH_PREFIX`).
+pub const MATCH_PREFIX: u8 = 0;
+/// Route matching mode: exact path match (`MATCH_EXACT`).
+pub const MATCH_EXACT: u8 = 1;
+/// Route matching mode: authoritative `MatchedRouteId(u32)` match (`MATCH_ROUTE_ID`).
+pub const MATCH_ROUTE_ID: u8 = 2;
+
+/// `RoleClaimAuthorizationPolicy::require_authenticated_user()` (`AUTH_REQ_AUTHENTICATED`).
+pub const AUTH_REQ_AUTHENTICATED: u8 = 0;
+/// `RoleClaimAuthorizationPolicy::require_role(primary)` (`AUTH_REQ_ROLE`).
+pub const AUTH_REQ_ROLE: u8 = 1;
+/// `RoleClaimAuthorizationPolicy::require_claim(primary, secondary)` (`AUTH_REQ_CLAIM`).
+pub const AUTH_REQ_CLAIM: u8 = 2;
+/// `RoleClaimAuthorizationPolicy::require_claim_type(primary)` (`AUTH_REQ_CLAIM_TYPE`).
+pub const AUTH_REQ_CLAIM_TYPE: u8 = 3;
+/// `AuthorizationRequirement::Permission { claim_type: secondary_or_default, permission: primary }` (`AUTH_REQ_PERMISSION`).
+pub const AUTH_REQ_PERMISSION: u8 = 4;
+/// `RoleClaimAuthorizationPolicy::require_route_permission(primary, secondary)` (`AUTH_REQ_ROUTE_PERMISSION`).
+pub const AUTH_REQ_ROUTE_PERMISSION: u8 = 5;
+
+/// D19 `EndpointGroup::Registration` bitmask flag.
+pub const ENDPOINT_GROUP_REGISTRATION: u32 = 1 << 0;
+/// D19 `EndpointGroup::Login` bitmask flag.
+pub const ENDPOINT_GROUP_LOGIN: u32 = 1 << 1;
+/// D19 `EndpointGroup::Recovery` bitmask flag.
+pub const ENDPOINT_GROUP_RECOVERY: u32 = 1 << 2;
+/// D19 `EndpointGroup::Authenticator` bitmask flag.
+pub const ENDPOINT_GROUP_AUTHENTICATOR: u32 = 1 << 3;
+/// D19 `EndpointGroup::Passkeys` bitmask flag.
+pub const ENDPOINT_GROUP_PASSKEYS: u32 = 1 << 4;
+/// D19 `EndpointGroup::External` bitmask flag.
+pub const ENDPOINT_GROUP_EXTERNAL: u32 = 1 << 5;
+/// D19 `EndpointGroup::Management` bitmask flag.
+pub const ENDPOINT_GROUP_MANAGEMENT: u32 = 1 << 6;
+/// D19 `EndpointGroup::Logout` bitmask flag.
+pub const ENDPOINT_GROUP_LOGOUT: u32 = 1 << 7;
+/// D19 `EndpointGroup::Refresh` bitmask flag.
+pub const ENDPOINT_GROUP_REFRESH: u32 = 1 << 8;
+/// D19 `EndpointGroup::Antiforgery` bitmask flag.
+pub const ENDPOINT_GROUP_ANTIFORGERY: u32 = 1 << 9;
+/// Bitwise OR of all 10 D19 `EndpointGroup` flags.
+pub const ENDPOINT_GROUP_ALL: u32 = ENDPOINT_GROUP_REGISTRATION
+    | ENDPOINT_GROUP_LOGIN
+    | ENDPOINT_GROUP_RECOVERY
+    | ENDPOINT_GROUP_AUTHENTICATOR
+    | ENDPOINT_GROUP_PASSKEYS
+    | ENDPOINT_GROUP_EXTERNAL
+    | ENDPOINT_GROUP_MANAGEMENT
+    | ENDPOINT_GROUP_LOGOUT
+    | ENDPOINT_GROUP_REFRESH
+    | ENDPOINT_GROUP_ANTIFORGERY;
+
 pub use mojo_effect_bridge::allocator::extension_id_fnv1a;
 
 /// Exact extension ID matching `asgi.EXT_IDENTITY_GRANT = extension_id("effect.identity.grant")`.
@@ -458,16 +535,87 @@ impl IdentityOpOutcome {
     }
 }
 
-/// One path-prefix protection rule attached to `IdentityAsgiHook`.
+/// One conjunctive `RoleClaimAuthorizationPolicy` requirement passed across the C-ABI.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityAuthRequirement {
+    /// Requirement kind discriminant (`AUTH_REQ_*`).
+    pub kind: u8,
+    pub pad: [u8; 7],
+    /// Primary UTF-8 operand:
+    /// - `AUTH_REQ_AUTHENTICATED`: empty
+    /// - `AUTH_REQ_ROLE`: role name
+    /// - `AUTH_REQ_CLAIM`: claim type
+    /// - `AUTH_REQ_CLAIM_TYPE`: claim type
+    /// - `AUTH_REQ_PERMISSION`: permission value
+    /// - `AUTH_REQ_ROUTE_PERMISSION`: HTTP method (e.g. `"POST"`)
+    pub primary: MojoSlice,
+    /// Secondary UTF-8 operand:
+    /// - `AUTH_REQ_CLAIM`: claim value
+    /// - `AUTH_REQ_PERMISSION`: optional custom claim type (empty selects default `"permission"`)
+    /// - `AUTH_REQ_ROUTE_PERMISSION`: exact route path (e.g. `"/reports"`)
+    /// - others: empty
+    pub secondary: MojoSlice,
+}
+
+/// One route protection or explicit anonymous-exemption rule attached to `IdentityAsgiHook`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct IdentityProtectedRoute {
     pub path_prefix: MojoSlice,
     pub required_role: MojoSlice,
     pub required_permission: MojoSlice,
+    pub requirements_ptr: *const IdentityAuthRequirement,
+    pub requirements_len: usize,
+    pub route_id: u32,
+    pub method_mask: u16,
     pub require_auth: u8,
     pub require_csrf: u8,
+    pub match_mode: u8,
+    pub allow_anonymous: u8,
     pub pad: [u8; 6],
+}
+
+/// Configuration for mounting D19 `IdentityEndpoints` semantic groups under `route_prefix`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityEndpointConfig {
+    /// Validated literal route prefix (e.g. `"/auth"` or `"/"`).
+    pub route_prefix: MojoSlice,
+    /// Explicit maximum request-body byte ceiling for JSON endpoint decoders (`> 0`).
+    pub max_body_bytes: usize,
+    /// Non-empty bitmask of `ENDPOINT_GROUP_*` semantic groups to mount.
+    pub enabled_groups: u32,
+    /// Explicit concurrent mounted-endpoint request budget (`> 0`).
+    pub concurrent_requests: u32,
+}
+
+/// Consumer-supplied physical byte budget for a dedicated D19 `IdentityEndpoints` mount.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityEndpointBudget {
+    pub total_bytes: usize,
+    pub alignment: usize,
+}
+
+/// Exact upfront demand reported by `effect_identity_query_endpoint_demand` from
+/// `PreparedWorkflowGroup::frame_demand`, `authorization_stage_demand`, and `cookie_stage_demand`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdentityEndpointDemand {
+    pub required_alignment: usize,
+    pub min_total_bytes: usize,
+    pub mounted_route_count: usize,
+    pub recipe_frame_count: usize,
+    pub recipe_frame_bytes: usize,
+    pub recipe_frame_align: usize,
+    pub work_frame_count: usize,
+    pub work_frame_bytes: usize,
+    pub work_frame_align: usize,
+    pub cleanup_frame_count: usize,
+    pub cleanup_frame_bytes: usize,
+    pub cleanup_frame_align: usize,
+    pub detached_cancellations: usize,
 }
 
 /// Configuration for attaching `IdentityAsgiHook` to `AsgiExtensionList`.
@@ -584,14 +732,55 @@ const _: () = {
     assert!(offset_of!(IdentityOpOutcome, result_handle) == 64);
     assert!(offset_of!(IdentityOpOutcome, aux_u64) == 72);
 
-    assert!(size_of::<IdentityProtectedRoute>() == 56);
+    assert!(size_of::<IdentityAuthRequirement>() == 40);
+    assert!(align_of::<IdentityAuthRequirement>() == 8);
+    assert!(offset_of!(IdentityAuthRequirement, kind) == 0);
+    assert!(offset_of!(IdentityAuthRequirement, pad) == 1);
+    assert!(offset_of!(IdentityAuthRequirement, primary) == 8);
+    assert!(offset_of!(IdentityAuthRequirement, secondary) == 24);
+
+    assert!(size_of::<IdentityProtectedRoute>() == 80);
     assert!(align_of::<IdentityProtectedRoute>() == 8);
     assert!(offset_of!(IdentityProtectedRoute, path_prefix) == 0);
     assert!(offset_of!(IdentityProtectedRoute, required_role) == 16);
     assert!(offset_of!(IdentityProtectedRoute, required_permission) == 32);
-    assert!(offset_of!(IdentityProtectedRoute, require_auth) == 48);
-    assert!(offset_of!(IdentityProtectedRoute, require_csrf) == 49);
-    assert!(offset_of!(IdentityProtectedRoute, pad) == 50);
+    assert!(offset_of!(IdentityProtectedRoute, requirements_ptr) == 48);
+    assert!(offset_of!(IdentityProtectedRoute, requirements_len) == 56);
+    assert!(offset_of!(IdentityProtectedRoute, route_id) == 64);
+    assert!(offset_of!(IdentityProtectedRoute, method_mask) == 68);
+    assert!(offset_of!(IdentityProtectedRoute, require_auth) == 70);
+    assert!(offset_of!(IdentityProtectedRoute, require_csrf) == 71);
+    assert!(offset_of!(IdentityProtectedRoute, match_mode) == 72);
+    assert!(offset_of!(IdentityProtectedRoute, allow_anonymous) == 73);
+    assert!(offset_of!(IdentityProtectedRoute, pad) == 74);
+
+    assert!(size_of::<IdentityEndpointConfig>() == 32);
+    assert!(align_of::<IdentityEndpointConfig>() == 8);
+    assert!(offset_of!(IdentityEndpointConfig, route_prefix) == 0);
+    assert!(offset_of!(IdentityEndpointConfig, max_body_bytes) == 16);
+    assert!(offset_of!(IdentityEndpointConfig, enabled_groups) == 24);
+    assert!(offset_of!(IdentityEndpointConfig, concurrent_requests) == 28);
+
+    assert!(size_of::<IdentityEndpointBudget>() == 16);
+    assert!(align_of::<IdentityEndpointBudget>() == 8);
+    assert!(offset_of!(IdentityEndpointBudget, total_bytes) == 0);
+    assert!(offset_of!(IdentityEndpointBudget, alignment) == 8);
+
+    assert!(size_of::<IdentityEndpointDemand>() == 104);
+    assert!(align_of::<IdentityEndpointDemand>() == 8);
+    assert!(offset_of!(IdentityEndpointDemand, required_alignment) == 0);
+    assert!(offset_of!(IdentityEndpointDemand, min_total_bytes) == 8);
+    assert!(offset_of!(IdentityEndpointDemand, mounted_route_count) == 16);
+    assert!(offset_of!(IdentityEndpointDemand, recipe_frame_count) == 24);
+    assert!(offset_of!(IdentityEndpointDemand, recipe_frame_bytes) == 32);
+    assert!(offset_of!(IdentityEndpointDemand, recipe_frame_align) == 40);
+    assert!(offset_of!(IdentityEndpointDemand, work_frame_count) == 48);
+    assert!(offset_of!(IdentityEndpointDemand, work_frame_bytes) == 56);
+    assert!(offset_of!(IdentityEndpointDemand, work_frame_align) == 64);
+    assert!(offset_of!(IdentityEndpointDemand, cleanup_frame_count) == 72);
+    assert!(offset_of!(IdentityEndpointDemand, cleanup_frame_bytes) == 80);
+    assert!(offset_of!(IdentityEndpointDemand, cleanup_frame_align) == 88);
+    assert!(offset_of!(IdentityEndpointDemand, detached_cancellations) == 96);
 
     assert!(size_of::<IdentityAsgiHookConfig>() == 24);
     assert!(align_of::<IdentityAsgiHookConfig>() == 8);

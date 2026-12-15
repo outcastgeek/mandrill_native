@@ -7,6 +7,7 @@ Zero library-chosen default memory budgets: callers compute checked lower bounds
 
 from std.ffi import c_size_t
 from effect import (
+    CACHE_LINE_ALIGNMENT,
     MemoryError,
     PreparedMemory,
     RegionAllocator,
@@ -16,6 +17,7 @@ from effect.memory.ffi_bridge import export_ffi_region_allocator
 from .errors import WebError
 from .ffi import (
     CWebAllocatorVTable,
+    CWebAuthAdmissionConfig,
     CWebCapacities,
     CWebDemand,
     CWebMemoryReport,
@@ -32,6 +34,43 @@ from .ffi import (
 
 
 @fieldwise_init
+struct WebAuthAdmissionConfig(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    """Consumer-configured admission bounds for `WebAsgiHook` security stages
+    (`authentication`, `authorization`, `antiforgery`).
+
+    - `auth_max_in_flight == 0`: admission bounding disabled (requires `auth_queue_limit == 0`).
+    - `auth_max_in_flight > 0`: provisions regional `PreparedProviderAdmission` (plus optional
+      bounded `PreparedSemaphore` waiter queue when `auth_queue_limit > 0`) inside
+      `Region[WebSegment]` (`web.host_ext`), returning `503 Service Unavailable` cleanly on
+      admission exhaustion without unbounded queue growth.
+    """
+
+    var auth_max_in_flight: UInt32
+    var auth_queue_limit: UInt32
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    @staticmethod
+    def disabled() -> Self:
+        return Self(UInt32(0), UInt32(0))
+
+    def is_enabled(self) -> Bool:
+        return self.auth_max_in_flight > UInt32(0)
+
+    def to_c(self) -> CWebAuthAdmissionConfig:
+        return CWebAuthAdmissionConfig(
+            self.auth_max_in_flight, self.auth_queue_limit
+        )
+
+    @staticmethod
+    def from_c(raw: CWebAuthAdmissionConfig) -> Self:
+        return Self(raw.auth_max_in_flight, raw.auth_queue_limit)
+
+
 struct WebCapacities(
     Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
 ):
@@ -53,10 +92,58 @@ struct WebCapacities(
     var diagnostics_concurrency: UInt32
     var sql_probe_concurrency: UInt32
     var prometheus_enabled: Bool
+    var auth_max_in_flight: UInt32
+    var auth_queue_limit: UInt32
 
     @staticmethod
     def audit_capture():
         pass
+
+    def __init__(
+        out self,
+        method_override_form_bytes: UInt32,
+        method_override_form_fields: UInt32,
+        prometheus_max_scrapes: UInt32,
+        prometheus_output_bytes: UInt32,
+        prometheus_collector_capacity: UInt32,
+        prometheus_metric_name_bytes: UInt32,
+        prometheus_body_frames: UInt32,
+        prometheus_body_chunk_bytes: UInt32,
+        prometheus_host_drain_timeout_ms: UInt32,
+        prometheus_panic_message_bytes: UInt32,
+        max_csp_header_bytes: UInt32,
+        max_concurrent_requests: UInt32,
+        diagnostics_concurrency: UInt32,
+        sql_probe_concurrency: UInt32,
+        prometheus_enabled: Bool,
+        auth_max_in_flight: UInt32 = UInt32(0),
+        auth_queue_limit: UInt32 = UInt32(0),
+    ):
+        self.method_override_form_bytes = method_override_form_bytes
+        self.method_override_form_fields = method_override_form_fields
+        self.prometheus_max_scrapes = prometheus_max_scrapes
+        self.prometheus_output_bytes = prometheus_output_bytes
+        self.prometheus_collector_capacity = prometheus_collector_capacity
+        self.prometheus_metric_name_bytes = prometheus_metric_name_bytes
+        self.prometheus_body_frames = prometheus_body_frames
+        self.prometheus_body_chunk_bytes = prometheus_body_chunk_bytes
+        self.prometheus_host_drain_timeout_ms = prometheus_host_drain_timeout_ms
+        self.prometheus_panic_message_bytes = prometheus_panic_message_bytes
+        self.max_csp_header_bytes = max_csp_header_bytes
+        self.max_concurrent_requests = max_concurrent_requests
+        self.diagnostics_concurrency = diagnostics_concurrency
+        self.sql_probe_concurrency = sql_probe_concurrency
+        self.prometheus_enabled = prometheus_enabled
+        self.auth_max_in_flight = auth_max_in_flight
+        self.auth_queue_limit = auth_queue_limit
+
+    def with_auth_admission(
+        self, auth_max_in_flight: UInt32, auth_queue_limit: UInt32 = UInt32(0)
+    ) -> Self:
+        var next = self
+        next.auth_max_in_flight = auth_max_in_flight
+        next.auth_queue_limit = auth_queue_limit
+        return next
 
     def to_c(self) -> CWebCapacities:
         return CWebCapacities(
@@ -79,12 +166,31 @@ struct WebCapacities(
             UInt8(0),
             UInt8(0),
             UInt32(0),
+            self.auth_max_in_flight,
+            self.auth_queue_limit,
         )
+
+
+def _proportional_aligned_extra(
+    surplus: Int,
+    min_sub_bytes: Int,
+    active_min_sum: Int,
+    alignment: Int,
+) -> Int:
+    """Compute overflow-safe proportional surplus share aligned down to `alignment`.
+    """
+    if min_sub_bytes <= 0 or active_min_sum <= 0 or surplus <= 0:
+        return 0
+    var share = Int(
+        (Int128(surplus) * Int128(min_sub_bytes)) // Int128(active_min_sum)
+    )
+    return (share // alignment) * alignment
 
 
 @fieldwise_init
 struct WebDemand(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
-    """Exact minimum physical byte floors reported by Rust `effect_web_query_demand`.
+    """Exact minimum physical byte floors and `Web::prepared_hook_demand()` metadata
+    reported by Rust `effect_web_query_demand`.
     """
 
     var min_total_segment_bytes: Int
@@ -93,10 +199,84 @@ struct WebDemand(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var min_prometheus_out_bytes: Int
     var method_override_form_bytes: Int
     var prometheus_metrics_bytes: Int
+    var hook_startup_recipe_frames: Int
+    var hook_per_request_recipe_frames: Int
+    var hook_recipe_frame_bytes: Int
+    var hook_recipe_frame_align: Int
+    var hook_work_frame_bytes: Int
+    var hook_work_frame_align: Int
+    var csp_response_header_bytes: Int
+    var csp_response_header_pool_bytes: Int
+    var auth_admission_bytes: Int
 
     @staticmethod
     def audit_capture():
         pass
+
+    def to_budget_for_segment(
+        self,
+        total_segment_bytes: Int,
+        alignment: Int = CACHE_LINE_ALIGNMENT,
+    ) raises WebError -> WebSegmentBudget:
+        """Build a checked `WebSegmentBudget` for a consumer-chosen segment size.
+
+        Strictly validates `alignment` (power of two `>= required_alignment`) and
+        `total_segment_bytes >= min_total_segment_bytes` without silent clamps, keeps
+        `prometheus_out_bytes == 0` strictly when `min_prometheus_out_bytes == 0`, preserves
+        exact `MemoryPlan` root control + alignment overhead
+        (`min_total_segment_bytes - active_min_sum`), and distributes usable surplus
+        proportionally across active sub-partitions aligned down to `alignment`.
+        """
+        if (
+            alignment <= 0
+            or (alignment & (alignment - 1)) != 0
+            or self.required_alignment <= 0
+            or alignment < self.required_alignment
+        ):
+            raise WebError.configuration(
+                String(
+                    "web segment alignment must be a power of two >="
+                    " required_alignment"
+                )
+            )
+        if (
+            self.min_total_segment_bytes < 0
+            or self.min_host_ext_bytes < 0
+            or self.min_prometheus_out_bytes < 0
+        ):
+            raise WebError.configuration(
+                String("web demand floors must be non-negative")
+            )
+        if total_segment_bytes < self.min_total_segment_bytes:
+            raise WebError.from_status(WEB_ERR_STATUS_MEMORY_BUDGET)
+        var surplus = total_segment_bytes - self.min_total_segment_bytes
+        var active_min_sum_128 = Int128(self.min_host_ext_bytes) + Int128(
+            self.min_prometheus_out_bytes
+        )
+        if active_min_sum_128 > Int128(self.min_total_segment_bytes):
+            raise WebError.from_status(WEB_ERR_STATUS_MEMORY_BUDGET)
+        var active_min_sum = Int(active_min_sum_128)
+        var extra_host_ext = _proportional_aligned_extra(
+            surplus, self.min_host_ext_bytes, active_min_sum, alignment
+        )
+        var extra_prometheus_out = _proportional_aligned_extra(
+            surplus, self.min_prometheus_out_bytes, active_min_sum, alignment
+        )
+        var used_extra = extra_host_ext + extra_prometheus_out
+        if used_extra > surplus:
+            raise WebError.from_status(WEB_ERR_STATUS_MEMORY_BUDGET)
+        var host_ext_bytes = self.min_host_ext_bytes + extra_host_ext
+        var prometheus_out_bytes = (
+            self.min_prometheus_out_bytes + extra_prometheus_out
+        )
+        if host_ext_bytes + prometheus_out_bytes > total_segment_bytes:
+            raise WebError.from_status(WEB_ERR_STATUS_MEMORY_BUDGET)
+        return WebSegmentBudget(
+            total_segment_bytes,
+            alignment,
+            host_ext_bytes,
+            prometheus_out_bytes,
+        )
 
 
 @fieldwise_init
@@ -190,6 +370,15 @@ def query_web_demand(capacities: WebCapacities) raises WebError -> WebDemand:
         Int(out.min_prometheus_out_bytes),
         Int(out.method_override_form_bytes),
         Int(out.prometheus_metrics_bytes),
+        Int(out.hook_startup_recipe_frames),
+        Int(out.hook_per_request_recipe_frames),
+        Int(out.hook_recipe_frame_bytes),
+        Int(out.hook_recipe_frame_align),
+        Int(out.hook_work_frame_bytes),
+        Int(out.hook_work_frame_align),
+        Int(out.csp_response_header_bytes),
+        Int(out.csp_response_header_pool_bytes),
+        Int(out.auth_admission_bytes),
     )
 
 

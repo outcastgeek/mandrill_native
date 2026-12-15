@@ -141,7 +141,7 @@ struct PreparedJsonSequenceRepresentation(PreparedSequenceRepresentation):
     ) raises SchemaIssue -> JsonValue:
         if writer.remaining != 0:
             raise SchemaIssue(SchemaIssueKind.invalid_definition)
-        var document, root, remaining = writer^.into_parts()
+        var document, root, _ = writer^.into_parts()
         return document^.finish(root)
 
 

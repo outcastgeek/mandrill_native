@@ -197,6 +197,7 @@ dependencies = [
 name = "asgi-server-core"
 version = "0.1.0"
 dependencies = [
+ "cookie",
  "effect",
  "effect-macros",
  "effect-otel",
@@ -211,6 +212,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "percent-encoding",
+ "regex-automata",
  "tokio",
  "tracing",
 ]

@@ -1078,7 +1078,7 @@ def _dispatch[
             )
         except error:
             return .failure(.expected(Error.engine(error^)))
-        var changed, snapshot = raw^.into_parts()
+        var _, snapshot = raw^.into_parts()
         return _snapshot_reply[R](
             Optional(snapshot^), reservation^, capture.construction.memory()
         )

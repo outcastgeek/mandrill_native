@@ -33,8 +33,8 @@ use effect::memory::{
 };
 use effect::{
     CleanupFailure, PanicMessageOverflow, PreparedCancellationBank, PreparedCleanupPool,
-    PreparedPanicConfig, PreparedPanicPool, PreparedSemaphore, ProviderAdmission,
-    WebSocketMetadataMemory,
+    PreparedDiagnosticCapacity, PreparedPanicConfig, PreparedPanicPool, PreparedSemaphore,
+    ProviderAdmission, WebSocketMetadataMemory,
 };
 use effect_server::native::bytes::Bytes as NativeBytes;
 use effect_server::{
@@ -120,6 +120,9 @@ pub fn validate_host_capacities(cap: &AsgiHostCapacities) -> Result<(), MemoryEr
         || cap.protocols == 0
         || (cap.protocols & !ASGI_PROTO_MASK) != 0
     {
+        return Err(MemoryError::InvalidLayout);
+    }
+    if (cap.native_byte_buffers == 0) != (cap.native_bytes_per_buffer == 0) {
         return Err(MemoryError::InvalidLayout);
     }
     if cap.max_queued_requests > 0 && cap.queue_wait_ms == 0 {
@@ -281,12 +284,28 @@ fn bodies_partition_demand(
         blocking_sinks_per_channel: 0,
     }
     .partition_demand(body_policy)?;
-    let native_bytes = PreparedNativeBytesCapacity {
-        buffers: native_bufs,
-        bytes_per_buffer: native_bytes_per,
+    let mut total = channels;
+    if native_bufs > 0 && native_bytes_per > 0 {
+        let native_bytes = PreparedNativeBytesCapacity {
+            buffers: native_bufs,
+            bytes_per_buffer: native_bytes_per,
+        }
+        .partition_demand()?;
+        total = total.checked_add(native_bytes)?;
+        // Exact per-request regional scratch allocation in `REGION_BODIES` for
+        // `SseRecord::prepared_encode` before `PreparedNativeBytesPool::try_copy` (or zero-copy
+        // `RegionalSseBytes` ownership).
+        let sse_scratch_layout =
+            Layout::array::<u8>(native_bytes_per).map_err(|_| MemoryError::InvalidLayout)?;
+        let sse_scratch_bytes =
+            sequential_allocation_charge(sse_scratch_layout)?.checked_mul(reqs)?;
+        total = total.checked_add(PartitionDemand {
+            bytes: sse_scratch_bytes,
+            alignment: sse_scratch_layout.align(),
+            allocations: reqs,
+        })?;
     }
-    .partition_demand()?;
-    channels.checked_add(native_bytes)
+    Ok(total)
 }
 
 /// Exact sequential partition bytes and required alignment for prepared timers in `REGION_TOKIO`.
@@ -311,6 +330,30 @@ fn tokio_timers_demand(timers: usize) -> Result<(usize, usize), MemoryError> {
         .checked_mul(timers)?
         .get();
     Ok((checked_sum([frames, cancels, handles, states])?, align))
+}
+
+/// Exact sequential partition bytes for optional `PreparedDiagnostics` inside `REGION_TOKIO`.
+fn diagnostics_partition_bytes(
+    diag_cap: Option<PreparedDiagnosticCapacity>,
+    word: Bytes,
+) -> Result<usize, MemoryError> {
+    let Some(diag_cap) = diag_cap else {
+        return Ok(0);
+    };
+    // `PreparedDiagnostics::prepare`: 4 control/table allocations + `snapshots` chunk vectors
+    // + `messages` UTF-8 byte buffers (matching `mojo_effect_bridge::tokio_runtime`).
+    let msg_layout = Layout::array::<u8>(diag_cap.bytes_per_message.get())
+        .map_err(|_| MemoryError::InvalidLayout)?;
+    let diag_control_allocs = 4usize
+        .checked_add(diag_cap.snapshots.get())
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let diag_msg_overhead =
+        sequential_allocation_overhead(msg_layout)?.checked_mul(diag_cap.messages.get())?;
+    Ok(diag_cap
+        .storage_bytes()?
+        .checked_add(word.checked_mul(diag_control_allocs)?)?
+        .checked_add(diag_msg_overhead)?
+        .get())
 }
 
 /// Exact sequential partition bytes and required alignment for `REGION_TOKIO`.
@@ -351,21 +394,7 @@ fn tokio_partition_demand(
         .checked_add(word.checked_mul(4)?)?
         .checked_mul(2)?
         .get();
-    // `PreparedDiagnostics::prepare`: 4 control/table allocations + `snapshots` chunk vectors
-    // + `messages` UTF-8 byte buffers (matching `mojo_effect_bridge::tokio_runtime`).
-    let diag_cap = runtime_diagnostic_capacity(tokio_cfg)?;
-    let msg_layout = Layout::array::<u8>(diag_cap.bytes_per_message.get())
-        .map_err(|_| MemoryError::InvalidLayout)?;
-    let diag_control_allocs = 4usize
-        .checked_add(diag_cap.snapshots.get())
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let diag_msg_overhead =
-        sequential_allocation_overhead(msg_layout)?.checked_mul(diag_cap.messages.get())?;
-    let diag_bytes = diag_cap
-        .storage_bytes()?
-        .checked_add(word.checked_mul(diag_control_allocs)?)?
-        .checked_add(diag_msg_overhead)?
-        .get();
+    let diag_bytes = diagnostics_partition_bytes(runtime_diagnostic_capacity(tokio_cfg)?, word)?;
     let providers_bytes = sequential_allocation_charge(providers_layout)?.get();
     let runtime_handle_bytes = sequential_allocation_charge(rt_node_layout)?.get();
     let shared_handles_bytes = sequential_allocation_charge(shared_node_layout)?
@@ -432,11 +461,15 @@ fn bridge_partition_demand(
     let marker_layout = Layout::new::<u64>();
     let host_node = regional_node_layout::<AsgiRustHost>();
     let lease_node = regional_node_layout::<NativeBytes>();
+    let multipart_node = regional_node_layout::<crate::input_bridge::MultipartStreamHandle>();
     let align = combine_align(
         core::mem::align_of::<usize>(),
         combine_align(
             marker_layout.align(),
-            combine_align(host_node.align(), lease_node.align()),
+            combine_align(
+                host_node.align(),
+                combine_align(lease_node.align(), multipart_node.align()),
+            ),
         ),
     );
     let bridge_marker_bytes = frame_pool_bytes(1, marker_layout, 0)?;
@@ -448,8 +481,16 @@ fn bridge_partition_demand(
     let foreign_leases_bytes = sequential_allocation_charge(lease_node)?
         .checked_mul(lease_count)?
         .get();
+    let multipart_handles_bytes = sequential_allocation_charge(multipart_node)?
+        .checked_mul(reqs)?
+        .get();
     Ok((
-        checked_sum([bridge_marker_bytes, host_handle_bytes, foreign_leases_bytes])?,
+        checked_sum([
+            bridge_marker_bytes,
+            host_handle_bytes,
+            foreign_leases_bytes,
+            multipart_handles_bytes,
+        ])?,
         align,
     ))
 }
@@ -460,9 +501,20 @@ fn host_meta_scope_and_cleanup_demand(
     counts: &HostExecutionCounts,
     word: Bytes,
 ) -> Result<(usize, usize), MemoryError> {
-    // `PreparedPanicPool::prepare`: `2 + slots` word-aligned allocations + `slots` message buffers.
-    let panic_msg_layout =
-        Layout::array::<u8>(counts.panic_message_bytes).map_err(|_| MemoryError::InvalidLayout)?;
+    // `PreparedPanicPool::prepare`: `2 + slots` word-aligned allocations + `slots` message buffers
+    // (`memory.text(region, Bytes::new(0))` allocates 0 bytes when `panic_message_bytes == 0`).
+    let panic_overflow = if counts.panic_message_bytes == 0 {
+        PanicMessageOverflow::Summary
+    } else {
+        PanicMessageOverflow::Utf8Prefix
+    };
+    let panic_msg_overhead = if counts.panic_message_bytes == 0 {
+        Bytes::new(0)
+    } else {
+        let panic_msg_layout = Layout::array::<u8>(counts.panic_message_bytes)
+            .map_err(|_| MemoryError::InvalidLayout)?;
+        sequential_allocation_overhead(panic_msg_layout)?.checked_mul(counts.panic_slots)?
+    };
     let panic_word_allocs = counts
         .panic_slots
         .checked_add(2)
@@ -470,13 +522,11 @@ fn host_meta_scope_and_cleanup_demand(
     let panic_bytes = PreparedPanicPool::demand(PreparedPanicConfig {
         slots: counts.panic_slots,
         bytes_per_message: Bytes::new(counts.panic_message_bytes),
-        overflow: PanicMessageOverflow::Utf8Prefix,
+        overflow: panic_overflow,
     })?
     .region_payload
     .checked_add(word.checked_mul(panic_word_allocs)?)?
-    .checked_add(
-        sequential_allocation_overhead(panic_msg_layout)?.checked_mul(counts.panic_slots)?,
-    )?
+    .checked_add(panic_msg_overhead)?
     .get();
 
     // ONE shared `PreparedCleanupConfig` retained by both `PreparedScopePool` and `PreparedServer`.
@@ -1045,6 +1095,293 @@ mod tests {
                 "expected AsgiStatus::Config ({}), got {code}",
                 AsgiStatus::Config.as_i32()
             ));
+        }
+        Ok(())
+    }
+
+    struct DemandTestSegment {
+        allocs: std::sync::atomic::AtomicUsize,
+        deallocs: std::sync::atomic::AtomicUsize,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    unsafe extern "C" fn test_seg_alloc(
+        ctx: *mut std::ffi::c_void,
+        size: usize,
+        align: usize,
+        out_err: *mut i32,
+    ) -> *mut u8 {
+        let seg = unsafe { &*ctx.cast::<DemandTestSegment>() };
+        let Ok(layout) = Layout::from_size_align(size, align) else {
+            if !out_err.is_null() {
+                unsafe { out_err.write(AsgiStatus::Invalid.as_i32()) };
+            }
+            return core::ptr::null_mut();
+        };
+        seg.allocs.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        // SAFETY: `size > 0` ensured by `MojoRegionAllocator` and `layout` is valid.
+        unsafe { std::alloc::alloc(layout) }
+    }
+
+    unsafe extern "C" fn test_seg_dealloc(
+        ctx: *mut std::ffi::c_void,
+        ptr: *mut u8,
+        size: usize,
+        align: usize,
+    ) {
+        let seg = unsafe { &*ctx.cast::<DemandTestSegment>() };
+        if let Ok(layout) = Layout::from_size_align(size, align) {
+            // SAFETY: `ptr` was allocated with `layout`.
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+        seg.deallocs
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    unsafe extern "C" fn test_seg_drop_ctx(ctx: *mut std::ffi::c_void) {
+        if !ctx.is_null() {
+            // SAFETY: sole owner transferred via `Box::into_raw`.
+            let seg = unsafe { Box::from_raw(ctx.cast::<DemandTestSegment>()) };
+            seg.dropped
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn all_zero_diagnostics_computes_exact_floor_and_prepares_zero_diag_bytes() -> Result<(), String>
+    {
+        use crate::abi::{AsgiAllocatorVTable, AsgiRustSegmentBudget};
+        use crate::server::HostExecutionStorage;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let cap = valid_http1_cap();
+        let full_cfg = valid_tokio_cfg();
+        let full_demand = compute_rust_demand(&full_cfg, &cap).map_err(|e| format!("{e:?}"))?;
+
+        let all_zero_cfg = AsgiTokioConfig {
+            diag_entries: 0,
+            diag_messages: 0,
+            diag_bytes_per_message: 0,
+            diag_snapshots: 0,
+            ..full_cfg
+        };
+        validate_tokio_config(&all_zero_cfg).map_err(|e| format!("{e:?}"))?;
+        if runtime_diagnostic_capacity(&all_zero_cfg)
+            .map_err(|e| format!("{e:?}"))?
+            .is_some()
+        {
+            return Err("expected None diagnostic capacity for 0,0,0,0".into());
+        }
+        let zero_demand = compute_rust_demand(&all_zero_cfg, &cap).map_err(|e| format!("{e:?}"))?;
+        if zero_demand.min_tokio_bytes >= full_demand.min_tokio_bytes {
+            return Err(format!(
+                "expected min_tokio_bytes ({}) < full ({})",
+                zero_demand.min_tokio_bytes, full_demand.min_tokio_bytes
+            ));
+        }
+        if zero_demand.min_host_meta_bytes >= full_demand.min_host_meta_bytes {
+            return Err(format!(
+                "expected min_host_meta_bytes ({}) < full ({}) when panic text is 0",
+                zero_demand.min_host_meta_bytes, full_demand.min_host_meta_bytes
+            ));
+        }
+
+        // Disabled ring with non-zero `diag_bytes_per_message` keeps 0 diag bytes in `REGION_TOKIO`
+        // while preserving panic text storage in `REGION_HOST_META`.
+        let panic_only_cfg = AsgiTokioConfig {
+            diag_entries: 0,
+            diag_messages: 0,
+            diag_bytes_per_message: full_cfg.diag_bytes_per_message,
+            diag_snapshots: 0,
+            ..full_cfg
+        };
+        let panic_only_demand =
+            compute_rust_demand(&panic_only_cfg, &cap).map_err(|e| format!("{e:?}"))?;
+        if panic_only_demand.min_tokio_bytes != zero_demand.min_tokio_bytes {
+            return Err(format!(
+                "expected identical min_tokio_bytes ({} vs {})",
+                panic_only_demand.min_tokio_bytes, zero_demand.min_tokio_bytes
+            ));
+        }
+        if panic_only_demand.min_host_meta_bytes != full_demand.min_host_meta_bytes {
+            return Err(format!(
+                "expected identical min_host_meta_bytes ({} vs {})",
+                panic_only_demand.min_host_meta_bytes, full_demand.min_host_meta_bytes
+            ));
+        }
+
+        // Exact-floor startup of `AsgiRustRuntime` + `HostExecutionStorage` succeeds with 0,0,0,0.
+        let budget = AsgiRustSegmentBudget {
+            total_segment_bytes: zero_demand.min_total_bytes,
+            alignment: zero_demand.required_alignment,
+            host_meta_bytes: zero_demand.min_host_meta_bytes,
+            tokio_bytes: zero_demand.min_tokio_bytes,
+            requests_bytes: zero_demand.min_requests_bytes,
+            bodies_bytes: zero_demand.min_bodies_bytes,
+            websocket_bytes: zero_demand.min_websocket_bytes,
+            bridge_bytes: zero_demand.min_bridge_bytes,
+            optional_process_bytes: 0,
+        };
+        let dropped = Arc::new(AtomicBool::new(false));
+        let seg_ctx = Box::into_raw(Box::new(DemandTestSegment {
+            allocs: AtomicUsize::new(0),
+            deallocs: AtomicUsize::new(0),
+            dropped: Arc::clone(&dropped),
+        }))
+        .cast::<std::ffi::c_void>();
+        let vtable = AsgiAllocatorVTable {
+            ctx: seg_ctx,
+            allocate: test_seg_alloc,
+            deallocate: test_seg_dealloc,
+            drop_ctx: test_seg_drop_ctx,
+        };
+        {
+            let rt = AsgiRustRuntime::create(vtable, budget, all_zero_cfg)
+                .map_err(|st| format!("exact-floor AsgiRustRuntime::create failed: {st:?}"))?;
+            if rt.diagnostics.is_some() {
+                return Err("expected rt.diagnostics == None for 0,0,0,0".into());
+            }
+            let storage = HostExecutionStorage::prepare(&rt.memory, &all_zero_cfg, &cap)
+                .map_err(|e| format!("exact-floor HostExecutionStorage::prepare failed: {e:?}"))?;
+            if storage.diag_bytes_per_message() != 0 {
+                return Err(format!(
+                    "expected diag_bytes_per_message == 0, got {}",
+                    storage.diag_bytes_per_message()
+                ));
+            }
+            drop(storage);
+            drop(rt);
+        }
+        if !dropped.load(Ordering::Acquire) {
+            return Err("segment allocator ctx not released".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_partial_zero_diagnostics_without_clamping() -> Result<(), String> {
+        let base = valid_tokio_cfg();
+        let cap = valid_http1_cap();
+        let partial_cases: [(&str, u32, u32, u32, u32); 11] = [
+            ("only entries non-zero", 1, 0, 0, 0),
+            ("only messages non-zero", 0, 1, 0, 0),
+            ("only snapshots non-zero", 0, 0, 0, 1),
+            ("entries+messages only", 1, 1, 0, 0),
+            ("entries+snapshots only", 1, 0, 0, 1),
+            ("messages+snapshots only", 0, 1, 0, 1),
+            ("entries+messages+bytes missing snapshots", 1, 1, 64, 0),
+            ("entries+bytes+snapshots missing messages", 1, 0, 64, 1),
+            ("messages+bytes+snapshots missing entries", 0, 1, 64, 1),
+            ("ring non-zero with bytes=0", 1, 1, 0, 1),
+            ("full ring with bytes=0", 64, 64, 0, 2),
+        ];
+
+        for (label, entries, messages, bytes, snapshots) in partial_cases {
+            let cfg = AsgiTokioConfig {
+                diag_entries: entries,
+                diag_messages: messages,
+                diag_bytes_per_message: bytes,
+                diag_snapshots: snapshots,
+                ..base
+            };
+            if validate_tokio_config(&cfg) != Err(MemoryError::InvalidLayout) {
+                return Err(format!(
+                    "expected InvalidLayout from validate_tokio_config for {label}"
+                ));
+            }
+            if runtime_diagnostic_capacity(&cfg) != Err(MemoryError::InvalidLayout) {
+                return Err(format!(
+                    "expected InvalidLayout from runtime_diagnostic_capacity for {label}"
+                ));
+            }
+            let mut out = AsgiRustDemand::default();
+            let code =
+                unsafe { crate::asgi_rust_demand(&raw const cfg, &raw const cap, &raw mut out) };
+            if code != AsgiStatus::Config.as_i32() {
+                return Err(format!(
+                    "expected AsgiStatus::Config for {label}, got {code}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_native_buffers_charges_zero_and_rejects_half_zero() -> Result<(), String> {
+        let tokio_cfg = valid_tokio_cfg();
+        let zero_native_cap = valid_http1_cap();
+        let zero_demand =
+            compute_rust_demand(&tokio_cfg, &zero_native_cap).map_err(|e| format!("{e:?}"))?;
+
+        let reqs = usize::try_from(zero_native_cap.max_concurrent_requests)
+            .map_err(|_| String::from("reqs overflow"))?;
+        let frames = usize::try_from(zero_native_cap.body_frames_per_request)
+            .map_err(|_| String::from("frames overflow"))?;
+        let chunk = usize::try_from(zero_native_cap.max_body_chunk_bytes)
+            .map_err(|_| String::from("chunk overflow"))?;
+        let body_policy = BodyPolicy {
+            frames: NonZeroUsize::new(frames).ok_or_else(|| String::from("zero frames"))?,
+            chunk_bytes: NonZeroUsize::new(chunk).ok_or_else(|| String::from("zero chunk"))?,
+        };
+        let channels_only = PreparedBodyChannelCapacity {
+            channels: reqs,
+            payloads_per_channel: frames,
+            writers_per_channel: 2,
+            blocking_sinks_per_channel: 0,
+        }
+        .partition_demand(body_policy)
+        .map_err(|e| format!("{e:?}"))?;
+        let bodies_zero =
+            bodies_partition_demand(reqs, frames, chunk, 0, 0).map_err(|e| format!("{e:?}"))?;
+        if bodies_zero.bytes != channels_only.bytes
+            || bodies_zero.allocations != channels_only.allocations
+        {
+            return Err(format!(
+                "expected 0,0 native buffers to equal channels-only demand ({bodies_zero:?} vs {channels_only:?})"
+            ));
+        }
+
+        let mut non_zero_native = zero_native_cap;
+        non_zero_native.native_byte_buffers = 4;
+        non_zero_native.native_bytes_per_buffer = 4096;
+        let with_native_demand =
+            compute_rust_demand(&tokio_cfg, &non_zero_native).map_err(|e| format!("{e:?}"))?;
+        if with_native_demand.min_bodies_bytes <= zero_demand.min_bodies_bytes {
+            return Err(format!(
+                "expected non-zero native buffers to increase min_bodies_bytes ({} <= {})",
+                with_native_demand.min_bodies_bytes, zero_demand.min_bodies_bytes
+            ));
+        }
+
+        let half_zero_cases = [
+            (
+                "native_byte_buffers > 0 with bytes_per_buffer == 0",
+                4u32,
+                0u32,
+            ),
+            (
+                "native_byte_buffers == 0 with bytes_per_buffer > 0",
+                0u32,
+                4096u32,
+            ),
+        ];
+        for (label, buffers, bytes_per) in half_zero_cases {
+            let mut bad_cap = zero_native_cap;
+            bad_cap.native_byte_buffers = buffers;
+            bad_cap.native_bytes_per_buffer = bytes_per;
+            if validate_host_capacities(&bad_cap) != Err(MemoryError::InvalidLayout) {
+                return Err(format!("expected InvalidLayout for {label}"));
+            }
+            let mut out = AsgiRustDemand::default();
+            let code = unsafe {
+                crate::asgi_rust_demand(&raw const tokio_cfg, &raw const bad_cap, &raw mut out)
+            };
+            if code != AsgiStatus::Config.as_i32() {
+                return Err(format!(
+                    "expected AsgiStatus::Config for {label}, got {code}"
+                ));
+            }
         }
         Ok(())
     }

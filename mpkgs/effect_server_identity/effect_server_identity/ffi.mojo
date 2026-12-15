@@ -53,6 +53,62 @@ comptime COOKIE_AUTH_MISSING = UInt8(0)
 comptime COOKIE_AUTH_AUTHENTICATED = UInt8(1)
 comptime COOKIE_AUTH_REJECTED = UInt8(2)
 
+# HTTP method bitmask flags for `CIdentityProtectedRoute.method_mask` (`0` = any method)
+comptime METHOD_ANY = UInt16(0)
+comptime METHOD_GET = UInt16(1) << UInt16(0)
+comptime METHOD_HEAD = UInt16(1) << UInt16(1)
+comptime METHOD_POST = UInt16(1) << UInt16(2)
+comptime METHOD_PUT = UInt16(1) << UInt16(3)
+comptime METHOD_PATCH = UInt16(1) << UInt16(4)
+comptime METHOD_DELETE = UInt16(1) << UInt16(5)
+comptime METHOD_OPTIONS = UInt16(1) << UInt16(6)
+comptime METHOD_MASK_ALL_KNOWN = (
+    METHOD_GET
+    | METHOD_HEAD
+    | METHOD_POST
+    | METHOD_PUT
+    | METHOD_PATCH
+    | METHOD_DELETE
+    | METHOD_OPTIONS
+)
+
+# Route matching mode discriminants for `CIdentityProtectedRoute.match_mode`
+comptime MATCH_PREFIX = UInt8(0)
+comptime MATCH_EXACT = UInt8(1)
+comptime MATCH_ROUTE_ID = UInt8(2)
+
+# `RoleClaimAuthorizationPolicy` requirement discriminants for `CIdentityAuthRequirement.kind`
+comptime AUTH_REQ_AUTHENTICATED = UInt8(0)
+comptime AUTH_REQ_ROLE = UInt8(1)
+comptime AUTH_REQ_CLAIM = UInt8(2)
+comptime AUTH_REQ_CLAIM_TYPE = UInt8(3)
+comptime AUTH_REQ_PERMISSION = UInt8(4)
+comptime AUTH_REQ_ROUTE_PERMISSION = UInt8(5)
+
+# D19 `EndpointGroup` bitmask flags matching `crates/effect_server_identity::endpoints::EndpointGroup`
+comptime ENDPOINT_GROUP_REGISTRATION = UInt32(1) << UInt32(0)
+comptime ENDPOINT_GROUP_LOGIN = UInt32(1) << UInt32(1)
+comptime ENDPOINT_GROUP_RECOVERY = UInt32(1) << UInt32(2)
+comptime ENDPOINT_GROUP_AUTHENTICATOR = UInt32(1) << UInt32(3)
+comptime ENDPOINT_GROUP_PASSKEYS = UInt32(1) << UInt32(4)
+comptime ENDPOINT_GROUP_EXTERNAL = UInt32(1) << UInt32(5)
+comptime ENDPOINT_GROUP_MANAGEMENT = UInt32(1) << UInt32(6)
+comptime ENDPOINT_GROUP_LOGOUT = UInt32(1) << UInt32(7)
+comptime ENDPOINT_GROUP_REFRESH = UInt32(1) << UInt32(8)
+comptime ENDPOINT_GROUP_ANTIFORGERY = UInt32(1) << UInt32(9)
+comptime ENDPOINT_GROUP_ALL = (
+    ENDPOINT_GROUP_REGISTRATION
+    | ENDPOINT_GROUP_LOGIN
+    | ENDPOINT_GROUP_RECOVERY
+    | ENDPOINT_GROUP_AUTHENTICATOR
+    | ENDPOINT_GROUP_PASSKEYS
+    | ENDPOINT_GROUP_EXTERNAL
+    | ENDPOINT_GROUP_MANAGEMENT
+    | ENDPOINT_GROUP_LOGOUT
+    | ENDPOINT_GROUP_REFRESH
+    | ENDPOINT_GROUP_ANTIFORGERY
+)
+
 # C function pointer aliases (thin C ABI)
 comptime CIdentityAllocFn = def(
     c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUntrackedOrigin]
@@ -301,14 +357,40 @@ struct CIdentityOpOutcome(Copyable, Movable):
 
 
 @fieldwise_init
+struct CIdentityAuthRequirement(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var kind: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var pad2: UInt8
+    var pad3: UInt8
+    var pad4: UInt8
+    var pad5: UInt8
+    var pad6: UInt8
+    var primary: CIdentitySlice
+    var secondary: CIdentitySlice
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+
+@fieldwise_init
 struct CIdentityProtectedRoute(
     Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
 ):
     var path_prefix: CIdentitySlice
     var required_role: CIdentitySlice
     var required_permission: CIdentitySlice
+    var requirements_ptr: c_size_t
+    var requirements_len: c_size_t
+    var route_id: UInt32
+    var method_mask: UInt16
     var require_auth: UInt8
     var require_csrf: UInt8
+    var match_mode: UInt8
+    var allow_anonymous: UInt8
     var pad0: UInt8
     var pad1: UInt8
     var pad2: UInt8
@@ -319,6 +401,55 @@ struct CIdentityProtectedRoute(
     @staticmethod
     def audit_capture():
         pass
+
+
+@fieldwise_init
+struct CIdentityEndpointConfig(Copyable, ImplicitlyCopyable, Movable):
+    var route_prefix: CIdentitySlice
+    var max_body_bytes: c_size_t
+    var enabled_groups: UInt32
+    var concurrent_requests: UInt32
+
+
+@fieldwise_init
+struct CIdentityEndpointBudget(Copyable, ImplicitlyCopyable, Movable):
+    var total_bytes: c_size_t
+    var alignment: c_size_t
+
+
+@fieldwise_init
+struct CIdentityEndpointDemand(Copyable, ImplicitlyCopyable, Movable):
+    var required_alignment: c_size_t
+    var min_total_bytes: c_size_t
+    var mounted_route_count: c_size_t
+    var recipe_frame_count: c_size_t
+    var recipe_frame_bytes: c_size_t
+    var recipe_frame_align: c_size_t
+    var work_frame_count: c_size_t
+    var work_frame_bytes: c_size_t
+    var work_frame_align: c_size_t
+    var cleanup_frame_count: c_size_t
+    var cleanup_frame_bytes: c_size_t
+    var cleanup_frame_align: c_size_t
+    var detached_cancellations: c_size_t
+
+    @staticmethod
+    def zeroed() -> Self:
+        return Self(
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+        )
 
 
 @fieldwise_init
@@ -368,8 +499,16 @@ def assert_identity_c_abi_layouts():
     comptime assert align_of[CIdentityConfig]() == 8
     comptime assert size_of[CIdentityOpOutcome]() == 80
     comptime assert align_of[CIdentityOpOutcome]() == 8
-    comptime assert size_of[CIdentityProtectedRoute]() == 56
+    comptime assert size_of[CIdentityAuthRequirement]() == 40
+    comptime assert align_of[CIdentityAuthRequirement]() == 8
+    comptime assert size_of[CIdentityProtectedRoute]() == 80
     comptime assert align_of[CIdentityProtectedRoute]() == 8
+    comptime assert size_of[CIdentityEndpointConfig]() == 32
+    comptime assert align_of[CIdentityEndpointConfig]() == 8
+    comptime assert size_of[CIdentityEndpointBudget]() == 16
+    comptime assert align_of[CIdentityEndpointBudget]() == 8
+    comptime assert size_of[CIdentityEndpointDemand]() == 104
+    comptime assert align_of[CIdentityEndpointDemand]() == 8
     comptime assert size_of[CIdentityAsgiHookConfig]() == 24
     comptime assert align_of[CIdentityAsgiHookConfig]() == 8
     comptime assert size_of[CIdentityHeaderPair]() == 32
@@ -1607,7 +1746,62 @@ def ffi_identity_install_asgi_hook(
     asgi_extensions_ptr: c_size_t,
     hook_config: CIdentityAsgiHookConfig,
 ) -> Int32:
+    assert_identity_c_abi_layouts()
     var cfg = hook_config
     return external_call["effect_identity_install_asgi_hook", Int32](
         handle, asgi_extensions_ptr, Pointer(to=cfg)
     )
+
+
+# ---------------------------------------------------------------------------
+# 7. D19 IdentityEndpoints Semantic Group Demand & Mounting
+# ---------------------------------------------------------------------------
+
+
+def ffi_identity_query_endpoint_demand(
+    config: CIdentityEndpointConfig, mut out_demand: CIdentityEndpointDemand
+) -> Int32:
+    assert_identity_c_abi_layouts()
+    var cfg = config
+    return external_call["effect_identity_query_endpoint_demand", Int32](
+        Pointer(to=cfg), Pointer(to=out_demand)
+    )
+
+
+def ffi_identity_endpoints_create(
+    handle: c_size_t,
+    vtable: CIdentityAllocatorVTable,
+    config: CIdentityEndpointConfig,
+    budget: CIdentityEndpointBudget,
+    mut out_status: Int32,
+) -> c_size_t:
+    assert_identity_c_abi_layouts()
+    var vt = vtable
+    var cfg = config
+    var bud = budget
+    return external_call["effect_identity_endpoints_create", c_size_t](
+        handle,
+        Pointer(to=vt),
+        Pointer(to=cfg),
+        Pointer(to=bud),
+        Pointer(to=out_status),
+    )
+
+
+def ffi_identity_endpoints_install_asgi_hook(
+    endpoints: c_size_t,
+    asgi_extensions_ptr: c_size_t,
+) -> Int32:
+    return external_call["effect_identity_endpoints_install_asgi_hook", Int32](
+        endpoints, asgi_extensions_ptr
+    )
+
+
+def ffi_identity_endpoints_route_count(endpoints: c_size_t) -> c_size_t:
+    return external_call["effect_identity_endpoints_route_count", c_size_t](
+        endpoints
+    )
+
+
+def ffi_identity_endpoints_destroy(endpoints: c_size_t):
+    external_call["effect_identity_endpoints_destroy", NoneType](endpoints)

@@ -127,7 +127,7 @@ struct _LiveHostLease[
 
 struct _HostStartCapture[
     Err: Movable & Deinitable,
-    R: HasTokioRuntime & HasAsgiHostMemory & HasAsgiRequestBinding & Deinitable,
+    R: HasAsgiRequestBinding & Deinitable,
 ](Movable, UnsafeAuditedCapture):
     var bind_address: String
     var root_path: String
@@ -189,7 +189,7 @@ struct _HostStartCapture[
 
 struct _HostStartOp[
     Err: Movable & Deinitable,
-    R: HasTokioRuntime & HasAsgiHostMemory & HasAsgiRequestBinding & Deinitable,
+    R: HasAsgiRequestBinding & Deinitable,
 ](PendingOperation, UnsafeAuditedCapture):
     comptime A = _LiveHostLease[Self.Err, Self.R]
     comptime E = FailureReason[Self.Err]

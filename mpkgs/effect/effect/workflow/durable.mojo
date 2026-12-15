@@ -76,7 +76,7 @@ struct Durable[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     ](capture: C, var unused: NoneType, mut env: Self.R) -> Effect[
         Self.A, Self.E, Self.R
     ]:
-        return factory(capture)^._into_effect()
+        return factory(capture)._into_effect()
 
     @staticmethod
     def defer[
@@ -126,7 +126,7 @@ struct Durable[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     ](capture: C, var value: Self.A, mut env: Self.R) -> Effect[
         B, Self.E, Self.R
     ]:
-        return next(capture, value^)^._into_effect()
+        return next(capture, value^)._into_effect()
 
     def flat_map[
         C: Movable & Deinitable,

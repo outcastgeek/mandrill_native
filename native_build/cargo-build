@@ -48,20 +48,158 @@ else
     src_archive="$target_dir/$profile/$archive_name"
 fi
 mkdir -p "$target_dir"
-cd "$project_dir"
-if [ "$toolchain" != - ]; then
-    if [ -n "$zig_target" ]; then
-        "$rustup_exe" run "$toolchain" "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@"
-    else
-        "$rustup_exe" run "$toolchain" "$cargo_exe" build --target-dir "$target_dir" "$@"
-    fi
-else
-    if [ -n "$zig_target" ]; then
-        "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@"
-    else
-        "$cargo_exe" build --target-dir "$target_dir" "$@"
+
+# Content-address generated staticlib bundle manifests under `$target_dir/.zig-bundles/`
+# so identical bundles across root, package, and example Zig builds share one Cargo
+# manifest path and hit Cargo's build cache instead of re-archiving a multi-GB `.a`.
+build_dir="$project_dir"
+if [ -f "$project_dir/Cargo.toml" ] && [ -f "$project_dir/src/lib.rs" ] && [ -f "$project_dir/Cargo.lock" ] \
+    && head -n 1 "$project_dir/src/lib.rs" | grep -q "Auto-generated unified Rust staticlib bundle"; then
+    bundle_hash=$(
+        if command -v shasum >/dev/null 2>&1; then
+            cat "$project_dir/Cargo.toml" "$project_dir/src/lib.rs" "$project_dir/Cargo.lock" | shasum -a 256 | awk '{print substr($1,1,16)}'
+        elif command -v sha256sum >/dev/null 2>&1; then
+            cat "$project_dir/Cargo.toml" "$project_dir/src/lib.rs" "$project_dir/Cargo.lock" | sha256sum | awk '{print substr($1,1,16)}'
+        else
+            printf ''
+        fi
+    )
+    if [ -n "$bundle_hash" ]; then
+        bundle_stem=${archive_name%.a}
+        canon_root="$target_dir/.zig-bundles"
+        canon_dir="$canon_root/${bundle_stem}-${bundle_hash}"
+        mkdir -p "$canon_root"
+        if [ ! -f "$canon_dir/.ready" ]; then
+            tmp_dir="$canon_dir.tmp.$$"
+            mkdir -p "$tmp_dir/src"
+            cp "$project_dir/Cargo.toml" "$tmp_dir/Cargo.toml"
+            cp "$project_dir/src/lib.rs" "$tmp_dir/src/lib.rs"
+            cp "$project_dir/Cargo.lock" "$tmp_dir/Cargo.lock"
+            printf 'ok\n' > "$tmp_dir/.ready"
+            if ! mv "$tmp_dir" "$canon_dir" 2>/dev/null; then
+                rm -rf "$tmp_dir"
+            fi
+        fi
+        if [ -f "$canon_dir/.ready" ]; then
+            build_dir="$canon_dir"
+        fi
     fi
 fi
+
+# Zig 0.17 treats ANY non-empty stderr on a cached `Step.Run` as a diagnostic failure
+# and prints a red `failed command:` line even on exit code 0. Cargo writes normal
+# progress (`Compiling ...`, `Finished ...`) to stderr by default. Use Cargo's native
+# structured JSON diagnostics (NEVER `--quiet`) so:
+# - Real Rust compiler warnings/errors and Cargo warnings/errors ALWAYS go to stderr.
+# - Normal Cargo progress lines go to stdout on clean 0-warning/0-error builds.
+# - On any non-zero exit code, ALL compiler diagnostics and full Cargo stderr are emitted.
+has_msg_fmt=0
+for arg in "$@"; do
+    case "$arg" in
+        --message-format|--message-format=*) has_msg_fmt=1 ;;
+    esac
+done
+
+json_log=$(mktemp "${TMPDIR:-/tmp}/zig-cargo-json.XXXXXX")
+status_log=$(mktemp "${TMPDIR:-/tmp}/zig-cargo-status.XXXXXX")
+trap 'rm -f "$json_log" "$status_log"' EXIT
+
+cd "$build_dir"
+set +e
+if [ "$has_msg_fmt" -eq 0 ]; then
+    if [ "$toolchain" != - ]; then
+        if [ -n "$zig_target" ]; then
+            "$rustup_exe" run "$toolchain" "$cargo_exe" build --message-format=json-diagnostic-rendered-ansi --target "$rust_target" --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
+        else
+            "$rustup_exe" run "$toolchain" "$cargo_exe" build --message-format=json-diagnostic-rendered-ansi --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
+        fi
+    else
+        if [ -n "$zig_target" ]; then
+            "$cargo_exe" build --message-format=json-diagnostic-rendered-ansi --target "$rust_target" --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
+        else
+            "$cargo_exe" build --message-format=json-diagnostic-rendered-ansi --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
+        fi
+    fi
+else
+    if [ "$toolchain" != - ]; then
+        if [ -n "$zig_target" ]; then
+            "$rustup_exe" run "$toolchain" "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
+        else
+            "$rustup_exe" run "$toolchain" "$cargo_exe" build --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
+        fi
+    else
+        if [ -n "$zig_target" ]; then
+            "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
+        else
+            "$cargo_exe" build --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
+        fi
+    fi
+fi
+rc=$?
+set -e
+
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$json_log" "$status_log" "$rc" "$has_msg_fmt" <<'PY'
+import json
+import re
+import sys
+
+json_path, status_path, rc_str, has_msg_fmt_str = sys.argv[1:5]
+rc = int(rc_str)
+has_msg_fmt = int(has_msg_fmt_str)
+
+# Standard Cargo progress verbs written to stderr during normal non-error builds.
+CARGO_STATUS_RE = re.compile(
+    r"^\s*(?:Compiling|Checking|Finished|Locking|Adding|Removing|Updating|"
+    r"Downloading|Downloaded|Packaging|Archiving|Fresh|Running|Dirty|"
+    r"Blocking waiting for file lock)\b"
+)
+
+compiler_msgs = []
+if has_msg_fmt == 0:
+    with open(json_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            s = raw.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            if obj.get("reason") == "compiler-message":
+                rendered = (obj.get("message") or {}).get("rendered")
+                if rendered:
+                    compiler_msgs.append(rendered)
+
+with open(status_path, "r", encoding="utf-8", errors="replace") as f:
+    status_lines = f.readlines()
+
+if rc != 0:
+    for msg in compiler_msgs:
+        sys.stderr.write(msg)
+    for line in status_lines:
+        sys.stderr.write(line)
+else:
+    for msg in compiler_msgs:
+        sys.stderr.write(msg)
+    for line in status_lines:
+        stripped = line.strip()
+        if not stripped or CARGO_STATUS_RE.match(line):
+            sys.stdout.write(line)
+        else:
+            # Non-progress Cargo messages (e.g. Cargo.toml warnings) always surface on stderr.
+            sys.stderr.write(line)
+PY
+else
+    if [ "$rc" -ne 0 ]; then
+        cat "$status_log" >&2
+    fi
+fi
+
+if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+fi
+
 mkdir -p "$(dirname "$archive_out")"
 if [ ! -e "$archive_out" ] || ! [ "$src_archive" -ef "$archive_out" ]; then
     rm -f "$archive_out"

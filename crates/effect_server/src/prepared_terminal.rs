@@ -800,10 +800,13 @@ impl PreparedHostExecutionDemand {
             + Self::WORK_FRAMES_PER_NATIVE_FUTURE
             + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT)
         + 2;
-    /// Simultaneous unprotected work frames per active connection (`fork` + outer `uninterruptible` + `try_protected`).
-    const WORK_FRAMES_PER_CONNECTION: usize =
-        Self::WORK_FRAMES_PER_FORK + Self::WORK_FRAMES_PER_UNINTERRUPTIBLE + 1;
-    /// Simultaneous unprotected work frames per active request: `2` unprotected stages (`selection`/`endpoint`),
+    /// Simultaneous unprotected work frames per active connection (`fork` + outer `uninterruptible`
+    /// + `try_protected` + native dispatch future wrapper).
+    const WORK_FRAMES_PER_CONNECTION: usize = Self::WORK_FRAMES_PER_FORK
+        + Self::WORK_FRAMES_PER_UNINTERRUPTIBLE
+        + 1
+        + Self::WORK_FRAMES_PER_NATIVE_FUTURE;
+    /// Simultaneous request execution stages: `2` native stages (`selection`/`endpoint`),
     /// `2` forked fibers, and `2` nested `run_in_context` awaits.
     const WORK_FRAMES_PER_REQUEST: usize = (2 * Self::WORK_FRAMES_PER_NATIVE_FUTURE)
         + (2 * Self::WORK_FRAMES_PER_FORK)
@@ -812,12 +815,23 @@ impl PreparedHostExecutionDemand {
     /// `serving` (`7` future + `6` `run_in_context`) + teardown `join` (`7` + `6`) + `interrupt` (`7` + `6`).
     const HOST_CLEANUP_RUN_FRAMES: usize =
         3 * (Self::WORK_FRAMES_PER_NATIVE_FUTURE + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT);
-    /// Protected (`cleanup: true`) work frames per active connection (`native_once_in` + `run_in_context` join/dispatch).
-    const CLEANUP_RUN_FRAMES_PER_CONNECTION: usize =
-        Self::WORK_FRAMES_PER_NATIVE_FUTURE + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT;
-    /// Protected (`cleanup: true`) work frames per active request (`execute_native` + `on_error`/`observation` + `run_in_context`).
-    const CLEANUP_RUN_FRAMES_PER_REQUEST: usize =
-        (2 * Self::WORK_FRAMES_PER_NATIVE_FUTURE) + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT;
+    /// Protected (`cleanup: true`) work frames per active connection inside `serving`/`connection`
+    /// `effect_uninterruptible!` (`fork` + `uninterruptible` + `try_protected` + `native_once_in` + `run_in_context`).
+    const CLEANUP_RUN_FRAMES_PER_CONNECTION: usize = Self::WORK_FRAMES_PER_FORK
+        + Self::WORK_FRAMES_PER_UNINTERRUPTIBLE
+        + 1
+        + Self::WORK_FRAMES_PER_NATIVE_FUTURE
+        + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT;
+    /// Protected (`cleanup: true`) work frames per active request inside `connection`'s
+    /// `effect_uninterruptible!` context: request stages (`WORK_FRAMES_PER_REQUEST`),
+    /// `execute_native`/`on_error`/`observation` (`2 * 7 + 6`), `SCOPES_PER_REQUEST` nested
+    /// `Scope::scoped` open frames (`3 * (7 + 6)`), and active request/response hook (`7 + 6`).
+    const CLEANUP_RUN_FRAMES_PER_REQUEST: usize = Self::WORK_FRAMES_PER_REQUEST
+        + (2 * Self::WORK_FRAMES_PER_NATIVE_FUTURE)
+        + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT
+        + (Self::SCOPES_PER_REQUEST
+            * (Self::WORK_FRAMES_PER_NATIVE_FUTURE + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT))
+        + (Self::WORK_FRAMES_PER_NATIVE_FUTURE + Self::WORK_FRAMES_PER_RUN_IN_CONTEXT);
 }
 /// One-shot companion for prepared endpoints and finite lifecycle records.
 ///
@@ -1130,7 +1144,6 @@ where
     /// # Errors
     ///
     /// Returns arithmetic overflow or invalid layout if any execution demand cannot be represented.
-    #[allow(clippy::too_many_lines)]
     pub fn host_execution_demand<A: Send + 'static>(
         capacity: PreparedHostCapacity,
         controls: PreparedRequestControlCapacity,
@@ -1140,6 +1153,34 @@ where
             .connections
             .checked_mul(capacity.requests_per_connection)
             .ok_or(MemoryError::ArithmeticOverflow)?;
+        Self::host_execution_demand_with_concurrency::<A>(capacity, controls, observers, requests)
+    }
+
+    /// Exact compiler-derived execution-runtime capacities and frame layouts required by
+    /// [`Self::with_host`] when request admission is explicitly bounded to `max_concurrent_requests`
+    /// (for example by `PreparedRequestStoragePool` / `PreparedResponseHeadersPool` when
+    /// keep-alive `capacity.connections` exceeds `max_concurrent_requests`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::InvalidLayout` if `max_concurrent_requests` is zero or exceeds
+    /// `capacity.connections * capacity.requests_per_connection`, or `MemoryError::ArithmeticOverflow`
+    /// if any execution demand cannot be represented.
+    #[allow(clippy::too_many_lines)]
+    pub fn host_execution_demand_with_concurrency<A: Send + 'static>(
+        capacity: PreparedHostCapacity,
+        controls: PreparedRequestControlCapacity,
+        observers: usize,
+        max_concurrent_requests: usize,
+    ) -> Result<PreparedHostExecutionDemand, MemoryError> {
+        let capacity_requests = capacity
+            .connections
+            .checked_mul(capacity.requests_per_connection)
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        if max_concurrent_requests == 0 || max_concurrent_requests > capacity_requests {
+            return Err(MemoryError::InvalidLayout);
+        }
+        let requests = max_concurrent_requests;
         let scopes = requests
             .checked_mul(PreparedHostExecutionDemand::SCOPES_PER_REQUEST)
             .and_then(|n| n.checked_add(PreparedHostExecutionDemand::HOST_SCOPES))
@@ -1176,22 +1217,23 @@ where
             .and_then(|n| n.checked_add(requests.checked_mul(12)?))
             .ok_or(MemoryError::ArithmeticOverflow)?;
 
-        // Simultaneous work frames across host startup (`HOST_WORK_FRAMES`), active connections
-        // (`WORK_FRAMES_PER_CONNECTION`), active requests (`WORK_FRAMES_PER_REQUEST`), and
-        // scope-close frames (`close_demand.frames`) per active scope.
+        // Simultaneous unprotected work frames across host startup (`HOST_WORK_FRAMES`), host-scope
+        // close (`HOST_SCOPES * close_demand.frames`), and active connections (`WORK_FRAMES_PER_CONNECTION`).
+        // Request execution and request scopes run inside `serving`/`connection` `effect_uninterruptible!`
+        // (`cleanup: true`) and are accounted in `cleanup_run_frames` below.
         let work_frames = PreparedHostExecutionDemand::HOST_WORK_FRAMES
             .checked_add(
-                capacity
-                    .connections
-                    .checked_mul(PreparedHostExecutionDemand::WORK_FRAMES_PER_CONNECTION)
+                PreparedHostExecutionDemand::HOST_SCOPES
+                    .checked_mul(close_demand.frames)
                     .ok_or(MemoryError::ArithmeticOverflow)?,
             )
             .and_then(|n| {
                 n.checked_add(
-                    requests.checked_mul(PreparedHostExecutionDemand::WORK_FRAMES_PER_REQUEST)?,
+                    capacity
+                        .connections
+                        .checked_mul(PreparedHostExecutionDemand::WORK_FRAMES_PER_CONNECTION)?,
                 )
             })
-            .and_then(|n| n.checked_add(scopes.checked_mul(close_demand.frames)?))
             .ok_or(MemoryError::ArithmeticOverflow)?;
 
         // Cleanup frames (`RunFrames::cleanup`): `effect_uninterruptible!` sets `cleanup: true`,

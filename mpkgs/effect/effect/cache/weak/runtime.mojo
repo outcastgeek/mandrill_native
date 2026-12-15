@@ -330,7 +330,7 @@ struct _Get[
                     Self.Value,
                     Self.Domain,
                 ]
-            ] = None
+            ]
             try:
                 try:
                     selected = select_entry(

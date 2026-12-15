@@ -64,8 +64,8 @@ struct SharedHostState {
     lifecycle: Mutex<HostLifecycleState>,
     /// Accumulated diagnostic error string for test/caller inspection.
     last_error: Mutex<Option<String>>,
-    /// Regional prepared diagnostics ring buffer.
-    diagnostics: PreparedDiagnostics,
+    /// Optional regional prepared diagnostics ring buffer.
+    diagnostics: Option<PreparedDiagnostics>,
     /// Whether `ASGI_LOG_ERRORS` console logging was enabled at host startup.
     log_errors: bool,
     /// Mojo wake slot notified when the listener binds or startup fails.
@@ -78,7 +78,7 @@ struct SharedHostState {
 
 impl SharedHostState {
     /// Construct initial `Starting` state armed with the caller's readiness waker.
-    fn new(ready_waker: MojoWaker, diagnostics: PreparedDiagnostics) -> Self {
+    fn new(ready_waker: MojoWaker, diagnostics: Option<PreparedDiagnostics>) -> Self {
         let ready_wake = MojoWakeSlot::new();
         ready_wake.set(ready_waker);
         // Documented opt-in diagnostic flag in `mpkgs/asgi/README.md` (`ASGI_LOG_ERRORS=1`);
@@ -95,9 +95,12 @@ impl SharedHostState {
         }
     }
 
-    /// Record a diagnostic message in `PreparedDiagnostics`, optional stderr console, and `last_error`.
+    /// Record a diagnostic message in optional `PreparedDiagnostics`, optional stderr console,
+    /// and `last_error`.
     fn record_error(&self, msg: String) {
-        let _ = self.diagnostics.try_record(DefectKind::Custom, &msg);
+        if let Some(ref diagnostics) = self.diagnostics {
+            let _ = diagnostics.try_record(DefectKind::Custom, &msg);
+        }
         if self.log_errors {
             let _ =
                 StandardConsole.write_fmt(ConsoleChannel::Error, format_args!("[asgi_host] {msg}"));
@@ -908,11 +911,15 @@ impl AsgiRustHost {
             WsConnectionCounter::prepare(&rt.memory, ws_max).map_err(AsgiStatus::from_memory)?;
         let ws_counter_for_task = ws_counter.try_clone().map_err(AsgiStatus::from_memory)?;
 
+        let host_diagnostics = rt
+            .diagnostics
+            .as_ref()
+            .map(PreparedDiagnostics::try_clone)
+            .transpose()
+            .map_err(AsgiStatus::from_memory)?;
         let shared = Arc::new(SharedHostState::new(
             MojoWaker::new(mojo_wake_ctx, mojo_wake_fn),
-            rt.diagnostics
-                .try_clone()
-                .map_err(AsgiStatus::from_memory)?,
+            host_diagnostics,
         ));
         let diag_sink = Arc::new(Mutex::new(None));
         let prepared = build_prepared_server(

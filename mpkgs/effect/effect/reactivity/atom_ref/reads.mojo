@@ -254,12 +254,12 @@ def _outcome[
         PayloadView[AsyncResult[A, AtomError[E]]], AtomDependencyError[E]
     ],
 ) -> Exit[SharedValue[A], AtomDependencyError[E]]:
-    var status: Optional[PayloadView[AsyncResult[A, AtomError[E]]]] = None
+    var status: PayloadView[AsyncResult[A, AtomError[E]]]
     try:
         status = result^.take()
     except reason:
         return .failure(reason^)
-    var observed = status.value().value().outcome()
+    var observed = status.value().outcome()
     if not observed:
         return .failure(.expected(AtomDependencyError[E].unavailable()))
     var value: Exit[SharedValue[A], SharedValue[AtomError[E]]]

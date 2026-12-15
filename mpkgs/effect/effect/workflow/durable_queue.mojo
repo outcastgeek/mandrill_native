@@ -528,7 +528,7 @@ struct DurableQueue[P: Movable & Deinitable, D: KeyDomain](
             ](construction, mismatch)
         try:
             var token = delivery.claim.token.try_clone()
-            var claim, payload = delivery^.into_parts()
+            var _, payload = delivery^.into_parts()
             var input = (
                 construction.memory()
                 .reserve[_Payload[Self.P]]()

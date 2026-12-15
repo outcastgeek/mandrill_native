@@ -433,7 +433,7 @@ def selected_issue_at(
     var issue: SchemaIssue,
     var segment: IssueSegment,
 ) -> SchemaIssue:
-    var result, refused = selected_issue_at_control(memory, issue^, segment^)
+    var result, _ = selected_issue_at_control(memory, issue^, segment^)
     return result^
 
 

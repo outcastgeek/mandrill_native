@@ -219,7 +219,7 @@ def _import_start[
             env.memory(), len(records.value())
         )
         var seen = PreparedValues[Bool](env.memory(), len(capture.bindings))
-        for index in range(len(capture.bindings)):
+        for _ in range(len(capture.bindings)):
             seen.append(False)
         var output = PreparedValues[HydrationRecordResult](
             env.memory(), len(records.value())

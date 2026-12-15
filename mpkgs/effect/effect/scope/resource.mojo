@@ -558,7 +558,7 @@ struct _OwnedEffectAcquire[
     def settle_driver_loss_outcome(mut self) -> Exit[Self.T, Self.Error]:
         if self._supplied:
             return self._supplied.take()
-        var settled: Optional[Exit[Self.T, Self.Error]] = None
+        var settled: Optional[Exit[Self.T, Self.Error]]
         if self._context:
             settled = self._state._unsafe_settle_acquisition_driver_loss(
                 self._program,

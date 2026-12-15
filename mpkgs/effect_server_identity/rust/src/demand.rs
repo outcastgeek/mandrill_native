@@ -10,8 +10,12 @@
 //! numbers, ZERO silent floor clamps, and NEVER chooses a consumer's memory budget or
 //! invents default capacities.
 
-use crate::abi::{IdentityCapacities, IdentityDemand, IdentitySegmentBudget};
+use crate::abi::{
+    IdentityCapacities, IdentityDemand, IdentityEndpointBudget, IdentityEndpointConfig,
+    IdentityEndpointDemand, IdentitySegmentBudget, IdentityStatus,
+};
 use crate::backend::RegionalRecordTable;
+use crate::endpoints_bridge::{compute_endpoint_demand, validate_endpoint_budget};
 use crate::grants::{GrantTable, SCOPE_HEADER_BYTES};
 use crate::memory::{
     REGION_ID_ADMISSION, REGION_ID_CRYPTO, REGION_ID_INVOCATIONS, REGION_ID_META,
@@ -556,4 +560,28 @@ pub fn validate_identity_budget(
     check_part(budget.total_segment_bytes, sub_sum)?;
     check_part(budget.total_segment_bytes, demand.min_total_segment_bytes)?;
     Ok(())
+}
+
+/// Compute exact checked D19 `IdentityEndpoints` demand.
+///
+/// Aggregates `PreparedWorkflowGroup::frame_demand`, `PreparedWorkflowGroup::frame_demand_with`,
+/// `IdentityDefinition::authorization_stage_demand`, and `IdentityDefinition::cookie_stage_demand`.
+///
+/// # Errors
+/// Returns `IdentityStatus` if config is invalid or layout arithmetic overflows.
+pub fn compute_identity_endpoint_demand(
+    cfg: &IdentityEndpointConfig,
+) -> Result<IdentityEndpointDemand, IdentityStatus> {
+    compute_endpoint_demand(cfg)
+}
+
+/// Validate consumer's supplied `IdentityEndpointBudget` against exact queried `IdentityEndpointDemand`.
+///
+/// # Errors
+/// Returns `MemoryError::UnsupportedAlignment` or `MemoryError::BudgetExceeded`.
+pub const fn validate_identity_endpoint_budget(
+    budget: &IdentityEndpointBudget,
+    demand: &IdentityEndpointDemand,
+) -> Result<(), MemoryError> {
+    validate_endpoint_budget(budget, demand)
 }

@@ -347,7 +347,7 @@ struct CallbackCodec[
     def validate_default(
         self, value: Self.A, mut context: ParseContext
     ) raises SchemaIssue:
-        var retained: Optional[ParseContext] = None
+        var retained: Optional[ParseContext]
         try:
             retained = context.try_clone()
         except error:

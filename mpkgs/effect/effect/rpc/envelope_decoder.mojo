@@ -48,7 +48,7 @@ struct RpcEnvelopeDecoder(Movable):
             return Result.failure(
                 RpcWireFailure(completed^, RpcWireError.poisoned())
             )
-        var frames = PreparedValues[EncodingBytes].empty()
+        var frames: PreparedValues[EncodingBytes]
         var frame_error: Optional[FrameError] = None
         var batch = self._frames.push(bytes)
         try:

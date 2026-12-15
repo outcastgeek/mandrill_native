@@ -222,27 +222,27 @@ struct PersistenceError[B: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     def take_backend(deinit self) raises Self -> Self.B:
         if not self._case.isa[_Backend[Self.B]]():
             raise self^
-        return self._case^.unwrap[_Backend[Self.B]]()^.take()
+        return self._case^.unwrap[_Backend[Self.B]]().take()
 
     def take_identity(deinit self) raises Self -> KeyError:
         if not self._case.isa[_Identity]():
             raise self^
-        return self._case^.unwrap[_Identity]()^.take()
+        return self._case^.unwrap[_Identity]().take()
 
     def take_codec(deinit self) raises Self -> SchemaIssue:
         if not self._case.isa[_Codec]():
             raise self^
-        return self._case^.unwrap[_Codec]()^.take()
+        return self._case^.unwrap[_Codec]().take()
 
     def take_unavailable(deinit self) raises Self -> Self.B:
         if not self._case.isa[_Unavailable[Self.B]]():
             raise self^
-        return self._case^.unwrap[_Unavailable[Self.B]]()^.take()
+        return self._case^.unwrap[_Unavailable[Self.B]]().take()
 
     def take_corrupt(deinit self) raises Self -> SchemaIssue:
         if not self._case.isa[_Corrupt]():
             raise self^
-        return self._case^.unwrap[_Corrupt]()^.take()
+        return self._case^.unwrap[_Corrupt]().take()
 
     def take_uncertain(
         deinit self,
@@ -251,7 +251,7 @@ struct PersistenceError[B: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     ]:
         if not self._case.isa[_Uncertain[Self.B]]():
             raise self^
-        return self._case^.unwrap[_Uncertain[Self.B]]()^.into_parts()
+        return self._case^.unwrap[_Uncertain[Self.B]]().into_parts()
 
     def take_invalid_acknowledgement(
         deinit self,
@@ -260,4 +260,4 @@ struct PersistenceError[B: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     ]:
         if not self._case.isa[_InvalidAcknowledgement]():
             raise self^
-        return self._case^.unwrap[_InvalidAcknowledgement]()^.into_parts()
+        return self._case^.unwrap[_InvalidAcknowledgement]().into_parts()

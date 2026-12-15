@@ -98,6 +98,7 @@ from .concurrent.latch import (
 )
 from .scope.layer import Layer
 from .scope.finalization import ensuring, on_interrupt
+from .scope.layout import ensuring_execution_layout
 from .time.jitter import JitterContinue, JitterDecision, JitteredSchedule
 from .time.policies import (
     TypedSchedule,

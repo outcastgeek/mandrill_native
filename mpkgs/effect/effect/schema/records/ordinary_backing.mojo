@@ -157,9 +157,7 @@ struct OrdinaryRecordBacking[R: OrdinaryObjectRepresentation](
     def finish(
         self, var output: Self.Output
     ) raises SchemaIssue -> Self.Encoded:
-        var fields, names, pending, maximum, policy, memory = (
-            output^.into_parts()
-        )
+        var fields, names, pending, _, policy, memory = output^.into_parts()
         if pending:
             raise SchemaIssue(SchemaIssueKind.invalid_definition)
         _ = names^

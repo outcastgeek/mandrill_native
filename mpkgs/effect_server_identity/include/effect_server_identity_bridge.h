@@ -86,6 +86,42 @@ typedef struct MojoRegionUsage {
 #define IDENTITY_PERM_OP_ROLE_CLAIM_REMOVE 9u
 #define IDENTITY_PERM_OP_APPLICATION       10u
 
+/* HTTP method bitmask flags for IdentityProtectedRoute.method_mask (0 = any method) */
+#define IDENTITY_METHOD_ANY      0u
+#define IDENTITY_METHOD_GET      (1u << 0)
+#define IDENTITY_METHOD_HEAD     (1u << 1)
+#define IDENTITY_METHOD_POST     (1u << 2)
+#define IDENTITY_METHOD_PUT      (1u << 3)
+#define IDENTITY_METHOD_PATCH    (1u << 4)
+#define IDENTITY_METHOD_DELETE   (1u << 5)
+#define IDENTITY_METHOD_OPTIONS  (1u << 6)
+
+/* Route matching modes for IdentityProtectedRoute.match_mode */
+#define IDENTITY_MATCH_PREFIX    0u
+#define IDENTITY_MATCH_EXACT     1u
+#define IDENTITY_MATCH_ROUTE_ID  2u
+
+/* RoleClaimAuthorizationPolicy requirement kinds for IdentityAuthRequirement.kind */
+#define IDENTITY_AUTH_REQ_AUTHENTICATED    0u
+#define IDENTITY_AUTH_REQ_ROLE             1u
+#define IDENTITY_AUTH_REQ_CLAIM            2u
+#define IDENTITY_AUTH_REQ_CLAIM_TYPE       3u
+#define IDENTITY_AUTH_REQ_PERMISSION       4u
+#define IDENTITY_AUTH_REQ_ROUTE_PERMISSION 5u
+
+/* D19 EndpointGroup bitmask flags for IdentityEndpointConfig.enabled_groups */
+#define IDENTITY_ENDPOINT_GROUP_REGISTRATION  (1u << 0)
+#define IDENTITY_ENDPOINT_GROUP_LOGIN         (1u << 1)
+#define IDENTITY_ENDPOINT_GROUP_RECOVERY      (1u << 2)
+#define IDENTITY_ENDPOINT_GROUP_AUTHENTICATOR (1u << 3)
+#define IDENTITY_ENDPOINT_GROUP_PASSKEYS      (1u << 4)
+#define IDENTITY_ENDPOINT_GROUP_EXTERNAL      (1u << 5)
+#define IDENTITY_ENDPOINT_GROUP_MANAGEMENT    (1u << 6)
+#define IDENTITY_ENDPOINT_GROUP_LOGOUT        (1u << 7)
+#define IDENTITY_ENDPOINT_GROUP_REFRESH       (1u << 8)
+#define IDENTITY_ENDPOINT_GROUP_ANTIFORGERY   (1u << 9)
+#define IDENTITY_ENDPOINT_GROUP_ALL           0x3FFu
+
 /* Stable C-ABI status codes matching `IdentityStatus` in `rust/src/abi.rs` */
 typedef enum IdentityStatus {
     IDENTITY_OK = 0,
@@ -122,6 +158,7 @@ typedef enum IdentityStatus {
 
 typedef struct IdentityBridgeHandle IdentityBridgeHandle;
 typedef struct IdentityOpHandle IdentityOpHandle;
+typedef struct IdentityEndpointsHandle IdentityEndpointsHandle;
 typedef struct SharedTokioHandle SharedTokioHandle;
 
 typedef struct IdentityCapacities {
@@ -214,14 +251,55 @@ typedef struct IdentityOpOutcome {
     uint64_t aux_u64;
 } IdentityOpOutcome;
 
+typedef struct IdentityAuthRequirement {
+    uint8_t kind;
+    uint8_t pad[7];
+    MojoSlice primary;
+    MojoSlice secondary;
+} IdentityAuthRequirement;
+
 typedef struct IdentityProtectedRoute {
     MojoSlice path_prefix;
     MojoSlice required_role;
     MojoSlice required_permission;
+    const IdentityAuthRequirement* requirements_ptr;
+    size_t requirements_len;
+    uint32_t route_id;
+    uint16_t method_mask;
     uint8_t require_auth;
     uint8_t require_csrf;
+    uint8_t match_mode;
+    uint8_t allow_anonymous;
     uint8_t pad[6];
 } IdentityProtectedRoute;
+
+typedef struct IdentityEndpointConfig {
+    MojoSlice route_prefix;
+    size_t max_body_bytes;
+    uint32_t enabled_groups;
+    uint32_t concurrent_requests;
+} IdentityEndpointConfig;
+
+typedef struct IdentityEndpointBudget {
+    size_t total_bytes;
+    size_t alignment;
+} IdentityEndpointBudget;
+
+typedef struct IdentityEndpointDemand {
+    size_t required_alignment;
+    size_t min_total_bytes;
+    size_t mounted_route_count;
+    size_t recipe_frame_count;
+    size_t recipe_frame_bytes;
+    size_t recipe_frame_align;
+    size_t work_frame_count;
+    size_t work_frame_bytes;
+    size_t work_frame_align;
+    size_t cleanup_frame_count;
+    size_t cleanup_frame_bytes;
+    size_t cleanup_frame_align;
+    size_t detached_cancellations;
+} IdentityEndpointDemand;
 
 typedef struct IdentityAsgiHookConfig {
     uint8_t enable_cookie_auth;
@@ -782,6 +860,27 @@ int32_t effect_identity_install_asgi_hook(
     void* asgi_extensions_ptr,
     const IdentityAsgiHookConfig* hook_config
 );
+
+/* 7. D19 IdentityEndpoints Semantic Group Demand & Mounting */
+int32_t effect_identity_query_endpoint_demand(
+    const IdentityEndpointConfig* config,
+    IdentityEndpointDemand* out_demand
+);
+IdentityEndpointsHandle* effect_identity_endpoints_create(
+    const IdentityBridgeHandle* handle,
+    const MojoAllocatorVTable* vtable,
+    const IdentityEndpointConfig* config,
+    const IdentityEndpointBudget* budget,
+    int32_t* out_status
+);
+int32_t effect_identity_endpoints_install_asgi_hook(
+    const IdentityEndpointsHandle* endpoints,
+    void* asgi_extensions_ptr
+);
+size_t effect_identity_endpoints_route_count(
+    const IdentityEndpointsHandle* endpoints
+);
+void effect_identity_endpoints_destroy(IdentityEndpointsHandle* endpoints);
 
 #ifdef __cplusplus
 }

@@ -95,6 +95,9 @@ struct _Close[
         )
         var report = scope._unsafe_take_report()
         if not report:
+            _ = close^
+            _ = context^
+            _ = owner^
             return .failure(self.driver_lost())
         var reason = report.take().into_reason()
         terminal.value() = (
@@ -106,7 +109,11 @@ struct _Close[
         def convert(var error: Self.EType) {map} -> Self.FType:
             return map.value()(error^)
 
-        return mapper^.map(terminal.value().take(), convert)
+        var outcome = mapper^.map(terminal.value().take(), convert)
+        _ = close^
+        _ = context^
+        _ = owner^
+        return outcome^
 
     def poll(
         mut self, mut context: RunContext

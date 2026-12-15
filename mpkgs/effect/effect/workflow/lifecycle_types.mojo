@@ -197,5 +197,5 @@ struct WorkflowCheckpoint[B: EncodedValue](Equatable, Movable):
         deinit self,
     ) -> Tuple[_Checkpoint, Optional[EncodedWorkflowOutcome[Self.B]]]:
         var raw = self._erase()
-        var status, execution = self^.into_parts()
+        var status, _ = self^.into_parts()
         return raw, status^.into_outcome()

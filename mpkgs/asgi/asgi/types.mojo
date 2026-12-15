@@ -30,6 +30,7 @@ from .ffi import (
     ffi_extensions_destroy,
     ffi_extensions_enable_endpoint_byte_pools,
     ffi_extensions_new,
+    ffi_extensions_set_route_table,
     ffi_host_request_shutdown,
     ffi_invocation_extension_find,
     ffi_invocation_header_at,
@@ -244,6 +245,15 @@ struct AsgiExtensions(Movable, UnsafeAuditedCapture):
     def raw_handle(self) -> c_size_t:
         return self._owner.value().handle
 
+    def set_route_table_raw(self, raw_table: c_size_t) raises AsgiError:
+        """Attach a raw `AsgiRouteTable` handle snapshot to this extension registry.
+        """
+        var st = ffi_extensions_set_route_table(
+            self._owner.value().handle, raw_table
+        )
+        if st != ASGI_OK:
+            raise AsgiError.from_status(st)
+
     def enable_endpoint_byte_pools(
         self,
         encoded_buffers: Int,
@@ -299,6 +309,7 @@ comptime EXT_WEB_FORWARDED = extension_id("effect.web.forwarded")
 comptime EXT_WEB_NONCE = extension_id("effect.web.nonce")
 comptime EXT_WEB_LOCALE = extension_id("effect.web.locale")
 comptime EXT_IDENTITY_GRANT = extension_id("effect.identity.grant")
+comptime EXT_ASGI_ROUTE_MATCH = extension_id("asgi.route_match")
 
 
 # ---------------------------------------------------------------------------

@@ -44,7 +44,8 @@ test-memory-isolation = { cmd = "./zig-out/bin/test_memory_isolation", depends-o
 test-policy-exits = { cmd = "./zig-out/bin/test_policy_exits", depends-on = ["build-unit-tests"], description = "Verify AsgiPolicy expected error, defect, and refusal exit handling" }
 test-with-host = { cmd = "./zig-out/bin/test_with_host", depends-on = ["build-unit-tests"], description = "Verify AsgiServer.with_host lifecycle, HTTP/WS streaming, and 0-leak drain" }
 test-conformance = { cmd = "./zig-out/bin/test_asgi_conformance", depends-on = ["build-unit-tests"], description = "Verify Mojo ASGI 3.0 UTF-8 scope, HeaderBuf[32], WS close reason, and 1-FFI fast_sync" }
-test-mojo = { depends-on = ["test-memory-isolation", "test-policy-exits", "test-with-host", "test-conformance"], description = "Run all 4 compiled Mojo ASGI runtime test binaries" }
+test-http-extras = { cmd = "./zig-out/bin/test_asgi_http_extras", depends-on = ["build-unit-tests"], description = "Verify Mojo ASGI Phase 0A HTTP extras (forms, cookies, RFC 9457, negotiation, validators, routes, SSE)" }
+test-mojo = { depends-on = ["test-memory-isolation", "test-policy-exits", "test-with-host", "test-conformance", "test-http-extras"], description = "Run all 5 compiled Mojo ASGI runtime test binaries" }
 
 # ---------------------------------------------------------------------------
 # Rust Bridge Clippy, Core & Wire Conformance Tests

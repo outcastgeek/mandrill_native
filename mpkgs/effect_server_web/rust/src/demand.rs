@@ -6,7 +6,9 @@
 //! - `PreparedMetricsOutput::partition_demand()` / `storage_bytes()` (`#[cfg(feature = "prometheus")]`)
 //! - `prometheus_host_execution_demand()` (`#[cfg(feature = "prometheus")]`) /
 //!   `PreparedServer::host_execution_demand()` (`#[cfg(not(feature = "prometheus"))]`)
-//! - `Web::prepared_hook_demand()`
+//! - `Web::prepared_hook_demand()` (unconditionally exported across all feature sets)
+//! - `PreparedProviderAdmission::storage_bytes()` & `PreparedSemaphore::storage_bytes()`
+//! - `SlotPool<Buffer>` exact `PreparedEndpointBytePools` response-header sizing for `Csp::prepared_header_bytes`
 //! - `RunFrames::cancellation_partition_bytes()` & `RunFrames::child_cancellation_groups_partition_bytes()`
 //! - `PartitionDemand` exact fresh-partition accounting
 //! - `asgi_server::extension_hooks::fallback_otel_storage_bytes()` (`#[cfg(feature = "otel")]`)
@@ -17,24 +19,31 @@ use crate::WebRuntimeHandle;
 use crate::abi::{WebCapacities, WebDemand, WebSegmentBudget};
 use crate::diagnostics::diag_partition_demand;
 use crate::memory::{REGION_WEB_HOST_EXT, REGION_WEB_PROMETHEUS_OUT};
-use effect::memory::{Bytes, FramePool, MemoryError, MemoryPolicy, Partition, RunFrames, SlotPool};
+use asgi_server::extension_hooks::{AsgiBridgeEnv, AsgiBridgeError};
+use effect::memory::{
+    Buffer, Bytes, FramePool, MemoryError, MemoryPolicy, MetadataLock, Partition, RunFrames,
+    SharedFrameValue, SlotPool,
+};
 use effect::{
-    PanicMessageOverflow, PreparedCleanupPool, PreparedOneshotPool, PreparedPanicConfig,
-    PreparedPanicPool,
+    Effect, EffectConstruction, Exit, PanicMessageOverflow, PreparedAdmissionError,
+    PreparedCleanupPool, PreparedOneshotPool, PreparedPanicConfig, PreparedPanicPool,
+    PreparedProviderAdmission, PreparedSemaphore,
 };
 use effect_server::native::http;
 use effect_server::{
     BodyLimit, FieldBounds, FormPolicy, PreparedHostCapacity, PreparedHostExecutionDemand,
-    PreparedRequestControlCapacity, TextUnit,
+    PreparedRequestControlCapacity, Request, TextUnit,
 };
 use effect_server_web::PartitionDemand;
-use effect_server_web::security::MethodOverride;
+use effect_server_web::application::{Web, WebHookFrameDemand};
+use effect_server_web::security::{MethodOverride, SecurityGuard};
 use mojo_effect_bridge::allocator::{
     align_up, plan_control_layout_in_mojo, plan_layout_in_mojo, regional_node_layout,
     word_allocation_overhead,
 };
 use std::alloc::Layout;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 #[cfg(feature = "prometheus")]
 use crate::abi::{WebPrometheusConfig, WebStatus};
@@ -48,13 +57,23 @@ use std::time::Duration;
 #[cfg(not(feature = "prometheus"))]
 use crate::abi::WebStatus;
 #[cfg(not(feature = "prometheus"))]
-use effect::memory::{Buffer, RegionAllocator, RegionalOwner};
+use effect::memory::{RegionAllocator, RegionalOwner};
 #[cfg(not(feature = "prometheus"))]
 use effect_server::{EffectEnvironment, PreparedServer};
 #[cfg(not(feature = "prometheus"))]
-use effect_server_web::application::Web;
-#[cfg(not(feature = "prometheus"))]
 use effect_tokio::{RuntimeOwner, TokioProviders};
+
+/// Maximum independent security guard slots (`authentication`, `authorization`, `antiforgery`)
+/// that may each hold 1 persistent `on_capacity` capture frame in `admitted_stage`.
+const MAX_SECURITY_GUARD_SLOTS: usize = 3;
+/// Exact simultaneous transient recipe frames per concurrent admitted security-stage invocation:
+/// `1` outer `authorization` `bind` (still held while `next()` enters `antiforgery`) +
+/// `1` active guard `bind` + `1` leaf (`sync`/`from_exit_once`) + `1` `admitted_stage` callbacks
+/// capture + `1` `admitted_stage` `effect_future!` + `1` `retained_in` error-path frame.
+const ADMITTED_STAGE_FRAMES_PER_CALL: usize = 6;
+/// Exact extra recipe frame per concurrent call when `auth_queue_limit > 0` wraps `admitted_stage`
+/// in a bounded `PreparedSemaphore` `effect_future!`.
+const BOUNDED_QUEUE_FRAME_PER_CALL: usize = 1;
 
 /// Validated consumer-supplied positive parameters for the isolated loopback Prometheus host.
 #[derive(Clone, Copy, Debug)]
@@ -594,11 +613,230 @@ fn compute_prom_host_demand(
     }
 }
 
+/// Exact compiler-derived recipe-frame `Layout` for regional `EffectConstruction`.
+///
+/// Covers `effect_server_web::identity::admitted_stage`, optional `PreparedSemaphore` bounded
+/// queueing, and `Security::{authentication, authorization, antiforgery}` guard composition.
+///
+/// # Errors
+/// Returns `MemoryError` if any layout envelope cannot be represented.
+pub fn auth_admission_recipe_layout() -> Result<Layout, MemoryError> {
+    type NextContinuation =
+        Arc<dyn Fn() -> Effect<(), AsgiBridgeError, AsgiBridgeEnv> + Send + Sync>;
+
+    let web_hooks = Web::<(), AsgiBridgeError, AsgiBridgeEnv>::prepared_hook_demand()?;
+    layout_envelope(&[
+        web_hooks.recipe_frame_layout,
+        // `admitted_stage` persistent `on_capacity` capture frame.
+        Layout::new::<fn(PreparedAdmissionError) -> AsgiBridgeError>(),
+        // `admitted_stage` -> `prepared_independent` `storage.capture((work, capacity))` frame.
+        Layout::new::<(
+            (
+                Request,
+                SecurityGuard<AsgiBridgeError, AsgiBridgeEnv>,
+                EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
+            ),
+            SharedFrameValue<fn(PreparedAdmissionError) -> AsgiBridgeError>,
+        )>(),
+        // `admitted_stage` -> `prepared_independent` `effect_future!` recipe frame.
+        Layout::new::<(
+            (
+                PreparedProviderAdmission,
+                SharedFrameValue<()>,
+                EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
+            ),
+            fn(MemoryError) -> AsgiBridgeError,
+        )>(),
+        // Fallback `#[cfg(not(feature = "identity"))]` admitted-stage `effect_future!` recipe frame.
+        Layout::new::<(
+            (
+                PreparedProviderAdmission,
+                SecurityGuard<AsgiBridgeError, AsgiBridgeEnv>,
+                MetadataLock<Option<Request>>,
+            ),
+            fn(MemoryError) -> AsgiBridgeError,
+        )>(),
+        // Optional `PreparedSemaphore` bounded queue `effect_future!` recipe frame.
+        Layout::new::<(
+            (
+                PreparedSemaphore,
+                MetadataLock<Option<Request>>,
+                SecurityGuard<AsgiBridgeError, AsgiBridgeEnv>,
+            ),
+            fn(MemoryError) -> AsgiBridgeError,
+        )>(),
+        // Middleware admission-gate `effect_future!` recipe frame (when no explicit Rust guards set).
+        Layout::new::<(
+            (
+                PreparedProviderAdmission,
+                Option<PreparedSemaphore>,
+                NextContinuation,
+            ),
+            fn(MemoryError) -> AsgiBridgeError,
+        )>(),
+        // `install_security_guards` `effect! { bind; ... }` composition recipe frame.
+        Layout::new::<(
+            Effect<bool, AsgiBridgeError, AsgiBridgeEnv>,
+            (
+                EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
+                NextContinuation,
+                &'static [u8],
+            ),
+            fn(MemoryError) -> AsgiBridgeError,
+        )>(),
+        // `effect_from_result!` / `from_exit_once` leaf frames (`()` and `bool`).
+        Layout::new::<(
+            (core::sync::atomic::AtomicBool, Exit<(), AsgiBridgeError>),
+            fn(MemoryError) -> AsgiBridgeError,
+        )>(),
+        Layout::new::<(
+            (core::sync::atomic::AtomicBool, Exit<bool, AsgiBridgeError>),
+            fn(MemoryError) -> AsgiBridgeError,
+        )>(),
+    ])
+}
+
+/// Exact regional recipe-frame count for `WebAuthAdmissionStorage` inside `REGION_WEB_HOST_EXT`.
+///
+/// Rejects `auth_max_in_flight == 0 && auth_queue_limit > 0` with `MemoryError::InvalidLayout`
+/// (zero silent clamps).
+///
+/// # Errors
+/// Returns `MemoryError::InvalidLayout` for invalid zero/non-zero combinations or
+/// `MemoryError::ArithmeticOverflow`.
+pub fn auth_admission_recipe_frame_count(
+    auth_max_in_flight: u32,
+    auth_queue_limit: u32,
+    max_concurrent_requests: u32,
+) -> Result<usize, MemoryError> {
+    let max_in_flight =
+        usize::try_from(auth_max_in_flight).map_err(|_| MemoryError::ArithmeticOverflow)?;
+    let queue_limit =
+        usize::try_from(auth_queue_limit).map_err(|_| MemoryError::ArithmeticOverflow)?;
+    if max_in_flight == 0 {
+        if queue_limit > 0 {
+            return Err(MemoryError::InvalidLayout);
+        }
+        return Ok(0);
+    }
+    let max_reqs =
+        usize::try_from(max_concurrent_requests).map_err(|_| MemoryError::ArithmeticOverflow)?;
+    let admitted_capacity = max_in_flight
+        .checked_add(queue_limit)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let concurrency = if max_reqs > admitted_capacity {
+        max_reqs
+    } else {
+        admitted_capacity
+    };
+    let per_call = ADMITTED_STAGE_FRAMES_PER_CALL
+        .checked_add(if queue_limit > 0 {
+            BOUNDED_QUEUE_FRAME_PER_CALL
+        } else {
+            0
+        })
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let transient = concurrency
+        .checked_mul(per_call)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    MAX_SECURITY_GUARD_SLOTS
+        .checked_add(transient)
+        .ok_or(MemoryError::ArithmeticOverflow)
+}
+
+/// Exact fresh-partition demand in `REGION_WEB_HOST_EXT` for `WebAuthAdmissionStorage`:
+/// - `PreparedProviderAdmission::prepare(..., auth_max_in_flight, 0)` (3 word-aligned allocations)
+/// - Optional `PreparedSemaphore::prepare(..., auth_max_in_flight, auth_max_in_flight, auth_queue_limit)`
+///   when `auth_queue_limit > 0` (4 word-aligned allocations)
+/// - Regional `FramePool` for `EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>` backing
+///   `effect_server_web::identity::admitted_stage` and security guard composition.
+///
+/// # Errors
+/// Returns `MemoryError::InvalidLayout` if `auth_max_in_flight == 0 && auth_queue_limit > 0`,
+/// or on layout / arithmetic overflow.
+pub fn auth_admission_partition_demand(
+    auth_max_in_flight: u32,
+    auth_queue_limit: u32,
+    max_concurrent_requests: u32,
+) -> Result<PartitionDemand, MemoryError> {
+    let recipe_frames = auth_admission_recipe_frame_count(
+        auth_max_in_flight,
+        auth_queue_limit,
+        max_concurrent_requests,
+    )?;
+    if recipe_frames == 0 {
+        return Ok(PartitionDemand::ZERO);
+    }
+    let queue_limit =
+        usize::try_from(auth_queue_limit).map_err(|_| MemoryError::ArithmeticOverflow)?;
+    let word = word_allocation_overhead()?;
+    // `PreparedProviderAdmission::prepare(..., listeners = 0)` performs 3 word-aligned allocations:
+    // `Event::listeners`, `Event::State`, and `Admission::State`.
+    let adm_bytes =
+        PreparedProviderAdmission::storage_bytes(0)?.checked_add(word.checked_mul(3)?)?;
+    let adm_demand = PartitionDemand {
+        bytes: adm_bytes,
+        alignment: core::mem::align_of::<usize>(),
+        allocations: 3,
+    };
+    // Optional bounded waiter queue (`PreparedSemaphore::prepare` with `waiters > 0`) performs
+    // 4 word-aligned allocations: `PreparedWaiting`, `Event::listeners`, `Event::State`, `State`.
+    let sem_demand = if queue_limit > 0 {
+        let sem_bytes =
+            PreparedSemaphore::storage_bytes(queue_limit)?.checked_add(word.checked_mul(4)?)?;
+        PartitionDemand {
+            bytes: sem_bytes,
+            alignment: core::mem::align_of::<usize>(),
+            allocations: 4,
+        }
+    } else {
+        PartitionDemand::ZERO
+    };
+    let recipe_demand =
+        frame_pool_partition_demand(recipe_frames, auth_admission_recipe_layout()?, 0)?;
+    adm_demand
+        .checked_add(sem_demand)?
+        .checked_add(recipe_demand)
+}
+
+/// Exact `REGION_BODIES` backing demand for `PreparedEndpointBytePools` response-header buffers
+/// sizing `max_concurrent_requests` buffers of `max_csp_header_bytes` bytes each (`Csp::header_prepared`).
+///
+/// Rejects `max_csp_header_bytes > 0 && max_concurrent_requests == 0` with `MemoryError::InvalidLayout`
+/// (zero silent clamps).
+///
+/// # Errors
+/// Returns `MemoryError::InvalidLayout` or `MemoryError::ArithmeticOverflow`.
+pub fn csp_response_header_pool_demand(
+    max_csp_header_bytes: u32,
+    max_concurrent_requests: u32,
+) -> Result<(usize, usize), MemoryError> {
+    let csp_bytes =
+        usize::try_from(max_csp_header_bytes).map_err(|_| MemoryError::ArithmeticOverflow)?;
+    if csp_bytes == 0 {
+        return Ok((0, 0));
+    }
+    let reqs = require_nonzero_u32(max_concurrent_requests)?;
+    let buf_layout = Layout::array::<u8>(csp_bytes).map_err(|_| MemoryError::InvalidLayout)?;
+    let pool_demand = slot_pool_partition_demand::<Buffer<'static>>(reqs.get())?.checked_add(
+        PartitionDemand::for_repeated_layout(buf_layout, reqs.get())?,
+    )?;
+    Ok((csp_bytes, pool_demand.bytes.get()))
+}
+
+struct WebDemandExtras {
+    method_override_form_bytes: usize,
+    prometheus_metrics_bytes: usize,
+    hook_demand: WebHookFrameDemand,
+    csp_response_header_bytes: usize,
+    csp_response_header_pool_bytes: usize,
+    auth_admission_bytes: usize,
+}
+
 fn finalize_web_demand(
     payload_host_ext: PartitionDemand,
     prom_out_demand: PartitionDemand,
-    method_override_form_bytes: usize,
-    prometheus_metrics_bytes: usize,
+    extras: &WebDemandExtras,
 ) -> Result<WebDemand, MemoryError> {
     let probe_partitions = [
         Partition {
@@ -682,21 +920,44 @@ fn finalize_web_demand(
         required_alignment,
         min_host_ext_bytes,
         min_prometheus_out_bytes,
-        method_override_form_bytes,
-        prometheus_metrics_bytes,
+        method_override_form_bytes: extras.method_override_form_bytes,
+        prometheus_metrics_bytes: extras.prometheus_metrics_bytes,
+        hook_startup_recipe_frames: extras.hook_demand.startup_recipe_frames,
+        hook_per_request_recipe_frames: extras.hook_demand.per_request_recipe_frames,
+        hook_recipe_frame_bytes: extras.hook_demand.recipe_frame_layout.size(),
+        hook_recipe_frame_align: extras.hook_demand.recipe_frame_layout.align(),
+        hook_work_frame_bytes: extras.hook_demand.work_frame_layout.size(),
+        hook_work_frame_align: extras.hook_demand.work_frame_layout.align(),
+        csp_response_header_bytes: extras.csp_response_header_bytes,
+        csp_response_header_pool_bytes: extras.csp_response_header_pool_bytes,
+        auth_admission_bytes: extras.auth_admission_bytes,
     })
 }
 
 /// Compute exact checked minimum physical byte floors for consumer's `Region[WebSegment]`.
 ///
+/// Always exports exact `Web::prepared_hook_demand()`, `MethodOverride::prepared_form_storage_bytes()`,
+/// `Csp::prepared_header_bytes` / `PreparedEndpointBytePools` response-header pool demand, and
+/// `PreparedProviderAdmission` demand across ALL Cargo feature combinations.
+///
 /// # Errors
 /// Propagates `MemoryError` on invalid capacities (including zero fields/scrapes/output/collector/
-/// body/drain/panic bounds when enabled, or non-zero `reserved_flags`) or arithmetic overflow.
+/// body/drain/panic bounds when enabled, zero `max_concurrent_requests` with non-zero
+/// `max_csp_header_bytes`, zero `auth_max_in_flight` with non-zero `auth_queue_limit`, or non-zero
+/// `reserved_flags`) or arithmetic overflow.
 pub fn compute_web_demand(cap: &WebCapacities) -> Result<WebDemand, MemoryError> {
     if cap.reserved_flags != 0 {
         return Err(MemoryError::InvalidLayout);
     }
+    let hook_demand = Web::<(), AsgiBridgeError, AsgiBridgeEnv>::prepared_hook_demand()?;
     let method_override_form_bytes = validate_method_override_form_bytes(cap)?;
+    let (csp_response_header_bytes, csp_response_header_pool_bytes) =
+        csp_response_header_pool_demand(cap.max_csp_header_bytes, cap.max_concurrent_requests)?;
+    let auth_admission_demand = auth_admission_partition_demand(
+        cap.auth_max_in_flight,
+        cap.auth_queue_limit,
+        cap.max_concurrent_requests,
+    )?;
     let prom_params = PromHostParams::from_capacities(cap)?;
     let (prometheus_metrics_bytes, prom_out_demand) = compute_prom_out_demand(prom_params)?;
 
@@ -729,13 +990,20 @@ pub fn compute_web_demand(cap: &WebCapacities) -> Result<WebDemand, MemoryError>
         .checked_add(otel_fallback)?
         .checked_add(diag_demand)?
         .checked_add(sql_demand)?
+        .checked_add(auth_admission_demand)?
         .checked_add(prom_host_demand)?;
 
     finalize_web_demand(
         payload_host_ext,
         prom_out_demand,
-        method_override_form_bytes,
-        prometheus_metrics_bytes,
+        &WebDemandExtras {
+            method_override_form_bytes,
+            prometheus_metrics_bytes,
+            hook_demand,
+            csp_response_header_bytes,
+            csp_response_header_pool_bytes,
+            auth_admission_bytes: auth_admission_demand.bytes.get(),
+        },
     )
 }
 

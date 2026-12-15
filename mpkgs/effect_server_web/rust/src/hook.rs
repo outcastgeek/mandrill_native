@@ -15,13 +15,22 @@
 //!    - `MethodOverride::resolve` -> mutates `POST` -> allowed mutation method before routing
 //! 3. `after_response` (runs on EVERY response — Tier-1 `fast_sync`, Tier-2/3 `Effect`, static assets,
 //!    CORS preflights, 413 body-limit rejections, and 404/503 errors):
-//!    - Delegates directly to untouched `effect_server_web::security::Security::wrap_headers`
-//!      (custom headers, `BrowserDefaults`, `Csp` with its built-in `OnceLock<HeaderValue>` cache,
-//!      and `HstsPolicy` gated on HTTPS or trusted `X-Forwarded-Proto: https`).
-//! 4. `project_scope_extensions`:
+//!    - Applies custom headers, `BrowserDefaults`, zero-heap `Csp::header_prepared` (drawing from
+//!      `Request::take_prepared_response_header_buffer()`, or `OnceLock` static cache when no nonce
+//!      is needed, with graceful `Csp::header` fallback when response-header pools are unconfigured
+//!      and typed `WebError::Memory` -> `503 Service Unavailable` when undersized), and `HstsPolicy`
+//!      gated on HTTPS or trusted `X-Forwarded-Proto: https`.
+//! 4. Security guard stages (`before_environment` for `Security::authentication` + `middleware` for
+//!    `Security::{authorization, antiforgery}` and optional `WebAuthAdmissionConfig` bounding):
+//!    - Provisions `PreparedProviderAdmission` (plus optional bounded `PreparedSemaphore` waiter
+//!      queue) inside `Region[WebSegment]` (`web.host_ext`) and bounds guards via untouched
+//!      `effect_server_web::identity::admitted_stage`, returning `503 Service Unavailable` cleanly
+//!      on admission exhaustion without unbounded queue growth.
+//! 5. `project_scope_extensions`:
 //!    - `EXT_WEB_FORWARDED`: regional `Buffer`-backed binary `(client_ip, scheme, authority)`
 //!    - `EXT_WEB_NONCE`: exact ASCII nonce bytes matching the response CSP header `'nonce-<value>'`.
 
+use crate::WebRuntimeHandle;
 use crate::abi::{
     COMPRESS_BR, COMPRESS_DEFLATE, COMPRESS_GZIP, COMPRESS_ZSTD, CSP_DIR_BASE_URI,
     CSP_DIR_BLOCK_ALL_MIXED_CONTENT, CSP_DIR_CONNECT_SRC, CSP_DIR_DEFAULT_SRC, CSP_DIR_FONT_SRC,
@@ -29,32 +38,38 @@ use crate::abi::{
     CSP_DIR_MEDIA_SRC, CSP_DIR_OBJECT_SRC, CSP_DIR_REPORT_TO, CSP_DIR_REPORT_URI, CSP_DIR_SANDBOX,
     CSP_DIR_SCRIPT_SRC, CSP_DIR_STYLE_SRC, CSP_DIR_UPGRADE_INSECURE_REQUESTS, CSP_DIR_WORKER_SRC,
     CSP_SRC_NATIVE, CSP_SRC_NONCE, CSP_SRC_NONE, CSP_SRC_SELF, CSP_SRC_STRICT_DYNAMIC,
-    CSP_SRC_UNSAFE_EVAL, CSP_SRC_UNSAFE_INLINE, EXT_WEB_FORWARDED, EXT_WEB_NONCE, WebCspDirective,
-    WebCspSource, WebHeaderPair, WebSecurityConfig, WebStatus,
+    CSP_SRC_UNSAFE_EVAL, CSP_SRC_UNSAFE_INLINE, EXT_WEB_FORWARDED, EXT_WEB_NONCE,
+    WebAuthAdmissionConfig, WebCspDirective, WebCspSource, WebHeaderPair, WebSecurityConfig,
+    WebStatus,
 };
+use crate::demand::{auth_admission_recipe_frame_count, auth_admission_recipe_layout};
+use crate::memory::REGION_WEB_HOST_EXT;
 use asgi_server::extension_hooks::{
-    AsgiBridgeEnv, AsgiBridgeError, AsgiExtensionHook, OwnedExtensionEntry,
+    AsgiBridgeEnv, AsgiBridgeError, AsgiExtensionHook, EndpointBytePoolConfig, OwnedExtensionEntry,
 };
 use asgi_server::memory_bridge::REGION_BRIDGE;
 use effect::memory::{
-    Buffer, BufferLease, BufferView, Bytes as MemBytes, MemoryError, MetadataLock, PreparedMemory,
-    RegionId,
+    Buffer, BufferLease, BufferView, Bytes as MemBytes, FramePool, MemoryError, MetadataLock,
+    PreparedMemory, RegionId,
 };
 use effect::{
-    Defect, Effect, effect, effect_die, effect_from_result, effect_map, effect_try_future,
-    effect_try_sync,
+    Defect, Effect, EffectConstruction, Exit, PreparedAdmissionError, PreparedProviderAdmission,
+    PreparedSemaphore, effect, effect_die, effect_from_result, effect_future, effect_map,
+    effect_sync, effect_try_future, effect_try_sync,
 };
 use effect_server::native::axum::body::Body;
 use effect_server::native::bytes::Bytes;
+use effect_server::native::headers as srv_headers;
 use effect_server::native::http::{self, HeaderMap, HeaderName, HeaderValue, Method};
 use effect_server::{
-    BodyLimit, BodyStatus, FieldBounds, FormPolicy, Reply, Request, RoutingRequest,
-    RoutingSnapshotReservation, Server, ServerError, TextUnit, reply, server,
+    BodyLimit, BodyStatus, FieldBounds, FormPolicy, Reply, Request, RouteKind, RoutingRequest,
+    RoutingSnapshotReservation, Server, ServerError, TextUnit, pipeline, reply, server,
 };
 use effect_server_web::csp::{Csp, CspDirective, CspSource, CspSources, ResponseNonce};
 use effect_server_web::security::{
     BrowserDefaults, CorsOrigin, CorsOrigins, CorsPolicy, ForwardedHeader, ForwardedTransport,
-    HstsPolicy, MethodOverride, NonceFactory, Security, StaticAssets, TrustedForwarding,
+    HstsPolicy, MethodOverride, NonceFactory, Security, SecurityGuard, StaticAssets,
+    TrustedForwarding,
 };
 use effect_server_web::{WebError, csp, security};
 use mojo_effect_bridge::abi::MojoSlice;
@@ -419,16 +434,26 @@ unsafe fn parse_browser_defaults(
     }))
 }
 
-unsafe fn parse_csp_policy(raw: &WebSecurityConfig) -> Result<Option<Csp>, WebStatus> {
-    if raw.csp_enabled == 0 {
-        return Ok(None);
-    }
-    if raw.csp_directive_count == 0 || raw.csp_directives.is_null() {
+/// Parse and validate a C-ABI array of `WebCspDirective` entries through untouched `csp!`.
+///
+/// # Errors
+/// Returns `WebStatus::Invalid` for null source pointers or invalid UTF-8, or
+/// `WebStatus::Configuration` for empty/duplicate directives or invalid source combinations.
+///
+/// # Safety
+/// When `directive_count > 0`, `directives_ptr` must point to `directive_count` initialized
+/// `WebCspDirective` entries and every non-empty `sources` pointer and `MojoSlice` must remain
+/// readable for the duration of this call.
+pub unsafe fn parse_csp_directives(
+    directives_ptr: *const WebCspDirective,
+    directive_count: usize,
+) -> Result<Csp, WebStatus> {
+    if directive_count == 0 || directives_ptr.is_null() {
         return Err(WebStatus::Configuration);
     }
-    // SAFETY: caller guarantees `csp_directives` points to `csp_directive_count` valid entries.
+    // SAFETY: caller guarantees `directives_ptr` points to `directive_count` valid entries.
     let directives: &[WebCspDirective] =
-        unsafe { core::slice::from_raw_parts(raw.csp_directives, raw.csp_directive_count) };
+        unsafe { core::slice::from_raw_parts(directives_ptr, directive_count) };
     let mut entries = Vec::with_capacity(directives.len());
     for dir in directives {
         let directive = directive_from_id(dir.directive_id).ok_or(WebStatus::Configuration)?;
@@ -463,9 +488,27 @@ unsafe fn parse_csp_policy(raw: &WebSecurityConfig) -> Result<Option<Csp>, WebSt
         };
         entries.push((directive, sources));
     }
-    build_csp(entries)
-        .map(Some)
-        .map_err(|e| WebStatus::from_web_error(&e))
+    build_csp(entries).map_err(|e| WebStatus::from_web_error(&e))
+}
+
+unsafe fn parse_csp_policy(raw: &WebSecurityConfig) -> Result<Option<Csp>, WebStatus> {
+    if raw.csp_enabled == 0 {
+        return Ok(None);
+    }
+    // SAFETY: caller guarantees `csp_directives` and nested source slices remain readable.
+    unsafe { parse_csp_directives(raw.csp_directives, raw.csp_directive_count) }.map(Some)
+}
+
+const fn parse_auth_admission(
+    raw: WebAuthAdmissionConfig,
+) -> Result<Option<WebAuthAdmissionConfig>, WebStatus> {
+    if raw.auth_max_in_flight == 0 {
+        if raw.auth_queue_limit > 0 {
+            return Err(WebStatus::Configuration);
+        }
+        return Ok(None);
+    }
+    Ok(Some(raw))
 }
 
 fn parse_hsts_policy(raw: &WebSecurityConfig) -> Result<Option<HstsPolicy>, WebStatus> {
@@ -558,6 +601,9 @@ pub struct ParsedWebSecurityConfig {
     pub security: Security<AsgiBridgeError, AsgiBridgeEnv>,
     /// Whether CSP is emitted under `Content-Security-Policy-Report-Only`.
     pub csp_report_only: bool,
+    /// Optional consumer-configured admission bounds for `authentication`, `authorization`,
+    /// and `antiforgery` security stages (`None` when disabled).
+    pub auth_admission: Option<WebAuthAdmissionConfig>,
 }
 
 impl ParsedWebSecurityConfig {
@@ -588,6 +634,7 @@ impl ParsedWebSecurityConfig {
         let hsts = parse_hsts_policy(raw)?;
         // SAFETY: caller guarantees custom header pointers remain readable for this call.
         let custom_headers = unsafe { parse_custom_headers(raw) }?;
+        let auth_admission = parse_auth_admission(raw.auth_admission)?;
 
         let mut sec = assemble_security(
             csp_policy,
@@ -606,8 +653,105 @@ impl ParsedWebSecurityConfig {
         Ok(Self {
             security: sec,
             csp_report_only: raw.csp_report_only != 0,
+            auth_admission,
         })
     }
+
+    /// Exact rendered CSP header byte length for a 128-bit hex `ResponseNonce` (or `0` when
+    /// CSP is disabled), delegating directly to untouched `Csp::prepared_header_bytes`.
+    ///
+    /// # Errors
+    /// Propagates `WebError` if CSP byte-length arithmetic overflows or configuration is invalid.
+    pub fn csp_prepared_header_bytes(&self) -> Result<usize, WebError> {
+        let Some(csp) = &self.security.csp else {
+            return Ok(0);
+        };
+        let nonce_bytes = if csp.needs_nonce() {
+            ResponseNonce::HEX_NONCE_BYTES
+        } else {
+            0
+        };
+        Ok(csp.prepared_header_bytes(nonce_bytes)?.get())
+    }
+
+    /// Validate an explicit `EndpointBytePoolConfig` against `Csp::prepared_header_bytes` when
+    /// a nonce-bearing CSP is active (zero magic numbers, zero silent clamps).
+    ///
+    /// Returns `Ok(())` when `pools` is `None` (caller did not provision endpoint byte pools;
+    /// graceful fallback applies) or when the configured response-header buffers fit the exact
+    /// rendered CSP header.
+    ///
+    /// # Errors
+    /// Returns `WebError::Configuration` when only one of `response_header_buffers` or
+    /// `response_header_bytes` is non-zero, or `WebError::Memory(MemoryError::ValueTooLarge)`
+    /// when `response_header_bytes` is smaller than `Csp::prepared_header_bytes`.
+    pub fn validate_endpoint_byte_pools(
+        &self,
+        pools: Option<EndpointBytePoolConfig>,
+    ) -> Result<(), WebError> {
+        let Some(pool_cfg) = pools else {
+            return Ok(());
+        };
+        if (pool_cfg.response_header_buffers == 0) != (pool_cfg.response_header_bytes == 0) {
+            return Err(WebError::Configuration(
+                "inconsistent response_header_buffers and response_header_bytes".into(),
+            ));
+        }
+        if pool_cfg.response_header_buffers > 0
+            && let Some(csp) = &self.security.csp
+            && csp.needs_nonce()
+        {
+            let required = csp
+                .prepared_header_bytes(ResponseNonce::HEX_NONCE_BYTES)?
+                .get();
+            if pool_cfg.response_header_bytes < required {
+                return Err(WebError::Memory(MemoryError::ValueTooLarge {
+                    requested: MemBytes::new(required),
+                    capacity: MemBytes::new(pool_cfg.response_header_bytes),
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn short_circuit_with_no_store(status: http::StatusCode, msg: &'static [u8]) -> AsgiBridgeError {
+    if let Some(limit) = NonZeroUsize::new(msg.len())
+        && let Ok(body_status) = BodyStatus::new(status)
+    {
+        let built: Reply<AsgiBridgeError, AsgiBridgeEnv> = reply! {
+            status(body_status);
+            cache_control(srv_headers::CacheControl::new().with_no_store());
+            bytes(
+                Bytes::from_static(msg),
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+        };
+        if let Ok(finite) = built.into_finite(limit) {
+            let mut resp = http::Response::new(if finite.bytes.is_empty() {
+                Body::empty()
+            } else {
+                Body::from(finite.bytes)
+            });
+            *resp.status_mut() = finite.status;
+            *resp.headers_mut() = finite.headers;
+            return AsgiBridgeError::ShortCircuit(Box::new(resp));
+        }
+    }
+    let mut resp = http::Response::new(Body::empty());
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    AsgiBridgeError::ShortCircuit(Box::new(resp))
+}
+
+fn short_circuit_service_unavailable() -> AsgiBridgeError {
+    short_circuit_with_no_store(
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        b"Service Unavailable",
+    )
 }
 
 fn short_circuit_status(status: http::StatusCode, msg: &'static [u8]) -> AsgiBridgeError {
@@ -976,9 +1120,59 @@ fn method_override_routing_stage(
     }
 }
 
+/// Render a CSP header value using zero-heap `Csp::header_prepared` when a prepared
+/// response-header `BufferLease` is provisioned on `request`, or `Csp`'s primed `OnceLock`
+/// static cache when no nonce is required.
+///
+/// Matches `crates/effect_server_web/src/application.rs`: falls back gracefully to `Csp::header`
+/// only when the consumer did not provision response-header byte pools (`Ok(None)`), and returns
+/// typed `WebError::Memory` when a provisioned buffer is undersized below `Csp::prepared_header_bytes`
+/// or exhausted.
+fn render_csp_header(
+    csp: &Csp,
+    request: &Request,
+    nonce: Option<&ResponseNonce>,
+) -> Result<HeaderValue, WebError> {
+    if !csp.needs_nonce() {
+        return csp.header(None);
+    }
+    match request.take_prepared_response_header_buffer() {
+        Ok(Some(buffer)) => csp.header_prepared(nonce, buffer),
+        Ok(None) => csp.header(nonce),
+        Err(ServerError::Memory(mem)) => Err(WebError::Memory(mem)),
+        Err(ServerError::BodyClaimed) => Err(WebError::Memory(MemoryError::Busy)),
+        Err(
+            ServerError::Missing(_)
+            | ServerError::Duplicate(_)
+            | ServerError::Invalid(_)
+            | ServerError::Limit(_)
+            | ServerError::OutputLimit(_)
+            | ServerError::FormPolicyConflict
+            | ServerError::Disconnected
+            | ServerError::Provider(_)
+            | ServerError::Transport(_)
+            | ServerError::Io(_)
+            | ServerError::WebSocketUpgrade(_)
+            | ServerError::Multipart(_)
+            | ServerError::MultipartRejection(_)
+            | ServerError::SharedInput(_)
+            | ServerError::Schema(_)
+            | ServerError::Configuration(_)
+            | ServerError::StaticConfiguration(_),
+        ) => Err(WebError::Configuration(
+            "prepared response header buffer unavailable".into(),
+        )),
+    }
+}
+
 /// Apply configured response security headers (`Custom` -> `BrowserDefaults` -> `CSP` -> `HSTS`)
-/// by delegating directly to untouched `effect_server_web::security::Security::wrap_headers`.
-fn apply_response_headers(
+/// using zero-heap `Csp::header_prepared` when prepared response-header buffers are provisioned.
+///
+/// # Errors
+/// Returns `WebError::Memory` when a provisioned response-header buffer is smaller than
+/// `Csp::prepared_header_bytes` or header map capacity is exhausted, or `WebError::Configuration`
+/// on missing required nonce / invalid header values.
+pub fn apply_response_headers(
     cfg: &ParsedWebSecurityConfig,
     request: &Request,
     response: &mut http::Response<Body>,
@@ -991,26 +1185,44 @@ fn apply_response_headers(
                     .is_some_and(|t| t.scheme.as_ref() == Some(&http::uri::Scheme::HTTPS))
             }));
     let headers = response.headers_mut();
-    let prior_csp = if cfg.csp_report_only && cfg.security.csp.is_some() {
-        headers.get(http::header::CONTENT_SECURITY_POLICY).cloned()
-    } else {
-        None
-    };
 
-    cfg.security.wrap_headers(headers, nonce, secure)?;
-
-    if cfg.csp_report_only
-        && cfg.security.csp.is_some()
-        && let Some(rendered_csp) = headers.remove(http::header::CONTENT_SECURITY_POLICY)
-    {
-        headers
-            .try_insert(CSP_REPORT_ONLY_HEADER, rendered_csp)
-            .map_err(|_| WebError::Memory(MemoryError::CollectionReservationFailed))?;
-        if let Some(prev) = prior_csp {
+    for name in cfg.security.headers.keys() {
+        headers.remove(name);
+        for value in cfg.security.headers.get_all(name) {
             headers
-                .try_insert(http::header::CONTENT_SECURITY_POLICY, prev)
+                .try_append(name.clone(), value.clone())
                 .map_err(|_| WebError::Memory(MemoryError::CollectionReservationFailed))?;
         }
+    }
+    if let Some(defaults) = &cfg.security.browser_defaults {
+        headers
+            .try_insert(
+                http::header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            )
+            .map_err(|_| WebError::Memory(MemoryError::CollectionReservationFailed))?;
+        headers
+            .try_insert(http::header::REFERRER_POLICY, defaults.referrer.clone())
+            .map_err(|_| WebError::Memory(MemoryError::CollectionReservationFailed))?;
+        headers
+            .try_insert(http::header::X_FRAME_OPTIONS, defaults.frame.clone())
+            .map_err(|_| WebError::Memory(MemoryError::CollectionReservationFailed))?;
+    }
+    if let Some(csp) = &cfg.security.csp {
+        let rendered_csp = render_csp_header(csp, request, nonce)?;
+        let header_name = if cfg.csp_report_only {
+            CSP_REPORT_ONLY_HEADER
+        } else {
+            http::header::CONTENT_SECURITY_POLICY
+        };
+        headers
+            .try_insert(header_name, rendered_csp)
+            .map_err(|_| WebError::Memory(MemoryError::CollectionReservationFailed))?;
+    }
+    if secure && let Some(hsts) = cfg.security.hsts {
+        headers
+            .try_insert(http::header::STRICT_TRANSPORT_SECURITY, hsts.header()?)
+            .map_err(|_| WebError::Memory(MemoryError::CollectionReservationFailed))?;
     }
 
     Ok(())
@@ -1176,7 +1388,7 @@ fn install_response_hook(
                     Ok(response)
                 },
                 on_error: |err: WebError| match err {
-                    WebError::Memory(m) => AsgiBridgeError::Server(ServerError::Memory(m)),
+                    WebError::Memory(_) => short_circuit_service_unavailable(),
                     WebError::Configuration(_)
                     | WebError::Metadata(_)
                     | WebError::Localization(_)
@@ -1191,21 +1403,552 @@ fn install_response_hook(
     }
 }
 
-/// ASGI extension hook installing native `crates/effect_server_web` transport security.
+fn on_admission_capacity(_err: PreparedAdmissionError) -> AsgiBridgeError {
+    short_circuit_service_unavailable()
+}
+
+fn on_admission_memory(_err: MemoryError) -> AsgiBridgeError {
+    short_circuit_service_unavailable()
+}
+
+/// Regional `PreparedProviderAdmission`, optional bounded `PreparedSemaphore` waiter queue,
+/// and `EffectConstruction` recipe frame pool provisioned strictly inside `REGION_WEB_HOST_EXT`.
+pub(crate) struct WebAuthAdmissionStorage {
+    admission: PreparedProviderAdmission,
+    semaphore: Option<PreparedSemaphore>,
+    construction: EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
+    _recipes: FramePool<'static>,
+    // Declared LAST so every regional handle drops strictly before `PreparedMemory`.
+    _memory: Arc<PreparedMemory<'static>>,
+}
+
+impl WebAuthAdmissionStorage {
+    /// Prepare regional security-stage admission controls inside `REGION_WEB_HOST_EXT`.
+    fn prepare(
+        memory: Arc<PreparedMemory<'static>>,
+        cfg: WebAuthAdmissionConfig,
+        max_concurrent_requests: u32,
+    ) -> Result<Self, WebStatus> {
+        let max_in_flight =
+            usize::try_from(cfg.auth_max_in_flight).map_err(|_| WebStatus::MemoryTooLarge)?;
+        let capacity = NonZeroUsize::new(max_in_flight).ok_or(WebStatus::Configuration)?;
+        let queue_limit =
+            usize::try_from(cfg.auth_queue_limit).map_err(|_| WebStatus::MemoryTooLarge)?;
+
+        let admission =
+            PreparedProviderAdmission::prepare(&memory, REGION_WEB_HOST_EXT, capacity, 0)
+                .map_err(WebStatus::from_memory)?;
+        let semaphore = if queue_limit > 0 {
+            let sem = PreparedSemaphore::prepare(
+                &memory,
+                REGION_WEB_HOST_EXT,
+                capacity,
+                capacity.get(),
+                queue_limit,
+            )
+            .map_err(|err| match err {
+                effect::PreparedSemaphoreError::Memory(m) => WebStatus::from_memory(m),
+                effect::PreparedSemaphoreError::Semaphore(_) => WebStatus::Configuration,
+            })?;
+            Some(sem)
+        } else {
+            None
+        };
+
+        let recipe_frames = auth_admission_recipe_frame_count(
+            cfg.auth_max_in_flight,
+            cfg.auth_queue_limit,
+            max_concurrent_requests,
+        )
+        .map_err(WebStatus::from_memory)?;
+        let recipe_layout = auth_admission_recipe_layout().map_err(WebStatus::from_memory)?;
+        let recipes = memory
+            .frames(REGION_WEB_HOST_EXT, recipe_frames, recipe_layout)
+            .map_err(WebStatus::from_memory)?;
+        let construction = effect! {
+            construction;
+            pool: &recipes,
+            on_capacity: on_admission_memory,
+        }
+        .map_err(WebStatus::from_memory)?;
+
+        Ok(Self {
+            admission,
+            semaphore,
+            construction,
+            _recipes: recipes,
+            _memory: memory,
+        })
+    }
+
+    /// Wrap one `SecurityGuard` through untouched `effect_server_web::identity::admitted_stage`
+    /// and optional bounded `PreparedSemaphore` waiter queueing.
+    fn wrap_guard(
+        &self,
+        stage: SecurityGuard<AsgiBridgeError, AsgiBridgeEnv>,
+    ) -> Result<SecurityGuard<AsgiBridgeError, AsgiBridgeEnv>, AsgiBridgeError> {
+        let admission = self
+            .admission
+            .try_clone()
+            .map_err(|m| AsgiBridgeError::Server(ServerError::Memory(m)))?;
+        let admitted = wrap_with_admitted_stage(&self.construction, stage, admission);
+        if let Some(sem) = &self.semaphore {
+            let sem_clone = sem
+                .try_clone()
+                .map_err(|m| AsgiBridgeError::Server(ServerError::Memory(m)))?;
+            Ok(wrap_with_bounded_queue(
+                &self.construction,
+                admitted,
+                sem_clone,
+            ))
+        } else {
+            Ok(admitted)
+        }
+    }
+}
+
+/// Bound one `SecurityGuard` using untouched `effect_server_web::identity::admitted_stage`
+/// (with an identical regional `PreparedProviderAdmission` fallback when `identity` feature is off).
+fn wrap_with_admitted_stage(
+    storage: &EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
+    stage: SecurityGuard<AsgiBridgeError, AsgiBridgeEnv>,
+    owner: PreparedProviderAdmission,
+) -> SecurityGuard<AsgiBridgeError, AsgiBridgeEnv> {
+    #[cfg(feature = "identity")]
+    {
+        effect_server_web::identity::admitted_stage(
+            storage,
+            stage,
+            owner,
+            on_admission_capacity as fn(PreparedAdmissionError) -> AsgiBridgeError,
+        )
+    }
+    #[cfg(not(feature = "identity"))]
+    {
+        let guard_storage = storage.try_clone();
+        Arc::new(move |request: Request| {
+            let Ok(guard_storage) = &guard_storage else {
+                return effect_from_result! {
+                    once;
+                    result: Err(short_circuit_service_unavailable()),
+                };
+            };
+            let owner = match owner.try_clone() {
+                Ok(o) => o,
+                Err(err) => return Effect::construction_refused(guard_storage, err),
+            };
+            let req_slot = MetadataLock::new(Some(request));
+            let stage = Arc::clone(&stage);
+            effect_future! {
+                exit_with_context;
+                storage: guard_storage,
+                body: move |env: Arc<AsgiBridgeEnv>, context| {
+                    let owner = owner.try_clone();
+                    let req = req_slot.with(Option::take);
+                    let stage = Arc::clone(&stage);
+                    async move {
+                        let Some(req) = req else {
+                            return Exit::Die(Defect::new("web admitted stage already consumed"));
+                        };
+                        let owner = match owner {
+                            Ok(o) => o,
+                            Err(err) => {
+                                return Exit::Fail(on_admission_capacity(
+                                    PreparedAdmissionError::Memory(err),
+                                ));
+                            }
+                        };
+                        let permit = match owner.admit() {
+                            Ok(p) => p,
+                            Err(err) => return Exit::Fail(on_admission_capacity(err)),
+                        };
+                        let outcome = effect! {
+                            run_in_context;
+                            context: context,
+                            program: stage(req),
+                            environment: env,
+                        }
+                        .await;
+                        drop(permit);
+                        outcome
+                    }
+                },
+            }
+        })
+    }
+}
+
+/// Bound queued waiters ahead of `admitted_stage` via `PreparedSemaphore`, returning `503`
+/// immediately when all `auth_queue_limit` waiter slots are full.
+fn wrap_with_bounded_queue(
+    storage: &EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
+    admitted: SecurityGuard<AsgiBridgeError, AsgiBridgeEnv>,
+    semaphore: PreparedSemaphore,
+) -> SecurityGuard<AsgiBridgeError, AsgiBridgeEnv> {
+    let queue_storage = storage.try_clone();
+    Arc::new(move |request: Request| {
+        let Ok(queue_storage) = &queue_storage else {
+            return effect_from_result! {
+                once;
+                result: Err(short_circuit_service_unavailable()),
+            };
+        };
+        let sem = match semaphore.try_clone() {
+            Ok(s) => s,
+            Err(err) => return Effect::construction_refused(queue_storage, err),
+        };
+        let req_slot = MetadataLock::new(Some(request));
+        let stage = Arc::clone(&admitted);
+        effect_future! {
+            exit_with_context;
+            storage: queue_storage,
+            body: move |env: Arc<AsgiBridgeEnv>, context| {
+                let sem = sem.try_clone();
+                let req = req_slot.with(Option::take);
+                let stage = Arc::clone(&stage);
+                async move {
+                    let Some(req) = req else {
+                        return Exit::Die(Defect::new("web auth queue stage already consumed"));
+                    };
+                    let Ok(sem) = sem else {
+                        return Exit::Fail(short_circuit_service_unavailable());
+                    };
+                    let Ok(acquire) = sem.acquire(NonZeroUsize::MIN) else {
+                        return Exit::Fail(short_circuit_service_unavailable());
+                    };
+                    let Ok(permit) = acquire.await else {
+                        return Exit::Fail(short_circuit_service_unavailable());
+                    };
+                    let outcome = effect! {
+                        run_in_context;
+                        context: context,
+                        program: stage(req),
+                        environment: env,
+                    }
+                    .await;
+                    // Release semaphore permit strictly AFTER `admitted_stage` has dropped its
+                    // `PreparedAdmissionPermit`, ensuring the next FIFO waiter observes capacity.
+                    drop(permit);
+                    outcome
+                }
+            },
+        }
+    })
+}
+
+/// Middleware admission gate used when `WebAuthAdmissionConfig` is enabled without explicit
+/// Rust-side `Security::{authentication, authorization, antiforgery}` closures (C-ABI / Mojo path).
+fn admit_middleware_next(
+    storage: &EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
+    admission: &PreparedProviderAdmission,
+    semaphore: Option<&PreparedSemaphore>,
+    next: Arc<dyn Fn() -> Effect<(), AsgiBridgeError, AsgiBridgeEnv> + Send + Sync>,
+) -> Effect<(), AsgiBridgeError, AsgiBridgeEnv> {
+    let admission = match admission.try_clone() {
+        Ok(a) => a,
+        Err(err) => return Effect::construction_refused(storage, err),
+    };
+    let semaphore = match semaphore.map(PreparedSemaphore::try_clone).transpose() {
+        Ok(s) => s,
+        Err(err) => return Effect::construction_refused(storage, err),
+    };
+    effect_future! {
+        exit_with_context;
+        storage: storage,
+        body: move |env: Arc<AsgiBridgeEnv>, context| {
+            let admission = admission.try_clone();
+            let semaphore = semaphore
+                .as_ref()
+                .map(PreparedSemaphore::try_clone)
+                .transpose();
+            let next = Arc::clone(&next);
+            async move {
+                let Ok(admission) = admission else {
+                    return Exit::Fail(short_circuit_service_unavailable());
+                };
+                let Ok(semaphore) = semaphore else {
+                    return Exit::Fail(short_circuit_service_unavailable());
+                };
+                let sem_permit = if let Some(sem) = semaphore {
+                    let Ok(acquire) = sem.acquire(NonZeroUsize::MIN) else {
+                        return Exit::Fail(short_circuit_service_unavailable());
+                    };
+                    let Ok(permit) = acquire.await else {
+                        return Exit::Fail(short_circuit_service_unavailable());
+                    };
+                    Some(permit)
+                } else {
+                    None
+                };
+                let permit = match admission.admit() {
+                    Ok(p) => p,
+                    Err(err) => return Exit::Fail(on_admission_capacity(err)),
+                };
+                let outcome = effect! {
+                    run_in_context;
+                    context: context,
+                    program: next(),
+                    environment: env,
+                }
+                .await;
+                drop(permit);
+                drop(sem_permit);
+                outcome
+            }
+        },
+    }
+}
+
+fn install_authentication_guard(
+    srv: Server<AsgiBridgeError, AsgiBridgeEnv>,
+    authenticate: SecurityGuard<AsgiBridgeError, AsgiBridgeEnv>,
+    auth_storage: Option<&Arc<WebAuthAdmissionStorage>>,
+) -> Result<Server<AsgiBridgeError, AsgiBridgeEnv>, AsgiBridgeError> {
+    let (guard, keep_storage) = match auth_storage {
+        Some(st) => (st.wrap_guard(authenticate)?, Some(Arc::clone(st))),
+        None => (authenticate, None),
+    };
+    Ok(server! {
+        source: srv,
+        before_environment(move |request| {
+            match request.with_extensions(|ext| ext.get::<RouteKind>().copied()) {
+                Some(RouteKind::Native) => keep_storage.as_ref().map_or_else(
+                    || effect_sync! { body: || (), },
+                    |st| effect_sync! { storage: &st.construction, body: || (), },
+                ),
+                Some(RouteKind::Endpoint) => {
+                    if let Some(st) = &keep_storage {
+                        let inner_storage = match st.construction.try_clone() {
+                            Ok(s) => s,
+                            Err(err) => return Effect::construction_refused(&st.construction, err),
+                        };
+                        effect! {
+                            bind;
+                            storage: &st.construction,
+                            program: guard(request),
+                            body: move |accepted| {
+                                if accepted {
+                                    effect_sync! { storage: &inner_storage, body: || (), }
+                                } else {
+                                    effect_from_result! {
+                                        once;
+                                        storage: &inner_storage,
+                                        result: Err(short_circuit_with_no_store(
+                                            http::StatusCode::UNAUTHORIZED,
+                                            b"Unauthorized",
+                                        )),
+                                    }
+                                }
+                            },
+                        }
+                    } else {
+                        effect! {
+                            bind;
+                            program: guard(request),
+                            body: move |accepted| {
+                                if accepted {
+                                    effect_sync! { body: || (), }
+                                } else {
+                                    effect_from_result! {
+                                        once;
+                                        result: Err(short_circuit_with_no_store(
+                                            http::StatusCode::UNAUTHORIZED,
+                                            b"Unauthorized",
+                                        )),
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+                None => keep_storage.as_ref().map_or_else(
+                    || {
+                        effect_from_result! {
+                            once;
+                            result: Err(short_circuit_status(
+                                http::StatusCode::INTERNAL_SERVER_ERROR,
+                                b"Missing route classification",
+                            )),
+                        }
+                    },
+                    |st| {
+                        effect_from_result! {
+                            once;
+                            storage: &st.construction,
+                            result: Err(short_circuit_status(
+                                http::StatusCode::INTERNAL_SERVER_ERROR,
+                                b"Missing route classification",
+                            )),
+                        }
+                    },
+                ),
+            }
+        }),
+    })
+}
+
+fn install_middleware_guard_stage(
+    guards: effect_server::Pipeline<AsgiBridgeError, AsgiBridgeEnv>,
+    guard: SecurityGuard<AsgiBridgeError, AsgiBridgeEnv>,
+    reject_body: &'static [u8],
+    auth_storage: Option<&Arc<WebAuthAdmissionStorage>>,
+) -> Result<effect_server::Pipeline<AsgiBridgeError, AsgiBridgeEnv>, AsgiBridgeError> {
+    let (wrapped, keep_storage) = match auth_storage {
+        Some(st) => (st.wrap_guard(guard)?, Some(Arc::clone(st))),
+        None => (guard, None),
+    };
+    Ok(pipeline! {
+        source: guards,
+        stage(move |request, next| {
+            if let Some(st) = &keep_storage {
+                let inner_storage = match st.construction.try_clone() {
+                    Ok(s) => s,
+                    Err(err) => return Effect::construction_refused(&st.construction, err),
+                };
+                effect! {
+                    bind;
+                    storage: &st.construction,
+                    program: wrapped(request),
+                    body: move |allowed| {
+                        if allowed {
+                            next()
+                        } else {
+                            effect_from_result! {
+                                once;
+                                storage: &inner_storage,
+                                result: Err(short_circuit_with_no_store(
+                                    http::StatusCode::FORBIDDEN,
+                                    reject_body,
+                                )),
+                            }
+                        }
+                    },
+                }
+            } else {
+                effect! {
+                    bind;
+                    program: wrapped(request),
+                    body: move |allowed| {
+                        if allowed {
+                            next()
+                        } else {
+                            effect_from_result! {
+                                once;
+                                result: Err(short_circuit_with_no_store(
+                                    http::StatusCode::FORBIDDEN,
+                                    reject_body,
+                                )),
+                            }
+                        }
+                    },
+                }
+            }
+        }),
+    })
+}
+
+/// Install `Security::{authentication, authorization, antiforgery}` stages (and outer middleware
+/// admission bounding when `WebAuthAdmissionConfig` is enabled without explicit Rust guards) in the
+/// canonical order of `crates/effect_server_web/src/application.rs`.
+fn install_security_guards(
+    cfg: &Arc<ParsedWebSecurityConfig>,
+    auth_storage: Option<&Arc<WebAuthAdmissionStorage>>,
+    mut srv: Server<AsgiBridgeError, AsgiBridgeEnv>,
+) -> Result<Server<AsgiBridgeError, AsgiBridgeEnv>, AsgiBridgeError> {
+    let sec = &cfg.security;
+    let has_explicit_guards =
+        sec.authentication.is_some() || sec.authorization.is_some() || sec.antiforgery.is_some();
+
+    if let Some(authenticate) = sec.authentication.clone() {
+        srv = install_authentication_guard(srv, authenticate, auth_storage)?;
+    }
+
+    if sec.authorization.is_some() || sec.antiforgery.is_some() {
+        let mut guards = pipeline! {};
+        if let Some(authz) = sec.authorization.clone() {
+            guards = install_middleware_guard_stage(guards, authz, b"Forbidden", auth_storage)?;
+        }
+        if let Some(csrf) = sec.antiforgery.clone() {
+            guards = install_middleware_guard_stage(guards, csrf, b"CSRF Forbidden", auth_storage)?;
+        }
+        srv = server! {
+            source: srv,
+            middleware(guards),
+        };
+    } else if !has_explicit_guards && let Some(st) = auth_storage {
+        let keep_storage = Arc::clone(st);
+        let pipe = pipeline! {
+            stage(move |_request, next| {
+                admit_middleware_next(
+                    &keep_storage.construction,
+                    &keep_storage.admission,
+                    keep_storage.semaphore.as_ref(),
+                    next,
+                )
+            }),
+        };
+        srv = server! {
+            source: srv,
+            middleware(pipe),
+        };
+    }
+
+    Ok(srv)
+}
+
+/// ASGI extension hook installing native `crates/effect_server_web` transport security,
+/// zero-heap `Csp::header_prepared` rendering, and admission-bounded security stages.
 ///
-/// Wires Tower layers, pre-routing forwarding/nonce/method-override stages, and universal
-/// `after_response` security header enforcement onto `mpkgs/asgi`.
+/// Wires Tower layers, pre-routing forwarding/nonce/method-override stages, universal
+/// `after_response` security header enforcement, and `Security::{authentication, authorization,
+/// antiforgery}` stages onto `mpkgs/asgi`.
 pub struct WebAsgiHook {
     config: Arc<ParsedWebSecurityConfig>,
+    auth_admission: Option<Arc<WebAuthAdmissionStorage>>,
 }
 
 impl WebAsgiHook {
-    /// Wrap a validated `ParsedWebSecurityConfig` into an installable `AsgiExtensionHook`.
+    /// Wrap a validated `ParsedWebSecurityConfig` (with `auth_admission == None`) into an
+    /// installable `AsgiExtensionHook`.
     #[must_use]
     pub fn new(config: ParsedWebSecurityConfig) -> Self {
         Self {
             config: Arc::new(config),
+            auth_admission: None,
         }
+    }
+
+    /// Wrap a validated `ParsedWebSecurityConfig` into an installable `AsgiExtensionHook`,
+    /// provisioning `PreparedProviderAdmission` (and optional bounded `PreparedSemaphore` queue)
+    /// strictly inside `runtime`'s `Region[WebSegment]` when `config.auth_admission` is enabled.
+    ///
+    /// # Errors
+    /// Returns `WebStatus::Configuration` if `config.auth_admission` exceeds `runtime`'s budgeted
+    /// capacities, or `WebStatus::Memory*` if `Region[WebSegment]` lacks backing capacity.
+    pub fn with_runtime(
+        runtime: &WebRuntimeHandle,
+        config: ParsedWebSecurityConfig,
+    ) -> Result<Self, WebStatus> {
+        let auth_admission = if let Some(adm) = config.auth_admission {
+            let cap = runtime.capacities();
+            if cap.auth_max_in_flight == 0
+                || adm.auth_max_in_flight > cap.auth_max_in_flight
+                || adm.auth_queue_limit > cap.auth_queue_limit
+            {
+                return Err(WebStatus::Configuration);
+            }
+            Some(Arc::new(WebAuthAdmissionStorage::prepare(
+                Arc::clone(runtime.memory()),
+                adm,
+                cap.max_concurrent_requests,
+            )?))
+        } else {
+            None
+        };
+        Ok(Self {
+            config: Arc::new(config),
+            auth_admission,
+        })
     }
 }
 
@@ -1217,7 +1960,8 @@ impl AsgiExtensionHook for WebAsgiHook {
         prime_security_headers(&self.config.security)?;
         let srv = install_native_layers(&self.config, srv);
         let srv = install_routing_hook(&self.config, srv);
-        Ok(install_response_hook(&self.config, srv))
+        let srv = install_response_hook(&self.config, srv);
+        install_security_guards(&self.config, self.auth_admission.as_ref(), srv)
     }
 
     fn project_scope_extensions(&self, request: &Request, out: &mut Vec<OwnedExtensionEntry>) {

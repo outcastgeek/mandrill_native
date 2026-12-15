@@ -127,7 +127,7 @@ struct _Take[Domain: Movable & Deinitable](PendingOperation):
         if not result:
             return None
         try:
-            return Outcome[Self.A, Self.E].success(result.take()^.take())
+            return Outcome[Self.A, Self.E].success(result.take().take())
         except error:
             if error.code == PubSubError.interrupted:
                 return Outcome[Self.A, Self.E].failure(self.cancelled())
@@ -172,7 +172,7 @@ def _take[
             ),
         )
     try:
-        return _Take[E](ready.take()^.take(), None)
+        return _Take[E](ready.take().take(), None)
     except error:
         return _Take[E](
             None, FailureReason[AtomError[E]].expected(_delivery[E](error^))

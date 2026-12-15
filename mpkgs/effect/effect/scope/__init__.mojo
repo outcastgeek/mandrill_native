@@ -60,6 +60,7 @@ from .resource import (
     resource_access,
 )
 from .layout import (
+    ensuring_execution_layout,
     scope_execution_layout,
     resource_execution_layout,
     pending_resource_execution_layout,

@@ -185,7 +185,7 @@ def _restore_run[
     K: WorkflowStoredValue, B: WorkflowStoredValue, history: Int
 ](snapshot: WorkflowSnapshot[K, B]) raises MemoryError -> _Run[K, B, history]:
     var header = snapshot.head()
-    var handle, compatibility, input, outcome, status, execution, revision, waiting, wake, deadline = (
+    var handle, compatibility, input, outcome, status, execution, _, waiting, wake, deadline = (
         header^.into_parts()
     )
     if status == WorkflowStatus.Running or status == WorkflowStatus.Abandoned:

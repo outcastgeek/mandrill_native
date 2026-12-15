@@ -213,7 +213,7 @@ def _missing_context_validation[
 ](var input: Tuple[A, Optional[ParseContext]], mut env: R) -> BoundedExit[
     A, SchemaIssue, 0
 ]:
-    var value, context = input^
+    var _, context = input^
     try:
         if context:
             context.value().visit()

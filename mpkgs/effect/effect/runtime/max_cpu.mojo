@@ -1645,7 +1645,7 @@ __async def _drive_effect_child[
 ](
     pointer: Pointer[_EffectForkResult[A, E, R], MutUntrackedOrigin],
 ) raises -> NoneType:
-    var context = pointer[].execution.take()^.into_context()
+    var context = pointer[].execution.take().into_context()
     while True:
         if pointer[].cancellation.load() != 0 or (
             pointer[].inherited and pointer[].inherited.value().requested()

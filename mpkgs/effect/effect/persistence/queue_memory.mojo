@@ -451,7 +451,6 @@ struct MemoryPersistedQueueStore[capacity: Int = 0](
     def settle(
         self, token: QueueClaimToken, var action: QueueSettlementAction
     ) raises QueueError -> Int:
-        var discarded: Optional[QueueRecordState] = None
         var gate = _QueueGate(Pointer(to=self._state))
         var index = -1
         for offset in range(len(gate.state[].rows)):
@@ -496,7 +495,7 @@ struct MemoryPersistedQueueStore[capacity: Int = 0](
             raise QueueError(QueueError.InvalidPolicy)
         var removed = gate.state[].rows.remove(index)
         var changed = removed.take()
-        discarded = changed.state^
+        var discarded = changed.state^
         changed.state = next^
         if next_available:
             changed.available_at = next_available.value()
@@ -575,7 +574,6 @@ struct MemoryPersistedQueueStore[capacity: Int = 0](
     ) raises QueueError -> Int:
         if available_at.value() < now.value():
             raise QueueError(QueueError.RetryBeforeSettlement)
-        var discarded: Optional[QueueRecordState] = None
         var gate = _QueueGate(Pointer(to=self._state))
         for index in range(len(gate.state[].rows)):
             ref record = gate.state[].rows.get(index)
@@ -590,7 +588,7 @@ struct MemoryPersistedQueueStore[capacity: Int = 0](
                 return Self.AttemptsExhausted
             var removed = gate.state[].rows.remove(index)
             var changed = removed.take()
-            discarded = changed.state^
+            var discarded = changed.state^
             changed.state = QueueRecordState.ready()
             if reset_attempts:
                 changed.attempts = 0

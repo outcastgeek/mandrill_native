@@ -182,7 +182,7 @@ struct JsonTuple2Codec[
         var left: Self.L.A
         var right: Self.R.A
         var view = value.view()
-        var second_view: Optional[type_of(view)] = None
+        var second_view: Optional[type_of(view)]
         var selected = child_at(context, 0)
         try:
             var first_view = view.first_child()

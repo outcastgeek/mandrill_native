@@ -431,7 +431,12 @@ impl Csp {
 
     /// Render the validated policy into an admitted buffer and transfer its byte
     /// owner to the native header value. Missing nonce and capacity errors propagate.
-    pub(crate) fn header_prepared(
+    ///
+    /// # Errors
+    ///
+    /// Returns `WebError::Configuration` if a nonce source is configured without a nonce
+    /// or the rendered header is invalid, or `WebError::Memory` if `output` lacks capacity.
+    pub fn header_prepared(
         &self,
         nonce: Option<&ResponseNonce>,
         mut output: BufferLease<'static>,

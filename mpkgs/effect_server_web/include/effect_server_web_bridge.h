@@ -36,6 +36,9 @@ enum EffectWebStatus {
 #define EFFECT_WEB_COMPRESS_DEFLATE ((uint8_t)(1u << 2))
 #define EFFECT_WEB_COMPRESS_ZSTD    ((uint8_t)(1u << 3))
 
+/* CSP Level 3 §4.2 128-bit hexadecimal ResponseNonce byte length */
+#define EFFECT_WEB_HEX_NONCE_BYTES 32u
+
 typedef struct EffectWebSlice {
     const uint8_t *data;
     size_t len;
@@ -55,6 +58,11 @@ typedef struct EffectWebRegionUsage {
     size_t refusals;
 } EffectWebRegionUsage;
 
+typedef struct EffectWebAuthAdmissionConfig {
+    uint32_t auth_max_in_flight;
+    uint32_t auth_queue_limit;
+} EffectWebAuthAdmissionConfig;
+
 typedef struct EffectWebCapacities {
     uint32_t method_override_form_bytes;
     uint32_t method_override_form_fields;
@@ -73,6 +81,8 @@ typedef struct EffectWebCapacities {
     uint8_t prometheus_enabled;
     uint8_t pad0[3];
     uint32_t reserved_flags;
+    uint32_t auth_max_in_flight;
+    uint32_t auth_queue_limit;
 } EffectWebCapacities;
 
 typedef struct EffectWebPrometheusConfig {
@@ -95,6 +105,15 @@ typedef struct EffectWebDemand {
     size_t min_prometheus_out_bytes;
     size_t method_override_form_bytes;
     size_t prometheus_metrics_bytes;
+    size_t hook_startup_recipe_frames;
+    size_t hook_per_request_recipe_frames;
+    size_t hook_recipe_frame_bytes;
+    size_t hook_recipe_frame_align;
+    size_t hook_work_frame_bytes;
+    size_t hook_work_frame_align;
+    size_t csp_response_header_bytes;
+    size_t csp_response_header_pool_bytes;
+    size_t auth_admission_bytes;
 } EffectWebDemand;
 
 typedef struct EffectWebSegmentBudget {
@@ -201,6 +220,7 @@ typedef struct EffectWebSecurityConfig {
     uint8_t hsts_enabled;
     uint8_t hsts_include_subdomains;
     uint8_t hsts_preload;
+    EffectWebAuthAdmissionConfig auth_admission;
 } EffectWebSecurityConfig;
 
 typedef struct EffectWebBoundAddr {
@@ -235,6 +255,19 @@ void effect_web_runtime_destroy(WebRuntimeHandle *handle);
 int32_t effect_web_install_asgi_hook(
     void *extensions_ptr,
     const EffectWebSecurityConfig *config
+);
+
+int32_t effect_web_install_asgi_hook_with_runtime(
+    const WebRuntimeHandle *runtime,
+    void *extensions_ptr,
+    const EffectWebSecurityConfig *config
+);
+
+int32_t effect_web_csp_prepared_header_bytes(
+    const EffectWebCspDirective *directives,
+    size_t directive_count,
+    size_t nonce_bytes,
+    size_t *out_bytes
 );
 
 int32_t effect_web_ensure_otel_backend(

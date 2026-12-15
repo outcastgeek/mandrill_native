@@ -420,6 +420,386 @@ impl Default for AsgiReceiveEvent {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Phase 0A: Typed Routing, Form/Field/Multipart, Validators, Negotiation,
+// Cookies, RFC 9457 Problems, File Range & SSE C-ABI Descriptors
+// ---------------------------------------------------------------------------
+
+/// HTTP method bitmask bits for [`CAsgiRouteSpec::method_mask`].
+pub const ASGI_METHOD_GET: u32 = 1 << 0;
+pub const ASGI_METHOD_HEAD: u32 = 1 << 1;
+pub const ASGI_METHOD_POST: u32 = 1 << 2;
+pub const ASGI_METHOD_PUT: u32 = 1 << 3;
+pub const ASGI_METHOD_DELETE: u32 = 1 << 4;
+pub const ASGI_METHOD_PATCH: u32 = 1 << 5;
+pub const ASGI_METHOD_OPTIONS: u32 = 1 << 6;
+pub const ASGI_METHOD_TRACE: u32 = 1 << 7;
+pub const ASGI_METHOD_CONNECT: u32 = 1 << 8;
+/// Mask of all defined standard HTTP method bits.
+pub const ASGI_METHOD_ALL_STANDARD_MASK: u32 = (1 << 9) - 1;
+
+/// Route segment kinds mirroring `effect_server::Route` builders.
+pub const ASGI_ROUTE_SEG_LITERAL: u8 = 0;
+pub const ASGI_ROUTE_SEG_SEGMENT: u8 = 1;
+pub const ASGI_ROUTE_SEG_CAPTURE: u8 = 2;
+pub const ASGI_ROUTE_SEG_OPTIONAL_CAPTURE: u8 = 3;
+pub const ASGI_ROUTE_SEG_DEFAULT_CAPTURE: u8 = 4;
+pub const ASGI_ROUTE_SEG_CATCH_ALL: u8 = 5;
+
+/// Built-in typed scalar codecs for route captures.
+pub const ASGI_ROUTE_SCALAR_STRING: u8 = 0;
+pub const ASGI_ROUTE_SCALAR_U64: u8 = 1;
+pub const ASGI_ROUTE_SCALAR_I64: u8 = 2;
+pub const ASGI_ROUTE_SCALAR_UUID: u8 = 3;
+pub const ASGI_ROUTE_SCALAR_NON_EMPTY: u8 = 4;
+pub const ASGI_ROUTE_SCALAR_ASCII_ALNUM: u8 = 5;
+
+/// Text length measurement units mirroring `effect_server::TextUnit`.
+pub const ASGI_TEXT_UNIT_BYTES: u8 = 0;
+pub const ASGI_TEXT_UNIT_SCALARS: u8 = 1;
+
+/// Scalar input field sources mirroring `effect_server::FieldSource`.
+pub const ASGI_FIELD_SOURCE_QUERY: u8 = 0;
+pub const ASGI_FIELD_SOURCE_HEADER: u8 = 1;
+pub const ASGI_FIELD_SOURCE_COOKIE: u8 = 2;
+
+/// Scalar input field extraction cardinalities mirroring `effect_server::Field` methods.
+pub const ASGI_FIELD_REQUIRED: u8 = 0;
+pub const ASGI_FIELD_OPTIONAL: u8 = 1;
+pub const ASGI_FIELD_MANY: u8 = 2;
+pub const ASGI_FIELD_NONEMPTY: u8 = 3;
+pub const ASGI_FIELD_FLAG: u8 = 4;
+
+/// Fine-grained input/protocol detail codes preserving `effect_server::ServerError` variants.
+pub const ASGI_INPUT_ERR_NONE: u8 = 0;
+pub const ASGI_INPUT_ERR_MISSING: u8 = 1;
+pub const ASGI_INPUT_ERR_DUPLICATE: u8 = 2;
+pub const ASGI_INPUT_ERR_INVALID: u8 = 3;
+pub const ASGI_INPUT_ERR_LIMIT: u8 = 4;
+pub const ASGI_INPUT_ERR_BODY_CLAIMED: u8 = 5;
+pub const ASGI_INPUT_ERR_FORM_POLICY_CONFLICT: u8 = 6;
+pub const ASGI_INPUT_ERR_MULTIPART: u8 = 7;
+pub const ASGI_INPUT_ERR_DISCONNECTED: u8 = 8;
+pub const ASGI_INPUT_ERR_MEMORY: u8 = 9;
+pub const ASGI_INPUT_ERR_CONFIG: u8 = 10;
+
+/// Streaming multipart reader event discriminators.
+pub const ASGI_MULTIPART_EVT_NONE: u8 = 0;
+pub const ASGI_MULTIPART_EVT_PART_START: u8 = 1;
+pub const ASGI_MULTIPART_EVT_CHUNK: u8 = 2;
+pub const ASGI_MULTIPART_EVT_PART_END: u8 = 3;
+pub const ASGI_MULTIPART_EVT_EOF: u8 = 4;
+
+/// RFC 9110 conditional precondition outcome mirroring `effect_server::ConditionalOutcome`.
+pub const ASGI_COND_PROCEED: u8 = 0;
+pub const ASGI_COND_NOT_MODIFIED: u8 = 1;
+pub const ASGI_COND_PRECONDITION_FAILED: u8 = 2;
+
+/// Cookie `SameSite` attribute discriminators.
+pub const ASGI_SAMESITE_UNSET: u8 = 0;
+pub const ASGI_SAMESITE_LAX: u8 = 1;
+pub const ASGI_SAMESITE_STRICT: u8 = 2;
+pub const ASGI_SAMESITE_NONE: u8 = 3;
+
+/// One typed route segment descriptor crossing C-ABI into `effect_server::Route`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiRouteSegment {
+    /// Segment discriminator (`ASGI_ROUTE_SEG_*`).
+    pub kind: u8,
+    /// Scalar codec discriminator (`ASGI_ROUTE_SCALAR_*`) for capture segments.
+    pub scalar_kind: u8,
+    /// Explicit struct padding bytes.
+    pub pad: [u8; 6],
+    /// Literal path for `Literal`/`Segment`, or capture name for capture segments.
+    pub text: AsgiSlice,
+    /// Optional regex constraint for `Capture`/`OptionalCapture`/`DefaultCapture`.
+    pub pattern: AsgiSlice,
+    /// Default value for `DefaultCapture`.
+    pub default_val: AsgiSlice,
+}
+
+/// Complete typed reversible route registration descriptor.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiRouteSpec {
+    /// Consumer-assigned unique route identifier surfaced via `MatchedRouteId` and `EXT_ASGI_ROUTE_MATCH`.
+    pub route_id: u32,
+    /// Standard HTTP method bitmask (`ASGI_METHOD_*`).
+    pub method_mask: u32,
+    /// Pointer to `segment_count` contiguous [`CAsgiRouteSegment`] entries (first must be `Literal`).
+    pub segments: *const CAsgiRouteSegment,
+    /// Number of segments in `segments` (must be >= 1).
+    pub segment_count: usize,
+    /// Optional pointer to `custom_method_count` custom HTTP method tokens (e.g. `PROPFIND`).
+    pub custom_methods: *const AsgiSlice,
+    /// Number of custom HTTP method slices.
+    pub custom_method_count: usize,
+    /// Optional route name metadata stored on `effect_server::Registration`.
+    pub name: AsgiSlice,
+    /// Optional authorization metadata string stored on `effect_server::Registration`.
+    pub authorization: AsgiSlice,
+    /// Non-zero sets `Registration::allow_anonymous = true` (conflicts with non-empty `authorization`).
+    pub allow_anonymous: u8,
+    /// Explicit struct padding bytes.
+    pub pad: [u8; 7],
+}
+
+/// Name/value parameter pair used for reverse URL generation (`asgi_route_build_path`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiParamPair {
+    /// Capture parameter name slice.
+    pub name: AsgiSlice,
+    /// Unescaped capture parameter value slice.
+    pub value: AsgiSlice,
+}
+
+/// Explicit form policy mirroring `effect_server::FormPolicy` / `ByteFormPolicy`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CAsgiFormPolicy {
+    /// Maximum complete encoded form bytes (`NonZeroUsize`).
+    pub max_body_bytes: usize,
+    /// Maximum distinct field names (`NonZeroUsize`).
+    pub max_fields: usize,
+    /// Maximum repetitions per field (`NonZeroUsize`).
+    pub max_values_per_field: usize,
+    /// Maximum decoded length per field value in `text_unit` (`NonZeroUsize`).
+    pub max_value_len: usize,
+    /// Length unit (`ASGI_TEXT_UNIT_*`).
+    pub text_unit: u8,
+    /// Non-zero rejects raw `;` separators before decoding.
+    pub reject_raw_semicolons: u8,
+    /// Explicit struct padding bytes.
+    pub pad: [u8; 6],
+}
+
+/// Explicit streaming multipart policy mirroring `effect_server::MultipartPolicy`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CAsgiMultipartPolicy {
+    /// Maximum complete encoded request body bytes (`NonZeroUsize`).
+    pub max_body_bytes: usize,
+    /// Maximum encoded bytes in one part (`NonZeroUsize`).
+    pub max_part_bytes: usize,
+    /// Maximum combined part-header bytes (`NonZeroUsize`).
+    pub max_header_bytes: usize,
+    /// Maximum total header occurrences across multipart parts (`NonZeroUsize`).
+    pub max_headers: usize,
+    /// Maximum number of parts (`NonZeroUsize`).
+    pub max_parts: usize,
+    /// Maximum decoded field text bytes (`NonZeroUsize`).
+    pub max_field_bytes: usize,
+    /// Explicit in-memory budget for decoded fields, part headers, and metadata (`NonZeroUsize`).
+    pub memory_bytes: usize,
+}
+
+/// Accounted multipart field-collection policy (`Request::read_accounted_multipart_into`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CAsgiAccountedMultipartPolicy {
+    /// Underlying streaming multipart policy.
+    pub multipart: CAsgiMultipartPolicy,
+    /// Maximum distinct non-file field names (`NonZeroUsize`).
+    pub max_fields: usize,
+    /// Maximum repetitions per field (`NonZeroUsize`).
+    pub max_values_per_field: usize,
+    /// Maximum decoded byte length per field value (`NonZeroUsize`).
+    pub max_value_bytes: usize,
+    /// Separate file-memory accounting budget in bytes.
+    pub file_memory_bytes: usize,
+}
+
+/// Metadata view for the active multipart part returned by `asgi_bridge_multipart_next_part`.
+/// Slices remain valid until the next `next_part`, `finish_part`, or `close` call on the reader.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiMultipartPartInfo {
+    /// Non-zero when the part carries a `name` disposition parameter.
+    pub has_name: u8,
+    /// Non-zero when the part carries a `filename` disposition parameter.
+    pub has_file_name: u8,
+    /// Explicit struct padding bytes.
+    pub pad: [u8; 6],
+    /// Borrowed part field name slice.
+    pub name: AsgiSlice,
+    /// Borrowed untrusted upload filename slice.
+    pub file_name: AsgiSlice,
+}
+
+impl CAsgiMultipartPartInfo {
+    /// Construct an empty part info record.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            has_name: 0,
+            has_file_name: 0,
+            pad: [0; 6],
+            name: AsgiSlice::empty(),
+            file_name: AsgiSlice::empty(),
+        }
+    }
+}
+
+/// RFC 9110 resource existence and validator metadata mirroring `effect_server::ResourceValidators`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiValidators {
+    /// Non-zero when the target resource currently exists.
+    pub exists: u8,
+    /// Non-zero when `etag` contains a quoted RFC 9110 entity-tag.
+    pub has_etag: u8,
+    /// Non-zero when `last_modified_unix_secs` is present.
+    pub has_last_modified: u8,
+    /// Explicit struct padding bytes.
+    pub pad: [u8; 5],
+    /// Quoted RFC 9110 `ETag` slice (e.g. `"v1"` or `W/"v1"`).
+    pub etag: AsgiSlice,
+    /// Resource modification time in whole seconds since Unix epoch.
+    pub last_modified_unix_secs: i64,
+}
+
+/// Offered representation `(media_type, optional_language)` for RFC 9110 content negotiation.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiMediaOffer {
+    /// Concrete media type slice (e.g. `application/json`).
+    pub media: AsgiSlice,
+    /// Optional BCP 47 language tag slice (empty if language-neutral).
+    pub language: AsgiSlice,
+}
+
+/// Cookie specification formatted via `effect_server::ReplyCookie::{new, deletion}`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiCookieSpec {
+    /// Cookie name slice.
+    pub name: AsgiSlice,
+    /// Cookie value slice.
+    pub value: AsgiSlice,
+    /// Optional `Path` attribute slice (empty if unset).
+    pub path: AsgiSlice,
+    /// Optional `Domain` attribute slice (empty if unset).
+    pub domain: AsgiSlice,
+    /// `Max-Age` in seconds when `has_max_age != 0`.
+    pub max_age_secs: i64,
+    /// `Expires` Unix timestamp in seconds when `has_expires != 0`.
+    pub expires_unix_secs: i64,
+    /// Non-zero applies `max_age_secs`.
+    pub has_max_age: u8,
+    /// Non-zero applies `expires_unix_secs`.
+    pub has_expires: u8,
+    /// Non-zero sets the `Secure` attribute.
+    pub secure: u8,
+    /// Non-zero sets the `HttpOnly` attribute.
+    pub http_only: u8,
+    /// Non-zero sets the `Partitioned` attribute.
+    pub partitioned: u8,
+    /// `SameSite` attribute (`ASGI_SAMESITE_*`).
+    pub same_site: u8,
+    /// Non-zero builds a removal cookie via `ReplyCookie::deletion`.
+    pub is_deletion: u8,
+    /// Explicit struct padding byte.
+    pub pad: u8,
+}
+
+/// RFC 9457 problem specification mirroring `effect_server::HttpProblem`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiProblemSpec {
+    /// HTTP 4xx/5xx status validated via `ProblemStatus::new`.
+    pub status: u16,
+    /// Non-zero includes `detail`.
+    pub has_detail: u8,
+    /// Non-zero includes `instance`.
+    pub has_instance: u8,
+    /// Explicit struct padding field.
+    pub pad: u32,
+    /// Problem type URI slice.
+    pub type_uri: AsgiSlice,
+    /// Safe human-readable summary slice.
+    pub title: AsgiSlice,
+    /// Optional safe detail slice.
+    pub detail: AsgiSlice,
+    /// Optional resource instance URI slice.
+    pub instance: AsgiSlice,
+}
+
+/// One `(field, message)` entry in an RFC 9457 validation problem.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiValidationErrorEntry {
+    /// Field name slice.
+    pub field: AsgiSlice,
+    /// Safe validation error message slice.
+    pub message: AsgiSlice,
+}
+
+/// RFC 9457 validation problem specification mirroring `effect_server::ValidationProblem`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiValidationProblemSpec {
+    /// HTTP 4xx/5xx status validated via `ProblemStatus::new`.
+    pub status: u16,
+    /// Explicit struct padding fields.
+    pub pad: [u16; 3],
+    /// Safe validation problem title slice.
+    pub title: AsgiSlice,
+    /// Pointer to `entry_count` contiguous [`CAsgiValidationErrorEntry`] records.
+    pub entries: *const CAsgiValidationErrorEntry,
+    /// Number of field error entries.
+    pub entry_count: usize,
+}
+
+/// SSE framing and cursor policy mirroring `effect_server::SsePolicy`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CAsgiSsePolicy {
+    /// Maximum complete encoded SSE frame bytes (`NonZeroUsize`).
+    pub frame_bytes: usize,
+    /// Maximum `id` / `Last-Event-ID` UTF-8 bytes (`NonZeroUsize`).
+    pub cursor_bytes: usize,
+}
+
+/// SSE event descriptor mirroring `effect_server::SseRecord`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiSseRecord {
+    /// Non-zero emits `event: <event>\n`.
+    pub has_event: u8,
+    /// Non-zero emits `id: <id>\n`.
+    pub has_id: u8,
+    /// Non-zero emits `retry: <retry_ms>\n`.
+    pub has_retry: u8,
+    /// Explicit struct padding bytes.
+    pub pad: [u8; 5],
+    /// Reconnect delay in milliseconds when `has_retry != 0`.
+    pub retry_ms: u64,
+    /// Event type slice (CR/LF rejected).
+    pub event: AsgiSlice,
+    /// Replay cursor slice (NUL/CR/LF rejected).
+    pub id: AsgiSlice,
+    /// Event payload slice (newlines framed per line).
+    pub data: AsgiSlice,
+}
+
+/// File range delivery specification delegating directly to `effect_server::Reply::file_path`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CAsgiFileRangeSpec {
+    /// Filesystem path bytes (UTF-8).
+    pub path: AsgiSlice,
+    /// Concrete HTTP `Content-Type` header value slice.
+    pub content_type: AsgiSlice,
+    /// Optional additional response headers (`header_count` entries).
+    pub headers: *const AsgiHeaderPair,
+    /// Number of additional response headers.
+    pub header_count: usize,
+    /// Optional pointer to [`CAsgiValidators`] (nullable; attaches validators + conditional GET/If-Range).
+    pub validators: *const CAsgiValidators,
+}
+
 /// Compile-time C-ABI layout locks — mirrored verbatim by Mojo `comptime assert` in `ffi.mojo`.
 const PTR: usize = size_of::<usize>();
 const _: () = {
@@ -455,4 +835,22 @@ const _: () = {
     assert!(size_of::<AsgiBoundAddr>() == ASGI_BOUND_ADDR_IP_BYTES + PTR + 8);
     assert!(size_of::<AsgiScopeHeaderView>() == 8 + 18 * PTR);
     assert!(size_of::<AsgiReceiveEvent>() == 8 + 3 * PTR);
+    assert!(size_of::<CAsgiRouteSegment>() == 8 + 6 * PTR);
+    assert!(align_of::<CAsgiRouteSegment>() == align_of::<usize>());
+    assert!(size_of::<CAsgiRouteSpec>() == 16 + 8 * PTR);
+    assert!(align_of::<CAsgiRouteSpec>() == align_of::<usize>());
+    assert!(size_of::<CAsgiParamPair>() == 4 * PTR);
+    assert!(size_of::<CAsgiFormPolicy>() == 8 + 4 * PTR);
+    assert!(size_of::<CAsgiMultipartPolicy>() == 7 * PTR);
+    assert!(size_of::<CAsgiAccountedMultipartPolicy>() == 11 * PTR);
+    assert!(size_of::<CAsgiMultipartPartInfo>() == 8 + 4 * PTR);
+    assert!(size_of::<CAsgiValidators>() == 16 + 2 * PTR);
+    assert!(size_of::<CAsgiMediaOffer>() == 4 * PTR);
+    assert!(size_of::<CAsgiCookieSpec>() == 24 + 8 * PTR);
+    assert!(size_of::<CAsgiProblemSpec>() == 8 + 8 * PTR);
+    assert!(size_of::<CAsgiValidationErrorEntry>() == 4 * PTR);
+    assert!(size_of::<CAsgiValidationProblemSpec>() == 8 + 4 * PTR);
+    assert!(size_of::<CAsgiSsePolicy>() == 2 * PTR);
+    assert!(size_of::<CAsgiSseRecord>() == 16 + 6 * PTR);
+    assert!(size_of::<CAsgiFileRangeSpec>() == 7 * PTR);
 };

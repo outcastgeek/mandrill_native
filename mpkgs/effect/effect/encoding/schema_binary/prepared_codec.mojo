@@ -515,7 +515,7 @@ def _write_binary[
     PreparedBytes, C.Error, 0
 ]:
     var (finish, value) = capture^.take_parts()
-    var (owner, bytes, traversal, bank, construction) = finish^.take_parts()
+    var (owner, bytes, traversal, bank, _) = finish^.take_parts()
     ref binding = owner.value()
     try:
         encode_payload_banked(

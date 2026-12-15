@@ -192,9 +192,7 @@ def _release[
         environment = capture.environment.try_clone()
         selected = memory.try_clone()
     except error:
-        raise FailureReason[RpcStreamError[E, B]].expected(
-            _memory[E, B](error^)
-        )
+        raise FailureReason[RpcStreamError[E, B]].expected(_memory[E, B](error))
     var program: Effect[NoneType, Error, RpcStreamEnvironment]
     var expected = 0
     ref closed = capture.closed._unsafe_mut_pointer()[]
@@ -287,7 +285,7 @@ def _encode[
             capture.metadata.try_clone(),
         )
     except error:
-        raise Error.memory(error^)
+        raise Error.memory(error)
     try:
         frame = envelope.encode(capture.policy, capture.construction.memory())
     except error:

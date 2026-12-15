@@ -155,7 +155,7 @@ struct NativeRecordCodec[C: RecordCodecDescription](
         self, value: Self.A, mut context: ParseContext
     ) raises SchemaIssue:
         comptime assert Self.C.Error == SchemaIssue
-        var selected: Optional[ParseContext] = None
+        var selected: Optional[ParseContext]
         try:
             selected = context.try_clone()
         except error:

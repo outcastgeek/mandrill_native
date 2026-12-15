@@ -130,7 +130,7 @@ struct PubSubConstruction[T: Movable & Deinitable](
                     var rows = PreparedValues[Optional[PubSubValue[Self.T]]](
                         metadata, options.replay.count()
                     )
-                    for unused in range(options.replay.count()):
+                    for _ in range(options.replay.count()):
                         rows.append(None)
                     history = rows^
                 var space = Notification.prepare(metadata, publishers)
@@ -181,7 +181,7 @@ struct PubSubConstruction[T: Movable & Deinitable](
                 var rows = PreparedValues[Optional[PubSubValue[Self.T]]](
                     self._metadata, self._options.replay.count()
                 )
-                for unused in range(self._options.replay.count()):
+                for _ in range(self._options.replay.count()):
                     rows.append(None)
                 hub.history = rows^
             # Checkout is exclusive: no earlier subscription or publisher can

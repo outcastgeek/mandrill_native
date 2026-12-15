@@ -405,7 +405,7 @@ struct _Machine[
             envelope = Self._decode(state, bytes.value())
         except error:
             return Self._failure(state, error^)
-        var operation, version, call, kind, sequence, payload, metadata = (
+        var operation, version, call, kind, _, payload, metadata = (
             envelope^.into_parts()
         )
         ref definition = state.value().input.server.handler.operation()

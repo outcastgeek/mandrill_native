@@ -40,26 +40,20 @@ struct _ShutdownRow[S: Movable & Deinitable, V: Movable & Deinitable](
             raise MemoryError(MemoryError.InvalidRange)
         comptime Subscriber = Self.S
         comptime Value = Self.V
-        var subscriber_bytes = (
-            plan.partition(
-                Partition[_SubscriberBytes](
-                    Int(subscribers > 0),
-                    max(1, _checked_mul(subscribers, size_of[Subscriber]())),
-                    max(CACHE_LINE_ALIGNMENT, align_of[Subscriber]()),
-                )
+        var subscriber_bytes = plan.partition(
+            Partition[_SubscriberBytes](
+                Int(subscribers > 0),
+                max(1, _checked_mul(subscribers, size_of[Subscriber]())),
+                max(CACHE_LINE_ALIGNMENT, align_of[Subscriber]()),
             )
-            ^._seal_backing()
-        )
-        var retired_bytes = (
-            plan.partition(
-                Partition[_RetiredBytes](
-                    Int(retained_values > 0),
-                    max(1, _checked_mul(retained_values, size_of[Value]())),
-                    max(CACHE_LINE_ALIGNMENT, align_of[Value]()),
-                )
+        )._seal_backing()
+        var retired_bytes = plan.partition(
+            Partition[_RetiredBytes](
+                Int(retained_values > 0),
+                max(1, _checked_mul(retained_values, size_of[Value]())),
+                max(CACHE_LINE_ALIGNMENT, align_of[Value]()),
             )
-            ^._seal_backing()
-        )
+        )._seal_backing()
         return Self.from_memory(
             subscriber_bytes, retired_bytes, subscribers, retained_values
         )

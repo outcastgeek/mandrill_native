@@ -9,14 +9,16 @@ use crate::abi::{
 use crate::demand::{HTTP2_MAX_WINDOW_BYTES, map_config_or_memory, validate_host_capacities};
 use crate::driver_future::MojoEffectFuture;
 use crate::extension_hooks::{
-    AsgiBridgeEnv, AsgiBridgeError, AsgiExtensionList, OwnedExtensionEntry,
+    AsgiBridgeEnv, AsgiBridgeError, AsgiExtensionList, MatchedRouteId, OwnedExtensionEntry,
     attach_multi_set_cookie_preservation, stash_extra_set_cookies,
 };
 use crate::http_bridge::{
-    AsgiInvocation, BorrowedScope, HttpInvocation, ScopeMetadata, SyncFastInvocation,
-    build_quick_reply_response, drop_unused_quick_reply,
+    AsgiInvocation, BorrowedScope, CommittedResponse, HttpInvocation, ScopeMetadata,
+    SyncFastInvocation, build_quick_reply_response, drop_unused_quick_reply,
 };
+use crate::input_bridge::input_child_task_layouts;
 use crate::memory_bridge::{REGION_BODIES, REGION_HOST_META, REGION_REQUESTS};
+use crate::routing::{MatchedRouteCaptures, RouteCaptureValues, attach_matched_route_id_promoter};
 use crate::wake_bridge::WakeBridge;
 use crate::ws_bridge::{
     AsgiUpgradeSlot, WsConnectionCounter, WsInvocation, install_catch_all_ws_extractor,
@@ -43,9 +45,10 @@ use effect_server::{
     BodyPolicy, BodyStatus, Endpoint, HostPolicy, HttpProtocols, PreparedConnectionTaskDemand,
     PreparedEndpointBytePools, PreparedHostCapacity, PreparedHostExecutionDemand,
     PreparedHttp1Limits, PreparedHttp2Limits, PreparedHttpLimits, PreparedHttpTimeouts,
-    PreparedRequestControlCapacity, PreparedRequestStorageCapacity, PreparedRequestStoragePool,
-    PreparedResponseHeadersPool, PreparedResponseLimits, PreparedServer, Reply, Request,
-    ServerError, StaticOverloadReply, WebSocketOptions, endpoint, reply, router, server,
+    PreparedNativeBytesCapacity, PreparedNativeBytesPool, PreparedRequestControlCapacity,
+    PreparedRequestStorageCapacity, PreparedRequestStoragePool, PreparedResponseHeadersPool,
+    PreparedResponseLimits, PreparedServer, Reply, Request, ServerError, StaticOverloadReply,
+    WebSocketOptions, endpoint, reply, router, server,
 };
 use effect_tokio::{RuntimeOwner, TokioProviders};
 use mojo_effect_bridge::allocator::StackIpBuf;
@@ -74,6 +77,23 @@ const ASGI_EXTRA_CANCEL_LISTENERS_PER_SLOT: usize = 4;
 const ASGI_DRIVER_WORK_FRAMES: usize = 17;
 /// Protected cleanup frames for one forked ASGI streaming/WebSocket driver teardown (`run_finish_work`).
 const ASGI_DRIVER_CLEANUP_FRAMES: usize = 7;
+/// Unprotected work frames for the host-runner `wait_and_drain` + `effect_map!` wrapper
+/// (`7` `wait_and_drain` future + `2` `effect_map!` + `2` `flat_map` = `11`), active even when
+/// `enable_lifespan == 0`.
+const ASGI_HOST_RUNNER_WAIT_WORK_FRAMES: usize = 11;
+/// Additional unprotected work frames when `enable_lifespan == 1` (`effect_scope!` `7`
+/// + `fork_lifespan` `3` + `ls_effect` `7` + 2 `flat_map` `4` = `21`).
+const ASGI_LIFESPAN_WORK_FRAMES: usize = 21;
+/// Per-request recipe frame for one scoped input child `Effect` task (`native_once_in_args`: form,
+/// accounted multipart, or streaming multipart — mutually exclusive under `BodyClaimed`).
+const ASGI_INPUT_CHILD_RECIPES: usize = 1;
+/// Per-request `RunFrames::work` frames for one scoped input child `Effect` task running via
+/// `run_cancellable_with_frames` (`3` runner frames + `7` `prepare_native` + `FutureReservation`).
+const ASGI_INPUT_CHILD_WORK_FRAMES: usize = 10;
+/// Per-request `RunFrames::cleanup` frames for one scoped input child `Effect` task teardown.
+const ASGI_INPUT_CHILD_CLEANUP_FRAMES: usize = 4;
+/// Per-request detached cancellation slot checked out by `run_cancellable_with_frames`.
+const ASGI_INPUT_CHILD_DETACHED_CANCELS: usize = 1;
 
 /// Combine layouts into the minimal padded envelope layout covering every input size and alignment.
 ///
@@ -299,6 +319,7 @@ fn compute_execution_layouts(
     base: &PreparedHostExecutionDemand,
 ) -> Result<ExecutionLayoutSet, MemoryError> {
     let (ep_work, ep_cleanup) = endpoint_execution_layouts()?;
+    let (in_recipe, in_work) = input_child_task_layouts()?;
     let (hr_work, hr_cleanup) = crate::host_runner::host_runner_execution_layouts()?;
     let status_close = PreparedScopeClose::<AsgiStatus, AsgiBridgeError, ()>::demand(
         base.scope_limits.finalizers,
@@ -309,10 +330,12 @@ fn compute_execution_layouts(
         base.recipe_frame_layout,
         Effect::<AsgiStatus, AsgiBridgeError, AsgiBridgeEnv>::owned_run_frame_layout(),
         crate::host_runner::lifespan_scope_capture_layout(),
+        in_recipe,
     ])?;
     let work = layout_envelope(&[
         base.work_frame_layout,
         ep_work,
+        in_work,
         hr_work,
         status_close.frame_layout,
         status_work_pending,
@@ -369,14 +392,18 @@ struct AsgiExtraScopeDeltas {
     callbacks: usize,
     /// Additional shared cleanup buffers for ASGI scopes.
     cleanup_buffers: usize,
+    /// Additional detached cancellation slots for scoped per-request input child tasks.
+    detached_cancels: usize,
     /// Additional child cancellation nodes for ASGI drivers and lifespan.
     child_cancel_nodes: usize,
     /// Additional panic slots for ASGI scopes.
     panic_slots: usize,
 }
 
-/// Compute exact ASGI streaming-driver and lifespan slot deltas from `PreparedScopeClose`.
+/// Compute exact ASGI streaming-driver, input child-task, and lifespan slot deltas from
+/// `PreparedScopeClose`.
 fn compute_asgi_extra_deltas(
+    reqs: usize,
     driver_scopes: usize,
     lifespan_scopes: usize,
     finalizers: usize,
@@ -385,25 +412,42 @@ fn compute_asgi_extra_deltas(
     let extra_scopes = driver_scopes
         .checked_add(lifespan_scopes)
         .ok_or(MemoryError::ArithmeticOverflow)?;
+    let child_recipes = reqs
+        .checked_mul(ASGI_INPUT_CHILD_RECIPES)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let child_work = reqs
+        .checked_mul(ASGI_INPUT_CHILD_WORK_FRAMES)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let child_cleanup = reqs
+        .checked_mul(ASGI_INPUT_CHILD_CLEANUP_FRAMES)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let detached_cancels = reqs
+        .checked_mul(ASGI_INPUT_CHILD_DETACHED_CANCELS)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
     let recipes = driver_scopes
         .checked_mul(2)
         .and_then(|v| v.checked_add(lifespan_scopes.checked_mul(4)?))
+        .and_then(|v| v.checked_add(child_recipes))
         .ok_or(MemoryError::ArithmeticOverflow)?;
-    let per_driver_work = close_demand
-        .frames
-        .checked_add(ASGI_DRIVER_WORK_FRAMES)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
+    // Host-runner outer `effect_scope!` + lifespan runs on the unprotected `use_host` context
+    // (`RunFrames::work`), while per-request `driver_scopes` are forked inside `run_asgi_endpoint`
+    // under `connection`'s protected `effect_uninterruptible!` context (`RunFrames::cleanup`).
     let per_lifespan_work = close_demand
         .frames
-        .checked_add(ASGI_DRIVER_WORK_FRAMES)
+        .checked_add(ASGI_LIFESPAN_WORK_FRAMES)
         .ok_or(MemoryError::ArithmeticOverflow)?;
-    let work = driver_scopes
-        .checked_mul(per_driver_work)
-        .and_then(|v| v.checked_add(lifespan_scopes.checked_mul(per_lifespan_work)?))
+    let work = ASGI_HOST_RUNNER_WAIT_WORK_FRAMES
+        .checked_add(
+            lifespan_scopes
+                .checked_mul(per_lifespan_work)
+                .ok_or(MemoryError::ArithmeticOverflow)?,
+        )
+        .and_then(|v| v.checked_add(child_work))
         .ok_or(MemoryError::ArithmeticOverflow)?;
     let per_driver_cleanup = close_demand
         .frames
-        .checked_add(ASGI_DRIVER_CLEANUP_FRAMES)
+        .checked_add(ASGI_DRIVER_WORK_FRAMES)
+        .and_then(|v| v.checked_add(ASGI_DRIVER_CLEANUP_FRAMES))
         .ok_or(MemoryError::ArithmeticOverflow)?;
     let per_lifespan_cleanup = close_demand
         .frames
@@ -412,6 +456,7 @@ fn compute_asgi_extra_deltas(
     let cleanup_frames = driver_scopes
         .checked_mul(per_driver_cleanup)
         .and_then(|v| v.checked_add(lifespan_scopes.checked_mul(per_lifespan_cleanup)?))
+        .and_then(|v| v.checked_add(child_cleanup))
         .ok_or(MemoryError::ArithmeticOverflow)?;
     let callbacks = driver_scopes
         .checked_mul(PREPARED_OWNER_CLOSE_FRAMES)
@@ -440,6 +485,7 @@ fn compute_asgi_extra_deltas(
         cleanup_frames,
         callbacks,
         cleanup_buffers,
+        detached_cancels,
         child_cancel_nodes,
         panic_slots,
     })
@@ -465,24 +511,24 @@ impl HostExecutionCounts {
         };
         let observers = usize::try_from(cap.max_scope_extensions)
             .map_err(|_| MemoryError::ArithmeticOverflow)?;
+        crate::demand::validate_tokio_config(tokio_cfg)?;
         let panic_message_bytes = usize::try_from(tokio_cfg.diag_bytes_per_message)
-            .ok()
-            .and_then(NonZeroUsize::new)
-            .ok_or(MemoryError::InvalidLayout)?
-            .get();
+            .map_err(|_| MemoryError::ArithmeticOverflow)?;
 
         let exec_host_cap = execution_host_capacity(host_cap.connections, reqs)?;
         let exec_controls = prepared_request_control_capacity(exec_host_cap)?;
-        let base = PreparedServer::<AsgiBridgeError, AsgiBridgeEnv>::host_execution_demand::<()>(
+        let base = PreparedServer::<AsgiBridgeError, AsgiBridgeEnv>::host_execution_demand_with_concurrency::<()>(
             exec_host_cap,
             exec_controls,
             observers,
+            reqs,
         )?;
         let driver_scopes = reqs
             .checked_add(ws_conns)
             .ok_or(MemoryError::ArithmeticOverflow)?;
         let lifespan_scopes = usize::from(cap.enable_lifespan != 0);
         let extra = compute_asgi_extra_deltas(
+            reqs,
             driver_scopes,
             lifespan_scopes,
             base.scope_limits.finalizers,
@@ -517,7 +563,10 @@ impl HostExecutionCounts {
                 .ok_or(MemoryError::ArithmeticOverflow)?,
             cleanup_entries_per_buffer: base.cleanup_entries_per_buffer,
             cleanup_return_listeners: base.cleanup_return_listeners,
-            detached_cancel_slots: base.detached_cancellation_slots,
+            detached_cancel_slots: base
+                .detached_cancellation_slots
+                .checked_add(extra.detached_cancels)
+                .ok_or(MemoryError::ArithmeticOverflow)?,
             child_cancel_nodes: base
                 .child_cancellation_nodes
                 .checked_add(extra.child_cancel_nodes)
@@ -656,13 +705,18 @@ impl HostExecutionStorage {
         }?;
         let frames = prepare_host_run_frames(memory, &counts)?;
 
+        let panic_overflow = if counts.panic_message_bytes == 0 {
+            PanicMessageOverflow::Summary
+        } else {
+            PanicMessageOverflow::Utf8Prefix
+        };
         let panic_pool = PreparedPanicPool::prepare(
             memory,
             REGION_HOST_META,
             PreparedPanicConfig {
                 slots: counts.panic_slots,
                 bytes_per_message: MemBytes::new(counts.panic_message_bytes),
-                overflow: PanicMessageOverflow::Utf8Prefix,
+                overflow: panic_overflow,
             },
         )?;
         let callbacks = memory.frames(
@@ -738,6 +792,30 @@ fn service_unavailable_response() -> http::Response<Body> {
     resp
 }
 
+/// Construct a static HTTP 400 Bad Request response.
+#[must_use]
+fn bad_request_response() -> http::Response<Body> {
+    let mut resp = http::Response::new(Body::from(Bytes::from_static(b"Bad Request")));
+    *resp.status_mut() = StatusCode::BAD_REQUEST;
+    resp
+}
+
+/// Construct a static HTTP 403 Forbidden response.
+#[must_use]
+fn forbidden_response() -> http::Response<Body> {
+    let mut resp = http::Response::new(Body::from(Bytes::from_static(b"Forbidden")));
+    *resp.status_mut() = StatusCode::FORBIDDEN;
+    resp
+}
+
+/// Construct a static HTTP 404 Not Found response.
+#[must_use]
+fn not_found_response() -> http::Response<Body> {
+    let mut resp = http::Response::new(Body::from(Bytes::from_static(b"Not Found")));
+    *resp.status_mut() = StatusCode::NOT_FOUND;
+    resp
+}
+
 /// Rollback payload held in `effect_drop_guard!` for a forked streaming HTTP/WebSocket driver.
 type FinishDriverPayload = (Effect<(), AsgiBridgeError, AsgiBridgeEnv>, Cancellation);
 /// Concrete drop-guard type protecting a forked streaming driver before `finish_work` runs.
@@ -783,8 +861,12 @@ struct AsgiEndpointShared {
     ws_counter: WsConnectionCounter,
     /// Optional regional WebSocket options.
     ws_options: Option<RegionalOwner<WebSocketOptions, RegionAllocator<'static>>>,
-    /// Regional recipe construction pool shared with forked driver scopes.
+    /// Regional recipe construction pool shared with forked driver scopes and input child tasks.
     construction: EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
+    /// Regional work/cleanup/cancellation frame bank shared with scoped input child tasks.
+    frames: RunFrames,
+    /// Optional `PreparedNativeBytesPool` inside `REGION_BODIES` for SSE framing.
+    native_bytes_pool: Option<PreparedNativeBytesPool>,
     /// Regional scope pool shared with forked streaming HTTP/WebSocket drivers.
     scopes: PreparedScopePool<AsgiBridgeError>,
 }
@@ -860,7 +942,7 @@ fn try_fast_sync_reply(
         projected_ext,
     );
     let view = borrowed.header_view();
-    let sync_inv = SyncFastInvocation::new(view, request.headers(), projected_ext);
+    let sync_inv = SyncFastInvocation::new(view, request, projected_ext);
     let mut quick_reply = AsgiQuickReply::empty();
     // SAFETY: `borrowed` and `sync_inv` stay pinned on stack across the synchronous FFI call.
     let code = unsafe {
@@ -913,7 +995,7 @@ type PreparedInvocation = (
     u8,
     Arc<AsgiInvocation>,
     Arc<WakeBridge>,
-    oneshot::Receiver<http::Response<Body>>,
+    oneshot::Receiver<CommittedResponse>,
 );
 
 /// Prepare a WebSocket `AsgiInvocation` bounded by `WsConnectionCounter`.
@@ -965,21 +1047,36 @@ fn prepare_ws_invocation(
     )))
 }
 
-/// Prepare an HTTP `AsgiInvocation` claiming the native request body.
-async fn prepare_http_invocation(
+/// Prepare a lazy-body HTTP `AsgiInvocation` retaining the cloned `effect_server::Request`
+/// without eagerly claiming the inbound body.
+fn prepare_http_invocation(
     shared: &AsgiEndpointShared,
-    env: &AsgiBridgeEnv,
+    env: &Arc<AsgiBridgeEnv>,
     projected_ext: Vec<OwnedExtensionEntry>,
 ) -> Result<PreparedInvocation, AsgiBridgeError> {
-    let body = env
+    let request = env
         .request
-        .with_native_body(|body| async move { Ok(body) })
-        .await
-        .map_err(AsgiBridgeError::Server)?;
+        .try_clone()
+        .map_err(|err| AsgiBridgeError::Server(ServerError::Memory(err)))?;
+    let frames = shared
+        .frames
+        .try_clone()
+        .map_err(|err| AsgiBridgeError::Server(ServerError::Memory(err)))?;
+    let construction = shared
+        .construction
+        .try_clone()
+        .map_err(|err| AsgiBridgeError::Server(ServerError::Memory(err)))?;
     let inv_memory = env
         .memory
         .try_clone()
         .map_err(|err| AsgiBridgeError::Server(ServerError::Memory(err)))?;
+    let native_bytes_pool = match &shared.native_bytes_pool {
+        Some(pool) => Some(
+            pool.try_clone()
+                .map_err(|err| AsgiBridgeError::Server(ServerError::Memory(err)))?,
+        ),
+        None => None,
+    };
     let (server_host, server_port) = shared.server_host_and_port();
     let scope = ScopeMetadata::from_request_with_server_host(
         ASGI_SCOPE_HTTP,
@@ -992,10 +1089,13 @@ async fn prepare_http_invocation(
     let wake_bridge = Arc::new(WakeBridge::new());
     let (head_tx, head_rx) = oneshot::channel();
     let http_inv = HttpInvocation::new(
+        request,
+        Arc::clone(env),
+        frames,
+        construction,
         inv_memory,
+        native_bytes_pool,
         shared.capacities,
-        env.request.method(),
-        body,
         head_tx,
         Arc::clone(&wake_bridge),
     );
@@ -1282,7 +1382,7 @@ async fn run_asgi_endpoint(
             Err(err) => return Exit::Fail(err),
         }
     } else {
-        match prepare_http_invocation(&shared, &env, projected_ext).await {
+        match prepare_http_invocation(&shared, &env, projected_ext) {
             Ok(prepared) => prepared,
             Err(err) => return Exit::Fail(err),
         }
@@ -1298,10 +1398,10 @@ async fn run_asgi_endpoint(
     );
 
     let mut driver_done = false;
-    let response = core::future::poll_fn(|cx| {
+    let committed = core::future::poll_fn(|cx| {
         if let Poll::Ready(head) = Pin::new(&mut head_rx).poll(cx) {
             let Ok(resp) = head else {
-                return Poll::Ready(internal_error_response());
+                return Poll::Ready(CommittedResponse::Native(internal_error_response()));
             };
             return Poll::Ready(resp);
         }
@@ -1311,7 +1411,7 @@ async fn run_asgi_endpoint(
             }
             if let Poll::Ready(head) = Pin::new(&mut head_rx).poll(cx) {
                 let Ok(resp) = head else {
-                    return Poll::Ready(internal_error_response());
+                    return Poll::Ready(CommittedResponse::Native(internal_error_response()));
                 };
                 return Poll::Ready(resp);
             }
@@ -1320,22 +1420,32 @@ async fn run_asgi_endpoint(
     })
     .await;
 
-    if !shared.extensions.is_empty() {
-        stash_extra_set_cookies(request, &response);
+    match committed {
+        CommittedResponse::Native(response) => {
+            if !shared.extensions.is_empty() {
+                stash_extra_set_cookies(request, &response);
+            }
+            if driver_done {
+                return Exit::Success(reply! { native(response), });
+            }
+            fork_streaming_driver(
+                &shared,
+                &env,
+                ctx,
+                scope_kind,
+                response,
+                driver,
+                invocation_for_shutdown,
+            )
+            .await
+        }
+        CommittedResponse::Reply(file_reply) => {
+            if !driver_done {
+                let _ = driver.await;
+            }
+            Exit::Success(*file_reply)
+        }
     }
-    if driver_done {
-        return Exit::Success(reply! { native(response), });
-    }
-    fork_streaming_driver(
-        &shared,
-        &env,
-        ctx,
-        scope_kind,
-        response,
-        driver,
-        invocation_for_shutdown,
-    )
-    .await
 }
 
 /// Compiler-derived `(work_layout, cleanup_layout)` envelope for all ASGI endpoint futures.
@@ -1348,44 +1458,122 @@ fn endpoint_execution_layouts() -> Result<(Layout, Layout), MemoryError> {
     Ok((work, cleanup))
 }
 
-/// Build the catch-all ASGI fallback `Endpoint` that projects `Request` into HTTP or WebSocket
-/// `AsgiInvocation`, drives `MojoEffectFuture` until head commitment, and hands `(response, work)`
-/// to `Reply::native_owned` so full-duplex streaming & WebSocket sessions stay owned by the request scope.
+/// Build the catch-all ASGI fallback `Endpoint` sharing `shared`.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
-fn build_asgi_fallback_endpoint(
-    capacities: AsgiHostCapacities,
-    max_scope_extensions: usize,
-    app: AsgiAppVTable,
-    extensions: AsgiExtensionList,
-    bound_addr: Arc<OnceLock<SocketAddr>>,
-    fallback_addr: SocketAddr,
-    root_path: Arc<[u8]>,
-    ws_counter: WsConnectionCounter,
-    ws_options: Option<RegionalOwner<WebSocketOptions, RegionAllocator<'static>>>,
-    construction: EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
-    scopes: PreparedScopePool<AsgiBridgeError>,
+fn make_asgi_fallback_endpoint(
+    shared: Arc<AsgiEndpointShared>,
 ) -> Endpoint<AsgiBridgeError, AsgiBridgeEnv> {
-    let shared = Arc::new(AsgiEndpointShared {
-        capacities,
-        max_scope_extensions,
-        app,
-        extensions,
-        bound_addr,
-        fallback_ip: StackIpBuf::format_ip(fallback_addr.ip()),
-        fallback_port: fallback_addr.port(),
-        server_addr_cache: OnceLock::new(),
-        root_path,
-        ws_counter,
-        ws_options,
-        construction,
-        scopes,
-    });
     let body_effect = effect_future! {
         exit_with_context;
         body: move |env: Arc<AsgiBridgeEnv>, ctx| run_asgi_endpoint(Arc::clone(&shared), env, ctx),
     };
     endpoint! { effect(body_effect) }
+}
+
+/// Build a route-matched ASGI `Endpoint` carrying `route_id` and decoded `captures`.
+#[must_use]
+fn make_asgi_route_endpoint(
+    shared: Arc<AsgiEndpointShared>,
+    route_id: u32,
+    captures: RouteCaptureValues,
+) -> Endpoint<AsgiBridgeError, AsgiBridgeEnv> {
+    let body_effect = effect_future! {
+        exit_with_context;
+        body: move |env: Arc<AsgiBridgeEnv>, ctx| {
+            env.request.insert_extension(MatchedRouteId(route_id));
+            env.request.insert_extension(MatchedRouteCaptures(captures.clone()));
+            run_asgi_endpoint(Arc::clone(&shared), env, ctx)
+        },
+    };
+    endpoint! { effect(body_effect) }
+}
+
+/// Map an [`AsgiBridgeError`] onto its canonical HTTP error status code.
+fn classify_bridge_error_status(err: &AsgiBridgeError) -> StatusCode {
+    match err {
+        AsgiBridgeError::Server(ServerError::Memory(mem)) => {
+            if matches!(
+                mem,
+                MemoryError::Busy
+                    | MemoryError::NoSlot
+                    | MemoryError::Exhausted { .. }
+                    | MemoryError::CapacityExceeded { .. }
+            ) {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+        AsgiBridgeError::Server(
+            ServerError::Invalid(_) | ServerError::Missing(_) | ServerError::Duplicate(_),
+        ) => StatusCode::BAD_REQUEST,
+        AsgiBridgeError::Server(ServerError::Io(io_err)) => {
+            if io_err.kind() == std::io::ErrorKind::NotFound {
+                StatusCode::NOT_FOUND
+            } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+        AsgiBridgeError::Server(
+            ServerError::Limit(_)
+            | ServerError::OutputLimit(_)
+            | ServerError::BodyClaimed
+            | ServerError::FormPolicyConflict
+            | ServerError::Disconnected
+            | ServerError::Provider(_)
+            | ServerError::Transport(_)
+            | ServerError::WebSocketUpgrade(_)
+            | ServerError::Multipart(_)
+            | ServerError::MultipartRejection(_)
+            | ServerError::SharedInput(_)
+            | ServerError::Schema(_)
+            | ServerError::Configuration(_)
+            | ServerError::StaticConfiguration(_),
+        )
+        | AsgiBridgeError::Bridge(_)
+        | AsgiBridgeError::Configuration(_)
+        | AsgiBridgeError::ShortCircuit(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Construct the canonical plain HTTP response for a classified bridge error status.
+fn make_bridge_error_response(status: StatusCode) -> http::Response<Body> {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        service_unavailable_response()
+    } else if status == StatusCode::BAD_REQUEST {
+        bad_request_response()
+    } else if status == StatusCode::NOT_FOUND {
+        not_found_response()
+    } else if status == StatusCode::FORBIDDEN {
+        forbidden_response()
+    } else {
+        internal_error_response()
+    }
+}
+
+/// Record a 500 diagnostic message into the bounded diagnostic sink.
+fn record_internal_error_diag(
+    diag_sink: &Arc<Mutex<Option<String>>>,
+    diag_bytes_limit: usize,
+    err: &AsgiBridgeError,
+) {
+    if diag_bytes_limit == 0 {
+        return;
+    }
+    let mut slot = diag_sink
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let msg = format!("on_error({err:?})");
+    if let Some(prev) = slot.as_mut() {
+        if prev.len() < diag_bytes_limit {
+            prev.push_str(" | ");
+            prev.push_str(&msg);
+        }
+    } else {
+        *slot = Some(msg);
+    }
 }
 
 /// Build `effect_server::ServerPolicy` using consumer-configured body/drain limits and diagnostic cap.
@@ -1422,38 +1610,15 @@ fn build_server_policy(
                     body: move || reply! { native(*resp), },
                 };
             }
-            let is_busy_or_capacity = matches!(
-                err,
-                AsgiBridgeError::Server(ServerError::Memory(
-                    MemoryError::Busy
-                        | MemoryError::NoSlot
-                        | MemoryError::Exhausted { .. }
-                        | MemoryError::CapacityExceeded { .. }
-                ))
-            );
-            if !is_busy_or_capacity {
-                let mut slot = diag_on_err
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let msg = format!("on_error({err:?})");
-                if let Some(prev) = slot.as_mut() {
-                    if prev.len() < diag_bytes_limit {
-                        prev.push_str(" | ");
-                        prev.push_str(&msg);
-                    }
-                } else {
-                    *slot = Some(msg);
-                }
+            let mapped_status = classify_bridge_error_status(&err);
+            if mapped_status == StatusCode::INTERNAL_SERVER_ERROR {
+                record_internal_error_diag(&diag_on_err, diag_bytes_limit, &err);
             }
             #[cfg(feature = "otel")]
             {
                 let log_msg = format!(
                     "asgi.server.on_error status={} err={err:?}",
-                    if is_busy_or_capacity {
-                        StatusCode::SERVICE_UNAVAILABLE.as_u16()
-                    } else {
-                        StatusCode::INTERNAL_SERVER_ERROR.as_u16()
-                    }
+                    mapped_status.as_u16()
                 );
                 effect::effect_map! {
                     program: effect_otel::otel! {
@@ -1462,11 +1627,7 @@ fn build_server_policy(
                         message: log_msg,
                     },
                     map |()| {
-                        let resp = if is_busy_or_capacity {
-                            service_unavailable_response()
-                        } else {
-                            internal_error_response()
-                        };
+                        let resp = make_bridge_error_response(mapped_status);
                         reply! { native(resp), }
                     },
                 }
@@ -1475,11 +1636,7 @@ fn build_server_policy(
             {
                 effect_sync! {
                     body {
-                        let resp = if is_busy_or_capacity {
-                            service_unavailable_response()
-                        } else {
-                            internal_error_response()
-                        };
+                        let resp = make_bridge_error_response(mapped_status);
                         reply! { native(resp), }
                     }
                 }
@@ -1755,6 +1912,74 @@ fn configure_http_limits_and_timeouts(
     })
 }
 
+/// Construct the shared ASGI endpoint state backed by consumer's prepared regional pools.
+#[allow(clippy::too_many_arguments)]
+fn build_endpoint_shared(
+    memory: &PreparedMemory<'static>,
+    storage: &HostExecutionStorage,
+    listen: SocketAddr,
+    root_path: Arc<[u8]>,
+    capacities: AsgiHostCapacities,
+    app: AsgiAppVTable,
+    extensions: &AsgiExtensionList,
+    bound_addr: Arc<OnceLock<SocketAddr>>,
+    ws_counter: WsConnectionCounter,
+) -> Result<Arc<AsgiEndpointShared>, AsgiStatus> {
+    let ws_options = if capacities.enable_websockets != 0 && capacities.max_ws_connections > 0 {
+        Some(prepare_websocket_options(memory, &capacities).map_err(AsgiStatus::from_memory)?)
+    } else {
+        None
+    };
+    let native_bytes_pool =
+        if capacities.native_byte_buffers > 0 && capacities.native_bytes_per_buffer > 0 {
+            let buffers =
+                usize::try_from(capacities.native_byte_buffers).map_err(|_| AsgiStatus::Config)?;
+            let bytes_per_buffer = usize::try_from(capacities.native_bytes_per_buffer)
+                .map_err(|_| AsgiStatus::Config)?;
+            Some(
+                PreparedNativeBytesPool::prepare(
+                    memory,
+                    REGION_BODIES,
+                    PreparedNativeBytesCapacity {
+                        buffers,
+                        bytes_per_buffer,
+                    },
+                )
+                .map_err(AsgiStatus::from_memory)?,
+            )
+        } else {
+            None
+        };
+    let max_scope_extensions =
+        usize::try_from(capacities.max_scope_extensions).map_err(|_| AsgiStatus::Config)?;
+    Ok(Arc::new(AsgiEndpointShared {
+        capacities,
+        max_scope_extensions,
+        app,
+        extensions: extensions.clone(),
+        bound_addr,
+        fallback_ip: StackIpBuf::format_ip(listen.ip()),
+        fallback_port: listen.port(),
+        server_addr_cache: OnceLock::new(),
+        root_path,
+        ws_counter,
+        ws_options,
+        construction: storage
+            .construction
+            .try_clone()
+            .map_err(AsgiStatus::from_memory)?,
+        frames: storage
+            .frames
+            .try_clone()
+            .map_err(AsgiStatus::from_memory)?,
+        native_bytes_pool,
+        scopes: storage
+            .scopes
+            .try_clone()
+            .map_err(AsgiStatus::from_memory)?,
+    }))
+}
+
 /// Assemble the inert `effect_server::Server` with catch-all ASGI fallback, optional WebSocket
 /// extractor, HTTP/1 header timeout, and extension hooks before regional table preparation.
 #[allow(clippy::too_many_arguments)]
@@ -1778,35 +2003,27 @@ fn build_inert_server(
     };
     let policy = build_server_policy(&capacities, diag_sink, storage.diag_bytes_per_message())?;
     let binding = build_request_binding();
-    let ws_options = if capacities.enable_websockets != 0 && capacities.max_ws_connections > 0 {
-        Some(prepare_websocket_options(memory, &capacities).map_err(AsgiStatus::from_memory)?)
+    let shared = build_endpoint_shared(
+        memory, storage, listen, root_path, capacities, app, extensions, bound_addr, ws_counter,
+    )?;
+    let has_route_table = extensions.route_table().is_some();
+    let routes = if let Some(table) = extensions.route_table() {
+        let shared_for_routes = Arc::clone(&shared);
+        let fallback = if table.enable_asgi_fallback() {
+            Some(make_asgi_fallback_endpoint(shared))
+        } else {
+            None
+        };
+        table.build_router(
+            move |route_id, captures| {
+                make_asgi_route_endpoint(Arc::clone(&shared_for_routes), route_id, captures)
+            },
+            fallback,
+        )?
     } else {
-        None
+        let fallback = make_asgi_fallback_endpoint(shared);
+        router! { fallback(fallback); }.map_err(|_| AsgiStatus::Config)?
     };
-    let endpoint_construction = storage
-        .construction
-        .try_clone()
-        .map_err(AsgiStatus::from_memory)?;
-    let endpoint_scopes = storage
-        .scopes
-        .try_clone()
-        .map_err(AsgiStatus::from_memory)?;
-    let max_scope_extensions =
-        usize::try_from(capacities.max_scope_extensions).map_err(|_| AsgiStatus::Config)?;
-    let fallback = build_asgi_fallback_endpoint(
-        capacities,
-        max_scope_extensions,
-        app,
-        extensions.clone(),
-        bound_addr,
-        listen,
-        root_path,
-        ws_counter,
-        ws_options,
-        endpoint_construction,
-        endpoint_scopes,
-    );
-    let routes = router! { fallback(fallback); }.map_err(|_| AsgiStatus::Config)?;
     let overload_status =
         BodyStatus::new(StatusCode::SERVICE_UNAVAILABLE).map_err(|_| AsgiStatus::Config)?;
     let overload_reply = StaticOverloadReply::new(overload_status, b"Service Unavailable");
@@ -1832,6 +2049,9 @@ fn build_inert_server(
             source: srv,
             http1_header_timeout: timeout,
         };
+    }
+    if has_route_table {
+        srv = attach_matched_route_id_promoter(srv);
     }
     srv = extensions.apply_all(srv).map_err(|_| AsgiStatus::Config)?;
     if !extensions.is_empty() {

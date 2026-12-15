@@ -600,7 +600,7 @@ def _rest[
             Pointer(to=pointer[].plan.field.value().tail())
         )
         comptime if direction == 2:
-            var first_mode, before, result = first^.into_parts()
+            var _, _, result = first^.into_parts()
             try:
                 _ = result^.take()
             except issue:

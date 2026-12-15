@@ -25,7 +25,7 @@ CARGO_TARGET_DIR = "$PIXI_PROJECT_ROOT/target"
 # ============================================================================
 clean = { cmd = "rm -rf dist .zig-cache zig-out mpkgs/*/.zig-cache mpkgs/*/zig-out examples/*/.zig-cache examples/*/zig-out", description = "Clean Zig/Mojo build outputs and caches (preserves shared Cargo target/)" }
 clean-all = { cmd = "rm -rf dist .zig-cache zig-out target mpkgs/*/.zig-cache mpkgs/*/zig-out mpkgs/*/rust/target examples/*/.zig-cache examples/*/zig-out", description = "Clean all Zig, Mojo, and Cargo build caches including shared target/" }
-fmt = { cmd = "mojo format mpkgs/effect mpkgs/asgi mpkgs/effect_tracing mpkgs/effect_otel mpkgs/effect_sql mpkgs/effect_server_identity mpkgs/effect_html mpkgs/effect_server_web examples/full_stack_cafe", description = "Format all Mojo packages and examples" }
+fmt = { cmd = "mojo format mpkgs/effect mpkgs/asgi mpkgs/effect_tracing mpkgs/effect_otel mpkgs/effect_sql mpkgs/effect_server_identity mpkgs/effect_html mpkgs/effect_server_web mpkgs/mer examples/full_stack_cafe examples/mer_hello examples/mer_traversal_cms", description = "Format all Mojo packages and examples" }
 list = { cmd = "zig build list", description = "List registered apps, libraries, targets, and target groups" }
 
 # ============================================================================
@@ -56,7 +56,7 @@ qemu-setup-x86_64 = { cmd = "zig build qemu-setup-x86_64", description = "Provis
 
 # ============================================================================
 # Full-Stack Cafe Example (`examples/full_stack_cafe/`)
-# Pipeline: Cached Vite (`cafe-assets`) + 8 Mojo packages (`package`) -> Zig/Mojo embed (`cafe-build`)
+# Pipeline: Cached Vite (`cafe-assets`) + 9 Mojo packages (`package`) -> Zig/Mojo embed (`cafe-build`)
 # ============================================================================
 cafe-assets = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig assets", description = "Incrementally build Cafe CSS/JS static assets and manifest.json with Vite into public/static/" }
 
@@ -66,7 +66,7 @@ cafe-check = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig 
 
 cafe-build = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package", "cafe-assets"], description = "Build examples/full_stack_cafe binary (cached Vite assets + 8 .mojoc packages + shared Cargo cache)" }
+], depends-on = ["package", "cafe-assets"], description = "Build examples/full_stack_cafe binary (cached Vite assets + 9 .mojoc packages + shared Cargo cache)" }
 
 cafe-build-release = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig -Doptimize=ReleaseFast", depends-on = ["package", "cafe-assets"], description = "Build ReleaseFast (-O3) examples/full_stack_cafe binary" }
 
@@ -79,6 +79,48 @@ cafe-run = { cmd = "./examples/full_stack_cafe/zig-out/bin/full_stack_cafe --hos
 ], depends-on = ["cafe-build"], description = "Build and launch the Full-Stack Cafe web app (open http://127.0.0.1:8080)" }
 
 cafe-test = { cmd = "python3 examples/full_stack_cafe/tests/verify_full_stack_cafe.py --binary examples/full_stack_cafe/zig-out/bin/full_stack_cafe", depends-on = ["cafe-build"], description = "Build and run the full end-to-end black-box Cafe integration suite" }
+
+# ============================================================================
+# Mer Hello World Example (`examples/mer_hello/`)
+# ============================================================================
+mer-hello-check = { cmd = "zig build --build-file examples/mer_hello/build.zig check -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Compile-check examples/mer_hello without linking" }
+
+mer-hello-build = { cmd = "zig build --build-file examples/mer_hello/build.zig -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Build examples/mer_hello binary (9 .mojoc packages + shared Cargo cache)" }
+
+mer-hello-build-release = { cmd = "zig build --build-file examples/mer_hello/build.zig -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast (-O3) examples/mer_hello binary" }
+
+mer-hello-run = { cmd = "./examples/mer_hello/zig-out/bin/mer_hello --host {{ host }} --port {{ port }}", args = [
+  { arg = "host", default = "127.0.0.1" },
+  { arg = "port", default = "8080" },
+], depends-on = ["mer-hello-build"], description = "Build and launch the minimal @mpkgs/mer Hello World server (open http://127.0.0.1:8080)" }
+
+mer-hello-test = { cmd = "python3 examples/mer_hello/tests/verify_mer_hello.py --binary examples/mer_hello/zig-out/bin/mer_hello", depends-on = ["mer-hello-build"], description = "Build and run the black-box E2E suite for examples/mer_hello" }
+
+# ============================================================================
+# Mer Traversal CMS Example (`examples/mer_traversal_cms/`)
+# ============================================================================
+mer-cms-check = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig check -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Compile-check examples/mer_traversal_cms without linking" }
+
+mer-cms-build = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Build examples/mer_traversal_cms binary (9 .mojoc packages + shared Cargo cache)" }
+
+mer-cms-build-release = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast (-O3) examples/mer_traversal_cms binary" }
+
+mer-cms-run = { cmd = "./examples/mer_traversal_cms/zig-out/bin/mer_traversal_cms --host {{ host }} --port {{ port }}", args = [
+  { arg = "host", default = "127.0.0.1" },
+  { arg = "port", default = "8081" },
+], depends-on = ["mer-cms-build"], description = "Build and launch the @mpkgs/mer Traversal CMS app (open http://127.0.0.1:8081)" }
+
+mer-cms-test = { cmd = "python3 examples/mer_traversal_cms/tests/verify_mer_traversal_cms.py --binary examples/mer_traversal_cms/zig-out/bin/mer_traversal_cms", depends-on = ["mer-cms-build"], description = "Build and run the 14-check black-box E2E suite for examples/mer_traversal_cms" }
+
+examples-test = { depends-on = ["mer-hello-test", "mer-cms-test", "cafe-test"], description = "Build and run all three example E2E suites" }
 
 # ============================================================================
 # Convenience Aliases

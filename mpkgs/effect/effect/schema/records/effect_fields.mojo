@@ -838,7 +838,7 @@ struct PreparedEffectRecordField[
         comptime assert Self.Policy.Env == Self.DecodeEnv
         var text = self.name.bytes()
         var schema: SchemaAst
-        var annotation: Optional[JsonValue] = None
+        var annotation: Optional[JsonValue]
         try:
             schema = self.codec.ast().try_clone()
             annotation = self.policy.annotation()

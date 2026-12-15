@@ -228,7 +228,7 @@ def _passivate[
     comptime assert (
         R.ActivationStore.Key == _ErasedIdentity
     ), "activation provider must retain canonical typed identities"
-    var typed_owner, now, until = args^.into_parts()
+    var typed_owner, now, _ = args^.into_parts()
     var owner = typed_owner^._erase()
     try:
         return .success(
@@ -246,7 +246,7 @@ def _abandon[
     comptime assert (
         R.ActivationStore.Key == _ErasedIdentity
     ), "activation provider must retain canonical typed identities"
-    var typed_owner, now, until = args^.into_parts()
+    var typed_owner, now, _ = args^.into_parts()
     var owner = typed_owner^._erase()
     try:
         return .success(

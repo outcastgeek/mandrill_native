@@ -1,0 +1,1235 @@
+"""Typed HTTP request model (`MerRequest[R]`) supporting both live ASGI 3.0 invocations
+and zero-socket unit testing (`MerRequest.dummy(...)`) for `@mpkgs/mer`.
+
+Delegates 100% of request-body bounding, URL-encoded & multipart parsing, structured field
+extraction, RFC 9110 conditional validators, SSE `Last-Event-ID` cursor validation, Layer-1
+security/identity/OTel extension projections, and schema JSON parsing/encoding directly to
+`asgi`, `effect_server_web`, `effect_server_identity`, `effect_otel`, and sibling `mer.http.*`
+modules inside consumer-owned `R` regional budgets.
+"""
+
+from std.builtin.rebind import rebind_var
+from std.collections import Array
+from std.collections.string import StringSpan
+from std.memory import unsafe_memcpy
+from std.sys import align_of, size_of
+from effect import (
+    Effect,
+    EffectConstruction,
+    HasMemory,
+    MemoryError,
+    Outcome,
+    PreparedMemory,
+    RegionAllocation,
+    RegionAllocator,
+)
+from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
+from effect.encoding.owned import EncodingBytes
+from effect.schema.codec import JsonWritingCodec, ValidatingCodec
+from effect.schema.context import ParsePolicy, SchemaPolicy
+from effect.schema.writer_state import JsonWriterPolicy
+from asgi import (
+    ASGI_TEXT_UNIT_BYTES,
+    ASGI_TEXT_UNIT_SCALARS,
+    AccountedMultipartPolicy,
+    AsgiConnection,
+    AsgiError,
+    AsgiScope,
+    CAsgiHeaderPair,
+    CAsgiSlice,
+    FieldBounds,
+    FormPolicy,
+    HasAsgiRequest,
+    MultipartPolicy,
+    ResourceValidators,
+    SsePolicy,
+    ValidatorEvaluation,
+    asgi_read_http_body_bounded,
+    read_path_capture,
+    read_scope_route_match,
+)
+from effect_server_web import (
+    ForwardedInfo,
+    WebError,
+    ascii_lower_eq,
+    parse_json_with_schema,
+    read_scope_web_forwarded,
+    read_scope_web_nonce,
+)
+from effect_server_identity import ScopeIdentityGrant, read_scope_identity_grant
+from effect_otel import OtelRequestContext
+from ..config.env import MerEnv
+from ..config.extensions import MER_EXT_NONE
+from .errors import HttpError, MerError
+from .multipart import (
+    MerFormParams,
+    MerMultipartStream,
+    allocation_to_string,
+    mer_cookie_optional,
+    mer_cookie_required,
+    mer_header_optional,
+    mer_header_required,
+    mer_query_flag,
+    mer_query_optional,
+    mer_query_required,
+)
+from .response import (
+    MerHeader,
+    MerResponse,
+    MerResponseDraft,
+    _mer_on_asgi,
+    _mer_on_memory,
+)
+from .sse import read_sse_cursor_string
+from .validators import check_preconditions_raw, check_preconditions_scope
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers (FieldBounds, Dummy Cookie & Method Resolution)
+# ---------------------------------------------------------------------------
+
+
+def _validate_field_bounds(bounds: FieldBounds) raises AsgiError:
+    if bounds.max_count <= 0 or bounds.max_len <= 0:
+        raise AsgiError.config()
+    if (
+        bounds.text_unit != ASGI_TEXT_UNIT_BYTES
+        and bounds.text_unit != ASGI_TEXT_UNIT_SCALARS
+    ):
+        raise AsgiError.config()
+
+
+def _validate_text_len(
+    raw: Span[mut=False, UInt8, _], max_len: Int, text_unit: UInt8
+) raises AsgiError:
+    if text_unit == ASGI_TEXT_UNIT_BYTES:
+        if len(raw) > max_len:
+            raise AsgiError.output_limit()
+        return
+    if text_unit == ASGI_TEXT_UNIT_SCALARS:
+        var decoded: String
+        try:
+            var valid = StringSpan(from_utf8=raw)
+            decoded = String(valid)
+        except err:
+            _ = err
+            raise AsgiError.invalid()
+        if decoded.count_codepoints() > max_len:
+            raise AsgiError.output_limit()
+        return
+    raise AsgiError.config()
+
+
+def _copy_span_to_region(
+    raw: Span[mut=False, UInt8, _], alloc: RegionAllocator
+) raises AsgiError -> RegionAllocation:
+    var n = len(raw)
+    var out: RegionAllocation
+    try:
+        out = alloc.allocate_bytes(n, 1)
+    except err:
+        raise AsgiError.from_memory(err)
+    if n > 0:
+        unsafe_memcpy(
+            dest=out.mutable_span().unsafe_ptr(),
+            src=raw.unsafe_ptr(),
+            count=n,
+        )
+    return out^
+
+
+def _resolve_standard_method_static(method: String) -> Optional[StaticString]:
+    var b = method.as_bytes()
+    if ascii_lower_eq(b, "GET"):
+        return StaticString("GET")
+    if ascii_lower_eq(b, "HEAD"):
+        return StaticString("HEAD")
+    if ascii_lower_eq(b, "POST"):
+        return StaticString("POST")
+    if ascii_lower_eq(b, "PUT"):
+        return StaticString("PUT")
+    if ascii_lower_eq(b, "DELETE"):
+        return StaticString("DELETE")
+    if ascii_lower_eq(b, "PATCH"):
+        return StaticString("PATCH")
+    if ascii_lower_eq(b, "OPTIONS"):
+        return StaticString("OPTIONS")
+    if ascii_lower_eq(b, "TRACE"):
+        return StaticString("TRACE")
+    if ascii_lower_eq(b, "CONNECT"):
+        return StaticString("CONNECT")
+    return None
+
+
+def _is_valid_sse_cursor_bytes(raw: Span[mut=False, UInt8, _]) -> Bool:
+    for i in range(len(raw)):
+        var c = raw[i]
+        if c == UInt8(0) or c == UInt8(10) or c == UInt8(13):
+            return False
+    return True
+
+
+def _span_eq_static(
+    raw: Span[mut=False, UInt8, _], expected: StaticString
+) -> Bool:
+    var exp = expected.as_bytes()
+    if len(raw) != len(exp):
+        return False
+    for i in range(len(exp)):
+        if raw[i] != exp[i]:
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 1. Explicit Route Matchdict Entry (`MerMatchEntry`)
+# ---------------------------------------------------------------------------
+
+
+struct MerMatchEntry(
+    Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable
+):
+    """Owned `(key, value)` entry in `MerRequest`'s route matchdict."""
+
+    var key: String
+    var value: String
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(out self, key: String, value: String):
+        self.key = key.copy()
+        self.value = value.copy()
+
+    def __init__(out self, *, copy: Self):
+        self.key = copy.key.copy()
+        self.value = copy.value.copy()
+
+    def key_equals(self, expected: StaticString) -> Bool:
+        return _span_eq_static(self.key.as_bytes(), expected)
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.key == other.key and self.value == other.value
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.key, "=", self.value)
+
+    def write_repr_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "MerMatchEntry(key=", self.key, ", value=", self.value, ")"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. Typed Request Value (`MerRequest[R]`)
+# ---------------------------------------------------------------------------
+
+
+struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
+    Movable, UnsafeAuditedCapture
+):
+    """Per-request Pyramid-style request value carrying ASGI metadata, Layer-1 extension
+    projections, Phase 0A input/validator/SSE/body operations, traversal metadata, staged
+    `response: MerResponseDraft`, and Effect construction helpers inside consumer `R` memory.
+
+    Supports both live ASGI invocations (`MerRequest.from_asgi`) and zero-socket unit tests
+    (`MerRequest.dummy`).
+    """
+
+    var _is_live: Bool
+    var _scope: Optional[AsgiScope]
+    var _conn: Optional[AsgiConnection]
+    var _construction: PreparedMemory
+    var _payload_alloc: RegionAllocator
+
+    # Dummy-mode request fields (unused on live ASGI requests)
+    var _dummy_method: String
+    var _dummy_path: String
+    var _dummy_raw_path: String
+    var _dummy_query_string: String
+    var _dummy_scheme: String
+    var _dummy_host: String
+    var _dummy_client_host: String
+    var _dummy_headers: List[MerHeader]
+    var _dummy_body: Optional[RegionAllocation]
+    var _dummy_nonce: Optional[String]
+    var _dummy_forwarded: Optional[ForwardedInfo]
+    var _dummy_identity_grant: Optional[ScopeIdentityGrant]
+    var _dummy_otel_context: Optional[OtelRequestContext]
+
+    # Route match state
+    var _matched_route_id: Optional[UInt32]
+    var _matched_route_name: String
+    var _matchdict: List[MerMatchEntry]
+
+    # Public Pyramid traversal / context / renderer / staged response metadata
+    var view_name: String
+    var subpath: List[String]
+    var traversed: List[String]
+    var virtual_root_path: String
+    var locale_name: String
+    var override_renderer: String
+    var principal_id: Optional[String]
+    var response: MerResponseDraft
+    var max_render_bytes: Int
+    var max_problem_bytes: Int
+
+    @staticmethod
+    def audit_capture():
+        require_owned_capture[Self.R]()
+        require_owned_capture[PreparedMemory]()
+        require_owned_capture[RegionAllocator]()
+        AsgiScope.audit_capture()
+        AsgiConnection.audit_capture()
+        MerHeader.audit_capture()
+        MerMatchEntry.audit_capture()
+        MerResponseDraft.audit_capture()
+        ForwardedInfo.audit_capture()
+        ScopeIdentityGrant.audit_capture()
+        OtelRequestContext.audit_capture()
+
+    def __init__(
+        out self,
+        *,
+        is_live: Bool,
+        scope: Optional[AsgiScope],
+        conn: Optional[AsgiConnection],
+        var construction: PreparedMemory,
+        var payload_alloc: RegionAllocator,
+        dummy_method: String = String(""),
+        dummy_path: String = String(""),
+        dummy_query_string: String = String(""),
+        dummy_scheme: String = String(""),
+        dummy_host: String = String(""),
+        matched_route_id: Optional[UInt32] = None,
+        var principal_id: Optional[String] = None,
+        max_render_bytes: Int = 0,
+        max_problem_bytes: Int = 0,
+    ):
+        self._is_live = is_live
+        self._scope = scope
+        self._conn = conn
+        self._construction = construction^
+        self._payload_alloc = payload_alloc^
+        self._dummy_method = dummy_method.copy()
+        self._dummy_path = dummy_path.copy()
+        self._dummy_raw_path = dummy_path.copy()
+        self._dummy_query_string = dummy_query_string.copy()
+        self._dummy_scheme = dummy_scheme.copy()
+        self._dummy_host = dummy_host.copy()
+        self._dummy_client_host = String("")
+        self._dummy_headers = List[MerHeader]()
+        self._dummy_body = None
+        self._dummy_nonce = None
+        self._dummy_forwarded = None
+        self._dummy_identity_grant = None
+        self._dummy_otel_context = None
+        var rid: Optional[UInt32] = None
+        if case .some(v) = matched_route_id:
+            rid = v
+        self._matched_route_id = rid^
+        self._matched_route_name = String("")
+        self._matchdict = List[MerMatchEntry]()
+        self.view_name = String("")
+        self.subpath = List[String]()
+        self.traversed = List[String]()
+        self.virtual_root_path = String("")
+        self.locale_name = String("")
+        self.override_renderer = String("")
+        self.principal_id = principal_id^
+        self.response = MerResponseDraft()
+        self.max_render_bytes = max_render_bytes
+        self.max_problem_bytes = max_problem_bytes
+
+    # -----------------------------------------------------------------------
+    # Constructors (`from_asgi` & `dummy`)
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def from_asgi(
+        scope: AsgiScope,
+        conn: AsgiConnection,
+        construction: PreparedMemory,
+        payload_alloc: RegionAllocator,
+        max_render_bytes: Int = 0,
+        max_problem_bytes: Int = 0,
+    ) raises MemoryError -> Self:
+        """Construct a live request bound to an active ASGI 3.0 `scope` and `conn`.
+        """
+        var c_mem = construction.try_clone()
+        var p_alloc = payload_alloc.try_clone()
+        var route_id: Optional[UInt32] = None
+        if case .some(rm) = read_scope_route_match(scope):
+            route_id = rm.route_id
+        var principal: Optional[String] = None
+        if case .some(grant) = read_scope_identity_grant(scope):
+            if grant.authenticated and grant.username.byte_length() > 0:
+                principal = grant.username.copy()
+        return Self(
+            is_live=True,
+            scope=scope,
+            conn=conn,
+            construction=c_mem^,
+            payload_alloc=p_alloc^,
+            matched_route_id=route_id,
+            principal_id=principal^,
+            max_render_bytes=max_render_bytes,
+            max_problem_bytes=max_problem_bytes,
+        )
+
+    @staticmethod
+    def dummy(
+        method: String,
+        path: String,
+        construction: PreparedMemory,
+        payload_alloc: RegionAllocator,
+        query_string: String = String(""),
+        scheme: String = String("http"),
+        host: String = String("localhost"),
+        max_render_bytes: Int = 0,
+        max_problem_bytes: Int = 0,
+    ) raises MemoryError -> Self:
+        """Construct a zero-socket dummy request backed by consumer `construction` and `payload_alloc`.
+        """
+        var c_mem = construction.try_clone()
+        var p_alloc = payload_alloc.try_clone()
+        return Self(
+            is_live=False,
+            scope=None,
+            conn=None,
+            construction=c_mem^,
+            payload_alloc=p_alloc^,
+            dummy_method=method,
+            dummy_path=path,
+            dummy_query_string=query_string,
+            dummy_scheme=scheme,
+            dummy_host=host,
+            max_render_bytes=max_render_bytes,
+            max_problem_bytes=max_problem_bytes,
+        )
+
+    # -----------------------------------------------------------------------
+    # Dummy-Mode Test Mutators (No-Ops on Live Scopes Unless Needed)
+    # -----------------------------------------------------------------------
+
+    def set_dummy_header(mut self, name: String, value: String):
+        """Replace any dummy request header(s) matching `name` (case-insensitive).
+        """
+        var kept = List[MerHeader]()
+        for i in range(len(self._dummy_headers)):
+            if not self._dummy_headers[i].name_equals_str(name):
+                kept.append(self._dummy_headers[i].copy())
+        kept.append(MerHeader(name, value))
+        self._dummy_headers = kept^
+
+    def add_dummy_header(mut self, name: String, value: String):
+        """Append a dummy request header without replacing earlier occurrences.
+        """
+        self._dummy_headers.append(MerHeader(name, value))
+
+    def set_dummy_body(
+        mut self, data: Span[mut=False, UInt8, _]
+    ) raises MemoryError:
+        """Stage dummy request body bytes directly in `self._payload_alloc` (zero heap escapes).
+        """
+        var n = len(data)
+        var alloc = self._payload_alloc.allocate_bytes(n, 1)
+        if n > 0:
+            unsafe_memcpy(
+                dest=alloc.mutable_span().unsafe_ptr(),
+                src=data.unsafe_ptr(),
+                count=n,
+            )
+        self._dummy_body = alloc^
+
+    def set_dummy_body_text(mut self, text: String) raises MemoryError:
+        """Stage UTF-8 dummy request body text directly in `self._payload_alloc`.
+        """
+        self.set_dummy_body(text.as_bytes())
+
+    def set_dummy_raw_path(mut self, raw_path: String):
+        self._dummy_raw_path = raw_path.copy()
+
+    def set_dummy_client_host(mut self, client_host: String):
+        self._dummy_client_host = client_host.copy()
+
+    def set_dummy_nonce(mut self, nonce: String):
+        self._dummy_nonce = nonce.copy()
+
+    def set_dummy_forwarded(mut self, forwarded: ForwardedInfo):
+        self._dummy_forwarded = forwarded.copy()
+
+    def set_dummy_identity_grant(mut self, grant: ScopeIdentityGrant):
+        if grant.authenticated and grant.username.byte_length() > 0:
+            self.principal_id = grant.username.copy()
+        self._dummy_identity_grant = grant.copy()
+
+    def set_dummy_otel_context(mut self, ctx: OtelRequestContext):
+        self._dummy_otel_context = ctx.copy()
+
+    # -----------------------------------------------------------------------
+    # Request Inspection & Pyramid Properties
+    # -----------------------------------------------------------------------
+
+    def is_live(self) -> Bool:
+        return self._is_live
+
+    def scope(self) -> Optional[AsgiScope]:
+        return self._scope
+
+    def connection(self) -> Optional[AsgiConnection]:
+        return self._conn
+
+    def method(self) -> String:
+        if case .some(sc) = self._scope:
+            return sc.method_string()
+        return self._dummy_method.copy()
+
+    def path(self) -> String:
+        if case .some(sc) = self._scope:
+            return sc.path_string()
+        return self._dummy_path.copy()
+
+    def raw_path(self) -> String:
+        if case .some(sc) = self._scope:
+            return sc.raw_path_string()
+        return self._dummy_raw_path.copy()
+
+    def query_string(self) -> String:
+        if case .some(sc) = self._scope:
+            return sc.query_string()
+        return self._dummy_query_string.copy()
+
+    def scheme(self) -> String:
+        if case .some(sc) = self._scope:
+            return sc.scheme_string()
+        return self._dummy_scheme.copy()
+
+    def host(self) -> String:
+        var hdr_host = self.header("host")
+        if case .some(h) = hdr_host:
+            if h.byte_length() > 0:
+                return h.copy()
+        if case .some(sc) = self._scope:
+            return sc.server_host_string()
+        return self._dummy_host.copy()
+
+    def client_host(self) -> String:
+        if case .some(sc) = self._scope:
+            return sc.client_host_string()
+        return self._dummy_client_host.copy()
+
+    def header(self, name: StaticString) -> Optional[String]:
+        """Look up the first request header matching `name` using ASCII case-insensitive comparison.
+        """
+        if case .some(sc) = self._scope:
+            var n = sc.header_count()
+            for i in range(n):
+                if case .some(hdr) = sc.header_at(i):
+                    if ascii_lower_eq(hdr.name_bytes(), name):
+                        return hdr.value_string()
+            return None
+        for i in range(len(self._dummy_headers)):
+            if self._dummy_headers[i].name_equals(name):
+                return self._dummy_headers[i].value.copy()
+        return None
+
+    def content_type(self) -> Optional[String]:
+        return self.header("content-type")
+
+    def accept(self) -> Optional[String]:
+        return self.header("accept")
+
+    def if_none_match(self) -> Optional[String]:
+        return self.header("if-none-match")
+
+    def if_modified_since(self) -> Optional[String]:
+        return self.header("if-modified-since")
+
+    def matched_route_id(self) -> Optional[UInt32]:
+        if case .some(rid) = self._matched_route_id:
+            return rid
+        return None
+
+    def matched_route_name(self) -> String:
+        return self._matched_route_name.copy()
+
+    def set_matched_route(mut self, id: UInt32, name: String):
+        self._matched_route_id = id
+        self._matched_route_name = name.copy()
+
+    def matchdict(self, key: StaticString) -> Optional[String]:
+        """Look up a matched route capture by `key`.
+
+        Checks explicit `matchdict` entries first, then Phase 0A `read_path_capture`
+        (percent-decoded via `effect_server::path_capture`) and zero-copy `EXT_ASGI_ROUTE_MATCH`
+        on live ASGI scopes.
+        """
+        for i in range(len(self._matchdict)):
+            if self._matchdict[i].key_equals(key):
+                return self._matchdict[i].value.copy()
+        if case .some(sc) = self._scope:
+            try:
+                var cap = read_path_capture(sc, key, self._payload_alloc)
+                if case .some(ref alloc) = cap:
+                    return allocation_to_string(alloc)
+            except:
+                pass
+            if case .some(rm) = read_scope_route_match(sc):
+                return rm.find_capture_string(key)
+        return None
+
+    def matchdict_or(self, key: StaticString, default: String) -> String:
+        """Look up a matched route capture by `key`, returning `default` if absent or empty.
+        """
+        var found = self.matchdict(key)
+        if case .some(ref val) = found:
+            if val.byte_length() > 0:
+                return val.copy()
+        return default.copy()
+
+    def set_matchdict_entry(mut self, key: String, val: String):
+        """Set or overwrite an explicit `matchdict` entry."""
+        for i in range(len(self._matchdict)):
+            if self._matchdict[i].key == key:
+                self._matchdict[i].value = val.copy()
+                return
+        self._matchdict.append(MerMatchEntry(key, val))
+
+    def has_matchdict(self, key: StaticString) -> Bool:
+        return Bool(self.matchdict(key))
+
+    def set_override_renderer(mut self, name: String):
+        self.override_renderer = name.copy()
+
+    # -----------------------------------------------------------------------
+    # Layer-1 Extension Projections (`effect_server_web`, `effect_server_identity`, `effect_otel`)
+    # -----------------------------------------------------------------------
+
+    def nonce(self) -> Optional[String]:
+        """Read per-request cryptographic CSP `ResponseNonce` via `effect_server_web`.
+        """
+        if case .some(sc) = self._scope:
+            return read_scope_web_nonce(sc)
+        if case .some(ref n) = self._dummy_nonce:
+            return n.copy()
+        return None
+
+    def forwarded(self) -> Optional[ForwardedInfo]:
+        """Read validated `ForwardedTransport` metadata via `effect_server_web`.
+        """
+        if case .some(sc) = self._scope:
+            return read_scope_web_forwarded(sc)
+        if case .some(ref info) = self._dummy_forwarded:
+            return info.copy()
+        return None
+
+    def identity_grant(self) -> Optional[ScopeIdentityGrant]:
+        """Read projected unforgeable `EXT_IDENTITY_GRANT` claims via `effect_server_identity`.
+        """
+        if case .some(sc) = self._scope:
+            return read_scope_identity_grant(sc)
+        if case .some(ref g) = self._dummy_identity_grant:
+            return g.copy()
+        return None
+
+    def otel_context(self) -> Optional[OtelRequestContext]:
+        """Read projected `EXT_OTEL_CONTEXT` trace context via `effect_otel`."""
+        if case .some(sc) = self._scope:
+            return OtelRequestContext.from_scope(sc)
+        if case .some(ref ctx) = self._dummy_otel_context:
+            return ctx.copy()
+        return None
+
+    # -----------------------------------------------------------------------
+    # Delegated Phase 0A Structured Field Extractors (Query / Header / Cookie)
+    # -----------------------------------------------------------------------
+
+    def query_optional(
+        self, name: StaticString, bounds: FieldBounds
+    ) raises AsgiError -> Optional[RegionAllocation]:
+        """Extract an optional unique query parameter into `self._payload_alloc` via `asgi.input`.
+        """
+        if case .some(sc) = self._scope:
+            return mer_query_optional(sc, name, bounds, self._payload_alloc)
+        _validate_field_bounds(bounds)
+        var params = MerFormParams.decode_url_encoded(
+            self._dummy_query_string.as_bytes(), self._payload_alloc
+        )
+        var maybe = params.get_optional_unique(name)
+        if case .some(pair) = maybe:
+            var vb = pair.value_bytes()
+            _validate_text_len(vb, bounds.max_len, bounds.text_unit)
+            return _copy_span_to_region(vb, self._payload_alloc)
+        return None
+
+    def query_required(
+        self, name: StaticString, bounds: FieldBounds
+    ) raises AsgiError -> RegionAllocation:
+        """Extract a required unique query parameter into `self._payload_alloc` via `asgi.input`.
+        """
+        if case .some(sc) = self._scope:
+            return mer_query_required(sc, name, bounds, self._payload_alloc)
+        var maybe = self.query_optional(name, bounds)
+        if maybe:
+            return maybe.take()
+        raise AsgiError.invalid()
+
+    def query_flag(
+        self, name: StaticString, bounds: FieldBounds
+    ) raises AsgiError -> Bool:
+        """Check presence of a unique query flag via `asgi.input` (rejects duplicates).
+        """
+        if case .some(sc) = self._scope:
+            return mer_query_flag(sc, name, bounds)
+        _validate_field_bounds(bounds)
+        var params = MerFormParams.decode_url_encoded(
+            self._dummy_query_string.as_bytes(), self._payload_alloc
+        )
+        return params.flag(name)
+
+    def header_optional(
+        self, name: StaticString, bounds: FieldBounds
+    ) raises AsgiError -> Optional[RegionAllocation]:
+        """Extract an optional unique request header into `self._payload_alloc` via `asgi.input`.
+        """
+        if case .some(sc) = self._scope:
+            return mer_header_optional(sc, name, bounds, self._payload_alloc)
+        _validate_field_bounds(bounds)
+        var matched_idx = -1
+        var matches = 0
+        for i in range(len(self._dummy_headers)):
+            if self._dummy_headers[i].name_equals(name):
+                matches += 1
+                if matches == 1:
+                    matched_idx = i
+                else:
+                    raise AsgiError.invalid()
+        if matched_idx < 0:
+            return None
+        var vb = self._dummy_headers[matched_idx].value.as_bytes()
+        _validate_text_len(vb, bounds.max_len, bounds.text_unit)
+        return _copy_span_to_region(vb, self._payload_alloc)
+
+    def header_required(
+        self, name: StaticString, bounds: FieldBounds
+    ) raises AsgiError -> RegionAllocation:
+        """Extract a required unique request header into `self._payload_alloc` via `asgi.input`.
+        """
+        if case .some(sc) = self._scope:
+            return mer_header_required(sc, name, bounds, self._payload_alloc)
+        var maybe = self.header_optional(name, bounds)
+        if maybe:
+            return maybe.take()
+        raise AsgiError.invalid()
+
+    def cookie_optional(
+        self, name: StaticString, bounds: FieldBounds
+    ) raises AsgiError -> Optional[RegionAllocation]:
+        """Extract an optional unique request cookie into `self._payload_alloc` via `asgi.input`.
+        """
+        if case .some(sc) = self._scope:
+            return mer_cookie_optional(sc, name, bounds, self._payload_alloc)
+        _validate_field_bounds(bounds)
+        var found_hdr = -1
+        var found_start = 0
+        var found_end = 0
+        var matches = 0
+        var nb = name.as_bytes()
+        var m = len(nb)
+        for h_idx in range(len(self._dummy_headers)):
+            if not self._dummy_headers[h_idx].name_equals("cookie"):
+                continue
+            var cb = self._dummy_headers[h_idx].value.as_bytes()
+            var n = len(cb)
+            var pos = 0
+            while pos < n:
+                while pos < n and (
+                    cb[pos] == UInt8(32)
+                    or cb[pos] == UInt8(9)
+                    or cb[pos] == UInt8(59)
+                ):
+                    pos += 1
+                var start = pos
+                while pos < n and cb[pos] != UInt8(59):
+                    pos += 1
+                var end = pos
+                while end > start and (
+                    cb[end - 1] == UInt8(32) or cb[end - 1] == UInt8(9)
+                ):
+                    end -= 1
+                var eq = -1
+                for i in range(start, end):
+                    if cb[i] == UInt8(ord("=")):
+                        eq = i
+                        break
+                if eq >= 0 and (eq - start) == m:
+                    var same = True
+                    for j in range(m):
+                        if cb[start + j] != nb[j]:
+                            same = False
+                            break
+                    if same:
+                        matches += 1
+                        if matches == 1:
+                            found_hdr = h_idx
+                            found_start = eq + 1
+                            found_end = end
+                        else:
+                            raise AsgiError.invalid()
+        if found_hdr < 0:
+            return None
+        var val_span = self._dummy_headers[found_hdr].value.as_bytes()[
+            found_start:found_end
+        ]
+        _validate_text_len(val_span, bounds.max_len, bounds.text_unit)
+        return _copy_span_to_region(val_span, self._payload_alloc)
+
+    def cookie_required(
+        self, name: StaticString, bounds: FieldBounds
+    ) raises AsgiError -> RegionAllocation:
+        """Extract a required unique request cookie into `self._payload_alloc` via `asgi.input`.
+        """
+        if case .some(sc) = self._scope:
+            return mer_cookie_required(sc, name, bounds, self._payload_alloc)
+        var maybe = self.cookie_optional(name, bounds)
+        if maybe:
+            return maybe.take()
+        raise AsgiError.invalid()
+
+    # -----------------------------------------------------------------------
+    # Delegated Phase 0A Body, Form, Multipart, Validator & SSE Operations
+    # -----------------------------------------------------------------------
+
+    def _read_dummy_body_bounded[
+        E: Movable & Deinitable
+    ](self, max_bytes: Int) -> Effect[EncodingBytes, MerError[E], Self.R]:
+        if max_bytes < 0:
+            return self.fail[EncodingBytes, E](
+                MerError[E].from_asgi(AsgiError.invalid())
+            )
+        var out: EncodingBytes
+        try:
+            out = EncodingBytes(self._construction)
+        except mem_err:
+            return self.fail[EncodingBytes, E](MerError[E].from_memory(mem_err))
+        if case .some(ref body_alloc) = self._dummy_body:
+            var span = body_alloc.as_span()
+            var n = len(span)
+            if n > max_bytes:
+                _ = out^
+                return self.fail[EncodingBytes, E](
+                    MerError[E].from_asgi(AsgiError.output_limit())
+                )
+            if n > 0:
+                try:
+                    out.reserve_exact(n)
+                    out.extend(span)
+                except mem_err:
+                    _ = out^
+                    return self.fail[EncodingBytes, E](
+                        MerError[E].from_memory(mem_err)
+                    )
+        return self.succeed[EncodingBytes, E](out^)
+
+    def _read_dummy_form[
+        E: Movable & Deinitable
+    ](self, policy: FormPolicy) -> Effect[MerFormParams, MerError[E], Self.R]:
+        try:
+            _ = policy.to_c()
+        except err:
+            return self.fail[MerFormParams, E](MerError[E].from_asgi(err))
+        var params: MerFormParams
+        try:
+            if case .some(ref body_alloc) = self._dummy_body:
+                var span = body_alloc.as_span()
+                if len(span) > policy.max_body_bytes:
+                    raise AsgiError.output_limit()
+                params = MerFormParams.decode_url_encoded(
+                    span, self._payload_alloc, policy.reject_raw_semicolons
+                )
+            else:
+                params = MerFormParams.decode_url_encoded_static(
+                    StaticString(""),
+                    self._payload_alloc,
+                    policy.reject_raw_semicolons,
+                )
+            if params.pair_count() > policy.max_fields:
+                raise AsgiError.output_limit()
+            for i in range(params.pair_count()):
+                if case .some(pair) = params.pair_at(i):
+                    _validate_text_len(
+                        pair.value_bytes(),
+                        policy.max_value_len,
+                        policy.text_unit,
+                    )
+                    var kb = pair.key_bytes()
+                    var same_key_count = 0
+                    for j in range(params.pair_count()):
+                        if case .some(other) = params.pair_at(j):
+                            var ob = other.key_bytes()
+                            if len(kb) == len(ob):
+                                var same = True
+                                for k in range(len(kb)):
+                                    if kb[k] != ob[k]:
+                                        same = False
+                                        break
+                                if same:
+                                    same_key_count += 1
+                    if same_key_count > policy.max_values_per_field:
+                        raise AsgiError.output_limit()
+        except err:
+            return self.fail[MerFormParams, E](MerError[E].from_asgi(err))
+        return self.succeed[MerFormParams, E](params^)
+
+    def read_body_bounded[
+        E: Movable & Deinitable = NoneType,
+        R2: HasAsgiRequest & Deinitable = Self.R,
+    ](self, max_bytes: Int) -> Effect[
+        EncodingBytes, MerError[E], Self.R
+    ] where conforms_to(Self.R, HasAsgiRequest):
+        """Read HTTP request body into `R`-backed `EncodingBytes` enforcing explicit `max_bytes`.
+
+        Delegates to `asgi.asgi_read_http_body_bounded` on live requests and serves a bounded
+        copy of staged dummy body bytes on dummy requests.
+        """
+        comptime assert (
+            R2 == Self.R
+        ), "read_body_bounded R2 must match MerRequest R"
+        if self._is_live:
+            var c_r2: EffectConstruction[MerError[E], R2]
+            try:
+                c_r2 = EffectConstruction[MerError[E], R2](
+                    self._construction.try_clone(), _mer_on_memory[E]
+                )
+            except mem_err:
+                return Effect[EncodingBytes, MerError[E], Self.R].refused(
+                    mem_err^, _mer_on_memory[E]
+                )
+            var eff = asgi_read_http_body_bounded[
+                MerError[E], R2, _mer_on_asgi[E], _mer_on_memory[E]
+            ](c_r2, max_bytes)
+            return rebind_var[Effect[EncodingBytes, MerError[E], Self.R]](eff^)
+        return self._read_dummy_body_bounded[E](max_bytes)
+
+    def read_body_bounded[
+        E: Movable & Deinitable = NoneType,
+    ](self, max_bytes: Int) -> Effect[
+        EncodingBytes, MerError[E], Self.R
+    ] where not conforms_to(Self.R, HasAsgiRequest):
+        """Read bounded dummy request body when `R` carries `HasMemory` without `HasAsgiRequest`.
+        """
+        if self._is_live:
+            return self.fail[EncodingBytes, E](
+                MerError[E].config(
+                    String(
+                        "live read_body_bounded requires R conforming to"
+                        " HasAsgiRequest"
+                    )
+                )
+            )
+        return self._read_dummy_body_bounded[E](max_bytes)
+
+    def read_form[
+        E: Movable & Deinitable = NoneType,
+        R2: HasAsgiRequest & Deinitable = Self.R,
+    ](self, policy: FormPolicy) -> Effect[
+        MerFormParams, MerError[E], Self.R
+    ] where conforms_to(Self.R, HasAsgiRequest):
+        """Read and parse a URL-encoded form body into `self._payload_alloc` via `MerFormParams.read_form`.
+        """
+        comptime assert R2 == Self.R, "read_form R2 must match MerRequest R"
+        if self._is_live:
+            var c_r2: EffectConstruction[MerError[E], R2]
+            var alloc_clone: RegionAllocator
+            try:
+                c_r2 = EffectConstruction[MerError[E], R2](
+                    self._construction.try_clone(), _mer_on_memory[E]
+                )
+                alloc_clone = self._payload_alloc.try_clone()
+            except mem_err:
+                return Effect[MerFormParams, MerError[E], Self.R].refused(
+                    mem_err^, _mer_on_memory[E]
+                )
+            var eff = MerFormParams.read_form[MerError[E], R2](
+                c_r2, _mer_on_asgi[E], policy, alloc_clone^
+            )
+            return rebind_var[Effect[MerFormParams, MerError[E], Self.R]](eff^)
+        return self._read_dummy_form[E](policy)
+
+    def read_form[
+        E: Movable & Deinitable = NoneType,
+    ](self, policy: FormPolicy) -> Effect[
+        MerFormParams, MerError[E], Self.R
+    ] where not conforms_to(Self.R, HasAsgiRequest):
+        """Read and parse a dummy URL-encoded form body when `R` lacks `HasAsgiRequest`.
+        """
+        if self._is_live:
+            return self.fail[MerFormParams, E](
+                MerError[E].config(
+                    String(
+                        "live read_form requires R conforming to HasAsgiRequest"
+                    )
+                )
+            )
+        return self._read_dummy_form[E](policy)
+
+    def read_accounted_multipart[
+        E: Movable & Deinitable = NoneType,
+        R2: HasAsgiRequest & Deinitable = Self.R,
+    ](self, policy: AccountedMultipartPolicy) -> Effect[
+        MerFormParams, MerError[E], Self.R
+    ] where conforms_to(Self.R, HasAsgiRequest):
+        """Collect accounted non-file multipart fields into `self._payload_alloc` via `asgi.input`.
+        """
+        comptime assert (
+            R2 == Self.R
+        ), "read_accounted_multipart R2 must match MerRequest R"
+        if not self._is_live:
+            return self.fail[MerFormParams, E](
+                MerError[E].config(
+                    String(
+                        "read_accounted_multipart requires a live ASGI request"
+                    )
+                )
+            )
+        var c_r2: EffectConstruction[MerError[E], R2]
+        var alloc_clone: RegionAllocator
+        try:
+            c_r2 = EffectConstruction[MerError[E], R2](
+                self._construction.try_clone(), _mer_on_memory[E]
+            )
+            alloc_clone = self._payload_alloc.try_clone()
+        except mem_err:
+            return Effect[MerFormParams, MerError[E], Self.R].refused(
+                mem_err^, _mer_on_memory[E]
+            )
+        var eff = MerFormParams.read_accounted_multipart[MerError[E], R2](
+            c_r2, _mer_on_asgi[E], policy, alloc_clone^
+        )
+        return rebind_var[Effect[MerFormParams, MerError[E], Self.R]](eff^)
+
+    def open_multipart[
+        E: Movable & Deinitable = NoneType,
+        R2: HasAsgiRequest & Deinitable = Self.R,
+    ](self, policy: MultipartPolicy) -> Effect[
+        MerMultipartStream, MerError[E], Self.R
+    ] where conforms_to(Self.R, HasAsgiRequest):
+        """Open a streaming backpressure `MerMultipartStream` via `asgi.input`.
+        """
+        comptime assert (
+            R2 == Self.R
+        ), "open_multipart R2 must match MerRequest R"
+        if not self._is_live:
+            return self.fail[MerMultipartStream, E](
+                MerError[E].config(
+                    String("open_multipart requires a live ASGI request")
+                )
+            )
+        var c_r2: EffectConstruction[MerError[E], R2]
+        try:
+            c_r2 = EffectConstruction[MerError[E], R2](
+                self._construction.try_clone(), _mer_on_memory[E]
+            )
+        except mem_err:
+            return Effect[MerMultipartStream, MerError[E], Self.R].refused(
+                mem_err^, _mer_on_memory[E]
+            )
+        var eff = MerMultipartStream.open[MerError[E], R2](
+            c_r2, _mer_on_asgi[E], policy
+        )
+        return rebind_var[Effect[MerMultipartStream, MerError[E], Self.R]](eff^)
+
+    def check_validators[
+        E: Movable & Deinitable = NoneType
+    ](self, validators: ResourceValidators) raises MerError[
+        E
+    ] -> ValidatorEvaluation:
+        """Evaluate RFC 9110 conditional preconditions (`If-Match`, `If-None-Match`,
+        `If-Modified-Since`, `If-Unmodified-Since`) via `mer.http.validators`.
+
+        Returns `ValidatorEvaluation` on `Proceed`; raises typed HTTP 304 (`NotModified`)
+        or 412 (`PreconditionFailed`) `MerError[E]` on short-circuit.
+        """
+        if case .some(sc) = self._scope:
+            return check_preconditions_scope[E](
+                sc, validators, self._payload_alloc
+            )
+        var maybe_method = _resolve_standard_method_static(self._dummy_method)
+        guard case .some(method_static) = maybe_method else:
+            raise MerError[E].config(
+                String("unsupported HTTP method for dummy check_validators")
+            )
+        var count = len(self._dummy_headers)
+        if count == 0:
+            var empty_arr = Array[CAsgiHeaderPair, 1](
+                fill=CAsgiHeaderPair.empty()
+            )
+            var empty_span = Span(empty_arr)[0:0]
+            return check_preconditions_raw[E](
+                method_static, empty_span, validators, self._payload_alloc
+            )
+        comptime PAIR_SIZE = size_of[CAsgiHeaderPair]()
+        comptime PAIR_ALIGN = align_of[CAsgiHeaderPair]()
+        if count > Int.max // PAIR_SIZE:
+            raise MerError[E].from_memory(
+                MemoryError(MemoryError.ArithmeticOverflow)
+            )
+        var pairs_alloc: RegionAllocation
+        try:
+            pairs_alloc = self._payload_alloc.allocate_bytes(
+                count * PAIR_SIZE, PAIR_ALIGN
+            )
+        except err:
+            raise MerError[E].from_memory(err)
+        var mut_ptr = (
+            pairs_alloc.mutable_span()
+            .unsafe_ptr()
+            .unsafe_bitcast[CAsgiHeaderPair]()
+        )
+        for i in range(count):
+            ref h = self._dummy_headers[i]
+            mut_ptr.unsafe_offset(i).unsafe_write(
+                CAsgiHeaderPair(
+                    CAsgiSlice.from_span(h.name.as_bytes()),
+                    CAsgiSlice.from_span(h.value.as_bytes()),
+                )
+            )
+        var ro_ptr = (
+            pairs_alloc.as_span().unsafe_ptr().unsafe_bitcast[CAsgiHeaderPair]()
+        )
+        var pairs_span = Span(unsafe_ptr=ro_ptr, length=count)
+        var evaluation = check_preconditions_raw[E](
+            method_static, pairs_span, validators, self._payload_alloc
+        )
+        _ = pairs_alloc^
+        return evaluation^
+
+    def last_event_id(
+        self, policy: SsePolicy
+    ) raises AsgiError -> Optional[String]:
+        """Read and validate `Last-Event-ID` via `mer.http.sse.read_sse_cursor_string`.
+        """
+        if case .some(sc) = self._scope:
+            return read_sse_cursor_string(sc, policy, self._payload_alloc)
+        _ = policy.to_c()
+        var maybe = self.header("last-event-id")
+        if case .some(val) = maybe:
+            var raw = val.as_bytes()
+            if not _is_valid_sse_cursor_bytes(raw):
+                raise AsgiError.invalid()
+            if len(raw) > policy.cursor_bytes:
+                raise AsgiError.output_limit()
+            return val.copy()
+        return None
+
+    # -----------------------------------------------------------------------
+    # Schema JSON Helpers (Delegated to `effect_server_web.json_schema`)
+    # -----------------------------------------------------------------------
+
+    def parse_json[
+        Codec: ValidatingCodec,
+    ](
+        self,
+        codec: Codec,
+        raw: Span[mut=False, UInt8, _],
+        parse_policy: ParsePolicy,
+        schema_policy: SchemaPolicy,
+    ) raises WebError -> Codec.A:
+        """Parse and validate raw UTF-8 JSON bytes into a typed schema record inside `self._construction`.
+        """
+        return parse_json_with_schema(
+            codec, raw, parse_policy, self._construction, schema_policy
+        )
+
+    def encode_json_response[
+        Codec: JsonWritingCodec,
+    ](
+        self,
+        codec: Codec,
+        value: Codec.A,
+        writer_policy: JsonWriterPolicy,
+        status_code: UInt16 = UInt16(200),
+    ) raises WebError -> MerResponse:
+        """Encode a typed schema record into a zero-copy `MerResponse` inside `self._payload_alloc`.
+        """
+        return MerResponse.json_schema(
+            codec,
+            value,
+            self._construction,
+            self._payload_alloc,
+            writer_policy,
+            status_code=status_code,
+        )
+
+    # -----------------------------------------------------------------------
+    # Effect Construction & Memory Accessors
+    # -----------------------------------------------------------------------
+
+    def construction_memory(ref self) -> ref[self] PreparedMemory:
+        """Borrow the consumer `PreparedMemory` backing `Effect` construction for this request.
+        """
+        return self._construction
+
+    def payload_allocator(ref self) -> ref[self] RegionAllocator:
+        """Borrow the consumer `RegionAllocator` backing payload allocations for this request.
+        """
+        return self._payload_alloc
+
+    def effect_construction[
+        E: Movable & Deinitable = NoneType
+    ](self) raises MemoryError -> EffectConstruction[MerError[E], Self.R]:
+        """Build a typed `EffectConstruction[MerError[E], Self.R]` from this request's memory.
+        """
+        return EffectConstruction[MerError[E], Self.R](
+            self._construction.try_clone(), _mer_on_memory[E]
+        )
+
+    def succeed[
+        A: Movable & Deinitable,
+        E: Movable & Deinitable = NoneType,
+    ](self, var value: A) -> Effect[A, MerError[E], Self.R]:
+        """Construct a one-shot succeeded `Effect[A, MerError[E], Self.R]` in consumer memory.
+        """
+        var c: EffectConstruction[MerError[E], Self.R]
+        try:
+            c = EffectConstruction[MerError[E], Self.R](
+                self._construction.try_clone(), _mer_on_memory[E]
+            )
+        except mem_err:
+            _ = value^
+            return Effect[A, MerError[E], Self.R].refused(
+                mem_err^, _mer_on_memory[E]
+            )
+        return Effect[A, MerError[E], Self.R].from_result_once_with_storage(
+            c, Outcome[A, MerError[E]].success(value^)
+        )
+
+    def fail[
+        A: Movable & Deinitable,
+        E: Movable & Deinitable = NoneType,
+    ](self, var err: MerError[E]) -> Effect[A, MerError[E], Self.R]:
+        """Construct a one-shot failed `Effect[A, MerError[E], Self.R]` in consumer memory.
+        """
+        var c: EffectConstruction[MerError[E], Self.R]
+        try:
+            c = EffectConstruction[MerError[E], Self.R](
+                self._construction.try_clone(), _mer_on_memory[E]
+            )
+        except mem_err:
+            _ = err^
+            return Effect[A, MerError[E], Self.R].refused(
+                mem_err^, _mer_on_memory[E]
+            )
+        return Effect[A, MerError[E], Self.R].from_result_once_with_storage(
+            c, Outcome[A, MerError[E]].failure(err^)
+        )
+
+    def http_error[
+        A: Movable & Deinitable,
+        E: Movable & Deinitable = NoneType,
+    ](self, var err: HttpError) -> Effect[A, MerError[E], Self.R]:
+        """Construct a failed `Effect[A, MerError[E], Self.R]` carrying a typed `HttpError`.
+        """
+        return self.fail[A, E](MerError[E].http(err^))

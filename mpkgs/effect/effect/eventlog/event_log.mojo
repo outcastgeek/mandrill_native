@@ -174,19 +174,19 @@ struct EventRunOutcome[A: Movable & Deinitable, D: Movable & Deinitable](
     ) raises Self -> Tuple[Outcome[Self.A, Self.D], JournalCursor]:
         if not self.is_committed():
             raise self^
-        return self._arm^.unwrap[_Recorded[Self.A, Self.D, 0]]()^.into_parts()
+        return self._arm^.unwrap[_Recorded[Self.A, Self.D, 0]]().into_parts()
 
     def take_duplicate(
         deinit self,
     ) raises Self -> Tuple[Outcome[Self.A, Self.D], JournalCursor]:
         if not self.is_duplicate():
             raise self^
-        return self._arm^.unwrap[_Recorded[Self.A, Self.D, 1]]()^.into_parts()
+        return self._arm^.unwrap[_Recorded[Self.A, Self.D, 1]]().into_parts()
 
     def take_rejected(deinit self) raises Self -> Self.D:
         if not self.is_rejected():
             raise self^
-        return self._arm^.unwrap[_Value[Self.D, 3]]()^.take()
+        return self._arm^.unwrap[_Value[Self.D, 3]]().take()
 
 
 @fieldwise_init
@@ -289,7 +289,7 @@ struct EventRunError[J: Movable & Deinitable, H: Movable & Deinitable](
     ) raises Self -> Tuple[Outcome[EventId, MemoryError], Self.J]:
         if not self.is_uncertain_append():
             raise self^
-        return self._arm^.unwrap[_Uncertain[Self.J]]()^.into_parts()
+        return self._arm^.unwrap[_Uncertain[Self.J]]().into_parts()
 
 
 from .event_builder import EventDefinition

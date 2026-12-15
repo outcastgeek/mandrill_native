@@ -13,6 +13,7 @@ from .asgi import (
     OtelRequestContext,
     install_otel_hook,
     install_otel_hook_backend,
+    install_otel_hook_with_span,
 )
 from .backend import (
     HasOtel,

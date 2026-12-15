@@ -400,7 +400,7 @@ def _exported[
             selected.construction, .failure(map(.invalid_journal_read(error^)))
         )
     try:
-        var values, next, has_more = read^.into_parts()
+        var values, _, has_more = read^.into_parts()
         var entries = (
             selected.construction.memory()
             .reserve[PreparedValues[JournalEntry]]()

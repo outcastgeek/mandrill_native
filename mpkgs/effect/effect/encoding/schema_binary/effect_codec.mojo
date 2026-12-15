@@ -289,7 +289,7 @@ def _write[
 ](
     var input: _Start[C, JsonValue, C.EncodeEnv], mut environment: C.EncodeEnv
 ) -> BoundedExit[EncodingBytes, BinaryError, 0]:
-    var (owner, value, construction) = input^.take_parts()
+    var (owner, value, _) = input^.take_parts()
     try:
         var bytes = owner.value().binary.encode_json(
             value, environment.memory()

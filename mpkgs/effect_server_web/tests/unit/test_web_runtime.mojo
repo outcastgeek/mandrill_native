@@ -167,7 +167,9 @@ from effect_server_web import (
     WEB_ERR_MEMORY,
     WEB_ERR_METADATA,
     WEB_ERR_REJECTED,
+    WEB_HEX_NONCE_BYTES,
     WebAsgiHook,
+    WebAuthAdmissionConfig,
     WebCapacities,
     WebCspSourceConfig,
     WebError,
@@ -181,6 +183,7 @@ from effect_server_web import (
     encode_output_cache_stable_key,
     enforce_rate,
     install_web_hook,
+    install_web_hook_with_runtime,
     is_request_cache_eligible,
     is_response_cacheable,
     maintenance_admit_effect,
@@ -188,6 +191,7 @@ from effect_server_web import (
     map_html_error,
     match_operational_path,
     process_diagnostics,
+    query_csp_header_bytes,
     query_web_demand,
     read_scope_web_forwarded,
     read_scope_web_nonce,
@@ -202,6 +206,7 @@ from effect_server_web import (
     stream_dashboard_live_sse,
     stream_dashboard_telemetry_sse,
     url_decode_utf8,
+    validate_csp_response_header_sizing,
 )
 
 
@@ -1414,7 +1419,7 @@ def main() raises:
     # -----------------------------------------------------------------------
     # 2. Demand Sizing & Whole-Program Disjoint MemoryPlan
     # -----------------------------------------------------------------------
-    var web_cap = WebCapacities(
+    var base_web_cap = WebCapacities(
         method_override_form_bytes=UInt32(4096),
         method_override_form_fields=UInt32(16),
         prometheus_max_scrapes=UInt32(4),
@@ -1431,6 +1436,31 @@ def main() raises:
         sql_probe_concurrency=UInt32(2),
         prometheus_enabled=True,
     )
+    var base_web_demand = query_web_demand(base_web_cap)
+    assert_true(base_web_demand.min_total_segment_bytes > 0)
+    assert_true(base_web_demand.hook_startup_recipe_frames > 0)
+    assert_true(base_web_demand.hook_per_request_recipe_frames > 0)
+    assert_true(base_web_demand.hook_recipe_frame_bytes > 0)
+    assert_true(base_web_demand.hook_recipe_frame_align >= 8)
+    assert_true(base_web_demand.hook_work_frame_bytes > 0)
+    assert_true(base_web_demand.hook_work_frame_align >= 8)
+    assert_true(base_web_demand.method_override_form_bytes > 0)
+    assert_equal(base_web_demand.csp_response_header_bytes, 2048)
+    assert_true(base_web_demand.csp_response_header_pool_bytes > 32 * 2048)
+    assert_equal(base_web_demand.auth_admission_bytes, 0)
+
+    # Zero silent clamps: invalid `auth_max_in_flight == 0 && auth_queue_limit > 0` rejected!
+    var bad_auth_cap = base_web_cap.with_auth_admission(UInt32(0), UInt32(2))
+    var rejected_bad_auth = False
+    try:
+        _ = query_web_demand(bad_auth_cap)
+    except err:
+        rejected_bad_auth = True
+        _ = err^
+    assert_true(rejected_bad_auth)
+
+    # Enabling security-stage admission increases `auth_admission_bytes` and `min_host_ext_bytes`.
+    var web_cap = base_web_cap.with_auth_admission(UInt32(8), UInt32(4))
     var web_demand = query_web_demand(web_cap)
     assert_true(web_demand.min_total_segment_bytes > 0)
     assert_true(
@@ -1440,8 +1470,19 @@ def main() raises:
         )
         == 0
     )
-    assert_true(web_demand.min_host_ext_bytes > 0)
+    assert_true(
+        web_demand.min_host_ext_bytes > base_web_demand.min_host_ext_bytes
+    )
     assert_true(web_demand.min_prometheus_out_bytes > 0)
+    assert_true(web_demand.auth_admission_bytes > 0)
+    assert_equal(
+        web_demand.hook_startup_recipe_frames,
+        base_web_demand.hook_startup_recipe_frames,
+    )
+    assert_equal(
+        web_demand.hook_per_request_recipe_frames,
+        base_web_demand.hook_per_request_recipe_frames,
+    )
 
     var asgi_tokio_cfg = AsgiTokioConfig(
         worker_threads=UInt32(2),
@@ -1485,7 +1526,11 @@ def main() raises:
     var asgi_host_meta = asgi_floor.min_host_meta_bytes + 256 * 1024
     var asgi_tokio_b = asgi_floor.min_tokio_bytes + 128 * 1024
     var asgi_reqs_b = asgi_floor.min_requests_bytes + 128 * 1024
-    var asgi_bodies_b = asgi_floor.min_bodies_bytes + 128 * 1024
+    var asgi_bodies_b = (
+        asgi_floor.min_bodies_bytes
+        + web_demand.csp_response_header_pool_bytes
+        + 128 * 1024
+    )
     var asgi_ws_b = asgi_floor.min_websocket_bytes
     var asgi_bridge_b = asgi_floor.min_bridge_bytes + 64 * 1024
     var asgi_rust_total = (
@@ -2569,7 +2614,58 @@ def main() raises:
     sec_cfg.add_custom_header(String("X-Web-Tag"), String("alpha"))
     sec_cfg.add_custom_header(String("X-Web-Tag"), String("beta"))
 
+    # Phase 0C: exact `Csp::prepared_header_bytes` query & sizing validation (zero silent clamps)
+    var exact_csp_bytes = query_csp_header_bytes(
+        sec_cfg.csp_directives, WEB_HEX_NONCE_BYTES
+    )
+    assert_equal(exact_csp_bytes, sec_cfg.prepared_csp_header_bytes())
+    comptime _EXPECTED_CSP_STATIC_BYTES = len(
+        StaticString(
+            "default-src 'self'; script-src 'self' 'nonce-'; object-src 'none'"
+        ).as_bytes()
+    )
+    assert_equal(
+        exact_csp_bytes, _EXPECTED_CSP_STATIC_BYTES + WEB_HEX_NONCE_BYTES
+    )
+    var rejected_zero_nonce = False
+    try:
+        _ = query_csp_header_bytes(sec_cfg.csp_directives, 0)
+    except err:
+        assert_equal(err.kind, WEB_ERR_CONFIGURATION)
+        rejected_zero_nonce = True
+    assert_true(rejected_zero_nonce)
+
+    assert_equal(
+        validate_csp_response_header_sizing(sec_cfg, 16, exact_csp_bytes),
+        exact_csp_bytes,
+    )
+    var rejected_small_csp_buf = False
+    try:
+        _ = validate_csp_response_header_sizing(
+            sec_cfg, 16, exact_csp_bytes - 1
+        )
+    except err:
+        assert_equal(err.kind, WEB_ERR_MEMORY)
+        rejected_small_csp_buf = True
+    assert_true(rejected_small_csp_buf)
+
+    # Phase 0C: admission-bounded security configuration (`PreparedProviderAdmission` + bounded queue)
+    var auth_adm = WebAuthAdmissionConfig(UInt32(8), UInt32(4))
+    assert_true(auth_adm.is_enabled())
+    sec_cfg.with_auth_admission_config(auth_adm)
+
     var exts = AsgiExtensions.create(asgi_driver_mem)
+    # Without `WebRuntimeHandle`, installing admission-bounded security refuses cleanly.
+    var rejected_no_rt = False
+    try:
+        install_web_hook(exts, sec_cfg)
+    except err:
+        assert_equal(err.kind, WEB_ERR_CONFIGURATION)
+        rejected_no_rt = True
+    assert_true(rejected_no_rt)
+
+    # Provision exact `Csp::prepared_header_bytes` response-header buffers inside `REGION_BODIES`.
+    exts.enable_endpoint_byte_pools(0, 0, 0, 0, 0, 0, 16, exact_csp_bytes)
     var web_hook = WebAsgiHook(sec_cfg^)
     web_hook.install_with_runtime(web_rt, exts)
 

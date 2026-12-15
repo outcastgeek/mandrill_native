@@ -168,8 +168,12 @@ struct _Coordination[
     ) -> SharedValue[PersistedCacheError[Self.E, Self.B, Self.W]]:
         # The gate's bounded-zero cleanup contract permits at most one expected
         # cause. This per-invocation cell is reserved before acquisition starts.
-        return capture._unsafe_mut_pointer()[].reservation.take()^.publish(
-            PersistedCacheError[Self.E, Self.B, Self.W].coordination(error)
+        return (
+            capture._unsafe_mut_pointer()[]
+            .reservation.take()
+            .publish(
+                PersistedCacheError[Self.E, Self.B, Self.W].coordination(error)
+            )
         )
 
 

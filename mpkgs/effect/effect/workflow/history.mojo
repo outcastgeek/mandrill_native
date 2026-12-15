@@ -247,7 +247,7 @@ def read_snapshot_now[
                     try:
                         return snapshot_record(record, memory)
                     except error:
-                        raise WorkflowError.from_memory(error^)
+                        raise WorkflowError.from_memory(error)
     return None
 
 

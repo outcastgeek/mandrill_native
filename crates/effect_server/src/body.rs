@@ -1341,7 +1341,12 @@ impl SseRecord {
         visit(b"\n\n");
     }
     /// Validates event fields and determines the exact encoded size within policy.
-    fn prepared_len(&self, policy: SsePolicy) -> Result<usize, ServerError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` if fields violate SSE wire framing rules or `Limit` if the
+    /// cursor or total frame exceeds `policy`.
+    pub fn prepared_len(&self, policy: SsePolicy) -> Result<usize, ServerError> {
         if self
             .event
             .as_ref()
@@ -1363,7 +1368,11 @@ impl SseRecord {
         Ok(len)
     }
     /// Writes the prepared SSE encoding into a slice of the expected length.
-    fn prepared_encode(&self, output: &mut [u8]) -> Result<(), effect::memory::MemoryError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::CapacityExceeded` if `output` is shorter than `prepared_len`.
+    pub fn prepared_encode(&self, output: &mut [u8]) -> Result<(), effect::memory::MemoryError> {
         let mut offset = 0usize;
         let mut valid = true;
         self.prepared_fragments(|fragment| {

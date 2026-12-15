@@ -12,10 +12,26 @@ from .owner import (
     _StandaloneSync,
 )
 from .acquisition import ResourceAcquisition, _CapturedRelease, _EffectAcquire
+from .finalization import _Ensured, _Recipes
 from ..memory.layout import MemoryLayout
 from ..core.outcome import CleanupRecord, PrimaryOutcome, FailureReason
 from ..core.computation import Effect, HasMemory
 from ..runtime.poll import PendingOperation
+
+
+def ensuring_execution_layout[
+    A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory
+]() -> MemoryLayout:
+    """Exact execution, recipe, and cleanup layout for `ensuring` / `on_interrupt`.
+    """
+    comptime Op = _Ensured[A, E, R, False]
+    comptime Cap = _Recipes[A, E, R]
+    return (
+        Effect[A, E, R]
+        .pending_execution_layout[Op]()
+        .maximum(Effect[A, E, R].direct_pending_recipe_layout[Cap, Op]())
+        .maximum(MemoryLayout.of[CleanupRecord[E]]())
+    )
 
 
 def scope_execution_layout[E: Movable & Deinitable]() -> MemoryLayout:

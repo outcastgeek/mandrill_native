@@ -76,16 +76,13 @@ struct PubSubPublicationMemory[T: Movable & Deinitable](
         # This inventory counts payload frames across all escaped aliases,
         # including subscriber outputs and replay/current retention.
         var payload_layout = PreparedPayloadPool[Self.T].layout()
-        var payloads = (
-            plan.partition(
-                Partition[_Payloads](
-                    retained,
-                    payload_layout.size(),
-                    max(CACHE_LINE_ALIGNMENT, payload_layout.alignment()),
-                )
+        var payloads = plan.partition(
+            Partition[_Payloads](
+                retained,
+                payload_layout.size(),
+                max(CACHE_LINE_ALIGNMENT, payload_layout.alignment()),
             )
-            ^._seal_backing()
-        )
+        )._seal_backing()
         var region = plan.partition(
             Partition[_PublicationRows](
                 publishers,

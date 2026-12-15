@@ -448,6 +448,390 @@ int32_t asgi_bridge_send_ws_close(void *rust_invocation, uint16_t code, const As
 int32_t asgi_bridge_send_lifespan(void *rust_invocation, uint8_t event_kind, const AsgiSlice *message);
 void asgi_foreign_bytes_release(void *lease_handle);
 
+/* 10b) Phase 0A: Typed Reversible Routing (effect_server::Route / Router) */
+#define ASGI_METHOD_GET               (1u << 0)
+#define ASGI_METHOD_HEAD              (1u << 1)
+#define ASGI_METHOD_POST              (1u << 2)
+#define ASGI_METHOD_PUT               (1u << 3)
+#define ASGI_METHOD_DELETE            (1u << 4)
+#define ASGI_METHOD_PATCH             (1u << 5)
+#define ASGI_METHOD_OPTIONS           (1u << 6)
+#define ASGI_METHOD_TRACE             (1u << 7)
+#define ASGI_METHOD_CONNECT           (1u << 8)
+#define ASGI_METHOD_ALL_STANDARD_MASK ((1u << 9) - 1u)
+
+#define ASGI_ROUTE_SEG_LITERAL          0
+#define ASGI_ROUTE_SEG_SEGMENT          1
+#define ASGI_ROUTE_SEG_CAPTURE          2
+#define ASGI_ROUTE_SEG_OPTIONAL_CAPTURE 3
+#define ASGI_ROUTE_SEG_DEFAULT_CAPTURE  4
+#define ASGI_ROUTE_SEG_CATCH_ALL        5
+
+#define ASGI_ROUTE_SCALAR_STRING      0
+#define ASGI_ROUTE_SCALAR_U64         1
+#define ASGI_ROUTE_SCALAR_I64         2
+#define ASGI_ROUTE_SCALAR_UUID        3
+#define ASGI_ROUTE_SCALAR_NON_EMPTY   4
+#define ASGI_ROUTE_SCALAR_ASCII_ALNUM 5
+
+#define ASGI_TEXT_UNIT_BYTES   0
+#define ASGI_TEXT_UNIT_SCALARS 1
+
+#define ASGI_FIELD_SOURCE_QUERY  0
+#define ASGI_FIELD_SOURCE_HEADER 1
+#define ASGI_FIELD_SOURCE_COOKIE 2
+
+#define ASGI_FIELD_REQUIRED 0
+#define ASGI_FIELD_OPTIONAL 1
+#define ASGI_FIELD_MANY     2
+#define ASGI_FIELD_NONEMPTY 3
+#define ASGI_FIELD_FLAG     4
+
+#define ASGI_INPUT_ERR_NONE                 0
+#define ASGI_INPUT_ERR_MISSING              1
+#define ASGI_INPUT_ERR_DUPLICATE            2
+#define ASGI_INPUT_ERR_INVALID              3
+#define ASGI_INPUT_ERR_LIMIT                4
+#define ASGI_INPUT_ERR_BODY_CLAIMED         5
+#define ASGI_INPUT_ERR_FORM_POLICY_CONFLICT 6
+#define ASGI_INPUT_ERR_MULTIPART            7
+#define ASGI_INPUT_ERR_DISCONNECTED         8
+#define ASGI_INPUT_ERR_MEMORY               9
+#define ASGI_INPUT_ERR_CONFIG               10
+
+#define ASGI_MULTIPART_EVT_NONE       0
+#define ASGI_MULTIPART_EVT_PART_START 1
+#define ASGI_MULTIPART_EVT_CHUNK      2
+#define ASGI_MULTIPART_EVT_PART_END   3
+#define ASGI_MULTIPART_EVT_EOF        4
+
+#define ASGI_COND_PROCEED             0
+#define ASGI_COND_NOT_MODIFIED        1
+#define ASGI_COND_PRECONDITION_FAILED 2
+
+#define ASGI_SAMESITE_UNSET  0
+#define ASGI_SAMESITE_LAX    1
+#define ASGI_SAMESITE_STRICT 2
+#define ASGI_SAMESITE_NONE   3
+
+typedef struct CAsgiRouteSegment {
+    uint8_t kind;
+    uint8_t scalar_kind;
+    uint8_t _pad[6];
+    AsgiSlice text;
+    AsgiSlice pattern;
+    AsgiSlice default_val;
+} CAsgiRouteSegment;
+
+typedef struct CAsgiRouteSpec {
+    uint32_t route_id;
+    uint32_t method_mask;
+    const CAsgiRouteSegment *segments;
+    size_t segment_count;
+    const AsgiSlice *custom_methods;
+    size_t custom_method_count;
+    AsgiSlice name;
+    AsgiSlice authorization;
+    uint8_t allow_anonymous;
+    uint8_t _pad[7];
+} CAsgiRouteSpec;
+
+typedef struct CAsgiParamPair {
+    AsgiSlice name;
+    AsgiSlice value;
+} CAsgiParamPair;
+
+typedef struct AsgiRouteTable AsgiRouteTable;
+AsgiRouteTable *asgi_route_table_new(uint8_t enable_asgi_fallback);
+int32_t asgi_route_table_add(AsgiRouteTable *table, const CAsgiRouteSpec *spec);
+size_t asgi_route_table_count(const AsgiRouteTable *table);
+void asgi_route_table_destroy(AsgiRouteTable *table);
+int32_t asgi_extensions_set_route_table(AsgiExtensionList *list, const AsgiRouteTable *table);
+int32_t asgi_route_build_path(
+    const AsgiRouteTable *table,
+    uint32_t route_id,
+    const CAsgiParamPair *params_ptr,
+    size_t params_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len
+);
+int32_t asgi_invocation_path_capture(
+    void *rust_invocation,
+    const AsgiSlice *name,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/* 10c) Phase 0A: Structured Form, Field & Streaming Multipart */
+typedef struct CAsgiFormPolicy {
+    size_t max_body_bytes;
+    size_t max_fields;
+    size_t max_values_per_field;
+    size_t max_value_len;
+    uint8_t text_unit;
+    uint8_t reject_raw_semicolons;
+    uint8_t _pad[6];
+} CAsgiFormPolicy;
+
+typedef struct CAsgiMultipartPolicy {
+    size_t max_body_bytes;
+    size_t max_part_bytes;
+    size_t max_header_bytes;
+    size_t max_headers;
+    size_t max_parts;
+    size_t max_field_bytes;
+    size_t memory_bytes;
+} CAsgiMultipartPolicy;
+
+typedef struct CAsgiAccountedMultipartPolicy {
+    CAsgiMultipartPolicy multipart;
+    size_t max_fields;
+    size_t max_values_per_field;
+    size_t max_value_bytes;
+    size_t file_memory_bytes;
+} CAsgiAccountedMultipartPolicy;
+
+typedef struct CAsgiMultipartPartInfo {
+    uint8_t has_name;
+    uint8_t has_file_name;
+    uint8_t _pad[6];
+    AsgiSlice name;
+    AsgiSlice file_name;
+} CAsgiMultipartPartInfo;
+
+typedef struct MultipartStreamHandle MultipartStreamHandle;
+
+int32_t asgi_form_prepared_storage_bytes(const CAsgiFormPolicy *policy, size_t *out_bytes);
+int32_t asgi_bridge_decode_url_encoded(
+    const AsgiSlice *encoded,
+    uint8_t reject_raw_semicolons,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_extract_field(
+    void *rust_invocation,
+    uint8_t source_code,
+    uint8_t cardinality_code,
+    const AsgiSlice *name,
+    size_t max_count,
+    size_t max_len,
+    uint8_t text_unit_code,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_present,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_read_form(
+    void *rust_invocation,
+    const CAsgiFormPolicy *policy,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_read_accounted_multipart_fields(
+    void *rust_invocation,
+    const CAsgiAccountedMultipartPolicy *policy,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_detail
+);
+MultipartStreamHandle *asgi_bridge_multipart_open(
+    void *rust_invocation,
+    const CAsgiMultipartPolicy *policy,
+    int32_t *out_status,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_multipart_poll_open(MultipartStreamHandle *reader, uint8_t *out_detail);
+int32_t asgi_bridge_multipart_next_part(
+    MultipartStreamHandle *reader,
+    uint8_t *out_has_part,
+    CAsgiMultipartPartInfo *out_info,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_multipart_read_chunk(
+    MultipartStreamHandle *reader,
+    uint8_t *out_has_chunk,
+    AsgiForeignBytes *out_chunk,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_multipart_finish_part(MultipartStreamHandle *reader, uint8_t *out_detail);
+void asgi_bridge_multipart_close(MultipartStreamHandle *reader);
+
+/* 10d) Phase 0A: Validators, Content Negotiation, Cookies, RFC 9457 Problems, File Range & SSE */
+typedef struct CAsgiValidators {
+    uint8_t exists;
+    uint8_t has_etag;
+    uint8_t has_last_modified;
+    uint8_t _pad[5];
+    AsgiSlice etag;
+    int64_t last_modified_unix_secs;
+} CAsgiValidators;
+
+typedef struct CAsgiMediaOffer {
+    AsgiSlice media;
+    AsgiSlice language;
+} CAsgiMediaOffer;
+
+typedef struct CAsgiCookieSpec {
+    AsgiSlice name;
+    AsgiSlice value;
+    AsgiSlice path;
+    AsgiSlice domain;
+    int64_t max_age_secs;
+    int64_t expires_unix_secs;
+    uint8_t has_max_age;
+    uint8_t has_expires;
+    uint8_t secure;
+    uint8_t http_only;
+    uint8_t partitioned;
+    uint8_t same_site;
+    uint8_t is_deletion;
+    uint8_t _pad;
+} CAsgiCookieSpec;
+
+typedef struct CAsgiProblemSpec {
+    uint16_t status;
+    uint8_t has_detail;
+    uint8_t has_instance;
+    uint32_t _pad;
+    AsgiSlice type_uri;
+    AsgiSlice title;
+    AsgiSlice detail;
+    AsgiSlice instance;
+} CAsgiProblemSpec;
+
+typedef struct CAsgiValidationErrorEntry {
+    AsgiSlice field;
+    AsgiSlice message;
+} CAsgiValidationErrorEntry;
+
+typedef struct CAsgiValidationProblemSpec {
+    uint16_t status;
+    uint16_t _pad[3];
+    AsgiSlice title;
+    const CAsgiValidationErrorEntry *entries;
+    size_t entry_count;
+} CAsgiValidationProblemSpec;
+
+typedef struct CAsgiSsePolicy {
+    size_t frame_bytes;
+    size_t cursor_bytes;
+} CAsgiSsePolicy;
+
+typedef struct CAsgiSseRecord {
+    uint8_t has_event;
+    uint8_t has_id;
+    uint8_t has_retry;
+    uint8_t _pad[5];
+    uint64_t retry_ms;
+    AsgiSlice event;
+    AsgiSlice id;
+    AsgiSlice data;
+} CAsgiSseRecord;
+
+typedef struct CAsgiFileRangeSpec {
+    AsgiSlice path;
+    AsgiSlice content_type;
+    const AsgiHeaderPair *headers;
+    size_t header_count;
+    const CAsgiValidators *validators;
+} CAsgiFileRangeSpec;
+
+int32_t asgi_bridge_evaluate_validators(
+    void *rust_invocation,
+    const CAsgiValidators *validators,
+    uint8_t *out_outcome,
+    uint8_t *out_etag_ptr,
+    size_t out_etag_cap,
+    size_t *out_etag_len,
+    uint8_t *out_last_mod_ptr,
+    size_t out_last_mod_cap,
+    size_t *out_last_mod_len,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_evaluate_validators_raw(
+    const AsgiSlice *method,
+    const AsgiHeaderPair *headers,
+    size_t header_count,
+    const CAsgiValidators *validators,
+    uint8_t *out_outcome,
+    uint8_t *out_etag_ptr,
+    size_t out_etag_cap,
+    size_t *out_etag_len,
+    uint8_t *out_last_mod_ptr,
+    size_t out_last_mod_cap,
+    size_t *out_last_mod_len,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_negotiate_accept(
+    void *rust_invocation,
+    const CAsgiMediaOffer *offers,
+    size_t offers_len,
+    uint8_t *out_matched,
+    size_t *out_selected_idx,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_negotiate_accept_headers(
+    const AsgiHeaderPair *headers,
+    size_t header_count,
+    const CAsgiMediaOffer *offers,
+    size_t offers_len,
+    uint8_t *out_matched,
+    size_t *out_selected_idx,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_validate_media_type(const AsgiSlice *media, uint8_t *out_detail);
+int32_t asgi_bridge_format_cookie(
+    const CAsgiCookieSpec *spec,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len
+);
+int32_t asgi_bridge_render_problem(
+    const CAsgiProblemSpec *spec,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len
+);
+int32_t asgi_bridge_render_validation_problem(
+    const CAsgiValidationProblemSpec *spec,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len
+);
+int32_t asgi_bridge_send_file_range(void *rust_invocation, const CAsgiFileRangeSpec *spec);
+int32_t asgi_bridge_sse_cursor(
+    void *rust_invocation,
+    const CAsgiSsePolicy *policy,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_present,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_encode_sse_record(
+    const CAsgiSseRecord *record,
+    const CAsgiSsePolicy *policy,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_detail
+);
+int32_t asgi_bridge_send_http_sse(
+    void *rust_invocation,
+    const CAsgiSseRecord *record,
+    const CAsgiSsePolicy *policy,
+    uint8_t more_body,
+    uint8_t *out_detail
+);
+
 /* 11) Optional executable-root ProgramAllocator shim (libasgi_rust_program_allocator.a)
  * NEVER linked by library artifacts; only final consumer executables link it. */
 typedef struct AsgiProgramAllocatorUsage {

@@ -57,6 +57,19 @@ from .operations import (
     _make_ws_close_op,
     _make_ws_frame_op,
 )
+from .file_range import (
+    FileRangeRequest,
+    _FileRangeCapture,
+    _SendFileRangeOp,
+    _make_file_range_op,
+)
+from .sse import (
+    SsePolicy,
+    SseRecord,
+    _HttpSseCapture,
+    _SendHttpSseOp,
+    _make_http_sse_op,
+)
 from .static_http import (
     BodyStatus,
     HttpStatus,
@@ -488,6 +501,136 @@ struct HttpResponseHandle[
             construction,
             _HandleOpCapture[_HttpBodyCapture[E]](
                 _HttpBodyCapture[E](final_chunk^, False, native_error), inv
+            ),
+        )
+
+    def complete_file_range[
+        E: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
+        MaxHeaders: Int = 8,
+    ](
+        deinit self,
+        construction: EffectConstruction[E, R],
+        native_error: def(AsgiError) thin -> E,
+        req: FileRangeRequest[MaxHeaders],
+    ) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R] where (
+        Self.phase == HTTP_UNSTARTED
+    ):
+        """Commit an RFC 9110 file-range response (`200`/`206`/`416`/`304`/`412`/`HEAD`).
+        """
+        var inv = self._invocation
+        comptime Out = HttpResponseHandle[HTTP_DONE, False, True]
+        return Effect[Out, E, R].pending_reason_with_storage[
+            _HandleOpCapture[_FileRangeCapture[E, MaxHeaders]],
+            _HandlePendingOp[
+                _SendFileRangeOp[E, MaxHeaders],
+                Out,
+                _mint_http_handle[HTTP_DONE, False, True],
+            ],
+            _make_handle_op[
+                _FileRangeCapture[E, MaxHeaders],
+                _SendFileRangeOp[E, MaxHeaders],
+                R,
+                _make_file_range_op[E, R, MaxHeaders],
+                Out,
+                _mint_http_handle[HTTP_DONE, False, True],
+            ],
+        ](
+            construction,
+            _HandleOpCapture[_FileRangeCapture[E, MaxHeaders]](
+                _FileRangeCapture[E, MaxHeaders](req.copy(), native_error),
+                inv,
+            ),
+        )
+
+    def send_sse[
+        E: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
+    ](
+        deinit self,
+        construction: EffectConstruction[E, R],
+        native_error: def(AsgiError) thin -> E,
+        record: SseRecord,
+        policy: SsePolicy,
+    ) -> Effect[
+        HttpResponseHandle[HTTP_STREAMING, Self.has_trailers, True], E, R
+    ] where (
+        Self.phase == HTTP_STREAMING and Self.body_allowed
+    ):
+        """Encode and stream an intermediate SSE event (`more_body=True`) with full backpressure.
+        """
+        var inv = self._invocation
+        comptime Out = HttpResponseHandle[
+            HTTP_STREAMING, Self.has_trailers, True
+        ]
+        return Effect[Out, E, R].pending_reason_with_storage[
+            _HandleOpCapture[_HttpSseCapture[E]],
+            _HandlePendingOp[
+                _SendHttpSseOp[E],
+                Out,
+                _mint_http_handle[HTTP_STREAMING, Self.has_trailers, True],
+            ],
+            _make_handle_op[
+                _HttpSseCapture[E],
+                _SendHttpSseOp[E],
+                R,
+                _make_http_sse_op[E, R],
+                Out,
+                _mint_http_handle[HTTP_STREAMING, Self.has_trailers, True],
+            ],
+        ](
+            construction,
+            _HandleOpCapture[_HttpSseCapture[E]](
+                _HttpSseCapture[E](record.copy(), policy, True, native_error),
+                inv,
+            ),
+        )
+
+    def finish_sse[
+        E: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
+    ](
+        deinit self,
+        construction: EffectConstruction[E, R],
+        native_error: def(AsgiError) thin -> E,
+        record: SseRecord,
+        policy: SsePolicy,
+    ) -> Effect[
+        HttpResponseHandle[
+            HTTP_AWAIT_TRAILERS if Self.has_trailers else HTTP_DONE,
+            Self.has_trailers,
+            True,
+        ],
+        E,
+        R,
+    ] where (
+        Self.phase == HTTP_STREAMING and Self.body_allowed
+    ):
+        """Encode and stream the final SSE event (`more_body=False`), closing the response body.
+        """
+        var inv = self._invocation
+        comptime NextPhase = HTTP_AWAIT_TRAILERS if Self.has_trailers else HTTP_DONE
+        comptime Out = HttpResponseHandle[NextPhase, Self.has_trailers, True]
+        return Effect[Out, E, R].pending_reason_with_storage[
+            _HandleOpCapture[_HttpSseCapture[E]],
+            _HandlePendingOp[
+                _SendHttpSseOp[E],
+                Out,
+                _mint_http_handle[NextPhase, Self.has_trailers, True],
+            ],
+            _make_handle_op[
+                _HttpSseCapture[E],
+                _SendHttpSseOp[E],
+                R,
+                _make_http_sse_op[E, R],
+                Out,
+                _mint_http_handle[NextPhase, Self.has_trailers, True],
+            ],
+        ](
+            construction,
+            _HandleOpCapture[_HttpSseCapture[E]](
+                _HttpSseCapture[E](record.copy(), policy, False, native_error),
+                inv,
             ),
         )
 

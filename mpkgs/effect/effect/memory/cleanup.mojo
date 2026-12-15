@@ -1084,7 +1084,7 @@ struct PreparedCleanupAccumulator[
         else:
             failures = self._unsafe_ordinary^
         if failures.count():
-            self._unsafe_success = None
+            _ = self._unsafe_success^
             return (
                 Outcome[Self.A, FailureReason[Self.E]].failure(
                     FailureReason[Self.E].finalization_failed(

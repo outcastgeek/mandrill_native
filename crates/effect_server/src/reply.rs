@@ -589,6 +589,11 @@ impl ReplyCookie {
         cookie.make_removal();
         Self::new(cookie)
     }
+    /// Borrow the validated native `Set-Cookie` header value.
+    #[must_use]
+    pub const fn as_header_value(&self) -> &HeaderValue {
+        &self.0
+    }
 }
 /// A finite-response witness. Opaque/native/stream replies cannot acquire this witness implicitly.
 #[derive(Clone)]
@@ -1677,77 +1682,110 @@ impl<A, E: Send + 'static, R: Send + Sync + 'static> Representations<A, E, R> {
         Ok(Self { items })
     }
     /// Select by most-specific range, then quality; exclusions override less-specific wildcards.
-    fn select(&self, request: &Request) -> Result<Option<usize>, ServerError> {
-        let media = preferences(request.headers(), http::header::ACCEPT)?;
-        let languages = preferences(request.headers(), http::header::ACCEPT_LANGUAGE)?;
-        let mut winner = None;
-        let mut best = None;
-        for (index, item) in self.items.iter().enumerate() {
-            let concrete = media_parts(
-                item.media
-                    .to_str()
-                    .map_err(|_| ServerError::Invalid("media type".into()))?,
-            )?;
-            let media_match = choose_preference(&media, |preference| {
-                let range = preference.range;
-                let specificity = if range == "*/*" {
-                    0
-                } else if range.ends_with("/*")
-                    && concrete
-                        .base
-                        .get(..range.len().saturating_sub(1))
-                        .is_some_and(|base| base.eq_ignore_ascii_case(range.trim_end_matches('*')))
-                {
-                    1
-                } else if range.eq_ignore_ascii_case(concrete.base) {
-                    2
-                } else {
-                    return None;
-                };
-                if !preference
-                    .parameters
-                    .iter()
-                    .all(|parameter| concrete.matches_parameter(parameter))
-                {
-                    return None;
-                }
-                Some((specificity, preference.parameters.len()))
-            });
-            let language = item
-                .language
-                .as_ref()
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("");
-            let language_match = choose_preference(&languages, |preference| {
-                let range = preference.range;
-                if range == "*" {
-                    Some((0, 0))
-                } else if language.eq_ignore_ascii_case(range)
-                    || (language
-                        .get(..range.len())
-                        .is_some_and(|head| head.eq_ignore_ascii_case(range))
-                        && language
-                            .get(range.len()..)
-                            .is_some_and(|tail| tail.starts_with('-')))
-                {
-                    Some((range.len(), 0))
-                } else {
-                    None
-                }
-            });
-            if let (Some((mq, ms)), Some((lq, ls))) = (media_match, language_match) {
-                if mq == 0 || lq == 0 {
-                    continue;
-                }
-                let score = (mq, lq, ms, ls);
-                if best.is_none_or(|best| score > best) {
-                    best = Some(score);
-                    winner = Some(index);
-                }
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` if the request `Accept` / `Accept-Language` headers or an offered
+    /// representation media type cannot be parsed.
+    pub fn select(&self, request: &Request) -> Result<Option<usize>, ServerError> {
+        select_representation_from_headers_iter(
+            self.items
+                .iter()
+                .map(|item| (&item.media, item.language.as_ref())),
+            request.headers(),
+        )
+    }
+}
+
+/// Select the highest-ranked `(media_type, optional_language)` offer against RFC 9110
+/// `Accept` and `Accept-Language` request headers.
+///
+/// # Errors
+///
+/// Returns `Invalid` if the request headers or an offered media type cannot be parsed.
+pub fn select_representation_from_headers(
+    offers: &[(HeaderValue, Option<HeaderValue>)],
+    headers: &HeaderMap,
+) -> Result<Option<usize>, ServerError> {
+    select_representation_from_headers_iter(
+        offers
+            .iter()
+            .map(|(media, language)| (media, language.as_ref())),
+        headers,
+    )
+}
+
+fn select_representation_from_headers_iter<'a>(
+    offers: impl Iterator<Item = (&'a HeaderValue, Option<&'a HeaderValue>)>,
+    headers: &HeaderMap,
+) -> Result<Option<usize>, ServerError> {
+    let media = preferences(headers, http::header::ACCEPT)?;
+    let languages = preferences(headers, http::header::ACCEPT_LANGUAGE)?;
+    let mut winner = None;
+    let mut best = None;
+    for (index, (item_media, item_language)) in offers.enumerate() {
+        let concrete = media_parts(
+            item_media
+                .to_str()
+                .map_err(|_| ServerError::Invalid("media type".into()))?,
+        )?;
+        let media_match = choose_preference(&media, |preference| {
+            let range = preference.range;
+            let specificity = if range == "*/*" {
+                0
+            } else if range.ends_with("/*")
+                && concrete
+                    .base
+                    .get(..range.len().saturating_sub(1))
+                    .is_some_and(|base| base.eq_ignore_ascii_case(range.trim_end_matches('*')))
+            {
+                1
+            } else if range.eq_ignore_ascii_case(concrete.base) {
+                2
+            } else {
+                return None;
+            };
+            if !preference
+                .parameters
+                .iter()
+                .all(|parameter| concrete.matches_parameter(parameter))
+            {
+                return None;
+            }
+            Some((specificity, preference.parameters.len()))
+        });
+        let language = item_language
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let language_match = choose_preference(&languages, |preference| {
+            let range = preference.range;
+            if range == "*" {
+                Some((0, 0))
+            } else if language.eq_ignore_ascii_case(range)
+                || (language
+                    .get(..range.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(range))
+                    && language
+                        .get(range.len()..)
+                        .is_some_and(|tail| tail.starts_with('-')))
+            {
+                Some((range.len(), 0))
+            } else {
+                None
+            }
+        });
+        if let (Some((mq, ms)), Some((lq, ls))) = (media_match, language_match) {
+            if mq == 0 || lq == 0 {
+                continue;
+            }
+            let score = (mq, lq, ms, ls);
+            if best.is_none_or(|best| score > best) {
+                best = Some(score);
+                winner = Some(index);
             }
         }
-        Ok(winner)
     }
+    Ok(winner)
 }
 /// Native Accept family range and integer thousandths quality, avoiding float ordering ambiguity.
 struct Preference<'a> {
@@ -2542,6 +2580,77 @@ impl ProblemStatus {
         } else {
             Err(ServerError::Invalid("problem status".into()))
         }
+    }
+    /// Return the validated HTTP 4xx/5xx status code.
+    #[must_use]
+    pub const fn status_code(self) -> StatusCode {
+        self.0
+    }
+}
+
+impl HttpProblem {
+    /// Serialize this RFC 9457 problem payload into any byte writer without building a DOM.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` on JSON string serialization failure or `Io` if writing fails.
+    pub fn write_json<W: std::io::Write>(&self, writer: &mut W) -> Result<(), ServerError> {
+        let fields = [
+            ("type", Some(self.type_uri.as_str())),
+            ("title", Some(self.title.as_str())),
+            ("detail", self.detail.as_deref()),
+            ("instance", self.instance.as_deref()),
+        ];
+        writer.write_all(b"{").map_err(ServerError::Io)?;
+        let mut first = true;
+        for (name, value) in fields {
+            if let Some(value) = value {
+                if !first {
+                    writer.write_all(b",").map_err(ServerError::Io)?;
+                }
+                first = false;
+                write!(writer, "\"{name}\":").map_err(ServerError::Io)?;
+                serde_json::to_writer(&mut *writer, value)
+                    .map_err(|_| ServerError::Invalid("problem string encoding".into()))?;
+            }
+        }
+        write!(writer, ",\"status\":{}}}", self.status.0.as_u16()).map_err(ServerError::Io)
+    }
+}
+
+impl ValidationProblem {
+    /// Serialize this RFC 9457 validation problem payload into any byte writer without building a DOM.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` on JSON string serialization failure or `Io` if writing fails.
+    pub fn write_json<W: std::io::Write>(&self, writer: &mut W) -> Result<(), ServerError> {
+        writer.write_all(b"{\"title\":").map_err(ServerError::Io)?;
+        serde_json::to_writer(&mut *writer, self.title.as_str())
+            .map_err(|_| ServerError::Invalid("validation encoding".into()))?;
+        write!(
+            writer,
+            ",\"status\":{},\"errors\":{{",
+            self.status.0.as_u16()
+        )
+        .map_err(ServerError::Io)?;
+        for (field_idx, (name, errors)) in self.errors.iter().enumerate() {
+            if field_idx != 0 {
+                writer.write_all(b",").map_err(ServerError::Io)?;
+            }
+            serde_json::to_writer(&mut *writer, name.as_str())
+                .map_err(|_| ServerError::Invalid("validation field".into()))?;
+            writer.write_all(b":[").map_err(ServerError::Io)?;
+            for (err_idx, error) in errors.iter().enumerate() {
+                if err_idx != 0 {
+                    writer.write_all(b",").map_err(ServerError::Io)?;
+                }
+                serde_json::to_writer(&mut *writer, error.as_str())
+                    .map_err(|_| ServerError::Invalid("validation message".into()))?;
+            }
+            writer.write_all(b"]").map_err(ServerError::Io)?;
+        }
+        writer.write_all(b"}}").map_err(ServerError::Io)
     }
 }
 /// Safe validation-problem fields, with explicit caller-selected error messages.

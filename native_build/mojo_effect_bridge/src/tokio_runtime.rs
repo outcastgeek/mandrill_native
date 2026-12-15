@@ -228,7 +228,7 @@ pub struct SharedTokioHandle {
     pub runtime: RuntimeOwner,
     pub providers: RegionalOwner<TokioProviders, RegionAllocator<'static>>,
     pub cancellation: Cancellation,
-    pub diagnostics: PreparedDiagnostics,
+    pub diagnostics: Option<PreparedDiagnostics>,
     pub timer_frames: Option<FramePool<'static>>,
     pub blocking_admission_limit: u32,
     pub task_admission_limit: u32,
@@ -259,7 +259,9 @@ impl SharedTokioHandle {
                 .map_err(BridgeStatus::from_memory)?,
             diagnostics: self
                 .diagnostics
-                .try_clone()
+                .as_ref()
+                .map(PreparedDiagnostics::try_clone)
+                .transpose()
                 .map_err(BridgeStatus::from_memory)?,
             timer_frames,
             blocking_admission_limit: self.blocking_admission_limit,
@@ -531,7 +533,7 @@ impl StandaloneTokioRuntime {
                     runtime,
                     providers,
                     cancellation,
-                    diagnostics: prepared_diagnostics,
+                    diagnostics: Some(prepared_diagnostics),
                     timer_frames,
                     blocking_admission_limit: config.blocking_admission_limit,
                     task_admission_limit: config.task_admission_limit,

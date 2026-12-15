@@ -1153,8 +1153,10 @@ struct PreparedQueue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             or state[].discarded
             or state[].shutdown_active
         ):
+            _ = lock^
             raise MemoryError(MemoryError.Busy)
         state[].closed = False
+        _ = lock^
 
     def _shutdown_body(
         self, mode: QueueShutdown, *, ordinary: Bool = False
@@ -1499,11 +1501,13 @@ struct PreparedQueueTake[T: Movable & Deinitable](
         var record = Pointer(to=self._unsafe_record.value().value())
         var lock = _Guard(state, Pointer(to=self._unsafe_state).as_imm())
         if record[].queued or record[].item:
+            _ = lock^
             raise MemoryError(MemoryError.Busy)
         if not record[].notice:
             # The old dispatcher drops its chain alias before notifying the
             # receiver. It never touches this Notice after that final wake.
             if not notice.is_unique():
+                _ = lock^
                 return False
             record[].notice = notice.try_clone()
         record[].completed = False
@@ -1516,6 +1520,7 @@ struct PreparedQueueTake[T: Movable & Deinitable](
         retained_notice[].masked = False
         self._unsafe_done = False
         self._unsafe_interrupted = False
+        _ = lock^
         return True
 
     def _bind_context(mut self, mut context: RunContext) raises MemoryError:

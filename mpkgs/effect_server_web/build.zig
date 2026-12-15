@@ -233,13 +233,12 @@ fn addConsumerChecks(
             mojo_opt,
             "--emit",
             "object",
-            "-I",
-            dist_mojo_dir,
         });
         if (!use_dist_package) {
             native_cmd.addArg("-I");
             native_cmd.addDirectoryArg(web_mojoc.dirname());
         }
+        native_cmd.addArgs(&.{ "-I", dist_mojo_dir });
         native_cmd.setCwd(b.path("."));
         for (all_mojocs) |dep| {
             native_cmd.addFileInput(dep);
@@ -287,13 +286,12 @@ fn addConsumerChecks(
             mojo_opt,
             "--emit",
             "object",
-            "-I",
-            dist_mojo_dir,
         });
         if (!use_dist_package) {
             command.addArg("-I");
             command.addDirectoryArg(web_mojoc.dirname());
         }
+        command.addArgs(&.{ "-I", dist_mojo_dir });
         command.setCwd(b.path("."));
         for (all_mojocs) |dep| {
             command.addFileInput(dep);

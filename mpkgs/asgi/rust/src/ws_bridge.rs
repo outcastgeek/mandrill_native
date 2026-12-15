@@ -12,7 +12,7 @@ use crate::abi::{
 use crate::bytes_bridge::{
     BridgeAllocatorCache, mojo_owned_to_bytes, mojo_static_to_bytes, take_foreign_bytes,
 };
-use crate::http_bridge::parse_and_validate_headers;
+use crate::http_bridge::{CommittedResponse, parse_and_validate_headers};
 use crate::memory_bridge::REGION_WEBSOCKET;
 use crate::wake_bridge::WakeBridge;
 use effect::memory::{
@@ -354,7 +354,7 @@ enum WsInbound {
 struct WsState {
     upgrade: Option<WebSocketUpgrade>,
     ws_options: Option<RegionalOwner<WebSocketOptions, RegionAllocator<'static>>>,
-    head_tx: Option<oneshot::Sender<http::Response<Body>>>,
+    head_tx: Option<oneshot::Sender<CommittedResponse>>,
     socket_rx: Option<oneshot::Receiver<WebSocket>>,
     socket_frame: Option<FrameReservation<'static, WebSocket>>,
     socket: Option<PinnedValue<'static, WebSocket>>,
@@ -428,7 +428,7 @@ impl WsInvocation {
         capacities: AsgiHostCapacities,
         upgrade: WebSocketUpgrade,
         ws_options: Option<RegionalOwner<WebSocketOptions, RegionAllocator<'static>>>,
-        head_tx: oneshot::Sender<http::Response<Body>>,
+        head_tx: oneshot::Sender<CommittedResponse>,
         wake_bridge: Arc<WakeBridge>,
         permit: WsConnectionPermit,
     ) -> Self {
@@ -677,7 +677,7 @@ impl WsInvocation {
         self.committed.store(true, Ordering::Release);
         drop(guard);
 
-        let _ = head_tx.send(response);
+        let _ = head_tx.send(CommittedResponse::Native(response));
         AsgiStatus::Ok
     }
 
@@ -774,7 +774,7 @@ impl WsInvocation {
                     http::header::CONNECTION,
                     http::HeaderValue::from_static("close"),
                 );
-                let _ = head_tx.send(resp);
+                let _ = head_tx.send(CommittedResponse::Native(resp));
             }
             return AsgiStatus::Ok;
         }
@@ -1004,7 +1004,7 @@ impl WsInvocation {
         if let Some(head_tx) = guard.head_tx.take() {
             let mut resp = http::Response::new(Body::empty());
             *resp.status_mut() = StatusCode::FORBIDDEN;
-            let _ = head_tx.send(resp);
+            let _ = head_tx.send(CommittedResponse::Native(resp));
         }
     }
 }

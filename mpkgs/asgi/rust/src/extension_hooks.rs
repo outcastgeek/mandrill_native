@@ -4,6 +4,7 @@
 //! and `mpkgs/effect_sql` without bloating standalone `mpkgs/asgi` or mutating `crates/*`.
 
 use crate::abi::{AsgiExtensionEntry, AsgiSlice};
+use crate::routing::{AsgiRouteTable, project_route_match_extension};
 use effect::ProviderAdmission;
 use effect::memory::{MemoryError, PreparedMemory, RegionAllocator, RegionalOwner};
 use effect_server::native::axum::body::Body;
@@ -59,6 +60,27 @@ impl From<ServerError> for AsgiBridgeError {
     fn from(value: ServerError) -> Self {
         Self::Server(value)
     }
+}
+
+/// Request extension carrying the authoritative `effect_server::Router` route ID
+/// when a consumer mounts typed routes via `AsgiRouteTable`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct MatchedRouteId(pub u32);
+
+/// FNV-1a 64-bit extension ID for `asgi.route_match` (matches `asgi.types.EXT_ASGI_ROUTE_MATCH`).
+pub const EXT_ASGI_ROUTE_MATCH: u64 = fnv1a_64(b"asgi.route_match");
+
+/// Compile-time FNV-1a 64-bit extension ID helper shared across ASGI extension hooks.
+#[must_use]
+pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut rest = bytes;
+    while let [byte, tail @ ..] = rest {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        rest = tail;
+    }
+    hash
 }
 
 /// Optional consumer-configured `PreparedEndpointBytePools` sizing inside `REGION_BODIES`.
@@ -347,6 +369,8 @@ pub struct AsgiExtensionList {
     hooks: Vec<Arc<dyn AsgiExtensionHook>>,
     /// Optional consumer-selected endpoint byte pool configuration.
     endpoint_byte_pools: Option<EndpointBytePoolConfig>,
+    /// Optional compiled typed reversible route table mounted onto `effect_server::Router`.
+    route_table: Option<Arc<AsgiRouteTable>>,
     /// Optional live OpenTelemetry backend and tracer attached by `mpkgs/effect_otel`.
     #[cfg(feature = "otel")]
     otel_backend: Option<(Arc<effect_otel::OtelBackend>, Arc<effect::Tracer>)>,
@@ -359,6 +383,7 @@ impl AsgiExtensionList {
         Self {
             hooks: Vec::new(),
             endpoint_byte_pools: None,
+            route_table: None,
             #[cfg(feature = "otel")]
             otel_backend: None,
         }
@@ -378,6 +403,22 @@ impl AsgiExtensionList {
     #[must_use]
     pub const fn endpoint_byte_pools(&self) -> Option<EndpointBytePoolConfig> {
         self.endpoint_byte_pools
+    }
+
+    /// Attach a typed reversible [`AsgiRouteTable`] mounted onto `effect_server::Router`.
+    pub fn set_route_table(&mut self, table: Arc<AsgiRouteTable>) {
+        self.route_table = Some(table);
+    }
+
+    /// Detach any previously attached [`AsgiRouteTable`].
+    pub fn clear_route_table(&mut self) {
+        self.route_table = None;
+    }
+
+    /// Borrow the attached [`AsgiRouteTable`], if any.
+    #[must_use]
+    pub const fn route_table(&self) -> Option<&Arc<AsgiRouteTable>> {
+        self.route_table.as_ref()
     }
 
     /// Attach a live `OtelBackend` and `Tracer` for `AsgiBridgeEnv`.
@@ -405,10 +446,10 @@ impl AsgiExtensionList {
         &self.hooks
     }
 
-    /// Report whether no extension hooks are registered.
+    /// Report whether no extension hooks and no route table are registered.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.hooks.is_empty()
+        self.hooks.is_empty() && self.route_table.is_none()
     }
 
     /// Apply every hook in registration order to the `effect_server::Server`.
@@ -435,11 +476,22 @@ impl AsgiExtensionList {
         request: &Request,
         max_entries: usize,
     ) -> Result<Vec<OwnedExtensionEntry>, MemoryError> {
-        if self.hooks.is_empty() {
+        if self.hooks.is_empty() && self.route_table.is_none() {
             return Ok(Vec::new());
         }
         if max_entries == 0 {
             let mut probe = Vec::new();
+            if self.route_table.is_some() {
+                project_route_match_extension(request, &mut probe);
+                if !probe.is_empty() {
+                    return Err(MemoryError::CapacityExceeded {
+                        resource: 0,
+                        requested: probe.len(),
+                        available: 0,
+                        control: false,
+                    });
+                }
+            }
             for hook in &self.hooks {
                 hook.project_scope_extensions(request, &mut probe);
                 if !probe.is_empty() {
@@ -454,6 +506,17 @@ impl AsgiExtensionList {
             return Ok(probe);
         }
         let mut out = Vec::with_capacity(max_entries);
+        if self.route_table.is_some() {
+            project_route_match_extension(request, &mut out);
+            if out.len() > max_entries {
+                return Err(MemoryError::CapacityExceeded {
+                    resource: 0,
+                    requested: out.len(),
+                    available: max_entries,
+                    control: false,
+                });
+            }
+        }
         for hook in &self.hooks {
             hook.project_scope_extensions(request, &mut out);
             if out.len() > max_entries {

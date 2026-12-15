@@ -64,9 +64,7 @@ struct _PureOwner[A: Movable & Deinitable, Encoded: Movable & Deinitable](
     def acquire(
         self,
     ) raises SchemaIssue -> SharedSlot[_PureTarget[Self.A, Self.Encoded]]:
-        var retained: Optional[
-            SharedSlot[_PureTarget[Self.A, Self.Encoded]]
-        ] = None
+        var retained: Optional[SharedSlot[_PureTarget[Self.A, Self.Encoded]]]
         try:
             if self.owner.isa[SharedSlot[_PureTarget[Self.A, Self.Encoded]]]():
                 return self.owner[

@@ -103,7 +103,7 @@ struct PersistedRecordError(Movable, UnsafeAuditedCapture):
         if not self.is_codec():
             raise self^
         var arm = self._arm^
-        return arm^.unwrap[_Codec]()^.take()
+        return arm^.unwrap[_Codec]().take()
 
 
 struct _ByteCells:

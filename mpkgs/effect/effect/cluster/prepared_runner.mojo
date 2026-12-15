@@ -122,7 +122,7 @@ struct PreparedClusterRunnerMemory(Movable, UnsafeAuditedCapture):
             plan, 1, maximum_pending
         )
         var entries = rows.try_checkout()
-        for index in range(maximum_pending):
+        for _ in range(maximum_pending):
             entries.value().append(Optional[ClusterAddress]())
         var active = plan.partition(
             Partition[_Active](
@@ -665,7 +665,7 @@ struct _Pending[
             aliases = PreparedValues[PreparedClusterClaimToken](
                 self.frames, _checked_add(cause.cleanup_count(), 1)
             )
-            for index in range(_checked_add(cause.cleanup_count(), 1)):
+            for _ in range(_checked_add(cause.cleanup_count(), 1)):
                 aliases.append(self.token.value().try_clone())
             target = RuntimeErrorMapTarget[Self.Error](
                 self.frames, cause.cleanup_count()
@@ -723,7 +723,7 @@ struct _Pending[
                 )
             )
         # No suspension separates the successful clock read from the fenced store transition.
-        var claim, typed, reply, active = delivery^.into_parts()
+        var claim, _, reply, active = delivery^.into_parts()
         var completion: type_of(
             self.store.complete_prepared_now(
                 claim.token, kind, reply^, Int(now.value())
@@ -734,11 +734,13 @@ struct _Pending[
                 claim.token, kind, reply^, Int(now.value())
             )
         except source:
+            _ = active^
             return self._failed(
                 .expected(
                     Self.Error.uncertain_completion(self.token.take(), source^)
                 )
             )
+        _ = active^
         self.done = True
         return .success(
             Optional[ClusterRunOutcome](

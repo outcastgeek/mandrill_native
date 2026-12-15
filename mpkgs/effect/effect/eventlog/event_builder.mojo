@@ -391,7 +391,7 @@ struct EventDefinition[
             except issue:
                 return .failure(issue^)
 
-        return outcome.visit(success, failure)^.take()
+        return outcome.visit(success, failure).take()
 
     def _envelope(
         self,

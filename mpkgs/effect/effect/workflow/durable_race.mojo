@@ -242,31 +242,27 @@ def _replay[
             var selected = request.left._into_effect(
                 request.run.try_clone(), request.attempt, request.activity
             )
-            return (
-                selected
-                ^.map_error_with_storage[
-                    WorkflowActivityId,
-                    ErrorType,
-                    _branch_error[R.Engine.Error, B],
-                ](request.target, request.left.id().try_clone())
-                ^.map_with_storage[
-                    NoneType, Optional[Outcome[A, E]], _optional[A, E]
-                ](request.target, None)
+            return selected^.map_error_with_storage[
+                WorkflowActivityId,
+                ErrorType,
+                _branch_error[R.Engine.Error, B],
+            ](request.target, request.left.id().try_clone()).map_with_storage[
+                NoneType, Optional[Outcome[A, E]], _optional[A, E]
+            ](
+                request.target, None
             )
         if recorded.value().winner.equals(right_id):
             var selected = request.right._into_effect(
                 request.run.try_clone(), request.attempt, request.activity
             )
-            return (
-                selected
-                ^.map_error_with_storage[
-                    WorkflowActivityId,
-                    ErrorType,
-                    _branch_error[R.Engine.Error, B],
-                ](request.target, request.right.id().try_clone())
-                ^.map_with_storage[
-                    NoneType, Optional[Outcome[A, E]], _optional[A, E]
-                ](request.target, None)
+            return selected^.map_error_with_storage[
+                WorkflowActivityId,
+                ErrorType,
+                _branch_error[R.Engine.Error, B],
+            ](request.target, request.right.id().try_clone()).map_with_storage[
+                NoneType, Optional[Outcome[A, E]], _optional[A, E]
+            ](
+                request.target, None
             )
         return Program.from_result_once_with_storage(
             request.target,

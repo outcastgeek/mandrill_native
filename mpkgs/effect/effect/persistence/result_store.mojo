@@ -89,7 +89,7 @@ struct StoredLookup[A: Movable & Deinitable, E: Movable & Deinitable](
     ) raises Self -> Tuple[StoreRevision, StoredOutcome[Self.A, Self.E]]:
         if not self.is_found():
             raise self^
-        return self._arm^.unwrap[_Found[Self.A, Self.E]]()^.into_parts()
+        return self._arm^.unwrap[_Found[Self.A, Self.E]]().into_parts()
 
 
 from .persistable import Persistable, PersistedRecordError, _Codec
@@ -142,7 +142,7 @@ def decode_entry[
         if error.is_version_mismatch():
             raise PersistenceError[B].version_mismatch()
         var arm = error^.into_parts()
-        raise PersistenceError[B].corrupt(arm^.unwrap[_Codec]()^.take())
+        raise PersistenceError[B].corrupt(arm^.unwrap[_Codec]().take())
     return .found(entry.revision, outcome^)
 
 
@@ -831,7 +831,7 @@ struct _BatchState[
                     return .from_result_once_with_storage(
                         data.construction, .failure(Self.Error.batch_mismatch())
                     )
-                var key, result = record.take()^.into_parts()
+                var key, result = record.take().into_parts()
                 if not _equal_bytes(
                     slot._arm[_Success[SharedPreparedBytes]].value, key
                 ):

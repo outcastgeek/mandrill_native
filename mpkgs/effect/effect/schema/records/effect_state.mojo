@@ -136,7 +136,7 @@ struct RecordBuilderStack(Movable):
     @staticmethod
     def ordinary(count: Int, memory: PreparedMemory) raises MemoryError -> Self:
         var values = PreparedValues[RecordIssueArray](memory, count)
-        for index in range(count):
+        for _ in range(count):
             values.append(RecordIssueArray.ordinary(memory))
         return Self(
             Variant[
@@ -673,7 +673,7 @@ struct PreparedRecordOperationPool[
             _ = discarded^
         if count > row.value().capacity():
             raise MemoryError(MemoryError.NoSlot, count, row.value().capacity())
-        for index in range(count):
+        for _ in range(count):
             var builder = issues.reserve_shared()
             if builder.capacity() < 2:
                 raise MemoryError(MemoryError.NoSlot, 2, builder.capacity())

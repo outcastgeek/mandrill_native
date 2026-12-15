@@ -1,0 +1,50 @@
+"""Lifecycle events, zero-vtable subscribers with compile-time zero-cost skipping,
+and scoped request response/finished callbacks for `@mpkgs/mer` (`mer.events`).
+"""
+
+from .lifecycle import (
+    AfterTraversalEvent,
+    ApplicationCreatedEvent,
+    BeforeRenderEvent,
+    BeforeTraversalEvent,
+    ContextFoundEvent,
+    EVENT_AFTER_TRAVERSAL,
+    EVENT_APPLICATION_CREATED,
+    EVENT_BEFORE_RENDER,
+    EVENT_BEFORE_TRAVERSAL,
+    EVENT_CONTEXT_FOUND,
+    EVENT_NEW_REQUEST,
+    EVENT_NEW_RESPONSE,
+    MerRenderGlobalEntry,
+    MerRenderGlobals,
+    NewRequestEvent,
+    NewResponseEvent,
+    event_kind_name,
+    is_valid_event_kind,
+)
+from .subscribers import (
+    AppCreatedSubscriberFn,
+    BeforeRenderSubscriberFn,
+    BeforeTraversalSubscriberFn,
+    ContextFoundSubscriberFn,
+    MerSubscriberRegistry,
+    NewRequestSubscriberFn,
+    NewResponseSubscriberFn,
+    SubscriberPredicateFn,
+    configured_subscriber_count,
+    has_configured_subscribers,
+    notify_application_created_if_configured,
+    notify_before_render_if_configured,
+    notify_before_traversal_if_configured,
+    notify_context_found_if_configured,
+    notify_new_request_if_configured,
+    notify_new_response_if_configured,
+)
+from .callbacks import (
+    MerCallbackQueue,
+    MerFinishedCallbackFn,
+    MerPureFinishedCallbackFn,
+    MerPureResponseCallbackFn,
+    MerResponseCallbackFn,
+    attach_callbacks,
+)

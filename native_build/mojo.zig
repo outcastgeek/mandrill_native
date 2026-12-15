@@ -50,6 +50,13 @@ pub const Library = struct {
     link: []const Link = &.{},
     /// If supplied, only build native libraries for these targets.
     targets: ?[]const []const u8 = null,
+    /// Optional staged package directory overriding `src_dir/<basename>` during `mojo precompile`
+    /// (used to inject `.a`-probed `_native_floors.mojo` transparently inside `mer.mojoc`).
+    precompile_pkg_dir: ?std.Build.LazyPath = null,
+    /// Optional dependency step producing `precompile_pkg_dir`.
+    precompile_dep_step: ?*std.Build.Step = null,
+    /// Optional extra generated file inputs whose content hashes invalidate `mojo precompile`.
+    precompile_extra_inputs: []const std.Build.LazyPath = &.{},
 };
 
 pub const ProjectConfig = struct {
@@ -112,7 +119,17 @@ pub fn configure(b: *std.Build, config: ProjectConfig) void {
         const src_dir = b.path(lib.src_dir);
         const pkg_dir = src_dir.path(b, std.fs.path.basename(lib.src_dir));
         const precompile = b.addSystemCommand(&.{ "mojo", "precompile" });
-        precompile.addDirectoryArg(pkg_dir);
+        if (lib.precompile_pkg_dir) |staged_dir| {
+            precompile.addDirectoryArg(staged_dir);
+            if (lib.precompile_dep_step) |dep_step| {
+                precompile.step.dependOn(dep_step);
+            }
+            for (lib.precompile_extra_inputs) |extra_inp| {
+                precompile.addFileInput(extra_inp);
+            }
+        } else {
+            precompile.addDirectoryArg(pkg_dir);
+        }
         trackMojoSources(b, precompile, pkg_dir);
         precompile.addArg("-o");
         pkg.* = precompile.addOutputFileArg(b.fmt("{s}.mojoc", .{name}));

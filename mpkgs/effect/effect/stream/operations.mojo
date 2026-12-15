@@ -1117,7 +1117,7 @@ struct _MappedReader[
             var ctx = _MapChunkCtx[Self.B, Self.E, Self.R, Self.C](
                 self.capture.try_clone(), construction.try_clone()
             )
-            return self.inner.pull()^.flat_map_with_storage[
+            return self.inner.pull().flat_map_with_storage[
                 _MapChunkCtx[Self.B, Self.E, Self.R, Self.C],
                 Chunk[Self.B],
                 _transform_chunk[
@@ -1261,7 +1261,7 @@ struct _ProvidedReader[
         self, construction: EffectConstruction[Self.E, Self.Outer]
     ) -> Effect[Chunk[Self.A], Self.E, Self.Outer]:
         try:
-            return self.inner.pull()^.provide_some_with_storage[
+            return self.inner.pull().provide_some_with_storage[
                 SharedSlot[Self.C],
                 Self.Outer,
                 Self._project_slot,
@@ -1273,7 +1273,7 @@ struct _ProvidedReader[
         self, construction: EffectConstruction[Self.E, Self.Outer]
     ) -> Effect[NoneType, Self.E, Self.Outer]:
         try:
-            return self.inner.close()^.provide_some_with_storage[
+            return self.inner.close().provide_some_with_storage[
                 SharedSlot[Self.C],
                 Self.Outer,
                 Self._project_slot,

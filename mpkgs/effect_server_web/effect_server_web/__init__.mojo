@@ -96,10 +96,12 @@ from .ffi import (
     CSP_SRC_STRICT_DYNAMIC,
     CSP_SRC_UNSAFE_EVAL,
     CSP_SRC_UNSAFE_INLINE,
+    WEB_HEX_NONCE_BYTES,
     WEB_OK,
     assert_web_c_abi_layouts,
 )
 from .demand import (
+    WebAuthAdmissionConfig,
     WebCapacities,
     WebDemand,
     WebMemoryReport,
@@ -123,8 +125,11 @@ from .security import (
     WebSecurityConfig,
     ensure_web_otel_backend,
     install_web_hook,
+    install_web_hook_with_runtime,
+    query_csp_header_bytes,
     read_scope_web_forwarded,
     read_scope_web_nonce,
+    validate_csp_response_header_sizing,
 )
 from .admission import (
     ADMISSION_MUTATION,

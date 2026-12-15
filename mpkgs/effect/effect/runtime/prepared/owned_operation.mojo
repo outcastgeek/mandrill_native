@@ -95,7 +95,7 @@ struct _OwnedCallbackJob[
         if not self.sender:
             _ = outcome^
             return .job_failed
-        var delivery = self.sender.take()^.send(outcome^)
+        var delivery = self.sender.take().send(outcome^)
         try:
             _ = delivery^.take()
         except undelivered:
@@ -161,10 +161,10 @@ struct OwnedBlockingOperation[
         comptime if Self.retiring:
             if self.environment:
                 var unique, remaining = (
-                    self.environment.take()^.try_into_unique()
+                    self.environment.take().try_into_unique()
                 )
                 if unique:
-                    _ = unique.take()^
+                    _ = unique.take()
                 else:
                     self.environment = remaining.take()
                     return Defect.library(
@@ -220,7 +220,7 @@ struct OwnedBlockingOperation[
         if not finished:
             return None
         try:
-            _ = finished.take()^.take()
+            _ = finished.take().take()
         except reason:
             return self._complete(.failure(reason^))
         # A successful Base terminal has joined and dropped its job, including
@@ -237,7 +237,7 @@ struct OwnedBlockingOperation[
             )
         var outcome: Exit[Self.A, Self.ErrorType]
         try:
-            outcome = received.take()^.take()
+            outcome = received.take().take()
         except closed:
             return self._complete(
                 .failure(

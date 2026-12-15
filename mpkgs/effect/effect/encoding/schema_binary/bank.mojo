@@ -234,4 +234,4 @@ struct BankBuilder(Movable):
     ) raises MemoryError -> SharedPreparedJsonArray[BinaryError]:
         if not self._unsafe_builder:
             raise MemoryError(MemoryError.Closed)
-        return self._unsafe_builder.take()^.publish()
+        return self._unsafe_builder.take().publish()

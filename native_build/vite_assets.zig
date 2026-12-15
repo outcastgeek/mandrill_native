@@ -54,7 +54,7 @@ pub fn addCachedViteBuild(b: *std.Build, options: ViteBuildOptions) *std.Build.S
         "-c",
         "bun_bin=\"$1\"; stamp=\"$2\"; " ++
             "if [ ! -d node_modules ]; then \"$bun_bin\" install; fi; " ++
-            "\"$bun_bin\" run build && printf 'ok\\n' > \"$stamp\"",
+            "\"$bun_bin\" --bun ./node_modules/.bin/vite build && printf 'ok\\n' > \"$stamp\"",
         "_",
         options.bun_exe,
     });

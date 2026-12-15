@@ -15,6 +15,7 @@ pub mod abi;
 pub mod asgi_hook;
 pub mod backend;
 pub mod demand;
+pub mod endpoints_bridge;
 pub mod grants;
 pub mod keyring;
 pub mod memory;
@@ -22,11 +23,13 @@ pub mod ops;
 pub mod service;
 
 use crate::abi::{
-    IdentityAsgiHookConfig, IdentityCapacities, IdentityConfig, IdentityDemand, IdentityHeaderPair,
+    IdentityAsgiHookConfig, IdentityCapacities, IdentityConfig, IdentityDemand,
+    IdentityEndpointBudget, IdentityEndpointConfig, IdentityEndpointDemand, IdentityHeaderPair,
     IdentityMemoryReport, IdentityOpOutcome, IdentitySegmentBudget, IdentityStatus,
 };
 use crate::asgi_hook::{IdentityAsgiHook, ParsedAsgiHookConfig};
-use crate::demand::compute_identity_demand;
+use crate::demand::{compute_identity_demand, compute_identity_endpoint_demand};
+use crate::endpoints_bridge::IdentityEndpointsHandle;
 use crate::keyring::BridgeExternalEvidence;
 use crate::memory::{REGION_ID_META, volatile_zero_bytes};
 use crate::ops::{IdentityOpHandle, IdentityResultBuf};
@@ -84,6 +87,14 @@ pub fn install_identity_asgi_hook(
     let hook = IdentityAsgiHook::new(Arc::clone(handle.inner()), config)?;
     list.push(Arc::new(hook));
     Ok(())
+}
+
+/// Attach a pre-assembled D19 `IdentityEndpointsHandle` to a live `AsgiExtensionList` from Rust.
+pub fn install_identity_endpoints_hook(
+    endpoints: &IdentityEndpointsHandle,
+    list: &mut AsgiExtensionList,
+) {
+    endpoints.install_onto(list);
 }
 
 // ---------------------------------------------------------------------------
@@ -1975,4 +1986,159 @@ pub unsafe extern "C" fn effect_identity_install_asgi_hook(
             Err(st) => Ok(st.as_i32()),
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// 7. D19 IdentityEndpoints Semantic Group Demand & Mounting
+// ---------------------------------------------------------------------------
+
+/// Compute exact checked demand for mounting D19 `IdentityEndpoints` semantic groups
+/// via `PreparedWorkflowGroup::frame_demand`, `authorization_stage_demand`, and `cookie_stage_demand`.
+///
+/// # Safety
+/// `config` and `out_demand` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_identity_query_endpoint_demand(
+    config: *const IdentityEndpointConfig,
+    out_demand: *mut IdentityEndpointDemand,
+) -> i32 {
+    catch_ffi_status(|| {
+        if config.is_null() || out_demand.is_null() {
+            return Ok(IdentityStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated non-null `config`.
+        let raw_cfg = unsafe { *config };
+        match compute_identity_endpoint_demand(&raw_cfg) {
+            Ok(demand) => {
+                // SAFETY: caller supplied writable `out_demand`.
+                unsafe { out_demand.write(demand) };
+                Ok(IdentityStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+}
+
+/// Assemble and regionally allocate a D19 `IdentityEndpointsHandle` inside consumer's `vtable`.
+///
+/// # Safety
+/// All pointer arguments must be valid non-null pointers; `vtable` ownership transfers to Rust.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_identity_endpoints_create(
+    handle: *const IdentityBridgeHandle,
+    vtable: *const MojoAllocatorVTable,
+    config: *const IdentityEndpointConfig,
+    budget: *const IdentityEndpointBudget,
+    out_status: *mut i32,
+) -> *mut IdentityEndpointsHandle {
+    catch_ffi_ptr(out_status, || {
+        if vtable.is_null() {
+            // SAFETY: null-checked inside helper.
+            unsafe { write_status(out_status, IdentityStatus::Invalid) };
+            return Ok(core::ptr::null_mut());
+        }
+        // SAFETY: caller transferred vtable ownership; guard runs `drop_ctx` on every early error.
+        let vtable_guard = VTableDropGuard::new(unsafe { *vtable });
+        if config.is_null() || budget.is_null() {
+            // SAFETY: null-checked inside helper.
+            unsafe { write_status(out_status, IdentityStatus::Invalid) };
+            return Ok(core::ptr::null_mut());
+        }
+        // SAFETY: caller guarantees `handle` is null or a live regional `IdentityBridgeHandle`.
+        let Some(bridge) = (unsafe { regional_as_ref::<IdentityBridgeHandle>(handle.cast()) })
+        else {
+            // SAFETY: null-checked inside helper.
+            unsafe { write_status(out_status, IdentityStatus::Invalid) };
+            return Ok(core::ptr::null_mut());
+        };
+        // SAFETY: validated non-null pointers.
+        let (raw_cfg, raw_budget) = unsafe { (*config, *budget) };
+        match IdentityEndpointsHandle::create(
+            Arc::clone(bridge.inner()),
+            vtable_guard.disarm(),
+            &raw_cfg,
+            &raw_budget,
+        ) {
+            Ok(endpoints) => match endpoints.into_regional_raw() {
+                Ok(raw) => {
+                    // SAFETY: null-checked inside helper.
+                    unsafe { write_status(out_status, IdentityStatus::Ok) };
+                    Ok(raw)
+                }
+                Err(st) => {
+                    // SAFETY: null-checked inside helper.
+                    unsafe { write_status(out_status, st) };
+                    Ok(core::ptr::null_mut())
+                }
+            },
+            Err(st) => {
+                // SAFETY: null-checked inside helper.
+                unsafe { write_status(out_status, st) };
+                Ok(core::ptr::null_mut())
+            }
+        }
+    })
+}
+
+/// Mount a created `IdentityEndpointsHandle` onto a live `AsgiExtensionList`.
+///
+/// # Safety
+/// `endpoints` and `asgi_extensions_ptr` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_identity_endpoints_install_asgi_hook(
+    endpoints: *const IdentityEndpointsHandle,
+    asgi_extensions_ptr: *mut c_void,
+) -> i32 {
+    catch_ffi_status(|| {
+        if asgi_extensions_ptr.is_null() {
+            return Ok(IdentityStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `endpoints` is null or a live regional `IdentityEndpointsHandle`.
+        let Some(mounted) =
+            (unsafe { regional_as_ref::<IdentityEndpointsHandle>(endpoints.cast()) })
+        else {
+            return Ok(IdentityStatus::Invalid.as_i32());
+        };
+        // SAFETY: `asgi_extensions_ptr` is the live `*mut AsgiExtensionList` from `mpkgs/asgi`.
+        let list = unsafe { &mut *asgi_extensions_ptr.cast::<AsgiExtensionList>() };
+        install_identity_endpoints_hook(mounted, list);
+        Ok(IdentityStatus::Ok.as_i32())
+    })
+}
+
+/// Query the number of mounted D19 HTTP routes owned by `endpoints`.
+///
+/// # Safety
+/// `endpoints` must be null or a live pointer returned by `effect_identity_endpoints_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_identity_endpoints_route_count(
+    endpoints: *const IdentityEndpointsHandle,
+) -> usize {
+    if let Some(count) = catch_ffi(|| {
+        // SAFETY: caller guarantees `endpoints` is null or a live regional `IdentityEndpointsHandle`.
+        let Some(mounted) =
+            (unsafe { regional_as_ref::<IdentityEndpointsHandle>(endpoints.cast()) })
+        else {
+            return Ok(0);
+        };
+        Ok(mounted.route_count())
+    }) {
+        return count;
+    }
+    0
+}
+
+/// Destroy an `IdentityEndpointsHandle`, releasing 100% of `REGION_ID_ENDPOINTS` back to consumer.
+///
+/// # Safety
+/// `endpoints` must be null or a unique pointer returned by `effect_identity_endpoints_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_identity_endpoints_destroy(
+    endpoints: *mut IdentityEndpointsHandle,
+) {
+    let _ = catch_ffi(|| {
+        // SAFETY: caller transfers sole ownership of the regional `IdentityEndpointsHandle`.
+        drop(unsafe { regional_from_raw::<IdentityEndpointsHandle>(endpoints.cast()) });
+        Ok(())
+    });
 }

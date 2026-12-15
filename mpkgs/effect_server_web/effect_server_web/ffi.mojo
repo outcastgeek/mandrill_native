@@ -57,6 +57,9 @@ comptime CSP_DIR_SANDBOX = UInt8(15)
 comptime CSP_DIR_REPORT_URI = UInt8(16)
 comptime CSP_DIR_REPORT_TO = UInt8(17)
 
+# CSP Level 3 §4.2 128-bit hexadecimal ResponseNonce byte length
+comptime WEB_HEX_NONCE_BYTES = 32
+
 # CSP source kind IDs
 comptime CSP_SRC_NONE = UInt8(0)
 comptime CSP_SRC_SELF = UInt8(1)
@@ -127,6 +130,16 @@ struct CWebRegionUsage(Copyable, ImplicitlyCopyable, Movable):
 
 
 @fieldwise_init
+struct CWebAuthAdmissionConfig(Copyable, ImplicitlyCopyable, Movable):
+    var auth_max_in_flight: UInt32
+    var auth_queue_limit: UInt32
+
+    @staticmethod
+    def disabled() -> Self:
+        return Self(UInt32(0), UInt32(0))
+
+
+@fieldwise_init
 struct CWebCapacities(Copyable, ImplicitlyCopyable, Movable):
     var method_override_form_bytes: UInt32
     var method_override_form_fields: UInt32
@@ -147,6 +160,8 @@ struct CWebCapacities(Copyable, ImplicitlyCopyable, Movable):
     var pad1: UInt8
     var pad2: UInt8
     var reserved_flags: UInt32
+    var auth_max_in_flight: UInt32
+    var auth_queue_limit: UInt32
 
 
 @fieldwise_init
@@ -171,10 +186,28 @@ struct CWebDemand(Copyable, ImplicitlyCopyable, Movable):
     var min_prometheus_out_bytes: c_size_t
     var method_override_form_bytes: c_size_t
     var prometheus_metrics_bytes: c_size_t
+    var hook_startup_recipe_frames: c_size_t
+    var hook_per_request_recipe_frames: c_size_t
+    var hook_recipe_frame_bytes: c_size_t
+    var hook_recipe_frame_align: c_size_t
+    var hook_work_frame_bytes: c_size_t
+    var hook_work_frame_align: c_size_t
+    var csp_response_header_bytes: c_size_t
+    var csp_response_header_pool_bytes: c_size_t
+    var auth_admission_bytes: c_size_t
 
     @staticmethod
     def zeroed() -> Self:
         return Self(
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
+            c_size_t(0),
             c_size_t(0),
             c_size_t(0),
             c_size_t(0),
@@ -360,6 +393,7 @@ struct CWebSecurityConfig(Copyable, ImplicitlyCopyable, Movable):
     var hsts_enabled: UInt8
     var hsts_include_subdomains: UInt8
     var hsts_preload: UInt8
+    var auth_admission: CWebAuthAdmissionConfig
 
     @staticmethod
     def empty() -> Self:
@@ -409,6 +443,7 @@ struct CWebSecurityConfig(Copyable, ImplicitlyCopyable, Movable):
             UInt8(0),
             UInt8(0),
             UInt8(0),
+            CWebAuthAdmissionConfig.disabled(),
         )
 
 
@@ -464,7 +499,13 @@ def assert_web_c_abi_layouts():
         align_of[CWebRegionUsage]() == 8
     ), "CWebRegionUsage align mismatch"
     comptime assert (
-        size_of[CWebCapacities]() == 64
+        size_of[CWebAuthAdmissionConfig]() == 8
+    ), "CWebAuthAdmissionConfig size mismatch"
+    comptime assert (
+        align_of[CWebAuthAdmissionConfig]() == 4
+    ), "CWebAuthAdmissionConfig align mismatch"
+    comptime assert (
+        size_of[CWebCapacities]() == 72
     ), "CWebCapacities size mismatch"
     comptime assert (
         align_of[CWebCapacities]() == 4
@@ -475,7 +516,7 @@ def assert_web_c_abi_layouts():
     comptime assert (
         align_of[CWebPrometheusConfig]() == 8
     ), "CWebPrometheusConfig align mismatch"
-    comptime assert size_of[CWebDemand]() == 48, "CWebDemand size mismatch"
+    comptime assert size_of[CWebDemand]() == 120, "CWebDemand size mismatch"
     comptime assert align_of[CWebDemand]() == 8, "CWebDemand align mismatch"
     comptime assert (
         size_of[CWebSegmentBudget]() == 32
@@ -520,7 +561,7 @@ def assert_web_c_abi_layouts():
         align_of[CWebCspDirective]() == 8
     ), "CWebCspDirective align mismatch"
     comptime assert (
-        size_of[CWebSecurityConfig]() == 288
+        size_of[CWebSecurityConfig]() == 296
     ), "CWebSecurityConfig size mismatch"
     comptime assert (
         align_of[CWebSecurityConfig]() == 8
@@ -582,6 +623,31 @@ def ffi_web_install_asgi_hook(
     var cfg_local = config
     return external_call["effect_web_install_asgi_hook", Int32](
         extensions_ptr, Pointer(to=cfg_local)
+    )
+
+
+def ffi_web_install_asgi_hook_with_runtime(
+    runtime_handle: c_size_t,
+    extensions_ptr: c_size_t,
+    config: CWebSecurityConfig,
+) -> Int32:
+    var cfg_local = config
+    return external_call["effect_web_install_asgi_hook_with_runtime", Int32](
+        runtime_handle, extensions_ptr, Pointer(to=cfg_local)
+    )
+
+
+def ffi_web_csp_prepared_header_bytes(
+    directives_ptr: c_size_t,
+    directive_count: c_size_t,
+    nonce_bytes: c_size_t,
+    mut out_bytes: c_size_t,
+) -> Int32:
+    return external_call["effect_web_csp_prepared_header_bytes", Int32](
+        directives_ptr,
+        directive_count,
+        nonce_bytes,
+        Pointer(to=out_bytes),
     )
 
 

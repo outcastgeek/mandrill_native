@@ -16,8 +16,12 @@
 //!   guaranteeing zero-copy `Bytes::from_owner` delivery and automatic RAII grant reclamation.
 
 use crate::abi::{
-    EXT_IDENTITY_GRANT, IdentityAsgiHookConfig, IdentityProtectedRoute, IdentityStatus, POL_BEARER,
-    POL_BROWSER_CSRF, POL_COOKIES,
+    AUTH_REQ_AUTHENTICATED, AUTH_REQ_CLAIM, AUTH_REQ_CLAIM_TYPE, AUTH_REQ_PERMISSION,
+    AUTH_REQ_ROLE, AUTH_REQ_ROUTE_PERMISSION, EXT_IDENTITY_GRANT, IdentityAsgiHookConfig,
+    IdentityAuthRequirement, IdentityProtectedRoute, IdentityStatus, MATCH_EXACT, MATCH_PREFIX,
+    MATCH_ROUTE_ID, METHOD_ANY, METHOD_DELETE, METHOD_GET, METHOD_HEAD, METHOD_MASK_ALL_KNOWN,
+    METHOD_OPTIONS, METHOD_PATCH, METHOD_POST, METHOD_PUT, POL_BEARER, POL_BROWSER_CSRF,
+    POL_COOKIES,
 };
 use crate::grants::GrantEntry;
 use crate::service::{
@@ -25,7 +29,7 @@ use crate::service::{
     IdentityStatusOrError,
 };
 use asgi_server::extension_hooks::{
-    AsgiBridgeEnv, AsgiBridgeError, AsgiExtensionHook, OwnedExtensionEntry,
+    AsgiBridgeEnv, AsgiBridgeError, AsgiExtensionHook, MatchedRouteId, OwnedExtensionEntry,
 };
 use effect::memory::MemoryError;
 use effect::{
@@ -45,11 +49,15 @@ use effect_server_identity::components::{NativePrincipalPolicy, PrincipalCompone
 use effect_server_identity::native::identity::IdentityResult;
 use effect_server_identity::native::identity::axum::{
     AuthorizationRequirement, DEFAULT_PERMISSION_CLAIM_TYPE, RoleClaimAuthorizationPolicy,
+    route_permission_value,
 };
 use effect_server_identity::native::identity::error::{
     DefaultIdentityErrorDescriber, IdentityErrorDescriber,
 };
 use effect_server_identity::native::identity::models::{IdentityClaim, IdentityUser, UserId};
+use effect_server_identity::native::identity::normalization::{
+    LookupNormalizer, UpperInvariantLookupNormalizer,
+};
 use effect_server_identity::native::identity::principal::UserClaimsPrincipalSource;
 use effect_server_identity::native::identity::store::{
     BrowserContextStore, QueryableRoleStore, UserClaimStore, UserEmailStore, UserLockoutStore,
@@ -64,14 +72,74 @@ use std::ffi::c_void;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::Arc;
 
-/// One parsed path-prefix protection policy enforced by `IdentityAsgiHook`.
+/// Route matching selector for one `IdentityAsgiHook` protection or anonymous-exemption rule.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RouteMatchTarget {
+    /// Segment-aware path prefix match (`MATCH_PREFIX`).
+    Prefix(String),
+    /// Exact request path match (`MATCH_EXACT`).
+    Exact(String),
+    /// Authoritative `MatchedRouteId(u32)` extension match (`MATCH_ROUTE_ID`).
+    RouteId(u32),
+}
+
+/// One conjunctive requirement compiled onto untouched `identity_rs::axum::RoleClaimAuthorizationPolicy`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ParsedAuthRequirement {
+    /// `RoleClaimAuthorizationPolicy::require_authenticated_user()`.
+    Authenticated,
+    /// `RoleClaimAuthorizationPolicy::require_role(...)`.
+    Role(String),
+    /// `RoleClaimAuthorizationPolicy::require_claim(claim_type, claim_value)`.
+    Claim {
+        claim_type: String,
+        claim_value: String,
+    },
+    /// `RoleClaimAuthorizationPolicy::require_claim_type(claim_type)`.
+    ClaimType(String),
+    /// `AuthorizationRequirement::Permission { claim_type, permission }`.
+    Permission {
+        claim_type: String,
+        permission: String,
+    },
+    /// `RoleClaimAuthorizationPolicy::require_route_permission(method, route)`.
+    RoutePermission { method: String, route: String },
+}
+
+/// One parsed route protection or explicit anonymous-exemption rule enforced by `IdentityAsgiHook`.
 #[derive(Clone, Debug)]
 pub struct ParsedProtectedRoute {
-    pub path_prefix: String,
+    pub match_target: RouteMatchTarget,
+    pub method_mask: u16,
+    pub allow_anonymous: bool,
     pub required_role: Option<String>,
     pub required_permission: Option<String>,
+    pub requirements: Vec<ParsedAuthRequirement>,
     pub require_auth: bool,
     pub require_csrf: bool,
+}
+
+impl ParsedProtectedRoute {
+    /// Build a segment-aware prefix rule (matching any method) preserving legacy constructor ergonomics.
+    #[must_use]
+    pub const fn prefix(
+        path_prefix: String,
+        require_auth: bool,
+        require_csrf: bool,
+        required_role: Option<String>,
+        required_permission: Option<String>,
+    ) -> Self {
+        Self {
+            match_target: RouteMatchTarget::Prefix(path_prefix),
+            method_mask: METHOD_ANY,
+            allow_anonymous: false,
+            required_role,
+            required_permission,
+            requirements: Vec::new(),
+            require_auth,
+            require_csrf,
+        }
+    }
 }
 
 /// Parsed configuration for `IdentityAsgiHook`.
@@ -83,11 +151,83 @@ pub struct ParsedAsgiHookConfig {
     pub routes: Vec<ParsedProtectedRoute>,
 }
 
+fn slice_to_utf8(m: mojo_effect_bridge::abi::MojoSlice) -> Result<String, IdentityStatus> {
+    // SAFETY: caller guarantees slices are readable during registration.
+    let b = unsafe { m.as_bytes() }.ok_or(IdentityStatus::Invalid)?;
+    core::str::from_utf8(b)
+        .map(str::to_owned)
+        .map_err(|_| IdentityStatus::Invalid)
+}
+
+fn parse_abi_requirement(
+    raw: &IdentityAuthRequirement,
+) -> Result<ParsedAuthRequirement, IdentityStatus> {
+    let primary = slice_to_utf8(raw.primary)?;
+    let secondary = slice_to_utf8(raw.secondary)?;
+    match raw.kind {
+        AUTH_REQ_AUTHENTICATED => {
+            if !primary.is_empty() || !secondary.is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            Ok(ParsedAuthRequirement::Authenticated)
+        }
+        AUTH_REQ_ROLE => {
+            if primary.trim().is_empty() || !secondary.is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            Ok(ParsedAuthRequirement::Role(primary))
+        }
+        AUTH_REQ_CLAIM => {
+            if primary.trim().is_empty() || secondary.is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            Ok(ParsedAuthRequirement::Claim {
+                claim_type: primary,
+                claim_value: secondary,
+            })
+        }
+        AUTH_REQ_CLAIM_TYPE => {
+            if primary.trim().is_empty() || !secondary.is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            Ok(ParsedAuthRequirement::ClaimType(primary))
+        }
+        AUTH_REQ_PERMISSION => {
+            if primary.trim().is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            let claim_type = if secondary.is_empty() {
+                DEFAULT_PERMISSION_CLAIM_TYPE.to_owned()
+            } else if secondary.trim().is_empty() {
+                return Err(IdentityStatus::Configuration);
+            } else {
+                secondary
+            };
+            Ok(ParsedAuthRequirement::Permission {
+                claim_type,
+                permission: primary,
+            })
+        }
+        AUTH_REQ_ROUTE_PERMISSION => {
+            if primary.trim().is_empty() || secondary.trim().is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            Ok(ParsedAuthRequirement::RoutePermission {
+                method: primary,
+                route: secondary,
+            })
+        }
+        _ => Err(IdentityStatus::Configuration),
+    }
+}
+
 impl ParsedAsgiHookConfig {
-    /// Parse `IdentityAsgiHookConfig` from C-ABI pointers.
+    /// Parse `IdentityAsgiHookConfig` from C-ABI pointers without silent clamping or defaulting.
     ///
     /// # Errors
-    /// Returns `IdentityStatus::Invalid` on null route pointers with non-zero count or bad UTF-8.
+    /// Returns `IdentityStatus::Invalid` or `IdentityStatus::Configuration` on null pointers with
+    /// non-zero count, invalid UTF-8, unknown method bits/match modes/requirement kinds, invalid
+    /// exact paths, or contradictory `allow_anonymous` + authentication/requirement rules.
     pub fn from_abi(raw: &IdentityAsgiHookConfig) -> Result<Self, IdentityStatus> {
         let mut routes = Vec::with_capacity(raw.route_count);
         if raw.route_count > 0 {
@@ -98,21 +238,56 @@ impl ParsedAsgiHookConfig {
             let slice: &[IdentityProtectedRoute] =
                 unsafe { core::slice::from_raw_parts(raw.routes, raw.route_count) };
             for entry in slice {
-                let s = |m: mojo_effect_bridge::abi::MojoSlice| -> Result<String, IdentityStatus> {
-                    // SAFETY: caller guarantees slices are readable during registration.
-                    let b = unsafe { m.as_bytes() }.ok_or(IdentityStatus::Invalid)?;
-                    core::str::from_utf8(b)
-                        .map(str::to_owned)
-                        .map_err(|_| IdentityStatus::Invalid)
+                if (entry.method_mask & !METHOD_MASK_ALL_KNOWN) != 0 {
+                    return Err(IdentityStatus::Configuration);
+                }
+                let prefix = slice_to_utf8(entry.path_prefix)?;
+                let match_target = match entry.match_mode {
+                    MATCH_PREFIX => RouteMatchTarget::Prefix(prefix),
+                    MATCH_EXACT => {
+                        if prefix.is_empty() || !prefix.starts_with('/') {
+                            return Err(IdentityStatus::Configuration);
+                        }
+                        RouteMatchTarget::Exact(prefix)
+                    }
+                    MATCH_ROUTE_ID => RouteMatchTarget::RouteId(entry.route_id),
+                    _ => return Err(IdentityStatus::Configuration),
                 };
-                let prefix = s(entry.path_prefix)?;
-                let role = s(entry.required_role)?;
-                let perm = s(entry.required_permission)?;
+                let role = slice_to_utf8(entry.required_role)?;
+                let perm = slice_to_utf8(entry.required_permission)?;
+                let mut requirements = Vec::with_capacity(entry.requirements_len);
+                if entry.requirements_len > 0 {
+                    if entry.requirements_ptr.is_null() {
+                        return Err(IdentityStatus::Invalid);
+                    }
+                    // SAFETY: caller guarantees `requirements_ptr` holds `requirements_len` entries.
+                    let req_slice = unsafe {
+                        core::slice::from_raw_parts(entry.requirements_ptr, entry.requirements_len)
+                    };
+                    for req in req_slice {
+                        requirements.push(parse_abi_requirement(req)?);
+                    }
+                }
+                let allow_anonymous = entry.allow_anonymous != 0;
+                let require_auth = entry.require_auth != 0;
+                let required_role = if role.is_empty() { None } else { Some(role) };
+                let required_permission = if perm.is_empty() { None } else { Some(perm) };
+                if allow_anonymous
+                    && (require_auth
+                        || required_role.is_some()
+                        || required_permission.is_some()
+                        || !requirements.is_empty())
+                {
+                    return Err(IdentityStatus::Configuration);
+                }
                 routes.push(ParsedProtectedRoute {
-                    path_prefix: prefix,
-                    required_role: if role.is_empty() { None } else { Some(role) },
-                    required_permission: if perm.is_empty() { None } else { Some(perm) },
-                    require_auth: entry.require_auth != 0,
+                    match_target,
+                    method_mask: entry.method_mask,
+                    allow_anonymous,
+                    required_role,
+                    required_permission,
+                    requirements,
+                    require_auth,
                     require_csrf: entry.require_csrf != 0,
                 });
             }
@@ -240,7 +415,7 @@ fn finite_to_short_circuit(finite: &FiniteReply) -> AsgiBridgeError {
 }
 
 /// Pre-built `effect_server::reply!` finite response templates constructed ONCE at hook install.
-struct PrebuiltShortCircuits {
+pub(crate) struct PrebuiltShortCircuits {
     unauthorized_html: FiniteReply,
     unauthorized_plain: FiniteReply,
     forbidden_html: FiniteReply,
@@ -251,7 +426,7 @@ struct PrebuiltShortCircuits {
 }
 
 impl PrebuiltShortCircuits {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             unauthorized_html: build_finite_html(http::StatusCode::UNAUTHORIZED, UNAUTHORIZED_HTML),
             unauthorized_plain: build_finite_plain(http::StatusCode::UNAUTHORIZED, b"Unauthorized"),
@@ -272,7 +447,7 @@ impl PrebuiltShortCircuits {
         }
     }
 
-    fn unauthorized(&self, accepts_html: bool) -> AsgiBridgeError {
+    pub(crate) fn unauthorized(&self, accepts_html: bool) -> AsgiBridgeError {
         finite_to_short_circuit(if accepts_html {
             &self.unauthorized_html
         } else {
@@ -280,7 +455,7 @@ impl PrebuiltShortCircuits {
         })
     }
 
-    fn forbidden(&self, accepts_html: bool) -> AsgiBridgeError {
+    pub(crate) fn forbidden(&self, accepts_html: bool) -> AsgiBridgeError {
         finite_to_short_circuit(if accepts_html {
             &self.forbidden_html
         } else {
@@ -328,7 +503,7 @@ impl PrebuiltShortCircuits {
         }
     }
 
-    fn map_identity_error(
+    pub(crate) fn map_identity_error(
         &self,
         accepts_html: bool,
         err: &IdentityStatusOrError,
@@ -384,6 +559,23 @@ impl PrebuiltShortCircuits {
     }
 }
 
+const fn method_bit(method: &http::Method) -> u16 {
+    match *method {
+        http::Method::GET => METHOD_GET,
+        http::Method::HEAD => METHOD_HEAD,
+        http::Method::POST => METHOD_POST,
+        http::Method::PUT => METHOD_PUT,
+        http::Method::PATCH => METHOD_PATCH,
+        http::Method::DELETE => METHOD_DELETE,
+        http::Method::OPTIONS => METHOD_OPTIONS,
+        _ => 0,
+    }
+}
+
+const fn method_matches_mask(method: &http::Method, method_mask: u16) -> bool {
+    method_mask == METHOD_ANY || (method_mask & method_bit(method)) != 0
+}
+
 fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     if prefix.is_empty() || prefix == "/" {
         return true;
@@ -396,6 +588,38 @@ fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     }
     path.strip_prefix(prefix)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Deterministic specificity ordering: `RouteId` > `Exact` > longest `Prefix`;
+/// within equal `(tier, prefix_len)`, method-restricted rules outrank wildcard-method rules.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct RulePrecedence {
+    tier: u8,
+    prefix_len: usize,
+    method_specific: u8,
+}
+
+impl RulePrecedence {
+    const fn for_rule(target: &RouteMatchTarget, method_mask: u16) -> Self {
+        let method_specific = if method_mask == METHOD_ANY { 0 } else { 1 };
+        match target {
+            RouteMatchTarget::Prefix(prefix) => Self {
+                tier: 0,
+                prefix_len: prefix.len(),
+                method_specific,
+            },
+            RouteMatchTarget::Exact(_) => Self {
+                tier: 1,
+                prefix_len: 0,
+                method_specific,
+            },
+            RouteMatchTarget::RouteId(_) => Self {
+                tier: 2,
+                prefix_len: 0,
+                method_specific,
+            },
+        }
+    }
 }
 
 const fn is_unsafe_method(method: &http::Method) -> bool {
@@ -458,7 +682,7 @@ where
 }
 
 /// Map a regional `MemoryError` from `EffectConstruction` into `AsgiBridgeError`.
-const fn asgi_memory_error(mem: MemoryError) -> AsgiBridgeError {
+pub(crate) const fn asgi_memory_error(mem: MemoryError) -> AsgiBridgeError {
     AsgiBridgeError::Server(ServerError::Memory(mem))
 }
 
@@ -466,12 +690,36 @@ type BoolStage =
     Arc<dyn Fn(Request) -> Effect<bool, IdentityStatusOrError, AsgiBridgeEnv> + Send + Sync>;
 type UnitStage =
     Arc<dyn Fn(Request) -> Effect<(), IdentityStatusOrError, AsgiBridgeEnv> + Send + Sync>;
+pub(crate) type AuthzPolicyStage = Arc<
+    dyn Fn(
+            Request,
+            RoleClaimAuthorizationPolicy,
+        ) -> Effect<(), IdentityStatusOrError, AsgiBridgeEnv>
+        + Send
+        + Sync,
+>;
 
 struct PrebuiltProtectedRoute {
-    path_prefix: String,
+    match_target: RouteMatchTarget,
+    method_mask: u16,
+    precedence: RulePrecedence,
+    allow_anonymous: bool,
     require_auth: bool,
     require_csrf: bool,
-    authz_stage: Option<UnitStage>,
+    policy_requirements: Vec<AuthorizationRequirement>,
+}
+
+impl PrebuiltProtectedRoute {
+    fn matches(&self, method: &http::Method, path: &str, matched_route_id: Option<u32>) -> bool {
+        if !method_matches_mask(method, self.method_mask) {
+            return false;
+        }
+        match &self.match_target {
+            RouteMatchTarget::Prefix(prefix) => path_matches_prefix(path, prefix),
+            RouteMatchTarget::Exact(exact) => path == exact,
+            RouteMatchTarget::RouteId(id) => matched_route_id == Some(*id),
+        }
+    }
 }
 
 struct PrebuiltStages {
@@ -479,27 +727,129 @@ struct PrebuiltStages {
     bearer_stage: Option<BoolStage>,
     principal_stage: UnitStage,
     antiforgery_stage: Option<BoolStage>,
+    authz_stage: AuthzPolicyStage,
     routes: Vec<PrebuiltProtectedRoute>,
 }
 
-fn build_route_policy(
-    required_role: Option<&str>,
-    required_permission: Option<&str>,
-) -> Option<RoleClaimAuthorizationPolicy> {
-    let policy = required_role
-        .map(|role| RoleClaimAuthorizationPolicy::require_role(role.to_ascii_uppercase()));
-    match required_permission {
-        Some(perm) => Some(policy.map_or_else(
-            || RoleClaimAuthorizationPolicy::require_permission(perm.to_owned()),
-            |existing| {
-                existing.with_requirement(AuthorizationRequirement::Permission {
-                    claim_type: DEFAULT_PERMISSION_CLAIM_TYPE.to_owned(),
-                    permission: perm.to_owned(),
-                })
-            },
-        )),
-        None => policy,
+fn normalize_role_name(role: &str) -> Result<String, IdentityStatus> {
+    let trimmed = role.trim();
+    if trimmed.is_empty() {
+        return Err(IdentityStatus::Configuration);
     }
+    UpperInvariantLookupNormalizer::new()
+        .normalize_name(Some(trimmed))
+        .ok_or(IdentityStatus::Configuration)
+}
+
+fn compile_route_requirements(
+    route: &ParsedProtectedRoute,
+) -> Result<Vec<AuthorizationRequirement>, IdentityStatus> {
+    if (route.method_mask & !METHOD_MASK_ALL_KNOWN) != 0 {
+        return Err(IdentityStatus::Configuration);
+    }
+    if let RouteMatchTarget::Exact(exact) = &route.match_target
+        && (exact.is_empty() || !exact.starts_with('/'))
+    {
+        return Err(IdentityStatus::Configuration);
+    }
+    if route.allow_anonymous {
+        if route.require_auth
+            || route.required_role.is_some()
+            || route.required_permission.is_some()
+            || !route.requirements.is_empty()
+        {
+            return Err(IdentityStatus::Configuration);
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut compiled = Vec::with_capacity(
+        usize::from(route.required_role.is_some())
+            + usize::from(route.required_permission.is_some())
+            + route.requirements.len(),
+    );
+    if let Some(role) = &route.required_role {
+        compiled.push(AuthorizationRequirement::Role(normalize_role_name(role)?));
+    }
+    if let Some(perm) = &route.required_permission {
+        if perm.trim().is_empty() {
+            return Err(IdentityStatus::Configuration);
+        }
+        compiled.push(AuthorizationRequirement::Permission {
+            claim_type: DEFAULT_PERMISSION_CLAIM_TYPE.to_owned(),
+            permission: perm.clone(),
+        });
+    }
+    for req in &route.requirements {
+        match req {
+            ParsedAuthRequirement::Authenticated => {
+                compiled.push(AuthorizationRequirement::Authenticated);
+            }
+            ParsedAuthRequirement::Role(role) => {
+                compiled.push(AuthorizationRequirement::Role(normalize_role_name(role)?));
+            }
+            ParsedAuthRequirement::Claim {
+                claim_type,
+                claim_value,
+            } => {
+                if claim_type.trim().is_empty() || claim_value.is_empty() {
+                    return Err(IdentityStatus::Configuration);
+                }
+                compiled.push(AuthorizationRequirement::Claim {
+                    claim_type: claim_type.clone(),
+                    claim_value: claim_value.clone(),
+                });
+            }
+            ParsedAuthRequirement::ClaimType(claim_type) => {
+                if claim_type.trim().is_empty() {
+                    return Err(IdentityStatus::Configuration);
+                }
+                compiled.push(AuthorizationRequirement::ClaimType(claim_type.clone()));
+            }
+            ParsedAuthRequirement::Permission {
+                claim_type,
+                permission,
+            } => {
+                if permission.trim().is_empty() || claim_type.trim().is_empty() {
+                    return Err(IdentityStatus::Configuration);
+                }
+                compiled.push(AuthorizationRequirement::Permission {
+                    claim_type: claim_type.clone(),
+                    permission: permission.clone(),
+                });
+            }
+            ParsedAuthRequirement::RoutePermission { method, route } => {
+                if method.trim().is_empty() || route.trim().is_empty() {
+                    return Err(IdentityStatus::Configuration);
+                }
+                compiled.push(AuthorizationRequirement::Permission {
+                    claim_type: DEFAULT_PERMISSION_CLAIM_TYPE.to_owned(),
+                    permission: route_permission_value(method, route),
+                });
+            }
+        }
+    }
+    Ok(compiled)
+}
+
+/// Merge all active protective rules' requirements into ONE conjunctive untouched
+/// `RoleClaimAuthorizationPolicy`, executing at most one `authorization_stage` per request.
+fn merge_route_policy(
+    requirement_sets: &[&[AuthorizationRequirement]],
+) -> Option<RoleClaimAuthorizationPolicy> {
+    let total: usize = requirement_sets.iter().map(|s| s.len()).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut policy = RoleClaimAuthorizationPolicy::require_authenticated_user();
+    for reqs in requirement_sets {
+        for req in *reqs {
+            if *req != AuthorizationRequirement::Authenticated {
+                policy = policy.with_requirement(req.clone());
+            }
+        }
+    }
+    Some(policy)
 }
 
 async fn resolve_role_display_names<B: QueryableRoleStore>(
@@ -631,13 +981,12 @@ where
     }))
 }
 
-/// Build a lazy authorization stage for one protected route without pinning permanent
+/// Build a reusable lazy `authorization_stage` dispatcher without pinning permanent
 /// recipe frames in `definition.recipes()` at hook installation time.
-fn build_lazy_authz_stage<B, Ac, Se, Ke, Co, De, No, Jo>(
+pub(crate) fn build_policy_authz_stage<B, Ac, Se, Ke, Co, De, No, Jo>(
     definition: &BridgeDefinition<B, Ac, Se, Ke, Co, De, No, Jo>,
     storage: &EffectConstruction<AsgiBridgeEnv, IdentityStatusOrError>,
-    route: &ParsedProtectedRoute,
-) -> Result<Option<UnitStage>, IdentityStatus>
+) -> Result<AuthzPolicyStage, IdentityStatus>
 where
     B: NativeBackend
         + BrowserContextStore
@@ -654,26 +1003,46 @@ where
     No: DurableRequests<Request = Vec<u8>> + 'static,
     Jo: DurableRequests<Request = Vec<u8>> + 'static,
 {
-    if route.required_role.is_none() && route.required_permission.is_none() {
-        return Ok(None);
-    }
     let def_route = definition
         .try_clone()
         .map_err(IdentityStatus::from_memory)?;
     let route_storage = storage.try_clone().map_err(IdentityStatus::from_memory)?;
-    let req_role = route.required_role.clone();
-    let req_perm = route.required_permission.clone();
-    Ok(Some(Arc::new(move |request: Request| {
-        let Some(policy) = build_route_policy(req_role.as_deref(), req_perm.as_deref()) else {
-            return effect_sync! { storage: &route_storage, body: || (), };
-        };
-        let stage = identity! {
-            identity: &def_route,
-            storage: &route_storage,
-            authorization_stage(policy),
-        };
-        stage(request)
-    })))
+    Ok(Arc::new(
+        move |request: Request, policy: RoleClaimAuthorizationPolicy| {
+            let stage = identity! {
+                identity: &def_route,
+                storage: &route_storage,
+                authorization_stage(policy),
+            };
+            stage(request)
+        },
+    ))
+}
+
+/// Build a reusable `AuthzPolicyStage` directly from `IdentityBridgeInner` (shared with D19 endpoints).
+///
+/// # Errors
+/// Returns `IdentityStatus` if retaining regional construction storage fails.
+pub(crate) fn build_authz_stage_for_inner(
+    inner: &IdentityBridgeInner,
+) -> Result<AuthzPolicyStage, IdentityStatus> {
+    match &inner.backend {
+        IdentityBackendKind::Memory(stack) => {
+            let id_storage = stack
+                .definition
+                .construction(IdentityStatusOrError::from_memory)
+                .map_err(IdentityStatus::from_memory)?;
+            build_policy_authz_stage(&stack.definition, &id_storage)
+        }
+        #[cfg(feature = "sqlx-turso")]
+        IdentityBackendKind::Sqlx(stack) => {
+            let id_storage = stack
+                .definition
+                .construction(IdentityStatusOrError::from_memory)
+                .map_err(IdentityStatus::from_memory)?;
+            build_policy_authz_stage(&stack.definition, &id_storage)
+        }
+    }
 }
 
 fn build_stages_for_definition<B, Ac, Se, Ke, Co, De, No, Jo>(
@@ -740,16 +1109,21 @@ where
         None
     };
 
+    let authz_stage = build_policy_authz_stage(definition, &id_storage)?;
+
     let mut routes = Vec::with_capacity(config.routes.len());
     for route in &config.routes {
-        let authz_stage = build_lazy_authz_stage(definition, &id_storage, route)?;
+        let policy_requirements = compile_route_requirements(route)?;
+        let precedence = RulePrecedence::for_rule(&route.match_target, route.method_mask);
         routes.push(PrebuiltProtectedRoute {
-            path_prefix: route.path_prefix.clone(),
-            require_auth: route.require_auth
-                || route.required_role.is_some()
-                || route.required_permission.is_some(),
+            match_target: route.match_target.clone(),
+            method_mask: route.method_mask,
+            precedence,
+            allow_anonymous: route.allow_anonymous,
+            require_auth: !route.allow_anonymous
+                && (route.require_auth || !policy_requirements.is_empty()),
             require_csrf: route.require_csrf,
-            authz_stage,
+            policy_requirements,
         });
     }
 
@@ -758,6 +1132,7 @@ where
         bearer_stage,
         principal_stage,
         antiforgery_stage,
+        authz_stage,
         routes,
     })
 }
@@ -978,20 +1353,21 @@ impl IdentityAsgiHook {
         }
     }
 
-    fn chain_authz_stage(
+    fn chain_authz_policy(
         &self,
         prev: Option<Effect<(), AsgiBridgeError, AsgiBridgeEnv>>,
         request: &Request,
-        authz_stage: UnitStage,
+        policy: RoleClaimAuthorizationPolicy,
         accepts_html: bool,
     ) -> Effect<(), AsgiBridgeError, AsgiBridgeEnv> {
         let req_authz = match request.try_clone() {
             Ok(r) => r,
             Err(mem) => return Effect::construction_refused(&self.asgi_storage, mem),
         };
+        let authz_stage = Arc::clone(&self.stages.authz_stage);
         let sc = Arc::clone(&self.short_circuits);
         match prev {
-            None => Self::map_stage_error(sc, accepts_html, authz_stage(req_authz)),
+            None => Self::map_stage_error(sc, accepts_html, authz_stage(req_authz, policy)),
             Some(prior) => {
                 let step_storage = match self.asgi_storage.try_clone() {
                     Ok(s) => s,
@@ -1002,9 +1378,11 @@ impl IdentityAsgiHook {
                     storage: &self.asgi_storage,
                     program: prior,
                     body: move |()| match req_authz.try_clone() {
-                        Ok(r) => {
-                            Self::map_stage_error(Arc::clone(&sc), accepts_html, authz_stage(r))
-                        }
+                        Ok(r) => Self::map_stage_error(
+                            Arc::clone(&sc),
+                            accepts_html,
+                            authz_stage(r, policy.clone()),
+                        ),
                         Err(mem) => Effect::construction_refused(&step_storage, mem),
                     },
                 }
@@ -1022,19 +1400,50 @@ impl IdentityAsgiHook {
         }
 
         let accepts_html = request_accepts_html(request);
+        let method = request.method();
         let path = request.uri().path();
-        let unsafe_method = is_unsafe_method(request.method());
-        let has_actor = request.with_extensions(|ext| ext.get::<SelfGrant>().is_some());
+        let unsafe_method = is_unsafe_method(method);
+        let (has_actor, matched_route_id) = request.with_extensions(|ext| {
+            (
+                ext.get::<SelfGrant>().is_some(),
+                ext.get::<MatchedRouteId>().map(|id| id.0),
+            )
+        });
+
+        let mut max_anon_prec: Option<RulePrecedence> = None;
+        for route in &self.stages.routes {
+            if route.allow_anonymous && route.matches(method, path, matched_route_id) {
+                max_anon_prec =
+                    Some(max_anon_prec.map_or(route.precedence, |prev| prev.max(route.precedence)));
+            }
+        }
 
         let mut need_auth = false;
         let mut route_needs_csrf = false;
-        let mut matched_authz: Vec<UnitStage> = Vec::new();
+        let mut any_active_protective = false;
+        let mut req_sets: Vec<&[AuthorizationRequirement]> = Vec::new();
         for route in &self.stages.routes {
-            if path_matches_prefix(path, &route.path_prefix) {
-                need_auth |= route.require_auth;
-                route_needs_csrf |= route.require_csrf;
-                if let Some(stage) = &route.authz_stage {
-                    matched_authz.push(Arc::clone(stage));
+            if route.allow_anonymous || !route.matches(method, path, matched_route_id) {
+                continue;
+            }
+            if max_anon_prec.is_some_and(|anon| route.precedence < anon) {
+                continue;
+            }
+            any_active_protective = true;
+            need_auth |= route.require_auth;
+            route_needs_csrf |= route.require_csrf;
+            if !route.policy_requirements.is_empty() {
+                req_sets.push(route.policy_requirements.as_slice());
+            }
+        }
+
+        if !any_active_protective && let Some(anon_prec) = max_anon_prec {
+            for route in &self.stages.routes {
+                if route.allow_anonymous
+                    && route.precedence == anon_prec
+                    && route.matches(method, path, matched_route_id)
+                {
+                    route_needs_csrf |= route.require_csrf;
                 }
             }
         }
@@ -1047,22 +1456,26 @@ impl IdentityAsgiHook {
             };
         }
 
+        let merged_policy = merge_route_policy(&req_sets);
         let need_csrf = unsafe_method
             && self.stages.antiforgery_stage.is_some()
             && (route_needs_csrf || (self.enforce_global_csrf_on_unsafe && has_actor));
 
-        if !need_csrf && matched_authz.is_empty() {
+        if !need_csrf && merged_policy.is_none() {
             return effect_sync! { storage: &self.asgi_storage, body: || (), };
         }
 
-        let mut program = if need_csrf && let Some(csrf_stage) = &self.stages.antiforgery_stage {
-            Some(self.build_csrf_check_effect(request, csrf_stage, accepts_html))
+        let mut program = if need_csrf {
+            self.stages
+                .antiforgery_stage
+                .as_ref()
+                .map(|csrf_stage| self.build_csrf_check_effect(request, csrf_stage, accepts_html))
         } else {
             None
         };
 
-        for authz_stage in matched_authz {
-            program = Some(self.chain_authz_stage(program, request, authz_stage, accepts_html));
+        if let Some(policy) = merged_policy {
+            program = Some(self.chain_authz_policy(program, request, policy, accepts_html));
         }
 
         let Some(final_program) = program else {

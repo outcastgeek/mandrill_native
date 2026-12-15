@@ -7,6 +7,25 @@ affine single-use `RecentSelfGrant`s, volatile-zeroing move-only `SecretBytes`, 
 """
 
 from .asgi import (
+    AUTH_REQ_AUTHENTICATED,
+    AUTH_REQ_CLAIM,
+    AUTH_REQ_CLAIM_TYPE,
+    AUTH_REQ_PERMISSION,
+    AUTH_REQ_ROLE,
+    AUTH_REQ_ROUTE_PERMISSION,
+    MATCH_EXACT,
+    MATCH_PREFIX,
+    MATCH_ROUTE_ID,
+    METHOD_ANY,
+    METHOD_DELETE,
+    METHOD_GET,
+    METHOD_HEAD,
+    METHOD_MASK_ALL_KNOWN,
+    METHOD_OPTIONS,
+    METHOD_PATCH,
+    METHOD_POST,
+    METHOD_PUT,
+    AuthRequirement,
     IdentityAsgiHook,
     ProtectedRouteRule,
     install_identity_hook,
@@ -61,7 +80,29 @@ from .config import (
     PasswordCryptoConfig,
     StaticGrantPolicy,
 )
-from .demand import IdentityDemand, query_identity_demand
+from .demand import (
+    IdentityDemand,
+    IdentityEndpointDemand,
+    query_identity_demand,
+    query_identity_endpoint_demand,
+)
+from .endpoints import (
+    ENDPOINT_GROUP_ALL,
+    ENDPOINT_GROUP_ANTIFORGERY,
+    ENDPOINT_GROUP_AUTHENTICATOR,
+    ENDPOINT_GROUP_EXTERNAL,
+    ENDPOINT_GROUP_LOGIN,
+    ENDPOINT_GROUP_LOGOUT,
+    ENDPOINT_GROUP_MANAGEMENT,
+    ENDPOINT_GROUP_PASSKEYS,
+    ENDPOINT_GROUP_RECOVERY,
+    ENDPOINT_GROUP_REFRESH,
+    ENDPOINT_GROUP_REGISTRATION,
+    IdentityEndpointBudget,
+    IdentityEndpointConfig,
+    IdentityEndpointsMount,
+    install_identity_endpoints,
+)
 from .errors import IdentityError
 from .ffi import assert_identity_c_abi_layouts
 from .grants import (

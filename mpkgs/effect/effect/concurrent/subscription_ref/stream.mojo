@@ -110,7 +110,7 @@ struct _Pull[T: Movable & Deinitable](PendingOperation):
             return None
         self.take = None
         try:
-            var event = result.take()^.take()
+            var event = result.take().take()
             if event.is_end():
                 context._preserve_terminal_success = True
                 return Outcome[Self.A, Self.E].success(Self.A.end())
@@ -285,8 +285,10 @@ def _cursor[
     var snapshot: SubscriptionSnapshot[T],
 ) -> _Cursor[T]:
     return _Cursor[T](
-        admitted._unsafe_mut_pointer()[].state.take()
-        ^.initialize(_State[T](snapshot^, admitted.value().prepared)).share()
+        admitted._unsafe_mut_pointer()[]
+        .state.take()
+        .initialize(_State[T](snapshot^, admitted.value().prepared))
+        .share()
     )
 
 

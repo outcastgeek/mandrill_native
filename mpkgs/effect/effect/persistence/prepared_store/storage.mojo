@@ -124,7 +124,7 @@ def byte_pool[
 
     return plan.partition(
         Partition[Cells](count, size_of[ByteBuffer]())
-    )^.prepare_pool[ByteBuffer](initialize)
+    ).prepare_pool[ByteBuffer](initialize)
 
 
 def copy_bytes(

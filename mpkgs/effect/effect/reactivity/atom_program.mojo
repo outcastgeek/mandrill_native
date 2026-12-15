@@ -442,7 +442,7 @@ struct _Map[
     ) -> Effect[Self.B, Self.E, Self.R]:
         try:
             var held = self.mapper.try_clone()
-            return self.source.evaluate(context^)^.map_with_storage[
+            return self.source.evaluate(context^).map_with_storage[
                 SharedSlot[Self.F], Self.B, _mapped[Self.A, Self.B, Self.F]
             ](construction, held^)
         except error:
@@ -505,7 +505,7 @@ struct _Flat[
             var held = _Next[Self.A, Self.B, Self.E, Self.R, Self.F](
                 context^, self.next.try_clone(), construction.try_clone()
             )
-            return self.source.evaluate(first^)^.flat_map_with_storage[
+            return self.source.evaluate(first^).flat_map_with_storage[
                 _Next[Self.A, Self.B, Self.E, Self.R, Self.F],
                 Self.B,
                 _next[Self.A, Self.B, Self.E, Self.R, Self.F],

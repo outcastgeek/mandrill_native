@@ -59,36 +59,44 @@ pub const fn map_admission_err(err: AdmissionError) -> AsgiStatus {
     }
 }
 
-/// Exact `PreparedDiagnosticCapacity` derived strictly from consumer-supplied `AsgiTokioConfig`
-/// diagnostic fields (shared with `demand.rs`; zero library defaults).
+/// Exact optional `PreparedDiagnosticCapacity` derived strictly from consumer-supplied
+/// `AsgiTokioConfig` diagnostic fields (shared with `demand.rs`; zero library defaults).
+///
+/// Returns `Ok(None)` when all three diagnostic ring counts (`diag_entries`, `diag_messages`,
+/// `diag_snapshots`) are zero, disabling `PreparedDiagnostics` (0 bytes in `REGION_TOKIO`) while
+/// allowing `diag_bytes_per_message` to be `0` (`PanicMessageOverflow::Summary`) or positive
+/// (`PanicMessageOverflow::Utf8Prefix`).
 ///
 /// # Errors
-/// Returns `MemoryError::InvalidLayout` if any diagnostic capacity field is zero or unrepresentable.
+/// Returns `MemoryError::InvalidLayout` on partial-zero diagnostic configurations (any ring count
+/// non-zero while any of the four `diag_*` fields is zero), or `MemoryError::ArithmeticOverflow`
+/// if any field cannot be represented as `usize`.
 pub fn runtime_diagnostic_capacity(
     config: &AsgiTokioConfig,
-) -> Result<PreparedDiagnosticCapacity, MemoryError> {
+) -> Result<Option<PreparedDiagnosticCapacity>, MemoryError> {
+    if config.diag_entries == 0 && config.diag_messages == 0 && config.diag_snapshots == 0 {
+        let _ = usize::try_from(config.diag_bytes_per_message)
+            .map_err(|_| MemoryError::ArithmeticOverflow)?;
+        return Ok(None);
+    }
     let entries = usize::try_from(config.diag_entries)
-        .ok()
-        .and_then(NonZeroUsize::new)
-        .ok_or(MemoryError::InvalidLayout)?;
+        .map_err(|_| MemoryError::ArithmeticOverflow)
+        .and_then(|v| NonZeroUsize::new(v).ok_or(MemoryError::InvalidLayout))?;
     let messages = usize::try_from(config.diag_messages)
-        .ok()
-        .and_then(NonZeroUsize::new)
-        .ok_or(MemoryError::InvalidLayout)?;
+        .map_err(|_| MemoryError::ArithmeticOverflow)
+        .and_then(|v| NonZeroUsize::new(v).ok_or(MemoryError::InvalidLayout))?;
     let bytes_per_message = usize::try_from(config.diag_bytes_per_message)
-        .ok()
-        .and_then(NonZeroUsize::new)
-        .ok_or(MemoryError::InvalidLayout)?;
+        .map_err(|_| MemoryError::ArithmeticOverflow)
+        .and_then(|v| NonZeroUsize::new(v).ok_or(MemoryError::InvalidLayout))?;
     let snapshots = usize::try_from(config.diag_snapshots)
-        .ok()
-        .and_then(NonZeroUsize::new)
-        .ok_or(MemoryError::InvalidLayout)?;
-    Ok(PreparedDiagnosticCapacity {
+        .map_err(|_| MemoryError::ArithmeticOverflow)
+        .and_then(|v| NonZeroUsize::new(v).ok_or(MemoryError::InvalidLayout))?;
+    Ok(Some(PreparedDiagnosticCapacity {
         entries,
         messages,
         bytes_per_message: MemBytes::new(bytes_per_message.get()),
         snapshots,
-    })
+    }))
 }
 
 /// Reset pre-existing native `SIGINT` / `SIGTERM` handlers to `SIG_DFL` before installing
@@ -121,11 +129,11 @@ struct PreparedRuntimeProviders {
     task_admission: ProviderAdmission,
     /// Cloned blocking admission gate for ASGI blocking jobs.
     blocking_admission: ProviderAdmission,
-    /// Prepared diagnostic ring buffer backed by `REGION_TOKIO`.
-    diagnostics: PreparedDiagnostics,
+    /// Optional prepared diagnostic ring buffer backed by `REGION_TOKIO`.
+    diagnostics: Option<PreparedDiagnostics>,
 }
 
-/// Prepare bounded task/blocking `ProviderAdmission` gates, `PreparedDiagnostics`, and
+/// Prepare bounded task/blocking `ProviderAdmission` gates, optional `PreparedDiagnostics`, and
 /// `RegionalOwner<TokioProviders>` strictly inside `REGION_TOKIO`.
 fn prepare_runtime_providers(
     memory: &PreparedMemory<'static>,
@@ -153,17 +161,23 @@ fn prepare_runtime_providers(
     let task_admission = task_adm.try_clone().map_err(AsgiStatus::from_memory)?;
     let blocking_admission = blocking_adm.try_clone().map_err(AsgiStatus::from_memory)?;
 
-    let diag_cap = runtime_diagnostic_capacity(config).map_err(AsgiStatus::from_memory)?;
-    let prepared_diagnostics = PreparedDiagnostics::prepare(
-        memory,
-        REGION_TOKIO,
-        diag_cap,
-        DiagnosticOverflow::DiscardOldest,
-    )
-    .map_err(AsgiStatus::from_memory)?;
+    let (prepared_diagnostics, diag_entries) =
+        match runtime_diagnostic_capacity(config).map_err(map_config_or_memory)? {
+            Some(diag_cap) => {
+                let prepared = PreparedDiagnostics::prepare(
+                    memory,
+                    REGION_TOKIO,
+                    diag_cap,
+                    DiagnosticOverflow::DiscardOldest,
+                )
+                .map_err(AsgiStatus::from_memory)?;
+                (Some(prepared), diag_cap.entries)
+            }
+            None => (None, NonZeroUsize::MIN),
+        };
     // `TokioProviders::with_admissions` in `crates/effect_tokio` requires `Diagnostics`.
     let diagnostics = Diagnostics::new(
-        DiagnosticCapacity::Bounded(diag_cap.entries),
+        DiagnosticCapacity::Bounded(diag_entries),
         DiagnosticOverflow::DiscardOldest,
     );
     let providers_raw = TokioProviders::with_admissions(
@@ -236,8 +250,8 @@ pub struct AsgiRustRuntime {
     pub timer_cancellations: Option<PreparedCancellationPool>,
     /// Root host cancellation token funded inside `REGION_TOKIO`.
     pub host_cancellation: Cancellation,
-    /// Regional prepared diagnostics ring buffer funded inside `REGION_TOKIO`.
-    pub diagnostics: PreparedDiagnostics,
+    /// Optional regional prepared diagnostics ring buffer funded inside `REGION_TOKIO`.
+    pub diagnostics: Option<PreparedDiagnostics>,
     /// Regional Tokio runtime owner backed by `REGION_TOKIO`.
     pub runtime: RuntimeOwner,
     /// Consumer-assigned disjoint segment budget validated at startup.
@@ -338,7 +352,9 @@ impl AsgiRustRuntime {
                 .try_clone()
                 .map_err(AsgiStatus::from_memory)?,
             diagnostics: prepared_diagnostics
-                .try_clone()
+                .as_ref()
+                .map(PreparedDiagnostics::try_clone)
+                .transpose()
                 .map_err(AsgiStatus::from_memory)?,
             timer_frames: shared_timer_frames,
             blocking_admission_limit: config.blocking_admission_limit,

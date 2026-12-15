@@ -44,7 +44,7 @@ struct JournalReadOutcome(Movable, UnsafeAuditedCapture):
         self.boundary = JournalCursor(0)
         if value.isa[_CompleteRead]():
             self.kind = Self.Complete
-            self.read = value^.unwrap[_CompleteRead]()^.take()
+            self.read = value^.unwrap[_CompleteRead]().take()
         elif value.isa[_ReadBoundary[2]]():
             self.kind = Self.HistoryTruncated
             self.boundary = value^.unwrap[_ReadBoundary[2]]().value

@@ -403,7 +403,7 @@ struct PreparedSyncDescription[
         context: RunContext,
     ) -> Self.Operation:
         var leaf = Self.Leaf(self^)
-        return leaf^.start(admission^, environment, context)
+        return leaf^.start(admission, environment, context)
 
     def lower(
         deinit self, construction: EffectConstruction[Self.E, Self.R]
@@ -3189,6 +3189,36 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         """
         return Self.sync_execution_layout().maximum(
             MemoryLayout.of[_PendingFrame[Op, Self.E]]()
+        )
+
+    @staticmethod
+    def pending_recipe_layout[
+        C: Movable & Deinitable, Op: PendingOperation
+    ]() -> MemoryLayout:
+        """Maximum cell layout for reusable pending recipe node and stored capture.
+        """
+        return MemoryLayout.of[_Node[Self.R]]().maximum(
+            MemoryLayout.of[_StoredPendingCapture[C, Op, Self.E, Self.R]]()
+        )
+
+    @staticmethod
+    def pending_once_recipe_layout[
+        C: Movable & Deinitable, Op: PendingOperation
+    ]() -> MemoryLayout:
+        """Maximum cell layout for one-shot pending recipe node and stored capture.
+        """
+        return MemoryLayout.of[_Node[Self.R]]().maximum(
+            MemoryLayout.of[_StoredPendingOnceCapture[C, Op, Self.E, Self.R]]()
+        )
+
+    @staticmethod
+    def direct_pending_recipe_layout[
+        C: Movable & Deinitable, Op: PendingOperation
+    ]() -> MemoryLayout:
+        """Maximum cell layout for direct pending recipe node and stored capture.
+        """
+        return MemoryLayout.of[_Node[Self.R]]().maximum(
+            MemoryLayout.of[_DirectPendingCapture[C, Op, Self.E, Self.R]]()
         )
 
     @staticmethod

@@ -180,7 +180,7 @@ struct PreparedJsonArrayPool[T: Movable & Deinitable](Movable):
         )
 
     def reserve(self) raises MemoryError -> PreparedJsonArray[Self.T]:
-        return self.reserve_shared()^.into_unique()
+        return self.reserve_shared().into_unique()
 
     def close(self):
         self._vectors.close()

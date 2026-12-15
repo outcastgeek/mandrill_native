@@ -479,7 +479,7 @@ struct MemoryProjectionStore[S: Movable & Deinitable, capacity: Int = -1](
             count += Int(Bool(gate.state[].snapshots.get(index)))
         var result = PreparedValues[ProjectionSnapshot[Self.S]](output, count)
         var previous = -1
-        for ordinal in range(count):
+        for _ in range(count):
             var selected = -1
             for index in range(len(gate.state[].snapshots)):
                 if not gate.state[].snapshots.get(index):

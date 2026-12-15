@@ -515,17 +515,19 @@ struct PersistedQueue[P: Movable & Deinitable, D: KeyDomain](
         PreparedValues[QueueClaim], PersistedQueueError[R.QueueStore.Error], R
     ]:
         try:
-            return Effect[
-                NoneType, PersistedQueueError[R.QueueStore.Error], R
-            ].sync_with_storage[NoneType, _unit](
-                construction, None
-            )^.flat_map_with_storage[
-                _Claim[R], PreparedValues[QueueClaim], _claim[R]
-            ](
-                construction,
-                _Claim[R](
-                    self.name().try_clone(), options^, construction.try_clone()
-                ),
+            return (
+                Effect[NoneType, PersistedQueueError[R.QueueStore.Error], R]
+                .sync_with_storage[NoneType, _unit](construction, None)
+                .flat_map_with_storage[
+                    _Claim[R], PreparedValues[QueueClaim], _claim[R]
+                ](
+                    construction,
+                    _Claim[R](
+                        self.name().try_clone(),
+                        options^,
+                        construction.try_clone(),
+                    ),
+                )
             )
         except error:
             return .construction_refused(construction, error^)
@@ -551,15 +553,13 @@ struct PersistedQueue[P: Movable & Deinitable, D: KeyDomain](
                 .initialize(_Action(BlockingSpinLock(), Optional(action^)))
                 .share()
             )
-            return Effect[
-                NoneType, PersistedQueueError[R.QueueStore.Error], R
-            ].sync_with_storage[NoneType, _unit](
-                construction, None
-            )^.flat_map_with_storage[
-                _Settle[R], QueueSettlement, _settle[R]
-            ](
-                construction,
-                _Settle[R](token^, input^, construction.try_clone()),
+            return (
+                Effect[NoneType, PersistedQueueError[R.QueueStore.Error], R]
+                .sync_with_storage[NoneType, _unit](construction, None)
+                .flat_map_with_storage[_Settle[R], QueueSettlement, _settle[R]](
+                    construction,
+                    _Settle[R](token^, input^, construction.try_clone()),
+                )
             )
         except error:
             return .construction_refused(construction, error^)
@@ -579,14 +579,14 @@ struct PersistedQueue[P: Movable & Deinitable, D: KeyDomain](
             var capture = _Inspect[Self.D, R](
                 self.name().try_clone(), id^, construction.try_clone()
             )
-            return Effect[
-                NoneType, PersistedQueueError[R.QueueStore.Error], R
-            ].sync_with_storage[NoneType, _unit](
-                construction, None
-            )^.flat_map_with_storage[
-                _Inspect[Self.D, R], Optional[QueueRecord], _inspect[Self.D, R]
-            ](
-                construction, capture^
+            return (
+                Effect[NoneType, PersistedQueueError[R.QueueStore.Error], R]
+                .sync_with_storage[NoneType, _unit](construction, None)
+                .flat_map_with_storage[
+                    _Inspect[Self.D, R],
+                    Optional[QueueRecord],
+                    _inspect[Self.D, R],
+                ](construction, capture^)
             )
         except error:
             return .construction_refused(construction, error^)
@@ -606,14 +606,14 @@ struct PersistedQueue[P: Movable & Deinitable, D: KeyDomain](
             var capture = _DeadLetters[R](
                 self.name().try_clone(), scan, construction.try_clone()
             )
-            return Effect[
-                NoneType, PersistedQueueError[R.QueueStore.Error], R
-            ].sync_with_storage[NoneType, _unit](
-                construction, None
-            )^.flat_map_with_storage[
-                _DeadLetters[R], PreparedValues[QueueRecord], _dead_letters[R]
-            ](
-                construction, capture^
+            return (
+                Effect[NoneType, PersistedQueueError[R.QueueStore.Error], R]
+                .sync_with_storage[NoneType, _unit](construction, None)
+                .flat_map_with_storage[
+                    _DeadLetters[R],
+                    PreparedValues[QueueRecord],
+                    _dead_letters[R],
+                ](construction, capture^)
             )
         except error:
             return .construction_refused(construction, error^)
@@ -637,14 +637,14 @@ struct PersistedQueue[P: Movable & Deinitable, D: KeyDomain](
             var capture = _Requeue[Self.D, R](
                 self.name().try_clone(), id^, once^, construction.try_clone()
             )
-            return Effect[
-                NoneType, PersistedQueueError[R.QueueStore.Error], R
-            ].sync_with_storage[NoneType, _unit](
-                construction, None
-            )^.flat_map_with_storage[
-                _Requeue[Self.D, R], QueueRequeueOutcome, _requeue[Self.D, R]
-            ](
-                construction, capture^
+            return (
+                Effect[NoneType, PersistedQueueError[R.QueueStore.Error], R]
+                .sync_with_storage[NoneType, _unit](construction, None)
+                .flat_map_with_storage[
+                    _Requeue[Self.D, R],
+                    QueueRequeueOutcome,
+                    _requeue[Self.D, R],
+                ](construction, capture^)
             )
         except error:
             return .construction_refused(construction, error^)
@@ -680,14 +680,12 @@ struct PersistedQueue[P: Movable & Deinitable, D: KeyDomain](
             var capture = _Cleanup[R](
                 self.name().try_clone(), now, construction.try_clone()
             )
-            return Effect[
-                NoneType, PersistedQueueError[R.QueueStore.Error], R
-            ].sync_with_storage[NoneType, _unit](
-                construction, None
-            )^.flat_map_with_storage[
-                _Cleanup[R], Int, _cleanup[R]
-            ](
-                construction, capture^
+            return (
+                Effect[NoneType, PersistedQueueError[R.QueueStore.Error], R]
+                .sync_with_storage[NoneType, _unit](construction, None)
+                .flat_map_with_storage[_Cleanup[R], Int, _cleanup[R]](
+                    construction, capture^
+                )
             )
         except error:
             return .construction_refused(construction, error^)
@@ -874,7 +872,7 @@ def _map_response[
         aliases = PreparedValues[_Alias](
             capture.value().memory, _checked_add(needed, 1)
         )
-        for index in range(needed + 1):
+        for _ in range(needed + 1):
             var id: Optional[QueueMessageId] = None
             if capture.value().metadata.id:
                 id = capture.value().metadata.id.value().try_clone()

@@ -74,7 +74,7 @@ def insert_binding[
     # the initialized prefix uses no auxiliary allocation or application cast.
     var pending = Optional[HydrationBinding[B, E]](value=binding^)
     var count = len(bindings)
-    for index in range(count):
+    for _ in range(count):
         var old = bindings.pop_front()
         if pending and pending.value().atom.less(old.value().atom):
             bindings.append(pending.take())

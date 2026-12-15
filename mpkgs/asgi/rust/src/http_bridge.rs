@@ -15,17 +15,20 @@ use crate::bytes_bridge::{
     BridgeAllocatorCache, mojo_owned_to_bytes, mojo_static_to_bytes, take_foreign_bytes,
 };
 use crate::driver_future::AsgiInvocationDriver;
-use crate::extension_hooks::OwnedExtensionEntry;
+use crate::extension_hooks::{AsgiBridgeEnv, AsgiBridgeError, OwnedExtensionEntry};
+use crate::input_bridge::{AccountedMultipartSlot, FormReadSlot};
 use crate::lifespan_bridge::LifespanInvocation;
 use crate::wake_bridge::WakeBridge;
 use crate::ws_bridge::WsInvocation;
-use effect::memory::{PreparedMemory, RegionAllocator, RegionalOwner};
+use effect::EffectConstruction;
+use effect::memory::{PreparedMemory, RegionAllocator, RegionalOwner, RunFrames};
 use effect_server::native::axum::body::Body;
 use effect_server::native::bytes::Bytes;
-use effect_server::native::http::{
-    self, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
+use effect_server::native::http::{self, HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
+use effect_server::{
+    BodyStatus, OutputLimit, PreparedNativeBytesPool, Reply, Request, ServerError,
+    check_output_headers,
 };
-use effect_server::{BodyStatus, OutputLimit, Request, check_output_headers};
 use http_body::{Body as HttpBody, Frame};
 use mojo_effect_bridge::allocator::StackIpBuf;
 use percent_encoding::percent_decode;
@@ -249,13 +252,15 @@ impl<'a> BorrowedScope<'a> {
     }
 }
 
-/// Stack-local `rust_invocation` handle passed into `AsgiAppVTable::fast_sync`, enabling
-/// zero-allocation `header_at` and `extension_find` without heap-allocating `AsgiInvocation`.
+/// Stack-local `rust_invocation` handle passed into `AsgiAppVTable::fast_sync`.
+///
+/// Enables zero-allocation `header_at`, `extension_find`, validators, negotiation, field extraction,
+/// path capture, and SSE cursor reads without heap-allocating `AsgiInvocation`.
 #[repr(C)]
 pub struct SyncFastInvocation<'a> {
     tag: InvocationTag,
     view: AsgiScopeHeaderView,
-    headers: &'a HeaderMap,
+    request: &'a Request,
     extensions: &'a [OwnedExtensionEntry],
 }
 
@@ -263,13 +268,13 @@ impl<'a> SyncFastInvocation<'a> {
     #[must_use]
     pub const fn new(
         view: AsgiScopeHeaderView,
-        headers: &'a HeaderMap,
+        request: &'a Request,
         extensions: &'a [OwnedExtensionEntry],
     ) -> Self {
         Self {
             tag: InvocationTag::SyncFast,
             view,
-            headers,
+            request,
             extensions,
         }
     }
@@ -285,8 +290,14 @@ impl<'a> SyncFastInvocation<'a> {
     }
 
     #[must_use]
+    pub const fn request(&self) -> &'a Request {
+        self.request
+    }
+
+    #[must_use]
     pub fn header_at(&self, idx: usize) -> Option<AsgiHeaderPair> {
-        self.headers
+        self.request
+            .headers()
             .iter()
             .nth(idx)
             .map(|(name, value)| AsgiHeaderPair {
@@ -715,15 +726,37 @@ enum SendStep {
     Failed(AsgiStatus),
 }
 
+/// Response handed from `HttpInvocation` back to `run_asgi_endpoint`.
+pub enum CommittedResponse {
+    /// Already-constructed native HTTP response (atomic single-shot or streaming channel).
+    Native(http::Response<Body>),
+    /// Full `effect_server::Reply` (e.g. `Reply::file_path` with RFC 9110 Range / `If-Range` /
+    /// validators / HEAD suppression executed directly by `effect_server`).
+    Reply(Box<Reply<AsgiBridgeError, AsgiBridgeEnv>>),
+}
+
+/// Synchronously claim the single-owner native `Body` from `request` on first raw consumer.
+fn claim_request_body(request: &Request) -> Result<Body, ServerError> {
+    use core::future::Future;
+    let waker = core::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = core::pin::pin!(request.with_native_body(|body| core::future::ready(Ok(body))));
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(result) => result,
+        Poll::Pending => Err(ServerError::BodyClaimed),
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 struct HttpState {
     inbound_body: Option<Body>,
+    inbound_claimed: bool,
     inbound_queue: VecDeque<(Bytes, bool)>,
     inbound_eof: bool,
     inbound_eof_delivered: bool,
     mojo_wants_receive: bool,
     disconnect_delivered: bool,
-    head_tx: Option<oneshot::Sender<http::Response<Body>>>,
+    head_tx: Option<oneshot::Sender<CommittedResponse>>,
     body_tx: Option<mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>>,
     body_finished: bool,
     trailers_declared: bool,
@@ -732,8 +765,18 @@ struct HttpState {
 }
 
 /// Live ASGI 3.0 HTTP invocation state shared between `MojoEffectFuture` and C-ABI calls.
+///
+/// Retains the real cloned `effect_server::Request` and claims its inbound `Body` lazily on
+/// first raw `try_receive`, preserving strict single-consumer `BodyClaimed` mutual exclusion
+/// while allowing `Request::read_byte_form`, `Request::with_multipart`, `ResourceValidators`,
+/// `sse_cursor`, and `path_capture` to operate directly on the real `Request`.
 pub struct HttpInvocation {
+    request: Request,
+    env: Arc<AsgiBridgeEnv>,
+    frames: RunFrames,
+    construction: EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
     memory: RegionalOwner<PreparedMemory<'static>, RegionAllocator<'static>>,
+    native_bytes_pool: Option<PreparedNativeBytesPool>,
     bridge_allocator: BridgeAllocatorCache,
     capacities: AsgiHostCapacities,
     is_head_request: bool,
@@ -742,29 +785,44 @@ pub struct HttpInvocation {
     peer_disconnected: AtomicBool,
     stream_flags: OnceLock<Arc<ResponseStreamFlags>>,
     state: Mutex<HttpState>,
+    form_read: Mutex<Option<FormReadSlot>>,
+    accounted_multipart: Mutex<Option<AccountedMultipartSlot>>,
 }
 
 impl HttpInvocation {
+    /// Construct a lazy-body `HttpInvocation` retaining the cloned `effect_server::Request`
+    /// and request execution handles.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        request: Request,
+        env: Arc<AsgiBridgeEnv>,
+        frames: RunFrames,
+        construction: EffectConstruction<AsgiBridgeEnv, AsgiBridgeError>,
         memory: RegionalOwner<PreparedMemory<'static>, RegionAllocator<'static>>,
+        native_bytes_pool: Option<PreparedNativeBytesPool>,
         capacities: AsgiHostCapacities,
-        method: &Method,
-        inbound_body: Body,
-        head_tx: oneshot::Sender<http::Response<Body>>,
+        head_tx: oneshot::Sender<CommittedResponse>,
         wake_bridge: Arc<WakeBridge>,
     ) -> Self {
+        let is_head_request = *request.method() == http::Method::HEAD;
         Self {
+            request,
+            env,
+            frames,
+            construction,
             memory,
+            native_bytes_pool,
             bridge_allocator: BridgeAllocatorCache::new(),
             capacities,
-            is_head_request: *method == Method::HEAD,
+            is_head_request,
             wake_bridge,
             committed: AtomicBool::new(false),
             peer_disconnected: AtomicBool::new(false),
             stream_flags: OnceLock::new(),
             state: Mutex::new(HttpState {
-                inbound_body: Some(inbound_body),
+                inbound_body: None,
+                inbound_claimed: false,
                 inbound_queue: VecDeque::new(),
                 inbound_eof: false,
                 inbound_eof_delivered: false,
@@ -777,7 +835,104 @@ impl HttpInvocation {
                 trailers_finished: false,
                 response_status_bodyless: false,
             }),
+            form_read: Mutex::new(None),
+            accounted_multipart: Mutex::new(None),
         }
+    }
+
+    /// Borrow the retained real `effect_server::Request`.
+    #[must_use]
+    pub const fn request(&self) -> &Request {
+        &self.request
+    }
+
+    /// Borrow the request-scoped `AsgiBridgeEnv`.
+    #[must_use]
+    pub const fn env(&self) -> &Arc<AsgiBridgeEnv> {
+        &self.env
+    }
+
+    /// Borrow the host's prepared regional `RunFrames`.
+    #[must_use]
+    pub const fn frames(&self) -> &RunFrames {
+        &self.frames
+    }
+
+    /// Borrow the host's regional `EffectConstruction`.
+    #[must_use]
+    pub const fn construction(&self) -> &EffectConstruction<AsgiBridgeEnv, AsgiBridgeError> {
+        &self.construction
+    }
+
+    /// Borrow the consumer's regional `PreparedMemory<'static>`.
+    #[must_use]
+    pub fn memory(&self) -> &PreparedMemory<'static> {
+        &self.memory
+    }
+
+    /// Borrow the optional `PreparedNativeBytesPool` in `REGION_BODIES`.
+    #[must_use]
+    pub const fn native_bytes_pool(&self) -> Option<&PreparedNativeBytesPool> {
+        self.native_bytes_pool.as_ref()
+    }
+
+    /// Borrow the cached `REGION_BRIDGE` allocator for zero-copy foreign leases.
+    #[must_use]
+    pub const fn bridge_allocator(&self) -> &BridgeAllocatorCache {
+        &self.bridge_allocator
+    }
+
+    /// Borrow the host's validated capacities.
+    #[must_use]
+    pub const fn capacities(&self) -> &AsgiHostCapacities {
+        &self.capacities
+    }
+
+    /// Borrow the cross-runtime `WakeBridge`.
+    #[must_use]
+    pub const fn wake_bridge(&self) -> &Arc<WakeBridge> {
+        &self.wake_bridge
+    }
+
+    /// Borrow the non-blocking form-read slot scoped to this invocation.
+    #[must_use]
+    pub(crate) const fn form_read_slot(&self) -> &Mutex<Option<FormReadSlot>> {
+        &self.form_read
+    }
+
+    /// Borrow the non-blocking accounted-multipart slot scoped to this invocation.
+    #[must_use]
+    pub(crate) const fn accounted_multipart_slot(&self) -> &Mutex<Option<AccountedMultipartSlot>> {
+        &self.accounted_multipart
+    }
+
+    /// Send an encoded body chunk produced lazily ONLY after a bounded channel permit is reserved.
+    pub(crate) fn send_encoded_body_chunk<F>(&self, more_body: bool, make_bytes: F) -> AsgiStatus
+    where
+        F: FnOnce() -> Result<Bytes, AsgiStatus>,
+    {
+        self.send_body_impl(more_body, make_bytes)
+    }
+
+    /// Commit an untouched `effect_server::Reply` (such as `Reply::file_path`) directly to
+    /// `effect_server` once per HTTP invocation.
+    pub(crate) fn commit_reply(&self, reply: Reply<AsgiBridgeError, AsgiBridgeEnv>) -> AsgiStatus {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.committed.load(Ordering::Acquire) {
+            return AsgiStatus::Protocol;
+        }
+        let Some(head_tx) = guard.head_tx.take() else {
+            return AsgiStatus::Protocol;
+        };
+        self.committed.store(true, Ordering::Release);
+        guard.body_finished = true;
+        guard.trailers_finished = true;
+        drop(guard);
+        let _ = head_tx.send(CommittedResponse::Reply(Box::new(reply)));
+        AsgiStatus::Ok
     }
 
     #[inline]
@@ -878,6 +1033,21 @@ impl HttpInvocation {
             return AsgiStatus::Disconnected;
         }
 
+        if !guard.inbound_claimed {
+            match claim_request_body(&self.request) {
+                Ok(body) => {
+                    guard.inbound_body = Some(body);
+                    guard.inbound_claimed = true;
+                }
+                Err(err) => {
+                    if matches!(err, ServerError::BodyClaimed) {
+                        return AsgiStatus::Protocol;
+                    }
+                    return AsgiStatus::Defect;
+                }
+            }
+        }
+
         guard.mojo_wants_receive = true;
         drop(guard);
         AsgiStatus::Pending
@@ -971,7 +1141,7 @@ impl HttpInvocation {
         }
         drop(guard);
 
-        let _ = head_tx.send(response);
+        let _ = head_tx.send(CommittedResponse::Native(response));
         AsgiStatus::Ok
     }
 
@@ -1230,7 +1400,7 @@ impl HttpInvocation {
         guard.response_status_bodyless = bodyless;
         drop(guard);
 
-        let _ = head_tx.send(response);
+        let _ = head_tx.send(CommittedResponse::Native(response));
         AsgiStatus::Ok
     }
 
@@ -1291,7 +1461,7 @@ impl HttpInvocation {
         guard.trailers_finished = true;
         guard.response_status_bodyless = bodyless;
         drop(guard);
-        let _ = head_tx.send(response);
+        let _ = head_tx.send(CommittedResponse::Native(response));
         AsgiStatus::Ok
     }
 
@@ -1380,12 +1550,28 @@ impl HttpInvocation {
             None
         };
         drop(guard);
+        let form_slot = self
+            .form_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(slot) = form_slot {
+            slot.abort();
+        }
+        let multipart_slot = self
+            .accounted_multipart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(slot) = multipart_slot {
+            slot.abort();
+        }
         if let Some(head_tx) = head_tx {
             // App finished without committing a response head — send clean 500.
             let mut resp =
                 http::Response::new(Body::from(Bytes::from_static(b"Internal Server Error")));
             *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            let _ = head_tx.send(resp);
+            let _ = head_tx.send(CommittedResponse::Native(resp));
         } else if let Some(tx) = body_tx {
             let _ = tx.try_send(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -1453,6 +1639,24 @@ impl AsgiInvocation {
     #[must_use]
     pub const unsafe fn read_tag(ptr: *mut c_void) -> InvocationTag {
         unsafe { *ptr.cast::<InvocationTag>() }
+    }
+
+    /// Borrow the underlying `HttpInvocation` when this is an HTTP invocation.
+    #[must_use]
+    pub const fn http(&self) -> Option<&HttpInvocation> {
+        match &self.body {
+            InvocationBody::Http(h) => Some(h),
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => None,
+        }
+    }
+
+    /// Borrow the retained real `effect_server::Request` when this is an HTTP invocation.
+    #[must_use]
+    pub const fn request(&self) -> Option<&Request> {
+        match &self.body {
+            InvocationBody::Http(h) => Some(h.request()),
+            InvocationBody::WebSocket(_) | InvocationBody::Lifespan(_) => None,
+        }
     }
 
     #[must_use]

@@ -113,7 +113,7 @@ struct _DurableFuture[F: _BodyRoles, once: Bool](
                     return _consumed[Self.F.Value, Self.F.Error]()
                 # All adapter admission and invocation pinning precede this
                 # claim. The returned coroutine owns the consumed captures.
-                return factory.take()^.make_once(invocation, native)
+                return factory.take().make_once(invocation, native)
             else:
                 raise MemoryError(MemoryError.UnsupportedRunContract)
         else:

@@ -213,12 +213,12 @@ struct MemoryReplicaCursorStore(
 
     def load_now(self, key: ReplicaCursorKey) -> JournalCursor:
         var state = self._state._unsafe_mut_pointer()
-        var gate = BlockingScopedLock(state[].gate)
-        for index in range(len(state[].rows)):
-            ref row = state[].rows.get(index)
-            if row.key.equals(key):
-                return row.cursor
-        return JournalCursor(0)
+        with BlockingScopedLock(state[].gate):
+            for index in range(len(state[].rows)):
+                ref row = state[].rows.get(index)
+                if row.key.equals(key):
+                    return row.cursor
+            return JournalCursor(0)
 
     def advance_now(
         self,
@@ -231,30 +231,30 @@ struct MemoryReplicaCursorStore(
         if next.value() < expected.value():
             return .failure(.regression())
         var state = self._state._unsafe_mut_pointer()
-        var gate = BlockingScopedLock(state[].gate)
-        var found = -1
-        var current = JournalCursor(0)
-        for index in range(len(state[].rows)):
-            ref row = state[].rows.get(index)
-            if row.key.equals(key):
-                found = index
-                current = row.cursor
-                break
-        if current == next:
-            return .success(.already_advanced(current))
-        if current != expected:
-            return .success(.conflict(current))
-        if found < 0 and len(state[].rows) >= state[].capacity:
-            return .failure(.capacity())
-        # Pre-admit the key and row before changing a live checkpoint.
-        var replacement = _Checkpoint(key.try_clone(), next)
-        ref rows = state[].rows
-        rows.try_reserve_additional(Int(found < 0))
-        if found >= 0:
-            var old = rows.remove(found)
-            _ = old^
-        rows.push_reserved(replacement^)
-        return .success(.advanced(next))
+        with BlockingScopedLock(state[].gate):
+            var found = -1
+            var current = JournalCursor(0)
+            for index in range(len(state[].rows)):
+                ref row = state[].rows.get(index)
+                if row.key.equals(key):
+                    found = index
+                    current = row.cursor
+                    break
+            if current == next:
+                return .success(.already_advanced(current))
+            if current != expected:
+                return .success(.conflict(current))
+            if found < 0 and len(state[].rows) >= state[].capacity:
+                return .failure(.capacity())
+            # Pre-admit the key and row before changing a live checkpoint.
+            var replacement = _Checkpoint(key.try_clone(), next)
+            ref rows = state[].rows
+            rows.try_reserve_additional(Int(found < 0))
+            if found >= 0:
+                var old = rows.remove(found)
+                _ = old^
+            rows.push_reserved(replacement^)
+            return .success(.advanced(next))
 
 
 from ..runtime.poll import PendingOperation, RunContext

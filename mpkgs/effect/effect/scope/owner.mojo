@@ -2672,7 +2672,7 @@ struct ScopeOwner[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         ]()
         if completion[].observed.load() == 0:
             return False
-        var retired: Optional[ErasedLease] = None
+        var retired: Optional[ErasedLease]
         if self._metadata:
             var gate = _ScopeMetadataGate(Pointer(to=self._metadata.value()))
             if gate.state[].phase != 0:

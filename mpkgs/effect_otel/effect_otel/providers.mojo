@@ -7,6 +7,7 @@ lifetimes so all spans and sibling hosts finish BEFORE `close()` runs ordered
 """
 
 from std.collections import Array, List
+from std.collections.string import StringSpan
 from std.ffi import c_size_t
 from std.sys import size_of
 from effect import (
@@ -745,6 +746,71 @@ struct OtelProviders:
             COtelExportLimits.from_config(limits),
             COtelSlice.from_static(scope_name),
             COtelSlice.from_static(service_name),
+            status,
+        )
+        if raw == c_size_t(0) or status != OTEL_OK:
+            raise OtelError.from_status(
+                status if status != OTEL_OK else OtelError.DefectCode
+            )
+        var ctrl_clone: PreparedMemory
+        try:
+            ctrl_clone = control_memory.try_clone()
+        except err:
+            ffi_otel_destroy(raw)
+            raise OtelError.from_memory(err)
+        var max_prop_wire = (
+            2 * size_of[c_size_t]() * capacity.propagation_values
+            + capacity.propagation_bytes
+        )
+        var owner_slot: SharedSlot[_OtelBridgeOwner]
+        try:
+            owner_slot = (
+                control_memory.reserve[_OtelBridgeOwner]()
+                .initialize(
+                    _OtelBridgeOwner(
+                        raw,
+                        capacity.annotation_bytes,
+                        max_prop_wire,
+                        ctrl_clone^,
+                    )
+                )
+                .share()
+            )
+        except err:
+            ffi_otel_destroy(raw)
+            raise OtelError.from_memory(err)
+        return PreparedOwnedProviders(owner_slot^)
+
+    @staticmethod
+    def prepare_with_spans(
+        otel_segment_allocator: RegionAllocator,
+        control_memory: PreparedMemory,
+        budget: OtelSegmentBudget,
+        capacity: OtelCapacity,
+        limits: OtelExportLimits,
+        scope_name: StringSpan,
+        service_name: StringSpan,
+    ) raises OtelError -> PreparedOwnedProviders:
+        """Prepare owned OpenTelemetry providers with runtime `StringSpan` scope/service names.
+        """
+        assert_otel_c_abi_layouts()
+        capacity.validate()
+        limits.validate()
+        var vtable: COtelAllocatorVTable
+        try:
+            vtable = _export_otel_allocator(
+                otel_segment_allocator, control_memory
+            )
+        except err:
+            raise OtelError.from_memory(err)
+        var status = Int32(0)
+        var raw = ffi_otel_create(
+            vtable,
+            COtelSegmentBudget.from_config(budget),
+            COtelCapacity.from_config(capacity),
+            COtelExportLimits.from_config(limits),
+            COtelSlice.from_span(scope_name.as_bytes()),
+            COtelSlice.from_span(service_name.as_bytes()),
             status,
         )
         if raw == c_size_t(0) or status != OTEL_OK:

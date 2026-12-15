@@ -76,7 +76,7 @@ def _collect_descendants[
         entries.push_reserved(next^)
         # Rotate the pending suffix right once within the same admitted row.
         var remaining = len(entries) - visited - 1
-        for index in range(remaining):
+        for _ in range(remaining):
             var moved = entries.remove(visited)
             entries.push_reserved(moved.take())
         visited += 1

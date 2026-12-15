@@ -628,16 +628,13 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                 options, capacity, retain_current
             )
             _ = geometry.storage_bytes()
-            hub = (
-                plan.partition(
-                    Partition[_HubRegion](
-                        geometry.hub.count,
-                        geometry.hub.bytes,
-                        geometry.hub.alignment,
-                    )
+            hub = plan.partition(
+                Partition[_HubRegion](
+                    geometry.hub.count,
+                    geometry.hub.bytes,
+                    geometry.hub.alignment,
                 )
-                ^._seal_backing()
-            )
+            )._seal_backing()
             var payload_region = plan.partition(
                 Partition[_PayloadRegion](
                     geometry.payloads.count,
@@ -647,26 +644,20 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             )
             payload_pool = PreparedPayloadPool[Self.T].prepare(payload_region^)
             payloads = payload_pool._slots._unsafe_memory.try_clone()
-            subscribers = (
-                plan.partition(
-                    Partition[_SubscriberRegion](
-                        geometry.subscribers.count,
-                        geometry.subscribers.bytes,
-                        geometry.subscribers.alignment,
-                    )
+            subscribers = plan.partition(
+                Partition[_SubscriberRegion](
+                    geometry.subscribers.count,
+                    geometry.subscribers.bytes,
+                    geometry.subscribers.alignment,
                 )
-                ^._seal_backing()
-            )
-            links = (
-                plan.partition(
-                    Partition[_LinkRegion](
-                        geometry.links.count,
-                        geometry.links.bytes,
-                        geometry.links.alignment,
-                    )
+            )._seal_backing()
+            links = plan.partition(
+                Partition[_LinkRegion](
+                    geometry.links.count,
+                    geometry.links.bytes,
+                    geometry.links.alignment,
                 )
-                ^._seal_backing()
-            )
+            )._seal_backing()
             var operation_cells = plan.partition(
                 Partition[_OperationRegion](
                     geometry.operations.count,
@@ -707,26 +698,20 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                     geometry.shutdown_rows.alignment,
                 )
             )
-            shutdown_subscribers = (
-                plan.partition(
-                    Partition[_PreparedShutdownSubscribers](
-                        geometry.shutdown_subscribers.count,
-                        geometry.shutdown_subscribers.bytes,
-                        geometry.shutdown_subscribers.alignment,
-                    )
+            shutdown_subscribers = plan.partition(
+                Partition[_PreparedShutdownSubscribers](
+                    geometry.shutdown_subscribers.count,
+                    geometry.shutdown_subscribers.bytes,
+                    geometry.shutdown_subscribers.alignment,
                 )
-                ^._seal_backing()
-            )
-            shutdown_retired = (
-                plan.partition(
-                    Partition[_PreparedShutdownRetired](
-                        geometry.shutdown_retired.count,
-                        geometry.shutdown_retired.bytes,
-                        geometry.shutdown_retired.alignment,
-                    )
+            )._seal_backing()
+            shutdown_retired = plan.partition(
+                Partition[_PreparedShutdownRetired](
+                    geometry.shutdown_retired.count,
+                    geometry.shutdown_retired.bytes,
+                    geometry.shutdown_retired.alignment,
                 )
-                ^._seal_backing()
-            )
+            )._seal_backing()
         except error:
             raise PreparedPubSubError.memory(error^)
         var result: Self
@@ -892,7 +877,7 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                 var values = PreparedValues[Optional[PubSubValue[Self.T]]](
                     hub_memory, replay.count()
                 )
-                for index in range(replay.count()):
+                for _ in range(replay.count()):
                     values.append(None)
                 history = values^
             self._unsafe_payloads = payloads.try_clone()
@@ -983,13 +968,18 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         var hub = self._unsafe_hub._unsafe_mut_pointer()
         var lock = _HubGuard(hub, Pointer(to=self._unsafe_hub).as_imm())
         if hub[].closed or not hub[].current:
+            lock^.release()
             raise _error(PubSubError.shutdown)
+        var value: PayloadView[Self.T]
         try:
-            return PayloadView[Self.T](
+            value = PayloadView[Self.T](
                 unsafe_owner=hub[].current.value().try_clone()
             )
         except error:
+            lock^.release()
             raise PubSubError(PubSubError.memory_refused, error^)
+        lock^.release()
+        return value^
 
     def subscribe_current(
         self,
@@ -1024,7 +1014,14 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     def subscribe(self) raises PubSubError -> PreparedSubscription[Self.T]:
         var hub = self._unsafe_hub._unsafe_mut_pointer()
         var lock = _HubGuard(hub, Pointer(to=self._unsafe_hub).as_imm())
-        return self._unsafe_subscribe_locked(hub)
+        var subscription: PreparedSubscription[Self.T]
+        try:
+            subscription = self._unsafe_subscribe_locked(hub)
+        except error:
+            lock^.release()
+            raise error^
+        lock^.release()
+        return subscription^
 
     def _unsafe_subscribe_locked(
         self,
@@ -1314,7 +1311,9 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     def is_shutdown(self) -> Bool:
         var hub = self._unsafe_hub._unsafe_mut_pointer()
         var lock = _HubGuard(hub, Pointer(to=self._unsafe_hub).as_imm())
-        return hub[].closed
+        var closed = hub[].closed
+        lock^.release()
+        return closed
 
     def shutdown_native_now(
         self, mode: PubSubShutdown
@@ -1773,7 +1772,7 @@ struct PreparedPublication[T: Movable & Deinitable](
         try:
             candidate = PubSubValue[Self.T](published^.take())
         except rejected:
-            var writer, returned = rejected^
+            var _, returned = rejected^
             rejected_value = returned^
             failure = PubSubError(
                 PubSubError.memory_refused,
@@ -1959,70 +1958,53 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     ) raises MemoryError -> Self:
         _ = Self.storage_bytes(subscribers, recipients)
         var work = Self._work_layout()
-        var controls = (
-            plan.partition(
-                Partition[_ControlCells](
-                    1, size_of[_Control](), Self.storage_alignment()
-                )
+        var controls = plan.partition(
+            Partition[_ControlCells](
+                1, size_of[_Control](), Self.storage_alignment()
             )
-            ^._seal_backing()
-        )
-        var scratch = (
-            plan.partition(
-                Partition[_ScratchCells](
-                    Self._SCRATCH_CELLS_PER_PUBLICATION,
-                    work.size(),
-                    max(CACHE_LINE_ALIGNMENT, work.alignment()),
-                )
+        )._seal_backing()
+        var scratch = plan.partition(
+            Partition[_ScratchCells](
+                Self._SCRATCH_CELLS_PER_PUBLICATION,
+                work.size(),
+                max(CACHE_LINE_ALIGNMENT, work.alignment()),
             )
-            ^._seal_backing()
-        )
-        var retain_bytes = (
-            plan.partition(
-                Partition[_RetainBytes](
-                    Int(recipients > 0),
-                    max(
-                        1,
-                        _checked_mul(
-                            recipients, size_of[PubSubValue[Self.T]]()
-                        ),
+        )._seal_backing()
+        var retain_bytes = plan.partition(
+            Partition[_RetainBytes](
+                Int(recipients > 0),
+                max(
+                    1,
+                    _checked_mul(recipients, size_of[PubSubValue[Self.T]]()),
+                ),
+                max(CACHE_LINE_ALIGNMENT, align_of[PubSubValue[Self.T]]()),
+            )
+        )._seal_backing()
+        var preclaim_bytes = plan.partition(
+            Partition[_PreclaimBytes](
+                Int(recipients > 0),
+                max(
+                    1,
+                    _checked_mul(
+                        recipients, size_of[PreparedPayloadLink[Self.T]]()
                     ),
-                    max(CACHE_LINE_ALIGNMENT, align_of[PubSubValue[Self.T]]()),
-                )
+                ),
+                max(
+                    CACHE_LINE_ALIGNMENT,
+                    align_of[PreparedPayloadLink[Self.T]](),
+                ),
             )
-            ^._seal_backing()
-        )
-        var preclaim_bytes = (
-            plan.partition(
-                Partition[_PreclaimBytes](
-                    Int(recipients > 0),
-                    max(
-                        1,
-                        _checked_mul(
-                            recipients, size_of[PreparedPayloadLink[Self.T]]()
-                        ),
-                    ),
-                    max(
-                        CACHE_LINE_ALIGNMENT,
-                        align_of[PreparedPayloadLink[Self.T]](),
-                    ),
-                )
+        )._seal_backing()
+        var delivery_bytes = plan.partition(
+            Partition[_DeliveryBytes](
+                Int(subscribers > 0),
+                max(
+                    1,
+                    _checked_mul(subscribers, size_of[_Delivery[Self.T]]()),
+                ),
+                max(CACHE_LINE_ALIGNMENT, align_of[_Delivery[Self.T]]()),
             )
-            ^._seal_backing()
-        )
-        var delivery_bytes = (
-            plan.partition(
-                Partition[_DeliveryBytes](
-                    Int(subscribers > 0),
-                    max(
-                        1,
-                        _checked_mul(subscribers, size_of[_Delivery[Self.T]]()),
-                    ),
-                    max(CACHE_LINE_ALIGNMENT, align_of[_Delivery[Self.T]]()),
-                )
-            )
-            ^._seal_backing()
-        )
+        )._seal_backing()
         var retains = PreparedValues[PubSubValue[Self.T]](
             retain_bytes, recipients
         )

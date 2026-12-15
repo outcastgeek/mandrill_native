@@ -69,6 +69,77 @@ comptime ASGI_LIFESPAN_STARTUP_FAILED = UInt8(2)
 comptime ASGI_LIFESPAN_SHUTDOWN_COMPLETE = UInt8(3)
 comptime ASGI_LIFESPAN_SHUTDOWN_FAILED = UInt8(4)
 
+# Phase 0A: HTTP method bitmask bits for CAsgiRouteSpec
+comptime ASGI_METHOD_GET = UInt32(1 << 0)
+comptime ASGI_METHOD_HEAD = UInt32(1 << 1)
+comptime ASGI_METHOD_POST = UInt32(1 << 2)
+comptime ASGI_METHOD_PUT = UInt32(1 << 3)
+comptime ASGI_METHOD_DELETE = UInt32(1 << 4)
+comptime ASGI_METHOD_PATCH = UInt32(1 << 5)
+comptime ASGI_METHOD_OPTIONS = UInt32(1 << 6)
+comptime ASGI_METHOD_TRACE = UInt32(1 << 7)
+comptime ASGI_METHOD_CONNECT = UInt32(1 << 8)
+comptime ASGI_METHOD_ALL_STANDARD_MASK = UInt32((1 << 9) - 1)
+
+# Phase 0A: Route segment kinds
+comptime ASGI_ROUTE_SEG_LITERAL = UInt8(0)
+comptime ASGI_ROUTE_SEG_SEGMENT = UInt8(1)
+comptime ASGI_ROUTE_SEG_CAPTURE = UInt8(2)
+comptime ASGI_ROUTE_SEG_OPTIONAL_CAPTURE = UInt8(3)
+comptime ASGI_ROUTE_SEG_DEFAULT_CAPTURE = UInt8(4)
+comptime ASGI_ROUTE_SEG_CATCH_ALL = UInt8(5)
+
+# Phase 0A: Route scalar codecs
+comptime ASGI_ROUTE_SCALAR_STRING = UInt8(0)
+comptime ASGI_ROUTE_SCALAR_U64 = UInt8(1)
+comptime ASGI_ROUTE_SCALAR_I64 = UInt8(2)
+comptime ASGI_ROUTE_SCALAR_UUID = UInt8(3)
+comptime ASGI_ROUTE_SCALAR_NON_EMPTY = UInt8(4)
+comptime ASGI_ROUTE_SCALAR_ASCII_ALNUM = UInt8(5)
+
+# Phase 0A: Text units, field sources, cardinalities, input detail codes
+comptime ASGI_TEXT_UNIT_BYTES = UInt8(0)
+comptime ASGI_TEXT_UNIT_SCALARS = UInt8(1)
+
+comptime ASGI_FIELD_SOURCE_QUERY = UInt8(0)
+comptime ASGI_FIELD_SOURCE_HEADER = UInt8(1)
+comptime ASGI_FIELD_SOURCE_COOKIE = UInt8(2)
+
+comptime ASGI_FIELD_REQUIRED = UInt8(0)
+comptime ASGI_FIELD_OPTIONAL = UInt8(1)
+comptime ASGI_FIELD_MANY = UInt8(2)
+comptime ASGI_FIELD_NONEMPTY = UInt8(3)
+comptime ASGI_FIELD_FLAG = UInt8(4)
+
+comptime ASGI_INPUT_ERR_NONE = UInt8(0)
+comptime ASGI_INPUT_ERR_MISSING = UInt8(1)
+comptime ASGI_INPUT_ERR_DUPLICATE = UInt8(2)
+comptime ASGI_INPUT_ERR_INVALID = UInt8(3)
+comptime ASGI_INPUT_ERR_LIMIT = UInt8(4)
+comptime ASGI_INPUT_ERR_BODY_CLAIMED = UInt8(5)
+comptime ASGI_INPUT_ERR_FORM_POLICY_CONFLICT = UInt8(6)
+comptime ASGI_INPUT_ERR_MULTIPART = UInt8(7)
+comptime ASGI_INPUT_ERR_DISCONNECTED = UInt8(8)
+comptime ASGI_INPUT_ERR_MEMORY = UInt8(9)
+comptime ASGI_INPUT_ERR_CONFIG = UInt8(10)
+
+comptime ASGI_MULTIPART_EVT_NONE = UInt8(0)
+comptime ASGI_MULTIPART_EVT_PART_START = UInt8(1)
+comptime ASGI_MULTIPART_EVT_CHUNK = UInt8(2)
+comptime ASGI_MULTIPART_EVT_PART_END = UInt8(3)
+comptime ASGI_MULTIPART_EVT_EOF = UInt8(4)
+
+# Phase 0A: RFC 9110 conditional validator outcomes
+comptime ASGI_COND_PROCEED = UInt8(0)
+comptime ASGI_COND_NOT_MODIFIED = UInt8(1)
+comptime ASGI_COND_PRECONDITION_FAILED = UInt8(2)
+
+# Phase 0A: Cookie SameSite discriminators
+comptime ASGI_SAMESITE_UNSET = UInt8(0)
+comptime ASGI_SAMESITE_LAX = UInt8(1)
+comptime ASGI_SAMESITE_STRICT = UInt8(2)
+comptime ASGI_SAMESITE_NONE = UInt8(3)
+
 # C function pointer aliases (pointer-sized, thin C ABI)
 comptime CAsgiAllocFn = def(
     c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUntrackedOrigin]
@@ -120,7 +191,7 @@ struct CAsgiSlice(Copyable, ImplicitlyCopyable, Movable):
         return Self(c_size_t(Int(raw.unsafe_ptr())), c_size_t(len(raw)))
 
     @staticmethod
-    def from_span[origin: ImmOrigin](span: Span[UInt8, origin]) -> Self:
+    def from_span(span: Span[UInt8, _]) -> Self:
         if len(span) == 0:
             return Self.empty()
         return Self(c_size_t(Int(span.unsafe_ptr())), c_size_t(len(span)))
@@ -542,6 +613,243 @@ struct CSqlAwsLcAllocatorUsage(Copyable, ImplicitlyCopyable, Movable):
         )
 
 
+# ---------------------------------------------------------------------------
+# Phase 0A C-ABI structs mirroring `mpkgs/asgi/rust/src/abi.rs` 1-for-1
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct CAsgiRouteSegment(Copyable, ImplicitlyCopyable, Movable):
+    var kind: UInt8
+    var scalar_kind: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var pad2: UInt8
+    var pad3: UInt8
+    var pad4: UInt8
+    var pad5: UInt8
+    var text: CAsgiSlice
+    var pattern: CAsgiSlice
+    var default_val: CAsgiSlice
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(
+            ASGI_ROUTE_SEG_LITERAL,
+            ASGI_ROUTE_SCALAR_STRING,
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            CAsgiSlice.empty(),
+            CAsgiSlice.empty(),
+            CAsgiSlice.empty(),
+        )
+
+
+@fieldwise_init
+struct CAsgiRouteSpec(Copyable, ImplicitlyCopyable, Movable):
+    var route_id: UInt32
+    var method_mask: UInt32
+    var segments: c_size_t
+    var segment_count: c_size_t
+    var custom_methods: c_size_t
+    var custom_method_count: c_size_t
+    var name: CAsgiSlice
+    var authorization: CAsgiSlice
+    var allow_anonymous: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var pad2: UInt8
+    var pad3: UInt8
+    var pad4: UInt8
+    var pad5: UInt8
+    var pad6: UInt8
+
+
+@fieldwise_init
+struct CAsgiParamPair(Copyable, ImplicitlyCopyable, Movable):
+    var name: CAsgiSlice
+    var value: CAsgiSlice
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(CAsgiSlice.empty(), CAsgiSlice.empty())
+
+
+@fieldwise_init
+struct CAsgiFormPolicy(Copyable, ImplicitlyCopyable, Movable):
+    var max_body_bytes: c_size_t
+    var max_fields: c_size_t
+    var max_values_per_field: c_size_t
+    var max_value_len: c_size_t
+    var text_unit: UInt8
+    var reject_raw_semicolons: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var pad2: UInt8
+    var pad3: UInt8
+    var pad4: UInt8
+    var pad5: UInt8
+
+
+@fieldwise_init
+struct CAsgiMultipartPolicy(Copyable, ImplicitlyCopyable, Movable):
+    var max_body_bytes: c_size_t
+    var max_part_bytes: c_size_t
+    var max_header_bytes: c_size_t
+    var max_headers: c_size_t
+    var max_parts: c_size_t
+    var max_field_bytes: c_size_t
+    var memory_bytes: c_size_t
+
+
+@fieldwise_init
+struct CAsgiAccountedMultipartPolicy(Copyable, ImplicitlyCopyable, Movable):
+    var multipart: CAsgiMultipartPolicy
+    var max_fields: c_size_t
+    var max_values_per_field: c_size_t
+    var max_value_bytes: c_size_t
+    var file_memory_bytes: c_size_t
+
+
+@fieldwise_init
+struct CAsgiMultipartPartInfo(Copyable, ImplicitlyCopyable, Movable):
+    var has_name: UInt8
+    var has_file_name: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var pad2: UInt8
+    var pad3: UInt8
+    var pad4: UInt8
+    var pad5: UInt8
+    var name: CAsgiSlice
+    var file_name: CAsgiSlice
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            UInt8(0),
+            CAsgiSlice.empty(),
+            CAsgiSlice.empty(),
+        )
+
+
+@fieldwise_init
+struct CAsgiValidators(Copyable, ImplicitlyCopyable, Movable):
+    var exists: UInt8
+    var has_etag: UInt8
+    var has_last_modified: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var pad2: UInt8
+    var pad3: UInt8
+    var pad4: UInt8
+    var etag: CAsgiSlice
+    var last_modified_unix_secs: Int64
+
+
+@fieldwise_init
+struct CAsgiMediaOffer(Copyable, ImplicitlyCopyable, Movable):
+    var media: CAsgiSlice
+    var language: CAsgiSlice
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(CAsgiSlice.empty(), CAsgiSlice.empty())
+
+
+@fieldwise_init
+struct CAsgiCookieSpec(Copyable, ImplicitlyCopyable, Movable):
+    var name: CAsgiSlice
+    var value: CAsgiSlice
+    var path: CAsgiSlice
+    var domain: CAsgiSlice
+    var max_age_secs: Int64
+    var expires_unix_secs: Int64
+    var has_max_age: UInt8
+    var has_expires: UInt8
+    var secure: UInt8
+    var http_only: UInt8
+    var partitioned: UInt8
+    var same_site: UInt8
+    var is_deletion: UInt8
+    var pad: UInt8
+
+
+@fieldwise_init
+struct CAsgiProblemSpec(Copyable, ImplicitlyCopyable, Movable):
+    var status: UInt16
+    var has_detail: UInt8
+    var has_instance: UInt8
+    var pad: UInt32
+    var type_uri: CAsgiSlice
+    var title: CAsgiSlice
+    var detail: CAsgiSlice
+    var instance: CAsgiSlice
+
+
+@fieldwise_init
+struct CAsgiValidationErrorEntry(Copyable, ImplicitlyCopyable, Movable):
+    var field: CAsgiSlice
+    var message: CAsgiSlice
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(CAsgiSlice.empty(), CAsgiSlice.empty())
+
+
+@fieldwise_init
+struct CAsgiValidationProblemSpec(Copyable, ImplicitlyCopyable, Movable):
+    var status: UInt16
+    var pad0: UInt16
+    var pad1: UInt16
+    var pad2: UInt16
+    var title: CAsgiSlice
+    var entries: c_size_t
+    var entry_count: c_size_t
+
+
+@fieldwise_init
+struct CAsgiSsePolicy(Copyable, ImplicitlyCopyable, Movable):
+    var frame_bytes: c_size_t
+    var cursor_bytes: c_size_t
+
+
+@fieldwise_init
+struct CAsgiSseRecord(Copyable, ImplicitlyCopyable, Movable):
+    var has_event: UInt8
+    var has_id: UInt8
+    var has_retry: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var pad2: UInt8
+    var pad3: UInt8
+    var pad4: UInt8
+    var retry_ms: UInt64
+    var event: CAsgiSlice
+    var id: CAsgiSlice
+    var data: CAsgiSlice
+
+
+@fieldwise_init
+struct CAsgiFileRangeSpec(Copyable, ImplicitlyCopyable, Movable):
+    var path: CAsgiSlice
+    var content_type: CAsgiSlice
+    var headers: c_size_t
+    var header_count: c_size_t
+    var validators: c_size_t
+
+
 def assert_c_abi_layouts():
     """Compile-time C-ABI layout lock paired verbatim with `mpkgs/asgi/rust/src/abi.rs`.
     """
@@ -619,6 +927,60 @@ def assert_c_abi_layouts():
     comptime assert (
         align_of[CSqlAwsLcAllocatorUsage]() == align_of[c_size_t]()
     ), "CSqlAwsLcAllocatorUsage align drift"
+    comptime assert (
+        size_of[CAsgiRouteSegment]() == 8 + 6 * PTR
+    ), "CAsgiRouteSegment size drift"
+    comptime assert (
+        align_of[CAsgiRouteSegment]() == align_of[c_size_t]()
+    ), "CAsgiRouteSegment align drift"
+    comptime assert (
+        size_of[CAsgiRouteSpec]() == 16 + 8 * PTR
+    ), "CAsgiRouteSpec size drift"
+    comptime assert (
+        align_of[CAsgiRouteSpec]() == align_of[c_size_t]()
+    ), "CAsgiRouteSpec align drift"
+    comptime assert (
+        size_of[CAsgiParamPair]() == 4 * PTR
+    ), "CAsgiParamPair size drift"
+    comptime assert (
+        size_of[CAsgiFormPolicy]() == 8 + 4 * PTR
+    ), "CAsgiFormPolicy size drift"
+    comptime assert (
+        size_of[CAsgiMultipartPolicy]() == 7 * PTR
+    ), "CAsgiMultipartPolicy size drift"
+    comptime assert (
+        size_of[CAsgiAccountedMultipartPolicy]() == 11 * PTR
+    ), "CAsgiAccountedMultipartPolicy size drift"
+    comptime assert (
+        size_of[CAsgiMultipartPartInfo]() == 8 + 4 * PTR
+    ), "CAsgiMultipartPartInfo size drift"
+    comptime assert (
+        size_of[CAsgiValidators]() == 16 + 2 * PTR
+    ), "CAsgiValidators size drift"
+    comptime assert (
+        size_of[CAsgiMediaOffer]() == 4 * PTR
+    ), "CAsgiMediaOffer size drift"
+    comptime assert (
+        size_of[CAsgiCookieSpec]() == 24 + 8 * PTR
+    ), "CAsgiCookieSpec size drift"
+    comptime assert (
+        size_of[CAsgiProblemSpec]() == 8 + 8 * PTR
+    ), "CAsgiProblemSpec size drift"
+    comptime assert (
+        size_of[CAsgiValidationErrorEntry]() == 4 * PTR
+    ), "CAsgiValidationErrorEntry size drift"
+    comptime assert (
+        size_of[CAsgiValidationProblemSpec]() == 8 + 4 * PTR
+    ), "CAsgiValidationProblemSpec size drift"
+    comptime assert (
+        size_of[CAsgiSsePolicy]() == 2 * PTR
+    ), "CAsgiSsePolicy size drift"
+    comptime assert (
+        size_of[CAsgiSseRecord]() == 16 + 6 * PTR
+    ), "CAsgiSseRecord size drift"
+    comptime assert (
+        size_of[CAsgiFileRangeSpec]() == 7 * PTR
+    ), "CAsgiFileRangeSpec size drift"
 
 
 # ---------------------------------------------------------------------------
@@ -1100,4 +1462,446 @@ def ffi_sql_aws_lc_allocator_usage(
     assert_c_abi_layouts()
     return external_call["effect_sql_aws_lc_allocator_usage", Int32](
         Pointer(to=out_usage)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 0A FFI wrappers: Routing, Form/Field/Multipart, HTTP Extras
+# ---------------------------------------------------------------------------
+
+
+def ffi_route_table_new(enable_asgi_fallback: Bool) -> c_size_t:
+    assert_c_abi_layouts()
+    return external_call["asgi_route_table_new", c_size_t](
+        UInt8(1) if enable_asgi_fallback else UInt8(0)
+    )
+
+
+def ffi_route_table_add(table: c_size_t, spec: CAsgiRouteSpec) -> Int32:
+    assert_c_abi_layouts()
+    var sp = spec
+    return external_call["asgi_route_table_add", Int32](table, Pointer(to=sp))
+
+
+def ffi_route_table_count(table: c_size_t) -> c_size_t:
+    return external_call["asgi_route_table_count", c_size_t](table)
+
+
+def ffi_route_table_destroy(table: c_size_t):
+    external_call["asgi_route_table_destroy", NoneType](table)
+
+
+def ffi_extensions_set_route_table(
+    ext_list: c_size_t, table: c_size_t
+) -> Int32:
+    return external_call["asgi_extensions_set_route_table", Int32](
+        ext_list, table
+    )
+
+
+def ffi_route_build_path(
+    table: c_size_t,
+    route_id: UInt32,
+    params_ptr: c_size_t,
+    params_len: c_size_t,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+) -> Int32:
+    return external_call["asgi_route_build_path", Int32](
+        table,
+        route_id,
+        params_ptr,
+        params_len,
+        out_ptr,
+        out_cap,
+        Pointer(to=out_len),
+    )
+
+
+def ffi_invocation_path_capture(
+    inv: c_size_t,
+    name: CAsgiSlice,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+) -> Int32:
+    var n = name
+    return external_call["asgi_invocation_path_capture", Int32](
+        inv, Pointer(to=n), out_ptr, out_cap, Pointer(to=out_len)
+    )
+
+
+def ffi_form_prepared_storage_bytes(
+    policy: CAsgiFormPolicy, mut out_bytes: c_size_t
+) -> Int32:
+    assert_c_abi_layouts()
+    var p = policy
+    return external_call["asgi_form_prepared_storage_bytes", Int32](
+        Pointer(to=p), Pointer(to=out_bytes)
+    )
+
+
+def ffi_bridge_decode_url_encoded(
+    encoded: CAsgiSlice,
+    reject_raw_semicolons: Bool,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+    mut out_detail: UInt8,
+) -> Int32:
+    var enc = encoded
+    return external_call["asgi_bridge_decode_url_encoded", Int32](
+        Pointer(to=enc),
+        UInt8(1) if reject_raw_semicolons else UInt8(0),
+        out_ptr,
+        out_cap,
+        Pointer(to=out_len),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_extract_field(
+    inv: c_size_t,
+    source_code: UInt8,
+    cardinality_code: UInt8,
+    name: CAsgiSlice,
+    max_count: c_size_t,
+    max_len: c_size_t,
+    text_unit_code: UInt8,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+    mut out_present: UInt8,
+    mut out_detail: UInt8,
+) -> Int32:
+    var n = name
+    return external_call["asgi_bridge_extract_field", Int32](
+        inv,
+        source_code,
+        cardinality_code,
+        Pointer(to=n),
+        max_count,
+        max_len,
+        text_unit_code,
+        out_ptr,
+        out_cap,
+        Pointer(to=out_len),
+        Pointer(to=out_present),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_read_form(
+    inv: c_size_t,
+    policy: CAsgiFormPolicy,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+    mut out_detail: UInt8,
+) -> Int32:
+    var p = policy
+    return external_call["asgi_bridge_read_form", Int32](
+        inv,
+        Pointer(to=p),
+        out_ptr,
+        out_cap,
+        Pointer(to=out_len),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_read_accounted_multipart_fields(
+    inv: c_size_t,
+    policy: CAsgiAccountedMultipartPolicy,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+    mut out_detail: UInt8,
+) -> Int32:
+    var p = policy
+    return external_call["asgi_bridge_read_accounted_multipart_fields", Int32](
+        inv,
+        Pointer(to=p),
+        out_ptr,
+        out_cap,
+        Pointer(to=out_len),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_multipart_open(
+    inv: c_size_t,
+    policy: CAsgiMultipartPolicy,
+    mut out_status: Int32,
+    mut out_detail: UInt8,
+) -> c_size_t:
+    var p = policy
+    return external_call["asgi_bridge_multipart_open", c_size_t](
+        inv,
+        Pointer(to=p),
+        Pointer(to=out_status),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_multipart_poll_open(
+    reader: c_size_t, mut out_detail: UInt8
+) -> Int32:
+    return external_call["asgi_bridge_multipart_poll_open", Int32](
+        reader, Pointer(to=out_detail)
+    )
+
+
+def ffi_bridge_multipart_next_part(
+    reader: c_size_t,
+    mut out_has_part: UInt8,
+    mut out_info: CAsgiMultipartPartInfo,
+    mut out_detail: UInt8,
+) -> Int32:
+    return external_call["asgi_bridge_multipart_next_part", Int32](
+        reader,
+        Pointer(to=out_has_part),
+        Pointer(to=out_info),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_multipart_read_chunk(
+    reader: c_size_t,
+    mut out_has_chunk: UInt8,
+    mut out_chunk: CAsgiForeignBytes,
+    mut out_detail: UInt8,
+) -> Int32:
+    return external_call["asgi_bridge_multipart_read_chunk", Int32](
+        reader,
+        Pointer(to=out_has_chunk),
+        Pointer(to=out_chunk),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_multipart_finish_part(
+    reader: c_size_t, mut out_detail: UInt8
+) -> Int32:
+    return external_call["asgi_bridge_multipart_finish_part", Int32](
+        reader, Pointer(to=out_detail)
+    )
+
+
+def ffi_bridge_multipart_close(reader: c_size_t):
+    external_call["asgi_bridge_multipart_close", NoneType](reader)
+
+
+def ffi_bridge_evaluate_validators(
+    inv: c_size_t,
+    validators: CAsgiValidators,
+    mut out_outcome: UInt8,
+    out_etag_ptr: c_size_t,
+    out_etag_cap: c_size_t,
+    mut out_etag_len: c_size_t,
+    out_last_mod_ptr: c_size_t,
+    out_last_mod_cap: c_size_t,
+    mut out_last_mod_len: c_size_t,
+    mut out_detail: UInt8,
+) -> Int32:
+    var v = validators
+    return external_call["asgi_bridge_evaluate_validators", Int32](
+        inv,
+        Pointer(to=v),
+        Pointer(to=out_outcome),
+        out_etag_ptr,
+        out_etag_cap,
+        Pointer(to=out_etag_len),
+        out_last_mod_ptr,
+        out_last_mod_cap,
+        Pointer(to=out_last_mod_len),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_evaluate_validators_raw(
+    method: CAsgiSlice,
+    headers_ptr: c_size_t,
+    header_count: c_size_t,
+    validators: CAsgiValidators,
+    mut out_outcome: UInt8,
+    out_etag_ptr: c_size_t,
+    out_etag_cap: c_size_t,
+    mut out_etag_len: c_size_t,
+    out_last_mod_ptr: c_size_t,
+    out_last_mod_cap: c_size_t,
+    mut out_last_mod_len: c_size_t,
+    mut out_detail: UInt8,
+) -> Int32:
+    var m = method
+    var v = validators
+    return external_call["asgi_bridge_evaluate_validators_raw", Int32](
+        Pointer(to=m),
+        headers_ptr,
+        header_count,
+        Pointer(to=v),
+        Pointer(to=out_outcome),
+        out_etag_ptr,
+        out_etag_cap,
+        Pointer(to=out_etag_len),
+        out_last_mod_ptr,
+        out_last_mod_cap,
+        Pointer(to=out_last_mod_len),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_negotiate_accept(
+    inv: c_size_t,
+    offers_ptr: c_size_t,
+    offers_len: c_size_t,
+    mut out_matched: UInt8,
+    mut out_selected_idx: c_size_t,
+    mut out_detail: UInt8,
+) -> Int32:
+    return external_call["asgi_bridge_negotiate_accept", Int32](
+        inv,
+        offers_ptr,
+        offers_len,
+        Pointer(to=out_matched),
+        Pointer(to=out_selected_idx),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_negotiate_accept_headers(
+    headers_ptr: c_size_t,
+    header_count: c_size_t,
+    offers_ptr: c_size_t,
+    offers_len: c_size_t,
+    mut out_matched: UInt8,
+    mut out_selected_idx: c_size_t,
+    mut out_detail: UInt8,
+) -> Int32:
+    return external_call["asgi_bridge_negotiate_accept_headers", Int32](
+        headers_ptr,
+        header_count,
+        offers_ptr,
+        offers_len,
+        Pointer(to=out_matched),
+        Pointer(to=out_selected_idx),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_validate_media_type(
+    media: CAsgiSlice, mut out_detail: UInt8
+) -> Int32:
+    var m = media
+    return external_call["asgi_bridge_validate_media_type", Int32](
+        Pointer(to=m), Pointer(to=out_detail)
+    )
+
+
+def ffi_bridge_format_cookie(
+    spec: CAsgiCookieSpec,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+) -> Int32:
+    assert_c_abi_layouts()
+    var s = spec
+    return external_call["asgi_bridge_format_cookie", Int32](
+        Pointer(to=s), out_ptr, out_cap, Pointer(to=out_len)
+    )
+
+
+def ffi_bridge_render_problem(
+    spec: CAsgiProblemSpec,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+) -> Int32:
+    assert_c_abi_layouts()
+    var s = spec
+    return external_call["asgi_bridge_render_problem", Int32](
+        Pointer(to=s), out_ptr, out_cap, Pointer(to=out_len)
+    )
+
+
+def ffi_bridge_render_validation_problem(
+    spec: CAsgiValidationProblemSpec,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+) -> Int32:
+    assert_c_abi_layouts()
+    var s = spec
+    return external_call["asgi_bridge_render_validation_problem", Int32](
+        Pointer(to=s), out_ptr, out_cap, Pointer(to=out_len)
+    )
+
+
+def ffi_bridge_send_file_range(
+    inv: c_size_t, spec: CAsgiFileRangeSpec
+) -> Int32:
+    var s = spec
+    return external_call["asgi_bridge_send_file_range", Int32](
+        inv, Pointer(to=s)
+    )
+
+
+def ffi_bridge_sse_cursor(
+    inv: c_size_t,
+    policy: CAsgiSsePolicy,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+    mut out_present: UInt8,
+    mut out_detail: UInt8,
+) -> Int32:
+    var p = policy
+    return external_call["asgi_bridge_sse_cursor", Int32](
+        inv,
+        Pointer(to=p),
+        out_ptr,
+        out_cap,
+        Pointer(to=out_len),
+        Pointer(to=out_present),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_encode_sse_record(
+    record: CAsgiSseRecord,
+    policy: CAsgiSsePolicy,
+    out_ptr: c_size_t,
+    out_cap: c_size_t,
+    mut out_len: c_size_t,
+    mut out_detail: UInt8,
+) -> Int32:
+    assert_c_abi_layouts()
+    var r = record
+    var p = policy
+    return external_call["asgi_bridge_encode_sse_record", Int32](
+        Pointer(to=r),
+        Pointer(to=p),
+        out_ptr,
+        out_cap,
+        Pointer(to=out_len),
+        Pointer(to=out_detail),
+    )
+
+
+def ffi_bridge_send_http_sse(
+    inv: c_size_t,
+    record: CAsgiSseRecord,
+    policy: CAsgiSsePolicy,
+    more_body: Bool,
+    mut out_detail: UInt8,
+) -> Int32:
+    var r = record
+    var p = policy
+    return external_call["asgi_bridge_send_http_sse", Int32](
+        inv,
+        Pointer(to=r),
+        Pointer(to=p),
+        UInt8(1) if more_body else UInt8(0),
+        Pointer(to=out_detail),
     )

@@ -109,7 +109,7 @@ struct _Pull[T: Movable & Deinitable](PendingOperation):
             return None
         self.operation = None
         try:
-            var value = result.take()^.take()
+            var value = result.take().take()
             context._preserve_terminal_success = True
             return Outcome[Self.A, Self.E].success(Self.A.one(value^))
         except reason:
@@ -226,7 +226,7 @@ def _pull[
 
     var result = capture.cursor.with_value(next)
     if result:
-        return result.take()^.take()
+        return result.take().take()
     return _Pull[A](
         None,
         None,
@@ -261,8 +261,10 @@ def _cursor[
 ) -> _Cursor[A]:
     var initial, subscription = snapshot^
     return _Cursor[A](
-        admission._unsafe_mut_pointer()[].state.take()
-        ^.initialize(_State[A](initial^, subscription^)).share()
+        admission._unsafe_mut_pointer()[]
+        .state.take()
+        .initialize(_State[A](initial^, subscription^))
+        .share()
     )
 
 

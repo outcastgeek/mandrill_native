@@ -291,7 +291,7 @@ struct _EffectRace[
         else:
             selected = self.right_outcome.take()
             loser = self.left_outcome.take()
-        var include_primary = False
+        var include_primary: Bool
         if initial or index == 1:
             include_primary = self.witness.value().left_lost.load() != 0
         else:

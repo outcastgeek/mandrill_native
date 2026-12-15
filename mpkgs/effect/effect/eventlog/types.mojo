@@ -283,10 +283,10 @@ struct AppendDecision(Movable, UnsafeAuditedCapture):
         self.actual = JournalCursor(0)
         if value.isa[_DecisionEntry[1]]():
             self.kind = Self.Committed
-            self.entry = value^.unwrap[_DecisionEntry[1]]()^.take()
+            self.entry = value^.unwrap[_DecisionEntry[1]]().take()
         elif value.isa[_DecisionEntry[2]]():
             self.kind = Self.Duplicate
-            self.entry = value^.unwrap[_DecisionEntry[2]]()^.take()
+            self.entry = value^.unwrap[_DecisionEntry[2]]().take()
         elif value.isa[_DecisionTag[3]]():
             self.kind = Self.ConflictingEventId
         elif value.isa[_DecisionTag[4]]():
@@ -332,7 +332,7 @@ struct EventInspection(Movable, UnsafeAuditedCapture):
         self.entry = None
         if value.isa[_DecisionEntry[1]]():
             self.kind = Self.Present
-            self.entry = value^.unwrap[_DecisionEntry[1]]()^.take()
+            self.entry = value^.unwrap[_DecisionEntry[1]]().take()
         elif value.isa[_DecisionTag[2]]():
             self.kind = Self.Compacted
         else:

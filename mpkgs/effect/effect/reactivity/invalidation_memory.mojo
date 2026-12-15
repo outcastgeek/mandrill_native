@@ -386,16 +386,13 @@ struct InvalidationMemory(Movable, UnsafeAuditedCapture):
             batch_pool = prepare_invalidation_batches(plan, batches, width)
             pending_pool = prepare_invalidation_batches(plan, pending, width)
             var update_layout = PreparedInvalidationRegistry.update_layout()
-            updates = (
-                plan.partition(
-                    Partition[_Updates](
-                        _checked_mul(pending, width),
-                        update_layout.size(),
-                        max(CACHE_LINE_ALIGNMENT, update_layout.alignment()),
-                    )
+            updates = plan.partition(
+                Partition[_Updates](
+                    _checked_mul(pending, width),
+                    update_layout.size(),
+                    max(CACHE_LINE_ALIGNMENT, update_layout.alignment()),
                 )
-                ^._seal_backing()
-            )
+            )._seal_backing()
             var queue_bytes = SemaphoreMemory.queue_storage_bytes(waiters)
             var state_layout = SemaphoreMemory.instance_layout()
             order_rows = plan.partition(
@@ -405,10 +402,9 @@ struct InvalidationMemory(Movable, UnsafeAuditedCapture):
                     max(CACHE_LINE_ALIGNMENT, state_layout.alignment()),
                 )
             )
-            order_queues = (
-                plan.partition(Partition[_OrderQueues](instances, queue_bytes))
-                ^._seal_backing()
-            )
+            order_queues = plan.partition(
+                Partition[_OrderQueues](instances, queue_bytes)
+            )._seal_backing()
         except error:
             raise InvalidationError.from_memory(error^)
         var order: SemaphoreMemory

@@ -34,12 +34,13 @@ pub mod memory;
 pub mod prometheus_host;
 
 use crate::abi::{
-    WebBoundAddr, WebCapacities, WebDemand, WebMemoryReport, WebProcessDiagnostics,
-    WebPrometheusConfig, WebSecurityConfig, WebSegmentBudget, WebSqlSyncObservation, WebStatus,
+    WebBoundAddr, WebCapacities, WebCspDirective, WebDemand, WebMemoryReport,
+    WebProcessDiagnostics, WebPrometheusConfig, WebSecurityConfig, WebSegmentBudget,
+    WebSqlSyncObservation, WebStatus,
 };
 use crate::demand::{compute_web_demand, validate_web_budget};
 use crate::diagnostics::DiagExecutionStorage;
-use crate::hook::{ParsedWebSecurityConfig, WebAsgiHook};
+use crate::hook::{ParsedWebSecurityConfig, WebAsgiHook, parse_csp_directives};
 use crate::memory::{REGION_WEB_HOST_EXT, prepare_web_segment, snapshot_web_memory};
 use asgi_server::extension_hooks::AsgiExtensionList;
 use effect::memory::{MemoryError, PreparedMemory};
@@ -166,6 +167,22 @@ impl WebRuntimeHandle {
 /// Public Rust helper attaching `WebAsgiHook` directly onto an `AsgiExtensionList`.
 pub fn install_web_asgi_hook(config: ParsedWebSecurityConfig, list: &mut AsgiExtensionList) {
     list.push(Arc::new(WebAsgiHook::new(config)));
+}
+
+/// Public Rust helper attaching `WebAsgiHook` backed by `runtime`'s `Region[WebSegment]`
+/// (required when `config.auth_admission` is enabled to provision `PreparedProviderAdmission`).
+///
+/// # Errors
+/// Returns `WebStatus::Configuration` if `config.auth_admission` exceeds `runtime`'s capacities
+/// or `WebStatus::Memory*` if `Region[WebSegment]` lacks space.
+pub fn install_web_asgi_hook_with_runtime(
+    runtime: &WebRuntimeHandle,
+    config: ParsedWebSecurityConfig,
+    list: &mut AsgiExtensionList,
+) -> Result<(), WebStatus> {
+    let hook = WebAsgiHook::with_runtime(runtime, config)?;
+    list.push(Arc::new(hook));
+    Ok(())
 }
 
 const unsafe fn write_status(out_status: *mut i32, st: WebStatus) {
@@ -317,6 +334,10 @@ pub unsafe extern "C" fn effect_web_runtime_destroy(handle: *mut WebRuntimeHandl
 
 /// Install `WebAsgiHook` onto a live `AsgiExtensionList` (`AsgiExtensions.raw_handle()`).
 ///
+/// Requires `config.auth_admission.auth_max_in_flight == 0`; when security-stage admission
+/// bounding is enabled, use `effect_web_install_asgi_hook_with_runtime` so
+/// `PreparedProviderAdmission` is provisioned strictly inside consumer's `Region[WebSegment]`.
+///
 /// # Safety
 /// `extensions_ptr` must be a valid `*mut AsgiExtensionList` and `config` must be valid for the call.
 #[unsafe(no_mangle)]
@@ -333,10 +354,84 @@ pub unsafe extern "C" fn effect_web_install_asgi_hook(
             Ok(p) => p,
             Err(st) => return Ok(st.as_i32()),
         };
+        if parsed.auth_admission.is_some() {
+            return Ok(WebStatus::Configuration.as_i32());
+        }
         // SAFETY: caller passed a live `AsgiExtensionList` from `AsgiExtensions.raw_handle()`.
         let list = unsafe { &mut *extensions_ptr.cast::<AsgiExtensionList>() };
         install_web_asgi_hook(parsed, list);
         Ok(WebStatus::Ok.as_i32())
+    })
+    .unwrap_or_else(|| WebStatus::Defect.as_i32())
+}
+
+/// Install `WebAsgiHook` backed by `runtime`'s `Region[WebSegment]` onto a live `AsgiExtensionList`.
+///
+/// Provisions `PreparedProviderAdmission` (and optional bounded `PreparedSemaphore` waiter queue)
+/// inside `web.host_ext` when `config.auth_admission` is enabled.
+///
+/// # Safety
+/// `runtime` must be a valid live `WebRuntimeHandle`, `extensions_ptr` a valid
+/// `*mut AsgiExtensionList`, and `config` (including all referenced slices) valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_web_install_asgi_hook_with_runtime(
+    runtime: *const WebRuntimeHandle,
+    extensions_ptr: *mut c_void,
+    config: *const WebSecurityConfig,
+) -> i32 {
+    catch_ffi(|| {
+        if extensions_ptr.is_null() || config.is_null() {
+            return Ok(WebStatus::Invalid.as_i32());
+        }
+        // SAFETY: validated live regional `WebRuntimeHandle` pointer.
+        let Some(rt) = (unsafe { regional_as_ref::<WebRuntimeHandle>(runtime.cast()) }) else {
+            return Ok(WebStatus::Invalid.as_i32());
+        };
+        // SAFETY: caller guarantees `config` and its slice pointers are valid during registration.
+        let parsed = match unsafe { ParsedWebSecurityConfig::from_abi(&*config) } {
+            Ok(p) => p,
+            Err(st) => return Ok(st.as_i32()),
+        };
+        // SAFETY: caller passed a live `AsgiExtensionList` from `AsgiExtensions.raw_handle()`.
+        let list = unsafe { &mut *extensions_ptr.cast::<AsgiExtensionList>() };
+        match install_web_asgi_hook_with_runtime(rt, parsed, list) {
+            Ok(()) => Ok(WebStatus::Ok.as_i32()),
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| WebStatus::Defect.as_i32())
+}
+
+/// Query exact rendered CSP header bytes via untouched `Csp::prepared_header_bytes(nonce_bytes)`
+/// for sizing `PreparedEndpointBytePools` response-header buffers (`0` silent clamps).
+///
+/// # Safety
+/// When `directive_count > 0`, `directives` and nested source slices must be readable for this call;
+/// `out_bytes` must be a valid writable non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_web_csp_prepared_header_bytes(
+    directives: *const WebCspDirective,
+    directive_count: usize,
+    nonce_bytes: usize,
+    out_bytes: *mut usize,
+) -> i32 {
+    catch_ffi(|| {
+        if out_bytes.is_null() {
+            return Ok(WebStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `directives` and nested source slices are valid during this call.
+        let csp = match unsafe { parse_csp_directives(directives, directive_count) } {
+            Ok(c) => c,
+            Err(st) => return Ok(st.as_i32()),
+        };
+        match csp.prepared_header_bytes(nonce_bytes) {
+            Ok(bytes) => {
+                // SAFETY: caller supplied writable `out_bytes`.
+                unsafe { out_bytes.write(bytes.get()) };
+                Ok(WebStatus::Ok.as_i32())
+            }
+            Err(err) => Ok(WebStatus::from_web_error(&err).as_i32()),
+        }
     })
     .unwrap_or_else(|| WebStatus::Defect.as_i32())
 }
@@ -966,6 +1061,8 @@ mod tests {
             prometheus_enabled: 1,
             pad0: [0; 3],
             reserved_flags: 0,
+            auth_max_in_flight: 0,
+            auth_queue_limit: 0,
         }
     }
 
@@ -2189,6 +2286,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "prometheus"), allow(clippy::unnecessary_wraps))]
     fn test_zero_silent_clamps_in_hook_and_prometheus() -> TestResult {
         let override_methods = [MojoSlice::from_bytes(b"PATCH")];
         let empty_field_cfg = WebSecurityConfig {
@@ -2306,6 +2404,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "prometheus"), allow(clippy::unnecessary_wraps))]
     fn test_exact_floor_ffi_regional_handles_and_zero_leak() -> TestResult {
         let mut cap = test_prom_capacities(4, 32 * 1024, 32, 64);
         cap.method_override_form_bytes = 4096;
@@ -2559,6 +2658,696 @@ mod tests {
         assert!(unwound.is_err());
         assert_eq!(web_alloc.active_bytes.load(Ordering::Acquire), 0);
         assert_eq!(tokio_alloc.active_bytes.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    fn build_nonced_csp_directives() -> ([WebCspSource; 1], [WebCspSource; 2], [WebCspDirective; 2])
+    {
+        let self_src = WebCspSource {
+            value: MojoSlice::empty(),
+            kind: CSP_SRC_SELF,
+            pad0: [0; 7],
+        };
+        let nonce_src = WebCspSource {
+            value: MojoSlice::empty(),
+            kind: CSP_SRC_NONCE,
+            pad0: [0; 7],
+        };
+        let default_srcs = [self_src];
+        let script_srcs = [self_src, nonce_src];
+        let dirs = [
+            WebCspDirective {
+                sources: core::ptr::null(),
+                source_count: default_srcs.len(),
+                directive_id: CSP_DIR_DEFAULT_SRC,
+                pad0: [0; 7],
+            },
+            WebCspDirective {
+                sources: core::ptr::null(),
+                source_count: script_srcs.len(),
+                directive_id: CSP_DIR_SCRIPT_SRC,
+                pad0: [0; 7],
+            },
+        ];
+        (default_srcs, script_srcs, dirs)
+    }
+
+    fn start_test_host_and_bound(
+        asgi_rt: &AsgiRustRuntime,
+        asgi_cap: AsgiHostCapacities,
+        ext_list: &AsgiExtensionList,
+    ) -> TestResult<(AsgiRustHost, SocketAddr)> {
+        let app_vtable = AsgiAppVTable {
+            app_ctx: core::ptr::null_mut(),
+            start: dummy_start,
+            poll: dummy_poll,
+            cancel: dummy_cancel,
+            destroy: dummy_destroy,
+            fast_sync: Some(test_fast_sync_handler),
+        };
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let host = AsgiRustHost::start(
+            asgi_rt,
+            asgi_cap,
+            app_vtable,
+            bind_addr,
+            Arc::from([]),
+            ext_list,
+            core::ptr::null_mut(),
+            noop_wake,
+        )
+        .map_err(|st| format!("AsgiRustHost::start failed: {st:?}"))?;
+        let mut bound_abi = AsgiBoundAddr::default();
+        loop {
+            let st = host.poll_ready(&mut bound_abi);
+            if st == AsgiStatus::Ok {
+                break;
+            }
+            assert_eq!(st, AsgiStatus::Pending);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ip_slice = bound_abi
+            .ip_bytes
+            .get(..bound_abi.ip_len)
+            .ok_or("invalid bound ip_len")?;
+        let bound = SocketAddr::new(
+            core::str::from_utf8(ip_slice)?.parse::<IpAddr>()?,
+            bound_abi.port,
+        );
+        Ok((host, bound))
+    }
+
+    fn shutdown_test_host(host: AsgiRustHost) {
+        host.request_shutdown();
+        while host.poll_shutdown(core::ptr::null_mut(), noop_wake) == AsgiStatus::Pending {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(host);
+    }
+
+    fn create_exact_floor_web_runtime(
+        alloc_state: &Arc<TrackedAlloc>,
+        cap: WebCapacities,
+    ) -> TestResult<WebRuntimeHandle> {
+        let demand = compute_web_demand(&cap)?;
+        let budget = WebSegmentBudget {
+            total_segment_bytes: demand.min_total_segment_bytes,
+            alignment: demand.required_alignment,
+            host_ext_bytes: demand.min_host_ext_bytes,
+            prometheus_out_bytes: demand.min_prometheus_out_bytes,
+        };
+        WebRuntimeHandle::create(make_vtable(alloc_state), cap, budget)
+            .map_err(|st| format!("WebRuntimeHandle::create failed: {st:?}").into())
+    }
+
+    fn verify_exact_floor_auth_admission_runtime_ffi(
+        queued_cap: WebCapacities,
+        queued_demand: WebDemand,
+    ) {
+        use crate::abi::WebAuthAdmissionConfig;
+
+        let alloc = Arc::new(TrackedAlloc {
+            active_bytes: AtomicUsize::new(0),
+            limit_bytes: queued_demand.min_total_segment_bytes + 4096,
+            drops: AtomicUsize::new(0),
+        });
+        let budget = WebSegmentBudget {
+            total_segment_bytes: queued_demand.min_total_segment_bytes,
+            alignment: queued_demand.required_alignment,
+            host_ext_bytes: queued_demand.min_host_ext_bytes,
+            prometheus_out_bytes: queued_demand.min_prometheus_out_bytes,
+        };
+        let vtable = make_vtable(&alloc);
+        let mut status: i32 = -1;
+        let rt_guard = effect::effect_drop_guard! {
+            value: unsafe {
+                effect_web_runtime_create(
+                    &raw const vtable,
+                    &raw const queued_cap,
+                    &raw const budget,
+                    &raw mut status,
+                )
+            },
+            cleanup: |ptr: *mut WebRuntimeHandle| {
+                unsafe { effect_web_runtime_destroy(ptr) };
+            },
+        };
+        assert_eq!(status, WebStatus::Ok.as_i32());
+
+        let mut ext_list = AsgiExtensionList::new();
+        let adm_sec_cfg = WebSecurityConfig {
+            auth_admission: WebAuthAdmissionConfig {
+                auth_max_in_flight: 4,
+                auth_queue_limit: 2,
+            },
+            ..WebSecurityConfig::default()
+        };
+        assert_eq!(
+            unsafe {
+                effect_web_install_asgi_hook(
+                    core::ptr::from_mut(&mut ext_list).cast::<c_void>(),
+                    &raw const adm_sec_cfg,
+                )
+            },
+            WebStatus::Configuration.as_i32()
+        );
+        assert_eq!(
+            unsafe {
+                effect_web_install_asgi_hook_with_runtime(
+                    *rt_guard,
+                    core::ptr::from_mut(&mut ext_list).cast::<c_void>(),
+                    &raw const adm_sec_cfg,
+                )
+            },
+            WebStatus::Ok.as_i32()
+        );
+
+        drop(ext_list);
+        drop(rt_guard);
+        assert_eq!(alloc.active_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_web_demand_exports_hook_csp_method_override_and_auth_admission() -> TestResult {
+        use asgi_server::extension_hooks::{AsgiBridgeEnv, AsgiBridgeError};
+        use effect_server_web::application::Web;
+
+        let expected_hook = Web::<(), AsgiBridgeError, AsgiBridgeEnv>::prepared_hook_demand()?;
+        let base_cap = WebCapacities {
+            method_override_form_bytes: 2048,
+            method_override_form_fields: 8,
+            max_csp_header_bytes: 192,
+            max_concurrent_requests: 16,
+            diagnostics_concurrency: 1,
+            ..WebCapacities::default()
+        };
+        let base_demand = compute_web_demand(&base_cap)?;
+        assert_eq!(
+            base_demand.hook_startup_recipe_frames,
+            expected_hook.startup_recipe_frames
+        );
+        assert_eq!(
+            base_demand.hook_per_request_recipe_frames,
+            expected_hook.per_request_recipe_frames
+        );
+        assert_eq!(
+            base_demand.hook_recipe_frame_bytes,
+            expected_hook.recipe_frame_layout.size()
+        );
+        assert_eq!(
+            base_demand.hook_recipe_frame_align,
+            expected_hook.recipe_frame_layout.align()
+        );
+        assert_eq!(
+            base_demand.hook_work_frame_bytes,
+            expected_hook.work_frame_layout.size()
+        );
+        assert_eq!(
+            base_demand.hook_work_frame_align,
+            expected_hook.work_frame_layout.align()
+        );
+        assert!(base_demand.method_override_form_bytes > 0);
+        assert_eq!(base_demand.csp_response_header_bytes, 192);
+        assert!(base_demand.csp_response_header_pool_bytes > 16 * 192);
+        assert_eq!(base_demand.auth_admission_bytes, 0);
+
+        let admitted_cap = WebCapacities {
+            auth_max_in_flight: 4,
+            auth_queue_limit: 0,
+            ..base_cap
+        };
+        let admitted_demand = compute_web_demand(&admitted_cap)?;
+        assert!(admitted_demand.auth_admission_bytes > 0);
+        assert!(admitted_demand.min_host_ext_bytes > base_demand.min_host_ext_bytes);
+
+        let queued_cap = WebCapacities {
+            auth_max_in_flight: 4,
+            auth_queue_limit: 2,
+            ..base_cap
+        };
+        let mut queued_demand = WebDemand::default();
+        assert_eq!(
+            unsafe { effect_web_query_demand(&raw const queued_cap, &raw mut queued_demand) },
+            WebStatus::Ok.as_i32()
+        );
+        assert!(queued_demand.auth_admission_bytes > admitted_demand.auth_admission_bytes);
+        assert!(queued_demand.min_host_ext_bytes > admitted_demand.min_host_ext_bytes);
+
+        let bad_queue_cap = WebCapacities {
+            auth_max_in_flight: 0,
+            auth_queue_limit: 2,
+            ..WebCapacities::default()
+        };
+        assert!(matches!(
+            compute_web_demand(&bad_queue_cap),
+            Err(MemoryError::InvalidLayout)
+        ));
+        let bad_csp_cap = WebCapacities {
+            max_csp_header_bytes: 128,
+            max_concurrent_requests: 0,
+            ..WebCapacities::default()
+        };
+        assert!(matches!(
+            compute_web_demand(&bad_csp_cap),
+            Err(MemoryError::InvalidLayout)
+        ));
+
+        verify_exact_floor_auth_admission_runtime_ffi(queued_cap, queued_demand);
+        Ok(())
+    }
+
+    type HttpWireResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+    fn run_prepared_csp_wire_probe(
+        rt: &tokio::runtime::Runtime,
+        alloc_state: &Arc<TrackedAlloc>,
+        asgi_cap: AsgiHostCapacities,
+        sec_cfg: &WebSecurityConfig,
+        response_header_bytes: usize,
+        raw_req: &[u8],
+    ) -> TestResult<HttpWireResponse> {
+        use asgi_server::extension_hooks::EndpointBytePoolConfig;
+
+        let asgi_rt = create_test_asgi_runtime(alloc_state, &asgi_cap)?;
+        #[cfg(feature = "otel")]
+        let otel_web_rt = create_exact_floor_web_runtime(alloc_state, WebCapacities::default())?;
+        let mut ext_list = AsgiExtensionList::new();
+        #[cfg(feature = "otel")]
+        crate::hook::ensure_otel_backend(otel_web_rt.memory(), &mut ext_list)?;
+        ext_list.set_endpoint_byte_pools(EndpointBytePoolConfig {
+            response_header_buffers: 8,
+            response_header_bytes,
+            ..EndpointBytePoolConfig::default()
+        });
+        assert_eq!(
+            unsafe {
+                effect_web_install_asgi_hook(
+                    core::ptr::from_mut(&mut ext_list).cast::<c_void>(),
+                    sec_cfg,
+                )
+            },
+            WebStatus::Ok.as_i32()
+        );
+        let (host, bound) = start_test_host_and_bound(&asgi_rt, asgi_cap, &ext_list)?;
+        let response = rt.block_on(raw_http_request(bound, raw_req))?;
+        shutdown_test_host(host);
+        drop(ext_list);
+        drop(asgi_rt);
+        #[cfg(feature = "otel")]
+        drop(otel_web_rt);
+        Ok(response)
+    }
+
+    fn verify_csp_sizing_and_pool_validation(
+        dirs: &[WebCspDirective],
+        sec_cfg: &WebSecurityConfig,
+    ) -> TestResult<usize> {
+        use crate::abi::WEB_HEX_NONCE_BYTES;
+        use asgi_server::extension_hooks::EndpointBytePoolConfig;
+
+        let mut exact_csp_bytes: usize = 0;
+        assert_eq!(
+            unsafe {
+                effect_web_csp_prepared_header_bytes(
+                    dirs.as_ptr(),
+                    dirs.len(),
+                    WEB_HEX_NONCE_BYTES,
+                    &raw mut exact_csp_bytes,
+                )
+            },
+            WebStatus::Ok.as_i32()
+        );
+        let expected_len =
+            "default-src 'self'; script-src 'self' 'nonce-'".len() + WEB_HEX_NONCE_BYTES;
+        assert_eq!(exact_csp_bytes, expected_len);
+
+        let mut bad_bytes: usize = 0;
+        assert_eq!(
+            unsafe {
+                effect_web_csp_prepared_header_bytes(
+                    dirs.as_ptr(),
+                    dirs.len(),
+                    0,
+                    &raw mut bad_bytes,
+                )
+            },
+            WebStatus::Configuration.as_i32()
+        );
+
+        let parsed = unsafe { ParsedWebSecurityConfig::from_abi(sec_cfg) }
+            .map_err(|st| format!("from_abi failed: {st:?}"))?;
+        assert_eq!(parsed.csp_prepared_header_bytes()?, exact_csp_bytes);
+
+        parsed.validate_endpoint_byte_pools(None)?;
+        parsed.validate_endpoint_byte_pools(Some(EndpointBytePoolConfig {
+            response_header_buffers: 8,
+            response_header_bytes: exact_csp_bytes,
+            ..EndpointBytePoolConfig::default()
+        }))?;
+        assert!(matches!(
+            parsed.validate_endpoint_byte_pools(Some(EndpointBytePoolConfig {
+                response_header_buffers: 8,
+                response_header_bytes: exact_csp_bytes - 1,
+                ..EndpointBytePoolConfig::default()
+            })),
+            Err(effect_server_web::WebError::Memory(
+                MemoryError::ValueTooLarge { .. }
+            ))
+        ));
+        assert!(matches!(
+            parsed.validate_endpoint_byte_pools(Some(EndpointBytePoolConfig {
+                response_header_buffers: 8,
+                response_header_bytes: 0,
+                ..EndpointBytePoolConfig::default()
+            })),
+            Err(effect_server_web::WebError::Configuration(_))
+        ));
+        Ok(exact_csp_bytes)
+    }
+
+    #[test]
+    fn test_prepared_csp_header_zero_heap_and_undersized_503() -> TestResult {
+        let (default_srcs, script_srcs, mut dirs) = build_nonced_csp_directives();
+        if let Some(d0) = dirs.get_mut(0) {
+            d0.sources = default_srcs.as_ptr();
+        }
+        if let Some(d1) = dirs.get_mut(1) {
+            d1.sources = script_srcs.as_ptr();
+        }
+        let sec_cfg = WebSecurityConfig {
+            nonce_enabled: 1,
+            csp_enabled: 1,
+            csp_directives: dirs.as_ptr(),
+            csp_directive_count: dirs.len(),
+            ..WebSecurityConfig::default()
+        };
+        let exact_csp_bytes = verify_csp_sizing_and_pool_validation(&dirs, &sec_cfg)?;
+
+        let alloc_state = Arc::new(TrackedAlloc {
+            active_bytes: AtomicUsize::new(0),
+            limit_bytes: 64 * 1024 * 1024,
+            drops: AtomicUsize::new(0),
+        });
+        let asgi_cap = test_asgi_capacities();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let (st_ok, hdrs_ok, body_ok) = run_prepared_csp_wire_probe(
+            &rt,
+            &alloc_state,
+            asgi_cap,
+            &sec_cfg,
+            exact_csp_bytes,
+            b"GET /prepared-csp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )?;
+        assert_eq!(st_ok, 200);
+        let nonce = extract_nonce_from_body(&String::from_utf8(body_ok)?)?;
+        let csp = hdrs_ok
+            .iter()
+            .find(|(k, _)| k == "content-security-policy")
+            .map(|(_, v)| v.clone())
+            .ok_or("missing content-security-policy")?;
+        assert_eq!(csp.len(), exact_csp_bytes);
+        assert!(csp.contains(&format!("'nonce-{nonce}'")));
+
+        let (st_503, hdrs_503, _) = run_prepared_csp_wire_probe(
+            &rt,
+            &alloc_state,
+            asgi_cap,
+            &sec_cfg,
+            exact_csp_bytes - 1,
+            b"GET /undersized-csp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )?;
+        assert_eq!(st_503, 503);
+        assert!(
+            hdrs_503
+                .iter()
+                .any(|(k, v)| k == "cache-control" && v == "no-store")
+        );
+
+        assert_eq!(alloc_state.active_bytes.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    fn build_admitted_security_config(
+        auth_max_in_flight: u32,
+        auth_queue_limit: u32,
+        hold_path: &'static str,
+        with_authz_csrf: bool,
+        entered: &Arc<tokio::sync::Notify>,
+        release: &Arc<tokio::sync::Notify>,
+    ) -> TestResult<ParsedWebSecurityConfig> {
+        use crate::abi::WebAuthAdmissionConfig;
+        use asgi_server::extension_hooks::AsgiBridgeError;
+        use effect::{effect_sync, effect_try_future};
+
+        let sec_cfg = WebSecurityConfig {
+            auth_admission: WebAuthAdmissionConfig {
+                auth_max_in_flight,
+                auth_queue_limit,
+            },
+            ..WebSecurityConfig::default()
+        };
+        let mut parsed = unsafe { ParsedWebSecurityConfig::from_abi(&sec_cfg) }
+            .map_err(|st| format!("from_abi failed: {st:?}"))?;
+        let entered_cb = Arc::clone(entered);
+        let release_cb = Arc::clone(release);
+        parsed.security.authentication = Some(Arc::new(move |req: effect_server::Request| {
+            let path = req.uri().path().to_owned();
+            let entered = Arc::clone(&entered_cb);
+            let release = Arc::clone(&release_cb);
+            effect_try_future! {
+                once;
+                body: move |_cancel| async move {
+                    if path == hold_path {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok::<bool, AsgiBridgeError>(path != "/unauth")
+                },
+            }
+        }));
+        if with_authz_csrf {
+            parsed.security.authorization = Some(Arc::new(|req: effect_server::Request| {
+                let allowed = req.uri().path() != "/forbidden";
+                effect_sync! { body: move || allowed, }
+            }));
+            parsed.security.antiforgery = Some(Arc::new(|req: effect_server::Request| {
+                let allowed = req.uri().path() != "/bad-csrf";
+                effect_sync! { body: move || allowed, }
+            }));
+        }
+        Ok(parsed)
+    }
+
+    fn verify_immediate_admitted_security_stages(
+        rt: &tokio::runtime::Runtime,
+        alloc_state: &Arc<TrackedAlloc>,
+        asgi_cap: AsgiHostCapacities,
+    ) -> TestResult {
+        use crate::abi::WebAuthAdmissionConfig;
+        use tokio::sync::Notify;
+
+        let wcap = WebCapacities {
+            max_concurrent_requests: asgi_cap.max_concurrent_requests,
+            auth_max_in_flight: 1,
+            auth_queue_limit: 0,
+            ..WebCapacities::default()
+        };
+        let web_rt = create_exact_floor_web_runtime(alloc_state, wcap)?;
+        let baseline_active = web_rt.memory_report()?.host_ext.active_bytes;
+
+        let over_cfg = WebSecurityConfig {
+            auth_admission: WebAuthAdmissionConfig {
+                auth_max_in_flight: 2,
+                auth_queue_limit: 0,
+            },
+            ..WebSecurityConfig::default()
+        };
+        let over_parsed = unsafe { ParsedWebSecurityConfig::from_abi(&over_cfg) }
+            .map_err(|st| format!("from_abi failed: {st:?}"))?;
+        let mut dummy_exts = AsgiExtensionList::new();
+        assert!(matches!(
+            install_web_asgi_hook_with_runtime(&web_rt, over_parsed, &mut dummy_exts),
+            Err(WebStatus::Configuration)
+        ));
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let parsed = build_admitted_security_config(1, 0, "/slow", true, &entered, &release)?;
+        let asgi_rt = create_test_asgi_runtime(alloc_state, &asgi_cap)?;
+        let mut ext_list = AsgiExtensionList::new();
+        #[cfg(feature = "otel")]
+        crate::hook::ensure_otel_backend(web_rt.memory(), &mut ext_list)?;
+        install_web_asgi_hook_with_runtime(&web_rt, parsed, &mut ext_list)
+            .map_err(|st| format!("install_web_asgi_hook_with_runtime failed: {st:?}"))?;
+
+        let (host, bound) = start_test_host_and_bound(&asgi_rt, asgi_cap, &ext_list)?;
+        rt.block_on(async {
+            let req1 = tokio::spawn(async move {
+                raw_http_request(
+                    bound,
+                    b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .map(|(st, _, _)| st)
+                .map_err(|e| e.to_string())
+            });
+            entered.notified().await;
+
+            let (st2, h2, _) = raw_http_request(
+                bound,
+                b"GET /overflow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+            assert_eq!(st2, 503);
+            assert!(h2.iter().any(|(k, v)| k == "cache-control" && v == "no-store"));
+
+            release.notify_one();
+            assert_eq!(req1.await??, 200);
+            for (raw, expected) in [
+                (
+                    &b"GET /unauth HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"[..],
+                    401u16,
+                ),
+                (
+                    &b"GET /forbidden HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"[..],
+                    403u16,
+                ),
+                (
+                    &b"POST /bad-csrf HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+                    403u16,
+                ),
+            ] {
+                assert_eq!(raw_http_request(bound, raw).await?.0, expected);
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+
+        shutdown_test_host(host);
+        drop(ext_list);
+        drop(asgi_rt);
+        assert_eq!(
+            web_rt.memory_report()?.host_ext.active_bytes,
+            baseline_active
+        );
+        drop(web_rt);
+        Ok(())
+    }
+
+    fn verify_bounded_queue_admitted_security_stages(
+        rt: &tokio::runtime::Runtime,
+        alloc_state: &Arc<TrackedAlloc>,
+        asgi_cap: AsgiHostCapacities,
+    ) -> TestResult {
+        use tokio::sync::Notify;
+
+        let wcap = WebCapacities {
+            max_concurrent_requests: asgi_cap.max_concurrent_requests,
+            auth_max_in_flight: 1,
+            auth_queue_limit: 1,
+            ..WebCapacities::default()
+        };
+        let web_rt = create_exact_floor_web_runtime(alloc_state, wcap)?;
+        let baseline_active = web_rt.memory_report()?.host_ext.active_bytes;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let parsed = build_admitted_security_config(1, 1, "/hold", false, &entered, &release)?;
+        let asgi_rt = create_test_asgi_runtime(alloc_state, &asgi_cap)?;
+        let mut ext_list = AsgiExtensionList::new();
+        #[cfg(feature = "otel")]
+        crate::hook::ensure_otel_backend(web_rt.memory(), &mut ext_list)?;
+        install_web_asgi_hook_with_runtime(&web_rt, parsed, &mut ext_list)
+            .map_err(|st| format!("install_web_asgi_hook_with_runtime failed: {st:?}"))?;
+
+        let (host, bound) = start_test_host_and_bound(&asgi_rt, asgi_cap, &ext_list)?;
+        rt.block_on(async {
+            let req1 = tokio::spawn(async move {
+                raw_http_request(
+                    bound,
+                    b"GET /hold HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .map(|(st, _, _)| st)
+                .map_err(|e| e.to_string())
+            });
+            entered.notified().await;
+
+            let req2 = tokio::spawn(async move {
+                raw_http_request(
+                    bound,
+                    b"GET /queued HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .map(|(st, _, _)| st)
+                .map_err(|e| e.to_string())
+            });
+            let mut saw_503 = false;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let (st, _, _) = raw_http_request(
+                    bound,
+                    b"GET /overflow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+                if st == 503 {
+                    saw_503 = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_503,
+                "expected 503 once in-flight + bounded queue saturated"
+            );
+
+            release.notify_one();
+            assert_eq!(req1.await??, 200);
+            assert_eq!(req2.await??, 200);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+
+        shutdown_test_host(host);
+        drop(ext_list);
+        drop(asgi_rt);
+        assert_eq!(
+            web_rt.memory_report()?.host_ext.active_bytes,
+            baseline_active
+        );
+        drop(web_rt);
+        Ok(())
+    }
+
+    #[test]
+    fn test_admitted_security_stages_overload_503_and_queue_bounds() -> TestResult {
+        use crate::abi::WebAuthAdmissionConfig;
+
+        let bad_cfg = WebSecurityConfig {
+            auth_admission: WebAuthAdmissionConfig {
+                auth_max_in_flight: 0,
+                auth_queue_limit: 1,
+            },
+            ..WebSecurityConfig::default()
+        };
+        assert!(matches!(
+            unsafe { ParsedWebSecurityConfig::from_abi(&bad_cfg) },
+            Err(WebStatus::Configuration)
+        ));
+
+        let alloc_state = Arc::new(TrackedAlloc {
+            active_bytes: AtomicUsize::new(0),
+            limit_bytes: 64 * 1024 * 1024,
+            drops: AtomicUsize::new(0),
+        });
+        let asgi_cap = test_asgi_capacities();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        verify_immediate_admitted_security_stages(&rt, &alloc_state, asgi_cap)?;
+        verify_bounded_queue_admitted_security_stages(&rt, &alloc_state, asgi_cap)?;
+        assert_eq!(alloc_state.active_bytes.load(Ordering::Acquire), 0);
         Ok(())
     }
 }

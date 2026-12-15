@@ -335,7 +335,7 @@ struct PreparedClusterSnapshotMemory[
         # The live index is finite; select the next identifier by bytes without
         # allocating a temporary ordering vector or retaining another owner.
         var previous = -1
-        for count in range(Self.observer_width):
+        for _ in range(Self.observer_width):
             var selected = -1
             for index in range(Self.observer_width):
                 if not record.observer_table[index]:
@@ -470,7 +470,7 @@ __extension MemoryClusterMessageStore:
                     ClusterError(ClusterError.CapacityExceeded)
                 )
             var previous = UInt64(0)
-            for count in range(scan.limit):
+            for _ in range(scan.limit):
                 var selected = -1
                 var next = UInt64.max
                 for index in range(Self.records):

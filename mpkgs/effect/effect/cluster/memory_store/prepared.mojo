@@ -488,7 +488,7 @@ struct MemoryClusterMessageStore[
     def claim_prepared_now(
         self, options: ClaimOptions[Self.K]
     ) raises Self.Error -> PreparedClusterClaims[Self.K]:
-        var claims, ignored = self._claim_projected[
+        var claims, _ = self._claim_projected[
             NoneType, NoneType, _no_projection[Self.K]
         ](options, None)
         return claims^
@@ -538,7 +538,7 @@ struct MemoryClusterMessageStore[
             var generation = state[].next_claim
             var previous_order = UInt64(0)
             # Select by acceptance order, including replacement records in reused slots.
-            for ordinal in range(Self.records):
+            for _ in range(Self.records):
                 if selected == options.limit:
                     break
                 var position = -1

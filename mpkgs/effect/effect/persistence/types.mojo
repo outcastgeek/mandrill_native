@@ -232,10 +232,10 @@ struct StoreRead(Movable, UnsafeAuditedCapture):
             self.entry = None
         elif value.isa[_ExpiredRead]():
             self.kind = Self.Expired
-            self.entry = value^.unwrap[_ExpiredRead]()^.take()
+            self.entry = value^.unwrap[_ExpiredRead]().take()
         else:
             self.kind = Self.Found
-            self.entry = value^.unwrap[_FoundRead]()^.take()
+            self.entry = value^.unwrap[_FoundRead]().take()
 
     @staticmethod
     def missing() -> Self:

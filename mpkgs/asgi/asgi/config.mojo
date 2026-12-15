@@ -37,17 +37,30 @@ struct AsgiTokioConfig(
         pass
 
     def is_valid(self) -> Bool:
-        """Validate all required non-zero Tokio and diagnostic capacities (zero silent clamps).
+        """Validate all required Tokio capacities and diagnostic configuration (zero silent clamps).
+
+        Diagnostics are valid when either all three ring counts (`diag_entries`,
+        `diag_messages`, `diag_snapshots`) are zero (disabling `PreparedDiagnostics`,
+        with `diag_bytes_per_message == 0` selecting `Summary` panic mode or `> 0`
+        selecting `Utf8Prefix` panic text) OR all four `diag_*` fields are non-zero.
         """
+        var diag_disabled = (
+            self.diag_entries == UInt32(0)
+            and self.diag_messages == UInt32(0)
+            and self.diag_snapshots == UInt32(0)
+        )
+        var diag_enabled = (
+            self.diag_entries > UInt32(0)
+            and self.diag_messages > UInt32(0)
+            and self.diag_bytes_per_message > UInt32(0)
+            and self.diag_snapshots > UInt32(0)
+        )
         return (
             self.worker_threads >= ASGI_TOKIO_MIN_WORKER_THREADS
             and self.max_blocking_threads > UInt32(0)
             and self.task_admission_limit > UInt32(0)
             and self.blocking_admission_limit > UInt32(0)
-            and self.diag_entries > UInt32(0)
-            and self.diag_messages > UInt32(0)
-            and self.diag_bytes_per_message > UInt32(0)
-            and self.diag_snapshots > UInt32(0)
+            and (diag_disabled or diag_enabled)
         )
 
 
