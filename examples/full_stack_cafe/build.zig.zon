@@ -1,0 +1,25 @@
+.{
+    .name = .full_stack_cafe,
+    .fingerprint = 0x2b2b79807602db2b,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "__init__.mojo",
+        "main.mojo",
+        "app",
+        "budget",
+        "client",
+        "database",
+        "env",
+        "i18n",
+        "pages",
+        "public",
+        "schemas",
+        "wiring",
+    },
+}

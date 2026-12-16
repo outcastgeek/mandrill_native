@@ -1,0 +1,13 @@
+[workspace]
+name = "mer_traversal_cms"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
+
+# Thin delegating manifest reusing the workspace root Pixi environment (Mojo 1.3 + Zig 0.17).
+[tasks]
+check = { cmd = "pixi run --manifest-path ../../pixi.toml zig build check -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], description = "Compile-check examples/mer_traversal_cms without linking" }
+build = { cmd = "pixi run --manifest-path ../../pixi.toml zig build -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], description = "Build examples/mer_traversal_cms binary into zig-out/bin/mer_traversal_cms" }
+build-release = { cmd = "pixi run --manifest-path ../../pixi.toml zig build -Doptimize=ReleaseFast", description = "Build ReleaseFast (-O3) mer_traversal_cms binary" }
+run = { cmd = "pixi run --manifest-path ../../pixi.toml zig build && ./zig-out/bin/mer_traversal_cms --host {{ host }} --port {{ port }}", args = [{ arg = "host", default = "127.0.0.1" }, { arg = "port", default = "8081" }], description = "Build and launch mer_traversal_cms HTTP server" }
+test = { cmd = "pixi run --manifest-path ../../pixi.toml zig build && pixi run --manifest-path ../../pixi.toml python3 tests/verify_mer_traversal_cms.py --binary ./zig-out/bin/mer_traversal_cms", description = "Build and run black-box E2E HTTP + ACL + DSD Suspense + 0-leak test for mer_traversal_cms" }
+clean = { cmd = "rm -rf .zig-cache zig-out", description = "Clean local mer_traversal_cms build outputs" }

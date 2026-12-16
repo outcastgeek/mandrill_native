@@ -1,0 +1,14 @@
+.{
+    .name = .mer_hello,
+    .fingerprint = 0xa533f6393201e7ed,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "main.mojo",
+    },
+}

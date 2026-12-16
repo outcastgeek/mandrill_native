@@ -1,0 +1,13 @@
+[workspace]
+name = "mer_hello"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
+
+# Thin delegating manifest reusing the workspace root Pixi environment (Mojo 1.3 + Zig 0.17).
+[tasks]
+check = { cmd = "pixi run --manifest-path ../../pixi.toml zig build check -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], description = "Compile-check examples/mer_hello/main.mojo without linking" }
+build = { cmd = "pixi run --manifest-path ../../pixi.toml zig build -Doptimize={{ optimize }}", args = [{ arg = "optimize", default = "Debug" }], description = "Build examples/mer_hello binary into zig-out/bin/mer_hello" }
+build-release = { cmd = "pixi run --manifest-path ../../pixi.toml zig build -Doptimize=ReleaseFast", description = "Build ReleaseFast (-O3) mer_hello binary" }
+run = { cmd = "pixi run --manifest-path ../../pixi.toml zig build && ./zig-out/bin/mer_hello --host {{ host }} --port {{ port }}", args = [{ arg = "host", default = "127.0.0.1" }, { arg = "port", default = "8080" }], description = "Build and launch mer_hello HTTP server" }
+test = { cmd = "pixi run --manifest-path ../../pixi.toml zig build && pixi run --manifest-path ../../pixi.toml python3 tests/verify_mer_hello.py --binary ./zig-out/bin/mer_hello", description = "Build and run black-box E2E HTTP + 0-leak teardown test for mer_hello" }
+clean = { cmd = "rm -rf .zig-cache zig-out", description = "Clean local mer_hello build outputs" }

@@ -1,0 +1,15 @@
+.{
+    .name = .mer_traversal_cms,
+    .fingerprint = 0x961375da0ca419fc,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .native_build = .{ .path = "../../native_build" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "main.mojo",
+        "cms",
+    },
+}

@@ -1,0 +1,17 @@
+[workspace]
+name = "full_stack_cafe"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
+
+# Thin delegating manifest: reuses the workspace root Pixi environment (Mojo 1.3 + Zig 0.17)
+# so running `pixi run ...` inside `examples/full_stack_cafe/` never duplicates a 1.5 GB `.pixi/`.
+[tasks]
+assets = { cmd = "pixi run --manifest-path pixi.toml cafe-assets", cwd = "../..", description = "Build CSS/JS static assets and manifest.json with Vite into public/static/ (Zig-cached)" }
+check = { cmd = "pixi run --manifest-path pixi.toml cafe-check {{ optimize }}", cwd = "../..", args = [{ arg = "optimize", default = "Debug" }], description = "Compile-check full_stack_cafe (Vite assets + all 9 .mojoc packages including mer)" }
+build = { cmd = "pixi run --manifest-path pixi.toml cafe-build {{ optimize }}", cwd = "../..", args = [{ arg = "optimize", default = "Debug" }], description = "Build full_stack_cafe binary (default: Debug for fast incremental dev)" }
+build-release = { cmd = "pixi run --manifest-path pixi.toml cafe-build-release", cwd = "../..", description = "Build ReleaseFast (-O3) full_stack_cafe binary" }
+build-debug = { cmd = "pixi run --manifest-path pixi.toml cafe-build Debug", cwd = "../..", description = "Build Debug full_stack_cafe binary" }
+run = { cmd = "pixi run --manifest-path pixi.toml cafe-run {{ port }} {{ metrics_port }} {{ memory_mb }} {{ host }} {{ db_path }}", cwd = "../..", args = [{ arg = "port", default = "8080" }, { arg = "metrics_port", default = "9091" }, { arg = "memory_mb", default = "512" }, { arg = "host", default = "127.0.0.1" }, { arg = "db_path", default = ":memory:" }], description = "Build and launch Full-Stack Cafe locally (open http://127.0.0.1:8080)" }
+test = { cmd = "pixi run --manifest-path pixi.toml cafe-test", cwd = "../..", description = "Build and run the full end-to-end black-box Cafe integration suite" }
+fmt = { cmd = "pixi run --manifest-path pixi.toml mojo format examples/full_stack_cafe", cwd = "../..", description = "Format all Mojo sources under examples/full_stack_cafe/" }
+clean = { cmd = "rm -rf .zig-cache zig-out public/static", description = "Clean local full_stack_cafe build outputs and Vite output" }
