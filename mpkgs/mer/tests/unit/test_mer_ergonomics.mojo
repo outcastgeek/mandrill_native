@@ -6,13 +6,36 @@ Links against the deduplicated 6-crate Rust staticlib bundle and real `.a`-probe
 `mer_rust_floors.ProbedRustFloors`, verifying zero silent clamps and 0 leaked bytes.
 """
 
+from std.collections import Array
+from std.collections.string import StringSpan
+from std.ffi import c_size_t
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
-from effect import Effect, PreparedMemory, RegionAllocator, RunCancellation
+from effect import (
+    Effect,
+    EffectConstruction,
+    MemoryLayout,
+    Outcome,
+    PreparedMemory,
+    RegionAllocator,
+    RunCancellation,
+)
 from effect.core.capture import UnsafeAuditedCapture
-from asgi import AsgiTokioRuntime, TokioSleepingClock, query_rust_demand
+from effect.schema.issue import SchemaIssue
+from effect.schema.owned_writer import JsonWriter
+from asgi import (
+    ASGI_PENDING,
+    AsgiScope,
+    AsgiTokioRuntime,
+    CAsgiQuickReply,
+    TokioSleepingClock,
+    query_rust_demand,
+)
+from effect_html import HtmlNode, HtmlSink, cls, inert_html
 from effect_tracing import TRACING_SPAN_LEVEL_INFO
 from mer import (
+    ACLHelper,
     ANY,
+    AclProvider,
     BeforeRenderEvent,
     CONNECT,
     CacheLimits,
@@ -20,24 +43,37 @@ from mer import (
     CoreEnv,
     DELETE,
     EVENT_BEFORE_RENDER,
+    Everyone,
     GET,
     HEAD,
     IdentityLimits,
     KB,
+    Locatable,
     MB,
     MER_BODY_BYTES,
     MER_BODY_TEXT,
     MER_EXT_NONE,
+    MerAclAce,
+    MerAppInitContext,
     MerBudgetError,
+    MerEffectCallableRootFactory,
+    MerEnv,
     MerError,
+    MerFormParams,
     MerHandler,
+    MerIdentity,
+    MerJsonWritable,
+    MerPermissionResult,
     MerRenderGlobals,
     MerRenderer,
     MerRequest,
     MerResolvedPlan,
     MerResponse,
+    MerSecurityPolicy,
     MerSegments,
     MerServices,
+    MerSyncCallableRootFactory,
+    MerTeardownReport,
     Method,
     OPTIONS,
     OtelLimits,
@@ -49,18 +85,22 @@ from mer import (
     Response,
     ServerLimits,
     SqlLimits,
+    SyncTraversable,
     TRACE,
     TWEEN_EXCVIEW,
     TWEEN_INGRESS,
     TracingLimits,
     WebSecurityLimits,
     WsLimits,
+    apply_traversal_to_request,
     build_configured_subscribers,
     carve_mer_segments,
     check_mer_zero_leaks,
     dispatch_configured_pipeline,
+    has_configured_subscribers,
     make_server,
     mer_identity,
+    mer_on_memory_error,
     mer_otel,
     mer_output_cache,
     mer_sql,
@@ -68,11 +108,17 @@ from mer import (
     mer_web_security,
     required_root_bytes,
     server_limits,
+    traverse_sync,
 )
 from mer.config import ext_active_segment_count
 from mer.config._native_floors import _NativeFloors
-from mer.http import MER_CT_TEXT_PLAIN
+from mer.http import (
+    MER_CT_APPLICATION_JSON,
+    MER_CT_TEXT_HTML,
+    MER_CT_TEXT_PLAIN,
+)
 from mer.renderers import render_string_response
+from mer.traversal import extract_hybrid_traverse_path_from_request
 from mer.testing import (
     DummyRequest,
     MerDummyMemory,
@@ -865,6 +911,1200 @@ def test_make_server_strict_validation() raises:
         _ = err^
         bad_headers_rejected = True
     assert_true(bad_headers_rejected)
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase F0 Fixtures: Direct `HtmlNode` & `MerJsonWritable`, Auto Traversal
+#    + ACL + CSRF, and `with_app_state[T]` + `make_server` Lifecycle Hooks
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct _F0GreetingNode(HtmlNode, Movable):
+    var heading: String
+    var detail: String
+
+    def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
+        var h = inert_html()
+        var el = h.section(
+            (cls(StringSpan("greeting")),),
+            (
+                h.h1((), (h.text(StringSpan(self.heading)),)),
+                h.p((), (h.text(StringSpan(self.detail)),)),
+            ),
+        )
+        el.emit_node(sink)
+
+
+@fieldwise_init
+struct _F0ItemJson(MerJsonWritable, Movable):
+    var id: Int64
+    var title: String
+    var published: Bool
+
+    def write_json(self, mut w: JsonWriter) raises SchemaIssue:
+        w.begin_object()
+        w.property(StringSpan("id"))
+        w.i64(self.id)
+        w.property(StringSpan("title"))
+        w.string(StringSpan(self.title))
+        w.property(StringSpan("published"))
+        w.boolean(self.published)
+        w.end_object()
+
+
+def _f0_sync_read_html_view(req: Request) -> _F0GreetingNode:
+    return _F0GreetingNode(
+        String("Hello <")
+        + req.matchdict_or("name", String("Ada"))
+        + String(">"),
+        String("sync-read-html"),
+    )
+
+
+def _f0_sync_mut_html_view(mut req: Request) -> _F0GreetingNode:
+    req.response.set_header(String("X-Html-Mode"), String("mut"))
+    return _F0GreetingNode(String("Mut View"), req.path())
+
+
+def _f0_raising_html_view(
+    mut req: Request,
+) raises MerError[NoneType] -> _F0GreetingNode:
+    if req.path() == "/html-raise-403":
+        raise MerError[NoneType].forbidden(String("html-forbidden"))
+    return _F0GreetingNode(String("Raised Ok"), req.path())
+
+
+def _f0_effect_html_view(
+    mut req: Request,
+) -> Effect[_F0GreetingNode, MerError[NoneType], CoreEnv]:
+    req.response.set_header(String("X-Html-Mode"), String("effect"))
+    return req.succeed[_F0GreetingNode, NoneType](
+        _F0GreetingNode(
+            String("Async & Safe"),
+            req.matchdict_or("slug", String("home")),
+        )
+    )
+
+
+def _f0_sync_read_json_view(req: Request) -> _F0ItemJson:
+    _ = req
+    return _F0ItemJson(Int64(7), String('Hello "Mer"'), True)
+
+
+def _f0_sync_mut_json_view(mut req: Request) -> _F0ItemJson:
+    req.response.set_header(String("X-Json-Mode"), String("mut"))
+    return _F0ItemJson(Int64(11), req.path(), False)
+
+
+def _f0_raising_json_view(
+    mut req: Request,
+) raises MerError[NoneType] -> _F0ItemJson:
+    return _F0ItemJson(Int64(13), req.path(), True)
+
+
+def _f0_effect_json_view(
+    mut req: Request,
+) -> Effect[_F0ItemJson, MerError[NoneType], CoreEnv]:
+    req.response.set_header(String("X-Json-Mode"), String("effect"))
+    return req.succeed[_F0ItemJson, NoneType](
+        _F0ItemJson(Int64(42), req.matchdict_or("slug", String("item")), True)
+    )
+
+
+def _f0_html_notfound_view(req: Request) -> _F0GreetingNode:
+    return _F0GreetingNode(String("Missing"), req.path())
+
+
+def _f0_json_forbidden_view(req: Request) -> _F0ItemJson:
+    return _F0ItemJson(Int64(403), req.path(), False)
+
+
+comptime _F0_DIRECT_VIEW_CFG = (
+    Configurator()
+    .add_subscriber[EVENT_BEFORE_RENDER, _erg_before_render]()
+    .add_route["html_read", "/html-read/{name}", GET]()
+    .add_route["html_mut", "/html-mut", GET]()
+    .add_route["html_raise_ok", "/html-raise-ok", GET]()
+    .add_route["html_raise_403", "/html-raise-403", GET]()
+    .add_route["html_eff", "/html-eff/{slug}", GET]()
+    .add_route["json_read", "/json-read", GET]()
+    .add_route["json_mut", "/json-mut", GET]()
+    .add_route["json_raise", "/json-raise", GET]()
+    .add_route["json_eff", "/json-eff/{slug}", GET]()
+    .add_view[_f0_sync_read_html_view, route="html_read"]()
+    .add_view[_f0_sync_mut_html_view, route="html_mut"]()
+    .add_view[_f0_raising_html_view, route="html_raise_ok"]()
+    .add_view[_f0_raising_html_view, route="html_raise_403"]()
+    .add_view[_f0_effect_html_view, route="html_eff"]()
+    .add_view[_f0_sync_read_json_view, route="json_read"]()
+    .add_view[_f0_sync_mut_json_view, route="json_mut"]()
+    .add_view[_f0_raising_json_view, route="json_raise"]()
+    .add_view[_f0_effect_json_view, route="json_eff"]()
+    .add_notfound_view[_f0_html_notfound_view]()
+    .add_forbidden_view[_f0_json_forbidden_view]()
+    .commit()
+)
+
+
+def _dispatch_f0_direct(
+    shared_svcs: CoreEnv.SharedServices,
+    drv_mem: PreparedMemory,
+    pay_alloc: RegionAllocator,
+    path: String,
+) raises -> MerResponse:
+    var req: Request = DummyRequest[CoreEnv](
+        String("GET"),
+        path,
+        drv_mem,
+        pay_alloc,
+    ).build()
+    req.max_render_bytes = 4096
+    req.max_problem_bytes = 4096
+    var cancel = RunCancellation.prepare(drv_mem)
+    var env = CoreEnv(shared_svcs.try_clone(), cancel^, None)
+    var eff = dispatch_configured_pipeline[
+        type_of(_F0_DIRECT_VIEW_CFG), NoneType, CoreEnv
+    ](req)
+    var exit = run_test_effect_exit(eff^, env^)
+    _ = req^
+    return expect_exit_ok(exit^)
+
+
+def _run_f0_direct_view_checks(
+    segs: MerSegments[MER_EXT_NONE],
+    plan: MerResolvedPlan,
+) raises:
+    var drv_mem = segs.asgi_driver_mem.try_clone()
+    var cln_mem = segs.asgi_cleanup_mem.try_clone()
+    var ctrl_mem = segs.control_mem.try_clone()
+    var rust_alloc = RegionAllocator(segs.asgi_rust_mem)
+    var pay_alloc = RegionAllocator(segs.asgi_payload_mem)
+
+    var asgi_rt = AsgiTokioRuntime.prepare(
+        rust_alloc, drv_mem, plan.asgi_rust_budget, plan.tokio_config
+    )
+    var clk = TokioSleepingClock(asgi_rt.try_clone())
+    var svcs = MerServices[MER_EXT_NONE].core(
+        drv_mem.try_clone(),
+        cln_mem.try_clone(),
+        ctrl_mem.try_clone(),
+        rust_alloc.try_clone(),
+        pay_alloc.try_clone(),
+        asgi_rt.try_clone(),
+        clk^,
+        max_render_bytes=plan.max_render_bytes,
+        max_problem_bytes=plan.max_problem_bytes,
+    )
+    var shared_svcs = CoreEnv.share_services(svcs^, ctrl_mem)
+
+    # 1. Sync read-only `HtmlNode` view (escaped HTML5 + Content-Type).
+    var r_html_read = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/html-read/Ada")
+    )
+    assert_equal(r_html_read.status_code, UInt16(200))
+    assert_equal(r_html_read.content_type, String(MER_CT_TEXT_HTML))
+    assert_equal(
+        _response_body_str(r_html_read),
+        (
+            '<section class="greeting"><h1>Hello'
+            " &lt;Ada&gt;</h1><p>sync-read-html</p></section>"
+        ),
+    )
+    _ = r_html_read^
+
+    # 2. Sync mutable `HtmlNode` view staging `req.response` header.
+    var r_html_mut = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/html-mut")
+    )
+    assert_equal(r_html_mut.status_code, UInt16(200))
+    assert_equal(r_html_mut.content_type, String(MER_CT_TEXT_HTML))
+    assert_equal(
+        _response_body_str(r_html_mut),
+        '<section class="greeting"><h1>Mut View</h1><p>/html-mut</p></section>',
+    )
+    assert_true(_header_eq(r_html_mut, "x-html-mode", String("mut")))
+    _ = r_html_mut^
+
+    # 3. Raising `HtmlNode` view (success + 403 routed through JSON forbidden view).
+    var r_html_ok = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/html-raise-ok")
+    )
+    assert_equal(r_html_ok.status_code, UInt16(200))
+    assert_equal(
+        _response_body_str(r_html_ok),
+        (
+            '<section class="greeting"><h1>Raised'
+            " Ok</h1><p>/html-raise-ok</p></section>"
+        ),
+    )
+    _ = r_html_ok^
+
+    var r_html_403 = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/html-raise-403")
+    )
+    assert_equal(r_html_403.status_code, UInt16(403))
+    assert_equal(r_html_403.content_type, String(MER_CT_APPLICATION_JSON))
+    assert_equal(
+        _response_body_str(r_html_403),
+        '{"id":403,"title":"/html-raise-403","published":false}',
+    )
+    _ = r_html_403^
+
+    # 4. Effectful `HtmlNode` view + staged header merge.
+    var r_html_eff = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/html-eff/intro")
+    )
+    assert_equal(r_html_eff.status_code, UInt16(200))
+    assert_equal(r_html_eff.content_type, String(MER_CT_TEXT_HTML))
+    assert_equal(
+        _response_body_str(r_html_eff),
+        (
+            '<section class="greeting"><h1>Async &amp;'
+            " Safe</h1><p>intro</p></section>"
+        ),
+    )
+    assert_true(_header_eq(r_html_eff, "x-html-mode", String("effect")))
+    _ = r_html_eff^
+
+    # 5. Sync read-only, mutable, raising, and effectful `MerJsonWritable` views.
+    var r_json_read = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/json-read")
+    )
+    assert_equal(r_json_read.status_code, UInt16(200))
+    assert_equal(r_json_read.content_type, String(MER_CT_APPLICATION_JSON))
+    assert_equal(
+        _response_body_str(r_json_read),
+        '{"id":7,"title":"Hello \\"Mer\\"","published":true}',
+    )
+    _ = r_json_read^
+
+    var r_json_mut = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/json-mut")
+    )
+    assert_equal(r_json_mut.status_code, UInt16(200))
+    assert_equal(r_json_mut.content_type, String(MER_CT_APPLICATION_JSON))
+    assert_equal(
+        _response_body_str(r_json_mut),
+        '{"id":11,"title":"/json-mut","published":false}',
+    )
+    assert_true(_header_eq(r_json_mut, "x-json-mode", String("mut")))
+    _ = r_json_mut^
+
+    var r_json_raise = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/json-raise")
+    )
+    assert_equal(r_json_raise.status_code, UInt16(200))
+    assert_equal(
+        _response_body_str(r_json_raise),
+        '{"id":13,"title":"/json-raise","published":true}',
+    )
+    _ = r_json_raise^
+
+    var r_json_eff = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/json-eff/widget")
+    )
+    assert_equal(r_json_eff.status_code, UInt16(200))
+    assert_equal(r_json_eff.content_type, String(MER_CT_APPLICATION_JSON))
+    assert_equal(
+        _response_body_str(r_json_eff),
+        '{"id":42,"title":"widget","published":true}',
+    )
+    assert_true(_header_eq(r_json_eff, "x-json-mode", String("effect")))
+    _ = r_json_eff^
+
+    # 6. Bound `HtmlNode` `notfound_view` preserves 404 status and HTML5 Content-Type.
+    var r_404 = _dispatch_f0_direct(
+        shared_svcs, drv_mem, pay_alloc, String("/does-not-exist")
+    )
+    assert_equal(r_404.status_code, UInt16(404))
+    assert_equal(r_404.content_type, String(MER_CT_TEXT_HTML))
+    assert_equal(
+        _response_body_str(r_404),
+        (
+            "<section"
+            ' class="greeting"><h1>Missing</h1><p>/does-not-exist</p></section>'
+        ),
+    )
+    _ = r_404^
+
+    # 7. Verify `EVENT_BEFORE_RENDER` subscriber configured and fires cleanly.
+    assert_true(
+        has_configured_subscribers[
+            type_of(_F0_DIRECT_VIEW_CFG), EVENT_BEFORE_RENDER
+        ]()
+    )
+    var subs = build_configured_subscribers[
+        type_of(_F0_DIRECT_VIEW_CFG), CoreEnv
+    ]()
+    var ev_html = BeforeRenderEvent(renderer_name=String("html"))
+    subs.notify_before_render(ev_html)
+    assert_equal(
+        ev_html.get(String("banner_prefix")).or_else(String("")),
+        "[BEFORE-RENDER]",
+    )
+    var ev_json = BeforeRenderEvent(renderer_name=String("json"))
+    subs.notify_before_render(ev_json)
+    assert_equal(
+        ev_json.get(String("banner_prefix")).or_else(String("")),
+        "[BEFORE-RENDER]",
+    )
+
+    # 8. `req.html(...)`, `req.json(...)`, `req.redirect(...)`, `req.see_other(...)`,
+    #    and `MerFormParams.{get_string, require_string, extract_secret}`.
+    var helper_req: Request = DummyRequest[CoreEnv](
+        String("POST"),
+        String("/submit"),
+        drv_mem,
+        pay_alloc,
+    ).build()
+    helper_req.max_render_bytes = 4096
+    var h_resp = helper_req.html[_F0GreetingNode](
+        _F0GreetingNode(String("Direct"), String("Helper")),
+        status_code=UInt16(201),
+    )
+    assert_equal(h_resp.status_code, UInt16(201))
+    assert_equal(h_resp.content_type, String(MER_CT_TEXT_HTML))
+    assert_equal(
+        _response_body_str(h_resp),
+        '<section class="greeting"><h1>Direct</h1><p>Helper</p></section>',
+    )
+    _ = h_resp^
+
+    var j_resp = helper_req.json[_F0ItemJson](
+        _F0ItemJson(Int64(9), String("DirectJson"), True),
+        status_code=UInt16(202),
+    )
+    assert_equal(j_resp.status_code, UInt16(202))
+    assert_equal(j_resp.content_type, String(MER_CT_APPLICATION_JSON))
+    assert_equal(
+        _response_body_str(j_resp),
+        '{"id":9,"title":"DirectJson","published":true}',
+    )
+    _ = j_resp^
+
+    var redir = helper_req.redirect(
+        String("/dashboard"), status_code=UInt16(302)
+    )
+    assert_equal(redir.status_code, UInt16(302))
+    assert_equal(redir.location, "/dashboard")
+    assert_true(_header_eq(redir, "location", String("/dashboard")))
+    _ = redir^
+
+    var see = helper_req.see_other(String("/login"))
+    assert_equal(see.status_code, UInt16(303))
+    assert_equal(see.location, "/login")
+    assert_true(_header_eq(see, "location", String("/login")))
+    _ = see^
+    _ = helper_req^
+
+    var form = MerFormParams.decode_url_encoded_static(
+        "user=ada&password=s3cr3t%21&note=hello+world", pay_alloc
+    )
+    assert_equal(form.get_string("user").or_else(String("")), "ada")
+    assert_false(Bool(form.get_string("missing")))
+    assert_equal(form.require_string("note"), "hello world")
+    var secret = form.extract_secret("password", pay_alloc)
+    assert_equal(secret.byte_len(), 7)
+    assert_equal(secret.copy_to_string(), "s3cr3t!")
+    _ = secret^
+    _ = form^
+
+    _ = shared_svcs^
+    _ = asgi_rt^
+    _ = pay_alloc^
+    _ = rust_alloc^
+    _ = ctrl_mem^
+    _ = cln_mem^
+    _ = drv_mem^
+
+
+def test_html_and_json_writable_direct_view_bindings() raises:
+    var limits = _F0_DIRECT_VIEW_CFG.limits[
+        memory=104 * MB,
+        server_pct=80,
+        app_pct=20,
+    ](
+        max_concurrency=4,
+        max_response_headers=16,
+        drain_timeout_ms=1000,
+    )
+    var plan = limits.resolve_plan()
+    var segs, sealed = carve_mer_segments[MER_EXT_NONE](plan.segment_plan)
+    _run_f0_direct_view_checks(segs, plan)
+    assert_equal(check_mer_zero_leaks[MER_EXT_NONE](segs), 0)
+    _ = segs^
+    _ = sealed^
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase F0 Automatic Traversal, ACL SecurityPolicy & CSRF Dispatch
+# ---------------------------------------------------------------------------
+
+
+struct _F0DocNode(AclProvider, Copyable, Locatable, Movable, SyncTraversable):
+    var name: String
+    var lineage: List[String]
+
+    def __init__(out self, name: String, var lineage: List[String]):
+        self.name = name.copy()
+        self.lineage = lineage^
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name.copy()
+        self.lineage = copy.lineage.copy()
+
+    def resource_name(self) -> String:
+        return self.name.copy()
+
+    def has_parent(self) -> Bool:
+        return len(self.lineage) > 0
+
+    def parent_path(self) -> List[String]:
+        var out = List[String]()
+        var n = len(self.lineage)
+        if n <= 1:
+            return out^
+        for i in range(n - 1):
+            out.append(self.lineage[i].copy())
+        return out^
+
+    def resource_acl(self) -> List[MerAclAce]:
+        var acl = List[MerAclAce]()
+        if self.name == "admin":
+            acl.append(MerAclAce.allow_static("role:admin", "view"))
+            acl.append(MerAclAce.allow_static("role:admin", "edit"))
+            acl.append(MerAclAce.deny_all())
+        elif self.name == "docs":
+            acl.append(MerAclAce.allow_static(Everyone, "view"))
+        else:
+            acl.append(MerAclAce.allow_static(Everyone, "view"))
+            acl.append(MerAclAce.allow_static("role:editor", "edit"))
+        return acl^
+
+    def lookup_child(self, segment: String) -> Optional[Self]:
+        if len(self.lineage) == 0 and (segment == "docs" or segment == "admin"):
+            var next_lineage = List[String]()
+            next_lineage.append(segment.copy())
+            return Self(segment, next_lineage^)
+        return None
+
+
+struct _F0SyncRootFactory(MerSyncCallableRootFactory):
+    comptime Env = CoreEnv
+
+    @staticmethod
+    def traverse_request(
+        mut req: MerRequest[Self.Env],
+    ) raises MerError[NoneType]:
+        var maybe_path = extract_hybrid_traverse_path_from_request[
+            CoreEnv, NoneType
+        ](StaticString(""), req)
+        var trav_path = maybe_path.or_else(req.path())
+        var root = _F0DocNode(String(""), List[String]())
+        var res = traverse_sync[_F0DocNode, NoneType](
+            root, trav_path, req.construction_memory()
+        )
+        apply_traversal_to_request(res, req)
+
+
+struct _F0EffectRootFactory(MerEffectCallableRootFactory):
+    comptime Err = NoneType
+    comptime Env = CoreEnv
+
+    @staticmethod
+    def traverse_request(
+        var req: MerRequest[Self.Env],
+    ) -> Effect[MerRequest[Self.Env], MerError[Self.Err], Self.Env]:
+        var c: EffectConstruction[MerError[Self.Err], Self.Env]
+        try:
+            c = req.effect_construction[Self.Err]()
+        except mem_err:
+            _ = req^
+            return Effect[
+                MerRequest[Self.Env], MerError[Self.Err], Self.Env
+            ].refused(mem_err^, mer_on_memory_error[Self.Err])
+        try:
+            _F0SyncRootFactory.traverse_request(req)
+        except err:
+            _ = req^
+            return Effect[
+                MerRequest[Self.Env], MerError[Self.Err], Self.Env
+            ].from_result_once_with_storage(
+                c,
+                Outcome[MerRequest[Self.Env], MerError[Self.Err]].failure(err^),
+            )
+        return Effect[
+            MerRequest[Self.Env], MerError[Self.Err], Self.Env
+        ].from_result_once_with_storage(
+            c,
+            Outcome[MerRequest[Self.Env], MerError[Self.Err]].success(req^),
+        )
+
+
+struct _F0RoleSecurityPolicy(
+    Copyable, Defaultable, ImplicitlyCopyable, MerSecurityPolicy, Movable
+):
+    comptime Env = CoreEnv
+
+    def __init__(out self):
+        pass
+
+    def identity(self, req: MerRequest[Self.Env]) -> MerIdentity:
+        var role_hdr = req.header("x-test-role")
+        if case .some(ref role) = role_hdr:
+            if role == "admin":
+                var roles = List[String]()
+                roles.append(String("admin"))
+                roles.append(String("editor"))
+                return MerIdentity.authenticated_user(
+                    String("alice"), roles=roles^
+                )
+            if role == "editor":
+                var roles = List[String]()
+                roles.append(String("editor"))
+                return MerIdentity.authenticated_user(
+                    String("bob"), roles=roles^
+                )
+        return MerIdentity.anonymous()
+
+    def authenticated_userid(
+        self, req: MerRequest[Self.Env]
+    ) -> Optional[String]:
+        var ident = self.identity(req)
+        if case .some(ref uid) = ident.userid:
+            return uid.copy()
+        return None
+
+    def permits(
+        self,
+        req: MerRequest[Self.Env],
+        acl_lineage: List[List[MerAclAce]],
+        permission: String,
+    ) -> MerPermissionResult:
+        var ident = self.identity(req)
+        return ACLHelper.permits(
+            acl_lineage, ident.effective_principals(), permission
+        )
+
+    def remember(self, mut resp: MerResponse, userid: String):
+        _ = resp.status_code
+        _ = userid
+
+    def forget(self, mut resp: MerResponse):
+        _ = resp.status_code
+
+
+def _f0_join_traversed(items: List[String]) -> String:
+    var out = String("")
+    for i in range(len(items)):
+        if i > 0:
+            out += "/"
+        out += items[i]
+    return out^
+
+
+def _f0_trav_show_view(req: Request) -> Response:
+    return Response(
+        String("show:")
+        + _f0_join_traversed(req.traversed)
+        + String(":view=")
+        + req.view_name
+        + String(":lineage=")
+        + String(len(req.context_acl_lineage))
+    )
+
+
+def _f0_trav_edit_view(req: Request) -> Response:
+    return Response(
+        String("edit:")
+        + _f0_join_traversed(req.traversed)
+        + String(":view=")
+        + req.view_name
+    )
+
+
+def _f0_trav_save_view(req: Request) -> Response:
+    return Response(
+        String("saved:")
+        + _f0_join_traversed(req.traversed)
+        + String(":view=")
+        + req.view_name
+    )
+
+
+def _f0_trav_forbidden_view(req: Request) -> Response:
+    return Response(String("trav-403:") + req.path(), status_code=UInt16(403))
+
+
+comptime _F0_SYNC_TRAV_CFG = (
+    Configurator()
+    .set_root_factory[_F0SyncRootFactory]()
+    .set_security_policy[_F0RoleSecurityPolicy]()
+    .add_route["wiki", "/wiki/*traverse", GET | POST]()
+    .add_view[
+        _f0_trav_show_view, route="wiki", method_mask=GET, permission="view"
+    ]()
+    .add_view[
+        _f0_trav_edit_view,
+        route="wiki",
+        name="edit",
+        method_mask=GET,
+        permission="edit",
+    ]()
+    .add_view[
+        _f0_trav_save_view,
+        route="wiki",
+        name="save",
+        method_mask=POST,
+        permission="edit",
+        require_csrf=True,
+    ]()
+    .add_forbidden_view[_f0_trav_forbidden_view]()
+    .commit()
+)
+
+comptime _F0_EFFECT_TRAV_CFG = (
+    Configurator()
+    .set_root_factory[_F0EffectRootFactory]()
+    .set_security_policy[_F0RoleSecurityPolicy]()
+    .add_route["wiki", "/wiki/*traverse", GET | POST]()
+    .add_view[
+        _f0_trav_show_view, route="wiki", method_mask=GET, permission="view"
+    ]()
+    .add_view[
+        _f0_trav_edit_view,
+        route="wiki",
+        name="edit",
+        method_mask=GET,
+        permission="edit",
+    ]()
+    .add_view[
+        _f0_trav_save_view,
+        route="wiki",
+        name="save",
+        method_mask=POST,
+        permission="edit",
+        require_csrf=True,
+    ]()
+    .add_forbidden_view[_f0_trav_forbidden_view]()
+    .commit()
+)
+
+
+def _dispatch_effect_trav_req(
+    shared_svcs: CoreEnv.SharedServices,
+    drv_mem: PreparedMemory,
+    pay_alloc: RegionAllocator,
+    method: String,
+    path: String,
+    role: String = String(""),
+    expected_csrf: String = String(""),
+    supplied_csrf: String = String(""),
+) raises -> MerResponse:
+    var builder = DummyRequest[CoreEnv](method, path, drv_mem, pay_alloc)
+    if role.byte_length() > 0:
+        builder = builder^.with_header(String("X-Test-Role"), role)
+    if supplied_csrf.byte_length() > 0:
+        builder = builder^.with_header(String("X-CSRF-Token"), supplied_csrf)
+    var req: Request = builder^.build()
+    req.max_render_bytes = 4096
+    req.max_problem_bytes = 4096
+    if expected_csrf.byte_length() > 0:
+        req.expected_csrf_token = expected_csrf.copy()
+    var cancel = RunCancellation.prepare(drv_mem)
+    var env = CoreEnv(shared_svcs.try_clone(), cancel^, None)
+    var eff = dispatch_configured_pipeline[
+        type_of(_F0_EFFECT_TRAV_CFG), NoneType, CoreEnv
+    ](req)
+    var exit = run_test_effect_exit(eff^, env^)
+    _ = req^
+    return expect_exit_ok(exit^)
+
+
+def _dispatch_sync_trav_req(
+    shared_svcs: CoreEnv.SharedServices,
+    drv_mem: PreparedMemory,
+    pay_alloc: RegionAllocator,
+    method: String,
+    path: String,
+    role: String = String(""),
+    expected_csrf: String = String(""),
+    supplied_csrf: String = String(""),
+) raises -> MerResponse:
+    var builder = DummyRequest[CoreEnv](method, path, drv_mem, pay_alloc)
+    if role.byte_length() > 0:
+        builder = builder^.with_header(String("X-Test-Role"), role)
+    if supplied_csrf.byte_length() > 0:
+        builder = builder^.with_header(String("X-CSRF-Token"), supplied_csrf)
+    var req: Request = builder^.build()
+    req.max_render_bytes = 4096
+    req.max_problem_bytes = 4096
+    if expected_csrf.byte_length() > 0:
+        req.expected_csrf_token = expected_csrf.copy()
+    var cancel = RunCancellation.prepare(drv_mem)
+    var env = CoreEnv(shared_svcs.try_clone(), cancel^, None)
+    var eff = dispatch_configured_pipeline[
+        type_of(_F0_SYNC_TRAV_CFG), NoneType, CoreEnv
+    ](req)
+    var exit = run_test_effect_exit(eff^, env^)
+    _ = req^
+    return expect_exit_ok(exit^)
+
+
+def _run_f0_traversal_acl_csrf_checks(
+    segs: MerSegments[MER_EXT_NONE],
+    plan: MerResolvedPlan,
+) raises:
+    var drv_mem = segs.asgi_driver_mem.try_clone()
+    var cln_mem = segs.asgi_cleanup_mem.try_clone()
+    var ctrl_mem = segs.control_mem.try_clone()
+    var rust_alloc = RegionAllocator(segs.asgi_rust_mem)
+    var pay_alloc = RegionAllocator(segs.asgi_payload_mem)
+
+    var asgi_rt = AsgiTokioRuntime.prepare(
+        rust_alloc, drv_mem, plan.asgi_rust_budget, plan.tokio_config
+    )
+    var clk = TokioSleepingClock(asgi_rt.try_clone())
+    var svcs = MerServices[MER_EXT_NONE].core(
+        drv_mem.try_clone(),
+        cln_mem.try_clone(),
+        ctrl_mem.try_clone(),
+        rust_alloc.try_clone(),
+        pay_alloc.try_clone(),
+        asgi_rt.try_clone(),
+        clk^,
+        max_render_bytes=plan.max_render_bytes,
+        max_problem_bytes=plan.max_problem_bytes,
+    )
+    var shared_svcs = CoreEnv.share_services(svcs^, ctrl_mem)
+
+    # 1. Sync RootFactory: guest can view `/wiki/docs` (200), lineage length == 2.
+    var r_docs = _dispatch_sync_trav_req(
+        shared_svcs, drv_mem, pay_alloc, String("GET"), String("/wiki/docs")
+    )
+    assert_equal(r_docs.status_code, UInt16(200))
+    assert_equal(_response_body_str(r_docs), "show:docs:view=:lineage=2")
+    _ = r_docs^
+
+    # 2. Child `DENY_ALL` blocks guest & editor on `/wiki/admin` -> bound 403 forbidden view;
+    #    admin role is permitted (200).
+    var r_admin_guest = _dispatch_sync_trav_req(
+        shared_svcs, drv_mem, pay_alloc, String("GET"), String("/wiki/admin")
+    )
+    assert_equal(r_admin_guest.status_code, UInt16(403))
+    assert_equal(_response_body_str(r_admin_guest), "trav-403:/wiki/admin")
+    _ = r_admin_guest^
+
+    var r_admin_ok = _dispatch_sync_trav_req(
+        shared_svcs,
+        drv_mem,
+        pay_alloc,
+        String("GET"),
+        String("/wiki/admin"),
+        role=String("admin"),
+    )
+    assert_equal(r_admin_ok.status_code, UInt16(200))
+    assert_equal(_response_body_str(r_admin_ok), "show:admin:view=:lineage=2")
+    _ = r_admin_ok^
+
+    # 3. `@@edit` dispatches by `view_name`: guest -> 403, editor -> 200 (inherited root ACE).
+    var r_edit_guest = _dispatch_sync_trav_req(
+        shared_svcs,
+        drv_mem,
+        pay_alloc,
+        String("GET"),
+        String("/wiki/docs/@@edit"),
+    )
+    assert_equal(r_edit_guest.status_code, UInt16(403))
+    assert_equal(_response_body_str(r_edit_guest), "trav-403:/wiki/docs/@@edit")
+    _ = r_edit_guest^
+
+    var r_edit_editor = _dispatch_sync_trav_req(
+        shared_svcs,
+        drv_mem,
+        pay_alloc,
+        String("GET"),
+        String("/wiki/docs/@@edit"),
+        role=String("editor"),
+    )
+    assert_equal(r_edit_editor.status_code, UInt16(200))
+    assert_equal(_response_body_str(r_edit_editor), "edit:docs:view=edit")
+    _ = r_edit_editor^
+
+    # 4. Automatic `require_csrf=True` on POST `/wiki/docs/@@save`:
+    #    missing or wrong `X-CSRF-Token` -> 400 (`MerError.csrf_rejected` / Pyramid BadCSRFToken),
+    #    matching token -> 200.
+    var r_csrf_missing = _dispatch_sync_trav_req(
+        shared_svcs,
+        drv_mem,
+        pay_alloc,
+        String("POST"),
+        String("/wiki/docs/@@save"),
+        role=String("editor"),
+        expected_csrf=String("tok-42"),
+    )
+    assert_equal(r_csrf_missing.status_code, UInt16(400))
+    _ = r_csrf_missing^
+
+    var r_csrf_wrong = _dispatch_sync_trav_req(
+        shared_svcs,
+        drv_mem,
+        pay_alloc,
+        String("POST"),
+        String("/wiki/docs/@@save"),
+        role=String("editor"),
+        expected_csrf=String("tok-42"),
+        supplied_csrf=String("wrong-tok"),
+    )
+    assert_equal(r_csrf_wrong.status_code, UInt16(400))
+    _ = r_csrf_wrong^
+
+    var r_csrf_ok = _dispatch_sync_trav_req(
+        shared_svcs,
+        drv_mem,
+        pay_alloc,
+        String("POST"),
+        String("/wiki/docs/@@save"),
+        role=String("editor"),
+        expected_csrf=String("tok-42"),
+        supplied_csrf=String("tok-42"),
+    )
+    assert_equal(r_csrf_ok.status_code, UInt16(200))
+    assert_equal(_response_body_str(r_csrf_ok), "saved:docs:view=save")
+    _ = r_csrf_ok^
+
+    # 5. Async `MerEffectCallableRootFactory` enforces identical traversal, ACL, and CSRF.
+    var r_eff_edit_guest = _dispatch_effect_trav_req(
+        shared_svcs,
+        drv_mem,
+        pay_alloc,
+        String("GET"),
+        String("/wiki/docs/@@edit"),
+    )
+    assert_equal(r_eff_edit_guest.status_code, UInt16(403))
+    assert_equal(
+        _response_body_str(r_eff_edit_guest), "trav-403:/wiki/docs/@@edit"
+    )
+    _ = r_eff_edit_guest^
+
+    var r_eff_edit_ok = _dispatch_effect_trav_req(
+        shared_svcs,
+        drv_mem,
+        pay_alloc,
+        String("GET"),
+        String("/wiki/docs/@@edit"),
+        role=String("editor"),
+    )
+    assert_equal(r_eff_edit_ok.status_code, UInt16(200))
+    assert_equal(_response_body_str(r_eff_edit_ok), "edit:docs:view=edit")
+    _ = r_eff_edit_ok^
+
+    var r_eff_csrf_ok = _dispatch_effect_trav_req(
+        shared_svcs,
+        drv_mem,
+        pay_alloc,
+        String("POST"),
+        String("/wiki/docs/@@save"),
+        role=String("editor"),
+        expected_csrf=String("tok-99"),
+        supplied_csrf=String("tok-99"),
+    )
+    assert_equal(r_eff_csrf_ok.status_code, UInt16(200))
+    assert_equal(_response_body_str(r_eff_csrf_ok), "saved:docs:view=save")
+    _ = r_eff_csrf_ok^
+
+    _ = shared_svcs^
+    _ = asgi_rt^
+    _ = pay_alloc^
+    _ = rust_alloc^
+    _ = ctrl_mem^
+    _ = cln_mem^
+    _ = drv_mem^
+
+
+def test_automatic_traversal_acl_and_csrf_dispatch() raises:
+    assert_equal(_F0_SYNC_TRAV_CFG.tween_count(), 0)
+    assert_equal(_F0_EFFECT_TRAV_CFG.tween_count(), 0)
+    var limits = _F0_SYNC_TRAV_CFG.limits[
+        memory=104 * MB,
+        server_pct=80,
+        app_pct=20,
+    ](
+        max_concurrency=4,
+        max_response_headers=16,
+        drain_timeout_ms=1000,
+    )
+    var plan = limits.resolve_plan()
+    var segs, sealed = carve_mer_segments[MER_EXT_NONE](plan.segment_plan)
+    _run_f0_traversal_acl_csrf_checks(segs, plan)
+    assert_equal(check_mer_zero_leaks[MER_EXT_NONE](segs), 0)
+    _ = segs^
+    _ = sealed^
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase F0 `with_app_state[T]`, `ServerLimits` Layout & `make_server` Hooks
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct _F0AppState(Movable, UnsafeAuditedCapture):
+    var label: String
+    var revision: Int64
+    var buckets: Array[UInt64, 32]
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+
+comptime _F0StateEnv = MerEnv[MER_EXT_NONE, AppState=_F0AppState]
+
+
+def _f0_read_state_step(
+    _cap: NoneType, var _unit: NoneType, mut env: _F0StateEnv
+) -> Effect[Response, MerError[NoneType], _F0StateEnv]:
+    _ = _cap
+    _ = _unit
+    var text = (
+        env.app_state().label + String(":") + String(env.app_state().revision)
+    )
+    var c: EffectConstruction[MerError[NoneType], _F0StateEnv]
+    try:
+        c = EffectConstruction[MerError[NoneType], _F0StateEnv](
+            env.memory().try_clone(), mer_on_memory_error[NoneType]
+        )
+    except mem_err:
+        return Effect[Response, MerError[NoneType], _F0StateEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return Effect[
+        Response, MerError[NoneType], _F0StateEnv
+    ].from_result_once_with_storage(
+        c, Outcome[Response, MerError[NoneType]].success(Response(text))
+    )
+
+
+def _f0_state_view(
+    mut req: MerRequest[_F0StateEnv],
+) -> Effect[Response, MerError[NoneType], _F0StateEnv]:
+    var c: EffectConstruction[MerError[NoneType], _F0StateEnv]
+    try:
+        c = req.effect_construction[NoneType]()
+    except mem_err:
+        return Effect[Response, MerError[NoneType], _F0StateEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return req.succeed[NoneType, NoneType](NoneType()).flat_map_with_storage[
+        NoneType, Response, _f0_read_state_step
+    ](c, NoneType())
+
+
+comptime _F0_STATE_CFG = (
+    Configurator()
+    .with_app_state[_F0AppState]()
+    .add_route["state", "/state", GET]()
+    .add_view[_f0_state_view, route="state"]()
+    .commit()
+)
+
+
+def _f0_init_app_state(
+    ctx: MerAppInitContext[MER_EXT_NONE],
+) raises MerError[NoneType] -> _F0AppState:
+    if ctx.max_render_bytes <= 0:
+        raise MerError[NoneType].config(
+            String("expected positive max_render_bytes in MerAppInitContext")
+        )
+    return _F0AppState(
+        String("server-state"),
+        Int64(99),
+        Array[UInt64, 32](fill=UInt64(0)),
+    )
+
+
+def _f0_startup_effect(
+    mut env: _F0StateEnv,
+) -> Effect[NoneType, MerError[NoneType], _F0StateEnv]:
+    var mem: PreparedMemory
+    try:
+        mem = env.memory().try_clone()
+    except mem_err:
+        return Effect[NoneType, MerError[NoneType], _F0StateEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return Effect[NoneType, MerError[NoneType], _F0StateEnv].succeed[
+        mer_on_memory_error[NoneType]
+    ](NoneType(), mem)
+
+
+def _f0_shutdown_effect(
+    mut env: _F0StateEnv,
+) -> Effect[NoneType, MerError[NoneType], _F0StateEnv]:
+    var mem: PreparedMemory
+    try:
+        mem = env.memory().try_clone()
+    except mem_err:
+        return Effect[NoneType, MerError[NoneType], _F0StateEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return Effect[NoneType, MerError[NoneType], _F0StateEnv].succeed[
+        mer_on_memory_error[NoneType]
+    ](NoneType(), mem)
+
+
+def _f0_teardown_report(report: MerTeardownReport):
+    _ = report
+
+
+def _f0_fast_sync(
+    scope: AsgiScope,
+    services: _F0StateEnv.SharedServices,
+    mut reply: CAsgiQuickReply,
+) -> Int32:
+    _ = scope
+    _ = services
+    _ = reply
+    return ASGI_PENDING
+
+
+def _run_f0_app_state_checks(
+    segs: MerSegments[MER_EXT_NONE],
+    plan: MerResolvedPlan,
+) raises:
+    var drv_mem = segs.asgi_driver_mem.try_clone()
+    var cln_mem = segs.asgi_cleanup_mem.try_clone()
+    var ctrl_mem = segs.control_mem.try_clone()
+    var rust_alloc = RegionAllocator(segs.asgi_rust_mem)
+    var pay_alloc = RegionAllocator(segs.asgi_payload_mem)
+
+    var asgi_rt = AsgiTokioRuntime.prepare(
+        rust_alloc, drv_mem, plan.asgi_rust_budget, plan.tokio_config
+    )
+    var clk = TokioSleepingClock(asgi_rt.try_clone())
+    var svcs = _F0StateEnv.ServicesType(
+        drv_mem.try_clone(),
+        cln_mem.try_clone(),
+        ctrl_mem.try_clone(),
+        rust_alloc.try_clone(),
+        pay_alloc.try_clone(),
+        asgi_rt.try_clone(),
+        clk^,
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        NoneType(),
+        _F0AppState(
+            String("cafe"),
+            Int64(7),
+            Array[UInt64, 32](fill=UInt64(1)),
+        ),
+        max_render_bytes=plan.max_render_bytes,
+        max_problem_bytes=plan.max_problem_bytes,
+    )
+    var shared_svcs = _F0StateEnv.share_services(svcs^, ctrl_mem)
+
+    var req = DummyRequest[_F0StateEnv](
+        String("GET"),
+        String("/state"),
+        drv_mem,
+        pay_alloc,
+    ).build()
+    req.max_render_bytes = 4096
+    req.max_problem_bytes = 4096
+    var cancel = RunCancellation.prepare(drv_mem)
+    var env = _F0StateEnv(shared_svcs.try_clone(), cancel^, None)
+    assert_equal(env.app_state().label, "cafe")
+    assert_equal(env.app_state().revision, Int64(7))
+    assert_equal(env.app_state().buckets[0], UInt64(1))
+
+    var eff = dispatch_configured_pipeline[
+        type_of(_F0_STATE_CFG), NoneType, _F0StateEnv
+    ](req)
+    var exit = run_test_effect_exit(eff^, env^)
+    _ = req^
+    var resp = expect_exit_ok(exit^)
+    assert_equal(resp.status_code, UInt16(200))
+    assert_equal(_response_body_str(resp), "cafe:7")
+    _ = resp^
+
+    _ = shared_svcs^
+    _ = asgi_rt^
+    _ = pay_alloc^
+    _ = rust_alloc^
+    _ = ctrl_mem^
+    _ = cln_mem^
+    _ = drv_mem^
+
+
+def test_app_state_and_lifecycle_hooks_server_limits() raises:
+    comptime assert _F0_STATE_CFG.AppStateType == _F0AppState
+    comptime assert _F0_STATE_CFG.Env == _F0StateEnv
+
+    var limits = _F0_STATE_CFG.limits[
+        memory=104 * MB,
+        server_pct=80,
+        app_pct=20,
+    ](
+        max_concurrency=4,
+        max_response_headers=16,
+        drain_timeout_ms=1000,
+    )
+    var plan = limits.resolve_plan()
+    assert_true(
+        MemoryLayout.of[_F0StateEnv.ServicesType]().size()
+        > MemoryLayout.of[CoreEnv.ServicesType]().size()
+    )
+    assert_true(
+        plan.segment_plan.slots.control_slot_bytes
+        >= MemoryLayout.of[_F0StateEnv.ServicesType]().size()
+    )
+
+    var segs, sealed = carve_mer_segments[MER_EXT_NONE](plan.segment_plan)
+    _run_f0_app_state_checks(segs, plan)
+    assert_equal(check_mer_zero_leaks[MER_EXT_NONE](segs), 0)
+    _ = segs^
+    _ = sealed^
+
+    var app = _F0_STATE_CFG.make_asgi_app()
+    var srv_limits = _F0_STATE_CFG.limits[
+        memory=104 * MB,
+        server_pct=80,
+        app_pct=20,
+    ](
+        max_concurrency=4,
+        max_response_headers=16,
+        drain_timeout_ms=1000,
+    )
+    var srv = make_server[
+        InitAppState=_f0_init_app_state,
+        OnStartupEffect=_f0_startup_effect,
+        OnShutdownEffect=_f0_shutdown_effect,
+        OnTeardownReport=_f0_teardown_report,
+    ]("127.0.0.1", 0, app^, srv_limits^).with_fast_sync[_f0_fast_sync]()
+    assert_equal(srv.bind_address, "127.0.0.1:0")
+    assert_true(srv._fast_sync_addr != c_size_t(0))
+    _ = srv^
 
 
 def main() raises:

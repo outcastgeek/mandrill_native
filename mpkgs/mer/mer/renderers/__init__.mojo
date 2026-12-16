@@ -7,7 +7,8 @@ workspace Effect libraries (`effect.schema`, `effect_server_web`, `effect_html`,
   `effective_renderer_name`, `effective_renderer_name_string`, `lift_renderer_error`,
   `map_html_error_to_mer`
 - `string`: `StringRenderer`, `render_string_response`, `render_string_span_response`
-- `json`: `JsonRenderer`, `render_schema_json`, `render_schema_json_with_policy`,
+- `json`: `JsonRenderer`, `JsonWritableRenderer`, `MerJsonWritable`,
+  `render_writable_json`, `render_schema_json`, `render_schema_json_with_policy`,
   `render_schema_json_string`
 - `problem`: `ProblemJsonRenderer`, `render_problem_response`, `render_problem_bytes_direct`
 - `html`: `HtmlRenderer`, `render_html_response`, `build_web_html_context`,
@@ -43,9 +44,12 @@ from .string import (
 from .json import (
     RENDERER_NAME_JSON,
     JsonRenderer,
+    JsonWritableRenderer,
+    MerJsonWritable,
     render_schema_json,
     render_schema_json_string,
     render_schema_json_with_policy,
+    render_writable_json,
 )
 from .problem import (
     RENDERER_NAME_PROBLEM_JSON,

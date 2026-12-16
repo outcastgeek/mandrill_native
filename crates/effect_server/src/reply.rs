@@ -1754,26 +1754,44 @@ fn select_representation_from_headers_iter<'a>(
             }
             Some((specificity, preference.parameters.len()))
         });
-        let language = item_language
+        let language_match = item_language
             .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        let language_match = choose_preference(&languages, |preference| {
-            let range = preference.range;
-            if range == "*" {
-                Some((0, 0))
-            } else if language.eq_ignore_ascii_case(range)
-                || (language
-                    .get(..range.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(range))
-                    && language
-                        .get(range.len()..)
-                        .is_some_and(|tail| tail.starts_with('-')))
-            {
-                Some((range.len(), 0))
-            } else {
-                None
-            }
-        });
+            .filter(|value| !value.is_empty())
+            .map_or_else(
+                || {
+                    // RFC 9110 §12.5.4: A language-neutral offer (no Content-Language) honors
+                    // an explicit `*` range in `Accept-Language` (including `*;q=0`) when present,
+                    // and otherwise stays acceptable at minimum positive quality (`0.001` = 1)
+                    // so explicit language-tagged offers still outrank it.
+                    if languages.is_empty() {
+                        Some((1000, (0, 0)))
+                    } else {
+                        choose_preference(&languages, |preference| {
+                            (preference.range == "*").then_some((0, 0))
+                        })
+                        .or(Some((1, (0, 0))))
+                    }
+                },
+                |language| {
+                    choose_preference(&languages, |preference| {
+                        let range = preference.range;
+                        if range == "*" {
+                            Some((0, 0))
+                        } else if language.eq_ignore_ascii_case(range)
+                            || (language
+                                .get(..range.len())
+                                .is_some_and(|head| head.eq_ignore_ascii_case(range))
+                                && language
+                                    .get(range.len()..)
+                                    .is_some_and(|tail| tail.starts_with('-')))
+                        {
+                            Some((range.len(), 0))
+                        } else {
+                            None
+                        }
+                    })
+                },
+            );
         if let (Some((mq, ms)), Some((lq, ls))) = (media_match, language_match) {
             if mq == 0 || lq == 0 {
                 continue;

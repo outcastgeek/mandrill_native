@@ -32,6 +32,7 @@ from asgi import (
     ASGI_TEXT_UNIT_BYTES,
     ASGI_TEXT_UNIT_SCALARS,
     AccountedMultipartPolicy,
+    AsgiBytes,
     AsgiConnection,
     AsgiError,
     AsgiScope,
@@ -52,15 +53,23 @@ from effect_server_web import (
     ForwardedInfo,
     WebError,
     ascii_lower_eq,
+    default_web_writer_policy,
     parse_json_with_schema,
     read_scope_web_forwarded,
     read_scope_web_nonce,
 )
 from effect_server_identity import ScopeIdentityGrant, read_scope_identity_grant
 from effect_otel import OtelRequestContext
+from effect_html import HtmlNode, render_to_allocation
+from ..acl import MerAclAce
 from ..config.env import MerEnv
 from ..config.extensions import MER_EXT_NONE
 from .errors import HttpError, MerError
+from .json_writable import (
+    MerJsonWritable,
+    render_writable_json,
+    rfc8259_max_depth_for_bytes,
+)
 from .multipart import (
     MerFormParams,
     MerMultipartStream,
@@ -271,6 +280,9 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
     var locale_name: String
     var override_renderer: String
     var principal_id: Optional[String]
+    var context_type_name: String
+    var context_acl_lineage: List[List[MerAclAce]]
+    var expected_csrf_token: Optional[String]
     var response: MerResponseDraft
     var max_render_bytes: Int
     var max_problem_bytes: Int
@@ -282,6 +294,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
         require_owned_capture[RegionAllocator]()
         AsgiScope.audit_capture()
         AsgiConnection.audit_capture()
+        MerAclAce.audit_capture()
         MerHeader.audit_capture()
         MerMatchEntry.audit_capture()
         MerResponseDraft.audit_capture()
@@ -338,6 +351,9 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
         self.locale_name = String("")
         self.override_renderer = String("")
         self.principal_id = principal_id^
+        self.context_type_name = String("*")
+        self.context_acl_lineage = List[List[MerAclAce]]()
+        self.expected_csrf_token = None
         self.response = MerResponseDraft()
         self.max_render_bytes = max_render_bytes
         self.max_problem_bytes = max_problem_bytes
@@ -602,6 +618,16 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
 
     def set_override_renderer(mut self, name: String):
         self.override_renderer = name.copy()
+
+    def set_context_acl_lineage(mut self, var lineage: List[List[MerAclAce]]):
+        """Replace the traversed child-to-root resource ACL lineage for authorization checks.
+        """
+        self.context_acl_lineage = lineage^
+
+    def set_expected_csrf_token(mut self, token: String):
+        """Set the expected per-request CSRF token for automatic CSRF enforcement.
+        """
+        self.expected_csrf_token = token.copy()
 
     # -----------------------------------------------------------------------
     # Layer-1 Extension Projections (`effect_server_web`, `effect_server_identity`, `effect_otel`)
@@ -1162,6 +1188,160 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
             writer_policy,
             status_code=status_code,
         )
+
+    # -----------------------------------------------------------------------
+    # Ergonomic HTML / JSON / Redirect Response Helpers
+    # -----------------------------------------------------------------------
+
+    def _resolve_render_max_bytes[
+        E: Movable & Deinitable
+    ](self, max_bytes: Int, context: StaticString) raises MerError[E] -> Int:
+        if max_bytes < 0:
+            raise MerError[E].config(
+                String(context) + String(" max_bytes must be strictly positive")
+            )
+        var effective = max_bytes if max_bytes > 0 else self.max_render_bytes
+        if effective <= 0:
+            raise MerError[E].config(
+                String(context) + String(" max_bytes must be strictly positive")
+            )
+        return effective
+
+    def html[
+        Node: HtmlNode,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        node: Node,
+        status_code: UInt16 = UInt16(200),
+        max_bytes: Int = 0,
+    ) raises MerError[E] -> MerResponse:
+        """Render any `effect_html.HtmlNode` into a zero-copy `MerResponse` inside `self._payload_alloc`.
+        """
+        var eff_bytes = self._resolve_render_max_bytes[E](
+            max_bytes, StaticString("MerRequest.html")
+        )
+        var region_alloc: RegionAllocation
+        try:
+            region_alloc = render_to_allocation(
+                node, self._payload_alloc, eff_bytes
+            )
+        except html_err:
+            if html_err.is_memory():
+                if case .some(mem_err) = html_err.memory_error():
+                    raise MerError[E].from_memory(mem_err)
+                raise MerError[E].from_memory(
+                    MemoryError(MemoryError.InvalidLayout)
+                )
+            raise MerError[E].renderer_failed(String(html_err))
+
+        if len(region_alloc) == 0:
+            _ = region_alloc^
+            return MerResponse.html(AsgiBytes.empty(), status_code=status_code)
+
+        var body: AsgiBytes
+        try:
+            body = AsgiBytes.from_allocation(self._payload_alloc, region_alloc^)
+        except mem_err:
+            raise MerError[E].from_memory(mem_err)
+        return MerResponse.html(body^, status_code=status_code)
+
+    def html_effect[
+        Node: HtmlNode,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        node: Node,
+        status_code: UInt16 = UInt16(200),
+        max_bytes: Int = 0,
+    ) -> Effect[MerResponse, MerError[E], Self.R]:
+        """Render any `effect_html.HtmlNode` into an `Effect[MerResponse, MerError[E], Self.R]`.
+        """
+        try:
+            var resp = self.html[Node, E](
+                node, status_code=status_code, max_bytes=max_bytes
+            )
+            return self.succeed[MerResponse, E](resp^)
+        except err:
+            return self.fail[MerResponse, E](err^)
+
+    def json[
+        T: MerJsonWritable,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        value: T,
+        status_code: UInt16 = UInt16(200),
+        max_bytes: Int = 0,
+    ) raises MerError[E] -> MerResponse:
+        """Encode any `MerJsonWritable` value via `effect.schema.JsonWriter` into a zero-copy JSON `MerResponse`.
+        """
+        var eff_bytes = self._resolve_render_max_bytes[E](
+            max_bytes, StaticString("MerRequest.json")
+        )
+        return render_writable_json[T, E](
+            value,
+            self._construction,
+            self._payload_alloc,
+            eff_bytes,
+            status_code=status_code,
+        )
+
+    def json_effect[
+        T: MerJsonWritable,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        value: T,
+        status_code: UInt16 = UInt16(200),
+        max_bytes: Int = 0,
+    ) -> Effect[MerResponse, MerError[E], Self.R]:
+        """Encode any `MerJsonWritable` value into an `Effect[MerResponse, MerError[E], Self.R]`.
+        """
+        try:
+            var resp = self.json[T, E](
+                value, status_code=status_code, max_bytes=max_bytes
+            )
+            return self.succeed[MerResponse, E](resp^)
+        except err:
+            return self.fail[MerResponse, E](err^)
+
+    def json_schema[
+        Codec: JsonWritingCodec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        codec: Codec,
+        value: Codec.A,
+        status_code: UInt16 = UInt16(200),
+        max_bytes: Int = 0,
+    ) raises MerError[E] -> MerResponse:
+        """Encode a typed `effect.schema` `JsonWritingCodec` record into a zero-copy JSON `MerResponse`.
+        """
+        var eff_bytes = self._resolve_render_max_bytes[E](
+            max_bytes, StaticString("MerRequest.json_schema")
+        )
+        var writer_policy = default_web_writer_policy(
+            eff_bytes, rfc8259_max_depth_for_bytes(eff_bytes)
+        )
+        try:
+            return self.encode_json_response(
+                codec, value, writer_policy, status_code=status_code
+            )
+        except web_err:
+            raise MerError[E].from_web(web_err)
+
+    def redirect(
+        self, location: String, status_code: UInt16 = UInt16(303)
+    ) -> MerResponse:
+        """Build an HTTP redirect `MerResponse` targeting `location` (default 303 See Other).
+        """
+        return MerResponse.redirect(location, status_code=status_code)
+
+    def see_other(self, location: String) -> MerResponse:
+        """Build an HTTP 303 See Other redirect `MerResponse` targeting `location`.
+        """
+        return self.redirect(location, status_code=UInt16(303))
 
     # -----------------------------------------------------------------------
     # Effect Construction & Memory Accessors

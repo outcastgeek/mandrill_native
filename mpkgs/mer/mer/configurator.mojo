@@ -9,7 +9,9 @@ Mirrors every method of `mer.config.MerConfig` while adding direct Mojo function
 
 from std.builtin.rebind import rebind_var
 from effect import CACHE_LINE_ALIGNMENT, Effect, HasMemory
+from effect.core.capture import require_owned_capture
 from asgi import ASGI_PROTOCOL_HTTP1_AND_HTTP2, HasAsgiRequest
+from effect_html import HtmlNode
 from effect_server_identity import CAP_ALL, POL_ALL
 from .app import MerApp
 from .config import (
@@ -50,6 +52,7 @@ from .config import (
     MerConfigSpec,
     MerEnv,
     MerIntrospector,
+    MergedAppState,
     NoTarget,
     OverrideRendererAction,
     PRED_KIND_ROUTE,
@@ -69,20 +72,33 @@ from .config import (
     verify_route_url_captures,
 )
 from .events import BeforeRenderEvent
-from .http import ANY, MerError, MerRequest, MerResponse
+from .http import ANY, MerError, MerJsonWritable, MerRequest, MerResponse
 from .limits import ServerLimits
+from .traversal import (
+    MerEffectCallableRootFactory,
+    MerSyncCallableRootFactory,
+    RootFactory,
+)
 from .tweens import MerTweenFn
 from .views import (
     BeforeRenderBinding,
     EffectErrExceptionView,
     EffectExceptionView,
     EffectHandlerExceptionView,
+    EffectHtmlView,
+    EffectJsonWritableView,
     EffectView,
     MerHandler,
     MerWsHandler,
     SyncMutExceptionView,
+    SyncMutHtmlExceptionView,
+    SyncMutHtmlView,
+    SyncMutJsonWritableExceptionView,
+    SyncMutJsonWritableView,
     SyncMutStringView,
     SyncMutView,
+    SyncRaisingHtmlView,
+    SyncRaisingJsonWritableView,
     SyncRaisingView,
     TweenBinding,
     WsViewBinding,
@@ -100,6 +116,7 @@ struct CommittedConfigurator[
     IdentityCaps: UInt32 = CAP_ALL,
     IdentityPolicies: UInt32 = POL_ALL,
     TaskWidth: Int = 4,
+    AppState: Movable & Deinitable = NoneType,
 ](Copyable, ImplicitlyCopyable, MerConfigSpec, Movable):
     """Proof-carrying committed Pyramid configuration produced by `Configurator.commit()`.
 
@@ -111,12 +128,14 @@ struct CommittedConfigurator[
     comptime IdentityCapsMask: UInt32 = Self.IdentityCaps
     comptime IdentityPoliciesMask: UInt32 = Self.IdentityPolicies
     comptime TaskWidthValue: Int = Self.TaskWidth
+    comptime AppStateType = Self.AppState
 
     comptime Env = MerEnv[
         Self.Extensions,
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]
     comptime Introspector = MerIntrospector[Self.Actions, Self.Extensions]
 
@@ -179,6 +198,7 @@ struct CommittedConfigurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         """Convert to the underlying `mer.config.CommittedMerConfig` value."""
         return CommittedMerConfig[
@@ -187,6 +207,7 @@ struct CommittedConfigurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def make_asgi_app[
@@ -335,6 +356,7 @@ struct Configurator[
     IdentityCaps: UInt32 = CAP_ALL,
     IdentityPolicies: UInt32 = POL_ALL,
     TaskWidth: Int = 4,
+    AppState: Movable & Deinitable = NoneType,
 ](Copyable, ImplicitlyCopyable, MerConfigSpec, Movable):
     """Immutable compile-time Pyramid `Configurator` with direct Mojo callable bindings.
 
@@ -349,6 +371,7 @@ struct Configurator[
     comptime IdentityCapsMask: UInt32 = Self.IdentityCaps
     comptime IdentityPoliciesMask: UInt32 = Self.IdentityPolicies
     comptime TaskWidthValue: Int = Self.TaskWidth
+    comptime AppStateType = Self.AppState
 
     def __init__(out self):
         pass
@@ -370,10 +393,19 @@ struct Configurator[
         Self.IdentityCaps | Mod.IdentityCapsMask,
         Self.IdentityPolicies | Mod.IdentityPoliciesMask,
         Self.TaskWidth,
+        MergedAppState[Self.AppState, Mod.AppStateType],
     ]:
         """Include a reusable `Configurator` / `MerConfig` module with scoped
         `includepath` and optional `route_prefix`.
         """
+        comptime assert (
+            Self.AppState == NoneType
+            or Mod.AppStateType == NoneType
+            or Self.AppState == Mod.AppStateType
+        ), (
+            "ConfigurationError: included module declares conflicting"
+            " AppStateType"
+        )
         _ = mod
         return Configurator[
             ActionInclude[
@@ -383,6 +415,7 @@ struct Configurator[
             Self.IdentityCaps | Mod.IdentityCapsMask,
             Self.IdentityPolicies | Mod.IdentityPoliciesMask,
             Self.TaskWidth,
+            MergedAppState[Self.AppState, Mod.AppStateType],
         ]()
 
     def include_type[
@@ -397,9 +430,18 @@ struct Configurator[
         Self.IdentityCaps | Mod.IdentityCapsMask,
         Self.IdentityPolicies | Mod.IdentityPoliciesMask,
         Self.TaskWidth,
+        MergedAppState[Self.AppState, Mod.AppStateType],
     ]:
         """Type-parameter variant of `include` for pure `comptime` plugin types.
         """
+        comptime assert (
+            Self.AppState == NoneType
+            or Mod.AppStateType == NoneType
+            or Self.AppState == Mod.AppStateType
+        ), (
+            "ConfigurationError: included module declares conflicting"
+            " AppStateType"
+        )
         return Configurator[
             ActionInclude[
                 Self.Actions, Mod.ActionsType, include_name, route_prefix
@@ -408,6 +450,7 @@ struct Configurator[
             Self.IdentityCaps | Mod.IdentityCapsMask,
             Self.IdentityPolicies | Mod.IdentityPoliciesMask,
             Self.TaskWidth,
+            MergedAppState[Self.AppState, Mod.AppStateType],
         ]()
 
     def route_prefix_context[
@@ -420,9 +463,18 @@ struct Configurator[
         Self.IdentityCaps | Mod.IdentityCapsMask,
         Self.IdentityPolicies | Mod.IdentityPoliciesMask,
         Self.TaskWidth,
+        MergedAppState[Self.AppState, Mod.AppStateType],
     ]:
         """Apply `route_prefix` to a group of routes/views WITHOUT changing `includepath`.
         """
+        comptime assert (
+            Self.AppState == NoneType
+            or Mod.AppStateType == NoneType
+            or Self.AppState == Mod.AppStateType
+        ), (
+            "ConfigurationError: included module declares conflicting"
+            " AppStateType"
+        )
         _ = mod
         return Configurator[
             ActionPrefixScope[Self.Actions, Mod.ActionsType, route_prefix],
@@ -430,6 +482,7 @@ struct Configurator[
             Self.IdentityCaps | Mod.IdentityCapsMask,
             Self.IdentityPolicies | Mod.IdentityPoliciesMask,
             Self.TaskWidth,
+            MergedAppState[Self.AppState, Mod.AppStateType],
         ]()
 
     def enable_extension[
@@ -440,6 +493,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         """Enable one or more `MER_EXT_*` opt-in capability flags."""
         return Configurator[
@@ -448,17 +502,28 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def with_identity_capabilities[
         Caps: UInt32, Policies: UInt32
     ](self) -> Configurator[
-        Self.Actions, Self.Extensions, Caps, Policies, Self.TaskWidth
+        Self.Actions,
+        Self.Extensions,
+        Caps,
+        Policies,
+        Self.TaskWidth,
+        Self.AppState,
     ]:
         """Narrow or specify `IdentityHandle[Caps, Policies]` compile-time capability gates.
         """
         return Configurator[
-            Self.Actions, Self.Extensions, Caps, Policies, Self.TaskWidth
+            Self.Actions,
+            Self.Extensions,
+            Caps,
+            Policies,
+            Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def with_task_width[
@@ -469,6 +534,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Width,
+        Self.AppState,
     ]:
         """Set `MAXCPUProvider[Width]` lane width when `MER_EXT_MAX_TASKS` is enabled.
         """
@@ -479,6 +545,29 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Width,
+            Self.AppState,
+        ]()
+
+    def with_app_state[
+        State: Movable & Deinitable
+    ](self) -> Configurator[
+        Self.Actions,
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        State,
+    ]:
+        """Attach an optional zero-cost application state type `State` to `MerServices` and `MerEnv`.
+        """
+        require_owned_capture[State]()
+        return Configurator[
+            Self.Actions,
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            State,
         ]()
 
     # -----------------------------------------------------------------------
@@ -498,6 +587,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -510,6 +600,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def set_root_factory[
@@ -525,7 +616,17 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
+        comptime assert (
+            conforms_to(FactoryType, RootFactory)
+            or conforms_to(FactoryType, MerSyncCallableRootFactory)
+            or conforms_to(FactoryType, MerEffectCallableRootFactory)
+        ), (
+            "ConfigurationError: set_root_factory requires a type conforming"
+            " to RootFactory, MerSyncCallableRootFactory, or"
+            " MerEffectCallableRootFactory"
+        )
         return Configurator[
             ActionAppend[
                 Self.Actions,
@@ -537,6 +638,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def set_session_factory[
@@ -552,6 +654,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -564,6 +667,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def set_locale_negotiator[
@@ -581,6 +685,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -595,6 +700,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def set_default_csrf_options[
@@ -614,6 +720,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -630,6 +737,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_locales[
@@ -646,6 +754,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -658,6 +767,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -673,6 +783,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[Self.Actions, RendererAction[name, RendererType]],
@@ -680,6 +791,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def override_renderer[
@@ -693,6 +805,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -703,6 +816,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_route_predicate[
@@ -716,6 +830,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -725,6 +840,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_view_predicate[
@@ -738,6 +854,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -747,6 +864,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_subscriber_predicate[
@@ -760,6 +878,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -770,6 +889,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_tween[
@@ -789,6 +909,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         """Bind a real `MerTweenFn[E, R]` function directly into the topological tween chain.
         """
@@ -801,6 +922,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_tween[
@@ -814,6 +936,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -823,6 +946,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_view_deriver[
@@ -838,6 +962,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -847,6 +972,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -878,6 +1004,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -896,6 +1023,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_static_view[
@@ -917,6 +1045,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -932,6 +1061,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -979,6 +1109,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1004,6 +1135,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_view[
@@ -1047,6 +1179,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1072,6 +1205,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_view[
@@ -1116,6 +1250,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1141,6 +1276,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_view[
@@ -1185,6 +1321,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1210,6 +1347,448 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_view[
+        R: HasMemory & Deinitable,
+        Node: HtmlNode,
+        //,
+        handler: def(mut MerRequest[R]) thin -> Node,
+        route: StaticString = StaticString(""),
+        ContextType: AnyType = AnyContext,
+        name: StaticString = StaticString(""),
+        renderer: StaticString = StaticString(""),
+        permission: StaticString = StaticString(""),
+        wrapper: StaticString = StaticString(""),
+        method_mask: UInt32 = ANY,
+        accept: StaticString = StaticString(""),
+        phash: StaticString = StaticString(""),
+        predicate_weight: Int = 0,
+        require_csrf: Bool = False,
+        exempt_csrf: Bool = False,
+        PredType: AnyType = NoTarget,
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ViewAction[
+                SyncMutHtmlView[R, Node, handler],
+                route,
+                ContextType,
+                name,
+                renderer,
+                permission,
+                wrapper,
+                method_mask,
+                accept,
+                phash,
+                predicate_weight,
+                (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                PredType,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a sync `HtmlNode` view (accepts both read-only and `mut` `MerRequest[R]`).
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ViewAction[
+                    SyncMutHtmlView[R, Node, handler],
+                    route,
+                    ContextType,
+                    name,
+                    renderer,
+                    permission,
+                    wrapper,
+                    method_mask,
+                    accept,
+                    phash,
+                    predicate_weight,
+                    (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                    | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                    PredType,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_view[
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+        Node: HtmlNode,
+        //,
+        handler: def(mut MerRequest[R]) thin raises MerError[E] -> Node,
+        route: StaticString = StaticString(""),
+        ContextType: AnyType = AnyContext,
+        name: StaticString = StaticString(""),
+        renderer: StaticString = StaticString(""),
+        permission: StaticString = StaticString(""),
+        wrapper: StaticString = StaticString(""),
+        method_mask: UInt32 = ANY,
+        accept: StaticString = StaticString(""),
+        phash: StaticString = StaticString(""),
+        predicate_weight: Int = 0,
+        require_csrf: Bool = False,
+        exempt_csrf: Bool = False,
+        PredType: AnyType = NoTarget,
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ViewAction[
+                SyncRaisingHtmlView[E, R, Node, handler],
+                route,
+                ContextType,
+                name,
+                renderer,
+                permission,
+                wrapper,
+                method_mask,
+                accept,
+                phash,
+                predicate_weight,
+                (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                PredType,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a raising sync `HtmlNode` view rendered automatically through `HtmlRenderer[Node]`.
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ViewAction[
+                    SyncRaisingHtmlView[E, R, Node, handler],
+                    route,
+                    ContextType,
+                    name,
+                    renderer,
+                    permission,
+                    wrapper,
+                    method_mask,
+                    accept,
+                    phash,
+                    predicate_weight,
+                    (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                    | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                    PredType,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_view[
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+        Node: HtmlNode,
+        //,
+        handler: def(mut MerRequest[R]) thin -> Effect[Node, MerError[E], R],
+        route: StaticString = StaticString(""),
+        ContextType: AnyType = AnyContext,
+        name: StaticString = StaticString(""),
+        renderer: StaticString = StaticString(""),
+        permission: StaticString = StaticString(""),
+        wrapper: StaticString = StaticString(""),
+        method_mask: UInt32 = ANY,
+        accept: StaticString = StaticString(""),
+        phash: StaticString = StaticString(""),
+        predicate_weight: Int = 0,
+        require_csrf: Bool = False,
+        exempt_csrf: Bool = False,
+        PredType: AnyType = NoTarget,
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ViewAction[
+                EffectHtmlView[E, R, Node, handler],
+                route,
+                ContextType,
+                name,
+                renderer,
+                permission,
+                wrapper,
+                method_mask,
+                accept,
+                phash,
+                predicate_weight,
+                (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                PredType,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind an effectful `Effect[Node, MerError[E], R]` `HtmlNode` view."""
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ViewAction[
+                    EffectHtmlView[E, R, Node, handler],
+                    route,
+                    ContextType,
+                    name,
+                    renderer,
+                    permission,
+                    wrapper,
+                    method_mask,
+                    accept,
+                    phash,
+                    predicate_weight,
+                    (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                    | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                    PredType,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_view[
+        R: HasMemory & Deinitable,
+        T: MerJsonWritable,
+        //,
+        handler: def(mut MerRequest[R]) thin -> T,
+        route: StaticString = StaticString(""),
+        ContextType: AnyType = AnyContext,
+        name: StaticString = StaticString(""),
+        renderer: StaticString = StaticString(""),
+        permission: StaticString = StaticString(""),
+        wrapper: StaticString = StaticString(""),
+        method_mask: UInt32 = ANY,
+        accept: StaticString = StaticString(""),
+        phash: StaticString = StaticString(""),
+        predicate_weight: Int = 0,
+        require_csrf: Bool = False,
+        exempt_csrf: Bool = False,
+        PredType: AnyType = NoTarget,
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ViewAction[
+                SyncMutJsonWritableView[R, T, handler],
+                route,
+                ContextType,
+                name,
+                renderer,
+                permission,
+                wrapper,
+                method_mask,
+                accept,
+                phash,
+                predicate_weight,
+                (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                PredType,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a sync `MerJsonWritable` view (accepts both read-only and `mut` `MerRequest[R]`).
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ViewAction[
+                    SyncMutJsonWritableView[R, T, handler],
+                    route,
+                    ContextType,
+                    name,
+                    renderer,
+                    permission,
+                    wrapper,
+                    method_mask,
+                    accept,
+                    phash,
+                    predicate_weight,
+                    (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                    | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                    PredType,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_view[
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+        T: MerJsonWritable,
+        //,
+        handler: def(mut MerRequest[R]) thin raises MerError[E] -> T,
+        route: StaticString = StaticString(""),
+        ContextType: AnyType = AnyContext,
+        name: StaticString = StaticString(""),
+        renderer: StaticString = StaticString(""),
+        permission: StaticString = StaticString(""),
+        wrapper: StaticString = StaticString(""),
+        method_mask: UInt32 = ANY,
+        accept: StaticString = StaticString(""),
+        phash: StaticString = StaticString(""),
+        predicate_weight: Int = 0,
+        require_csrf: Bool = False,
+        exempt_csrf: Bool = False,
+        PredType: AnyType = NoTarget,
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ViewAction[
+                SyncRaisingJsonWritableView[E, R, T, handler],
+                route,
+                ContextType,
+                name,
+                renderer,
+                permission,
+                wrapper,
+                method_mask,
+                accept,
+                phash,
+                predicate_weight,
+                (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                PredType,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a raising sync `MerJsonWritable` view rendered automatically via `JsonWriter`.
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ViewAction[
+                    SyncRaisingJsonWritableView[E, R, T, handler],
+                    route,
+                    ContextType,
+                    name,
+                    renderer,
+                    permission,
+                    wrapper,
+                    method_mask,
+                    accept,
+                    phash,
+                    predicate_weight,
+                    (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                    | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                    PredType,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_view[
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+        T: MerJsonWritable,
+        //,
+        handler: def(mut MerRequest[R]) thin -> Effect[T, MerError[E], R],
+        route: StaticString = StaticString(""),
+        ContextType: AnyType = AnyContext,
+        name: StaticString = StaticString(""),
+        renderer: StaticString = StaticString(""),
+        permission: StaticString = StaticString(""),
+        wrapper: StaticString = StaticString(""),
+        method_mask: UInt32 = ANY,
+        accept: StaticString = StaticString(""),
+        phash: StaticString = StaticString(""),
+        predicate_weight: Int = 0,
+        require_csrf: Bool = False,
+        exempt_csrf: Bool = False,
+        PredType: AnyType = NoTarget,
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ViewAction[
+                EffectJsonWritableView[E, R, T, handler],
+                route,
+                ContextType,
+                name,
+                renderer,
+                permission,
+                wrapper,
+                method_mask,
+                accept,
+                phash,
+                predicate_weight,
+                (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                PredType,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind an effectful `Effect[T, MerError[E], R]` `MerJsonWritable` view.
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ViewAction[
+                    EffectJsonWritableView[E, R, T, handler],
+                    route,
+                    ContextType,
+                    name,
+                    renderer,
+                    permission,
+                    wrapper,
+                    method_mask,
+                    accept,
+                    phash,
+                    predicate_weight,
+                    (ACT_FLAG_REQUIRE_CSRF if require_csrf else ACT_FLAG_NONE)
+                    | (ACT_FLAG_EXEMPT_CSRF if exempt_csrf else ACT_FLAG_NONE),
+                    PredType,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_view[
@@ -1251,6 +1830,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1276,6 +1856,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -1314,6 +1895,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1334,6 +1916,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_exception_view[
@@ -1368,6 +1951,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1388,6 +1972,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_exception_view[
@@ -1420,6 +2005,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1440,6 +2026,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_exception_view[
@@ -1471,6 +2058,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1491,6 +2079,119 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_exception_view[
+        R: HasMemory & Deinitable,
+        Node: HtmlNode,
+        //,
+        handler: def(mut MerRequest[R]) thin -> Node,
+        ExcType: AnyType = AnyContext,
+        route: StaticString = StaticString(""),
+        renderer: StaticString = StaticString(""),
+        method_mask: UInt32 = ANY,
+        accept: StaticString = StaticString(""),
+        phash: StaticString = StaticString(""),
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ExceptionViewAction[
+                SyncMutHtmlExceptionView[R, Node, handler],
+                ExcType,
+                ACTION_EXCEPTION_VIEW,
+                DISC_EXCEPTION_VIEW,
+                route,
+                renderer,
+                method_mask,
+                accept,
+                phash,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a sync `HtmlNode` exception view (accepts both read-only and `mut` `MerRequest[R]`).
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ExceptionViewAction[
+                    SyncMutHtmlExceptionView[R, Node, handler],
+                    ExcType,
+                    ACTION_EXCEPTION_VIEW,
+                    DISC_EXCEPTION_VIEW,
+                    route,
+                    renderer,
+                    method_mask,
+                    accept,
+                    phash,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_exception_view[
+        R: HasMemory & Deinitable,
+        T: MerJsonWritable,
+        //,
+        handler: def(mut MerRequest[R]) thin -> T,
+        ExcType: AnyType = AnyContext,
+        route: StaticString = StaticString(""),
+        renderer: StaticString = StaticString(""),
+        method_mask: UInt32 = ANY,
+        accept: StaticString = StaticString(""),
+        phash: StaticString = StaticString(""),
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ExceptionViewAction[
+                SyncMutJsonWritableExceptionView[R, T, handler],
+                ExcType,
+                ACTION_EXCEPTION_VIEW,
+                DISC_EXCEPTION_VIEW,
+                route,
+                renderer,
+                method_mask,
+                accept,
+                phash,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a sync `MerJsonWritable` exception view (accepts both read-only and `mut` `MerRequest[R]`).
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ExceptionViewAction[
+                    SyncMutJsonWritableExceptionView[R, T, handler],
+                    ExcType,
+                    ACTION_EXCEPTION_VIEW,
+                    DISC_EXCEPTION_VIEW,
+                    route,
+                    renderer,
+                    method_mask,
+                    accept,
+                    phash,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_exception_view[
@@ -1520,6 +2221,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1540,6 +2242,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -1576,6 +2279,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1597,6 +2301,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_notfound_view[
@@ -1629,6 +2334,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1650,6 +2356,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_notfound_view[
@@ -1680,6 +2387,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1701,6 +2409,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_notfound_view[
@@ -1730,6 +2439,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1751,6 +2461,117 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_notfound_view[
+        R: HasMemory & Deinitable,
+        Node: HtmlNode,
+        //,
+        handler: def(mut MerRequest[R]) thin -> Node,
+        renderer: StaticString = StaticString(""),
+        append_slash: Bool = False,
+        accept: StaticString = StaticString(""),
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ExceptionViewAction[
+                SyncMutHtmlExceptionView[R, Node, handler],
+                AnyContext,
+                ACTION_NOTFOUND_VIEW,
+                DISC_NOTFOUND_VIEW,
+                StaticString(""),
+                renderer,
+                ANY,
+                accept,
+                StaticString(""),
+                ACT_FLAG_APPEND_SLASH if append_slash else ACT_FLAG_NONE,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a sync `HtmlNode` NotFound view (accepts both read-only and `mut` `MerRequest[R]`).
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ExceptionViewAction[
+                    SyncMutHtmlExceptionView[R, Node, handler],
+                    AnyContext,
+                    ACTION_NOTFOUND_VIEW,
+                    DISC_NOTFOUND_VIEW,
+                    StaticString(""),
+                    renderer,
+                    ANY,
+                    accept,
+                    StaticString(""),
+                    ACT_FLAG_APPEND_SLASH if append_slash else ACT_FLAG_NONE,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_notfound_view[
+        R: HasMemory & Deinitable,
+        T: MerJsonWritable,
+        //,
+        handler: def(mut MerRequest[R]) thin -> T,
+        renderer: StaticString = StaticString(""),
+        append_slash: Bool = False,
+        accept: StaticString = StaticString(""),
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ExceptionViewAction[
+                SyncMutJsonWritableExceptionView[R, T, handler],
+                AnyContext,
+                ACTION_NOTFOUND_VIEW,
+                DISC_NOTFOUND_VIEW,
+                StaticString(""),
+                renderer,
+                ANY,
+                accept,
+                StaticString(""),
+                ACT_FLAG_APPEND_SLASH if append_slash else ACT_FLAG_NONE,
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a sync `MerJsonWritable` NotFound view (accepts both read-only and `mut` `MerRequest[R]`).
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ExceptionViewAction[
+                    SyncMutJsonWritableExceptionView[R, T, handler],
+                    AnyContext,
+                    ACTION_NOTFOUND_VIEW,
+                    DISC_NOTFOUND_VIEW,
+                    StaticString(""),
+                    renderer,
+                    ANY,
+                    accept,
+                    StaticString(""),
+                    ACT_FLAG_APPEND_SLASH if append_slash else ACT_FLAG_NONE,
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_notfound_view[
@@ -1778,6 +2599,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1799,6 +2621,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -1833,6 +2656,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1853,6 +2677,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_forbidden_view[
@@ -1883,6 +2708,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1903,6 +2729,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_forbidden_view[
@@ -1931,6 +2758,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1951,6 +2779,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_forbidden_view[
@@ -1978,6 +2807,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -1998,6 +2828,111 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_forbidden_view[
+        R: HasMemory & Deinitable,
+        Node: HtmlNode,
+        //,
+        handler: def(mut MerRequest[R]) thin -> Node,
+        renderer: StaticString = StaticString(""),
+        accept: StaticString = StaticString(""),
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ExceptionViewAction[
+                SyncMutHtmlExceptionView[R, Node, handler],
+                AnyContext,
+                ACTION_FORBIDDEN_VIEW,
+                DISC_FORBIDDEN_VIEW,
+                StaticString(""),
+                renderer,
+                ANY,
+                accept,
+                StaticString(""),
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a sync `HtmlNode` Forbidden view (accepts both read-only and `mut` `MerRequest[R]`).
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ExceptionViewAction[
+                    SyncMutHtmlExceptionView[R, Node, handler],
+                    AnyContext,
+                    ACTION_FORBIDDEN_VIEW,
+                    DISC_FORBIDDEN_VIEW,
+                    StaticString(""),
+                    renderer,
+                    ANY,
+                    accept,
+                    StaticString(""),
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
+        ]()
+
+    def add_forbidden_view[
+        R: HasMemory & Deinitable,
+        T: MerJsonWritable,
+        //,
+        handler: def(mut MerRequest[R]) thin -> T,
+        renderer: StaticString = StaticString(""),
+        accept: StaticString = StaticString(""),
+    ](self) -> Configurator[
+        ActionAppend[
+            Self.Actions,
+            ExceptionViewAction[
+                SyncMutJsonWritableExceptionView[R, T, handler],
+                AnyContext,
+                ACTION_FORBIDDEN_VIEW,
+                DISC_FORBIDDEN_VIEW,
+                StaticString(""),
+                renderer,
+                ANY,
+                accept,
+                StaticString(""),
+            ],
+        ],
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        Self.AppState,
+    ]:
+        """Bind a sync `MerJsonWritable` Forbidden view (accepts both read-only and `mut` `MerRequest[R]`).
+        """
+        return Configurator[
+            ActionAppend[
+                Self.Actions,
+                ExceptionViewAction[
+                    SyncMutJsonWritableExceptionView[R, T, handler],
+                    AnyContext,
+                    ACTION_FORBIDDEN_VIEW,
+                    DISC_FORBIDDEN_VIEW,
+                    StaticString(""),
+                    renderer,
+                    ANY,
+                    accept,
+                    StaticString(""),
+                ],
+            ],
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_forbidden_view[
@@ -2023,6 +2958,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -2043,6 +2979,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -2068,6 +3005,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -2080,6 +3018,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_websocket_view[
@@ -2096,6 +3035,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -2106,6 +3046,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_subscriber[
@@ -2123,6 +3064,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -2135,6 +3077,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_subscriber[
@@ -2149,6 +3092,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return Configurator[
             ActionAppend[
@@ -2159,6 +3103,7 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -2173,6 +3118,7 @@ struct Configurator[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         """Execute all 4 Pyramid configuration phases at compile time; invalid configs fail to compile.
         """
@@ -2183,4 +3129,5 @@ struct Configurator[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()

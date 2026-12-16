@@ -126,6 +126,7 @@ from .budget import (
     MerProcessAllocCtrlSeg,
     MerProcessAllocSeg,
     MerRustFloors,
+    MerSegmentLeakEntry,
     MerSegmentPlan,
     MerSegments,
     MerSlotLayout,
@@ -135,6 +136,7 @@ from .budget import (
     UnprobedRustFloors,
     carve_mer_segments,
     check_mer_zero_leaks,
+    collect_mer_segment_leaks,
     required_root_bytes,
     validate_alignment_floor,
     validate_asgi_rust_demand,
@@ -149,6 +151,7 @@ from .configurator import (
     CommittedMerConfig,
     MerConfig,
     MerConfigSpec,
+    MergedAppState,
     validate_committed_config,
 )
 from .conflicts import (

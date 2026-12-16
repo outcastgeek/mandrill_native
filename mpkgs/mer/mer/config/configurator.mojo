@@ -11,6 +11,7 @@ Every configuration mutation returns a new `MerConfig[...]` type accumulating ty
     permission requires `SecurityPolicy`)
 """
 
+from effect.core.capture import require_owned_capture
 from asgi import ASGI_METHOD_ALL_STANDARD_MASK
 from effect_server_identity import CAP_ALL, POL_ALL
 from .actions import (
@@ -97,6 +98,15 @@ trait MerConfigSpec:
     comptime IdentityCapsMask: UInt32
     comptime IdentityPoliciesMask: UInt32
     comptime TaskWidthValue: Int
+    comptime AppStateType: Movable & Deinitable
+
+
+comptime MergedAppState[
+    Left: Movable & Deinitable,
+    Right: Movable & Deinitable,
+]: Movable & Deinitable = (
+    Right if Left == NoneType else Left
+)
 
 
 def validate_committed_config[Actions: ActionList, Extensions: UInt32]():
@@ -143,6 +153,7 @@ struct CommittedMerConfig[
     IdentityCaps: UInt32 = CAP_ALL,
     IdentityPolicies: UInt32 = POL_ALL,
     TaskWidth: Int = 4,
+    AppState: Movable & Deinitable = NoneType,
 ](Copyable, ImplicitlyCopyable, MerConfigSpec, Movable):
     """Proof-carrying committed Pyramid configuration; cannot be constructed if any invariant fails.
     """
@@ -152,12 +163,14 @@ struct CommittedMerConfig[
     comptime IdentityCapsMask: UInt32 = Self.IdentityCaps
     comptime IdentityPoliciesMask: UInt32 = Self.IdentityPolicies
     comptime TaskWidthValue: Int = Self.TaskWidth
+    comptime AppStateType = Self.AppState
 
     comptime Env = MerEnv[
         Self.Extensions,
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]
     comptime Introspector = MerIntrospector[Self.Actions, Self.Extensions]
 
@@ -219,6 +232,7 @@ struct MerConfig[
     IdentityCaps: UInt32 = CAP_ALL,
     IdentityPolicies: UInt32 = POL_ALL,
     TaskWidth: Int = 4,
+    AppState: Movable & Deinitable = NoneType,
 ](Copyable, ImplicitlyCopyable, MerConfigSpec, Movable):
     """Immutable compile-time Pyramid `Configurator`.
 
@@ -231,6 +245,7 @@ struct MerConfig[
     comptime IdentityCapsMask: UInt32 = Self.IdentityCaps
     comptime IdentityPoliciesMask: UInt32 = Self.IdentityPolicies
     comptime TaskWidthValue: Int = Self.TaskWidth
+    comptime AppStateType = Self.AppState
 
     def __init__(out self):
         pass
@@ -252,9 +267,18 @@ struct MerConfig[
         Self.IdentityCaps | Mod.IdentityCapsMask,
         Self.IdentityPolicies | Mod.IdentityPoliciesMask,
         Self.TaskWidth,
+        MergedAppState[Self.AppState, Mod.AppStateType],
     ]:
         """Include a reusable `MerConfig` module with scoped `includepath` and optional `route_prefix`.
         """
+        comptime assert (
+            Self.AppState == NoneType
+            or Mod.AppStateType == NoneType
+            or Self.AppState == Mod.AppStateType
+        ), (
+            "ConfigurationError: cannot include a MerConfig with a conflicting"
+            " AppState type"
+        )
         _ = mod
         return MerConfig[
             ActionInclude[
@@ -264,6 +288,7 @@ struct MerConfig[
             Self.IdentityCaps | Mod.IdentityCapsMask,
             Self.IdentityPolicies | Mod.IdentityPoliciesMask,
             Self.TaskWidth,
+            MergedAppState[Self.AppState, Mod.AppStateType],
         ]()
 
     def include_type[
@@ -278,9 +303,18 @@ struct MerConfig[
         Self.IdentityCaps | Mod.IdentityCapsMask,
         Self.IdentityPolicies | Mod.IdentityPoliciesMask,
         Self.TaskWidth,
+        MergedAppState[Self.AppState, Mod.AppStateType],
     ]:
         """Type-parameter variant of `include` for pure `comptime` plugin types.
         """
+        comptime assert (
+            Self.AppState == NoneType
+            or Mod.AppStateType == NoneType
+            or Self.AppState == Mod.AppStateType
+        ), (
+            "ConfigurationError: cannot include a MerConfig with a conflicting"
+            " AppState type"
+        )
         return MerConfig[
             ActionInclude[
                 Self.Actions, Mod.ActionsType, include_name, route_prefix
@@ -289,6 +323,7 @@ struct MerConfig[
             Self.IdentityCaps | Mod.IdentityCapsMask,
             Self.IdentityPolicies | Mod.IdentityPoliciesMask,
             Self.TaskWidth,
+            MergedAppState[Self.AppState, Mod.AppStateType],
         ]()
 
     def route_prefix_context[
@@ -301,9 +336,18 @@ struct MerConfig[
         Self.IdentityCaps | Mod.IdentityCapsMask,
         Self.IdentityPolicies | Mod.IdentityPoliciesMask,
         Self.TaskWidth,
+        MergedAppState[Self.AppState, Mod.AppStateType],
     ]:
         """Apply `route_prefix` to a group of routes/views WITHOUT changing `includepath`.
         """
+        comptime assert (
+            Self.AppState == NoneType
+            or Mod.AppStateType == NoneType
+            or Self.AppState == Mod.AppStateType
+        ), (
+            "ConfigurationError: cannot include a MerConfig with a conflicting"
+            " AppState type"
+        )
         _ = mod
         return MerConfig[
             ActionPrefixScope[Self.Actions, Mod.ActionsType, route_prefix],
@@ -311,6 +355,7 @@ struct MerConfig[
             Self.IdentityCaps | Mod.IdentityCapsMask,
             Self.IdentityPolicies | Mod.IdentityPoliciesMask,
             Self.TaskWidth,
+            MergedAppState[Self.AppState, Mod.AppStateType],
         ]()
 
     def enable_extension[
@@ -321,6 +366,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         """Enable one or more `MER_EXT_*` opt-in capability flags."""
         return MerConfig[
@@ -329,17 +375,28 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def with_identity_capabilities[
         Caps: UInt32, Policies: UInt32
     ](self) -> MerConfig[
-        Self.Actions, Self.Extensions, Caps, Policies, Self.TaskWidth
+        Self.Actions,
+        Self.Extensions,
+        Caps,
+        Policies,
+        Self.TaskWidth,
+        Self.AppState,
     ]:
         """Narrow or specify `IdentityHandle[Caps, Policies]` compile-time capability gates.
         """
         return MerConfig[
-            Self.Actions, Self.Extensions, Caps, Policies, Self.TaskWidth
+            Self.Actions,
+            Self.Extensions,
+            Caps,
+            Policies,
+            Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def with_task_width[
@@ -350,6 +407,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Width,
+        Self.AppState,
     ]:
         """Set `MAXCPUProvider[Width]` lane width when `MER_EXT_MAX_TASKS` is enabled.
         """
@@ -360,6 +418,29 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Width,
+            Self.AppState,
+        ]()
+
+    def with_app_state[
+        State: Movable & Deinitable
+    ](self) -> MerConfig[
+        Self.Actions,
+        Self.Extensions,
+        Self.IdentityCaps,
+        Self.IdentityPolicies,
+        Self.TaskWidth,
+        State,
+    ]:
+        """Attach an optional zero-cost application state type `State` to `MerServices` and `MerEnv`.
+        """
+        require_owned_capture[State]()
+        return MerConfig[
+            Self.Actions,
+            Self.Extensions,
+            Self.IdentityCaps,
+            Self.IdentityPolicies,
+            Self.TaskWidth,
+            State,
         ]()
 
     # -----------------------------------------------------------------------
@@ -379,6 +460,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -391,6 +473,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def set_root_factory[
@@ -406,6 +489,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -418,6 +502,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def set_session_factory[
@@ -433,6 +518,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -445,6 +531,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def set_locale_negotiator[
@@ -462,6 +549,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -476,6 +564,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def set_default_csrf_options[
@@ -495,6 +584,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -511,6 +601,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_locales[
@@ -527,6 +618,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -539,6 +631,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -554,6 +647,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[Self.Actions, RendererAction[name, RendererType]],
@@ -561,6 +655,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def override_renderer[
@@ -574,6 +669,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -584,6 +680,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_route_predicate[
@@ -597,6 +694,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -606,6 +704,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_view_predicate[
@@ -619,6 +718,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -628,6 +728,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_subscriber_predicate[
@@ -641,6 +742,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -651,6 +753,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_tween[
@@ -664,6 +767,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -673,6 +777,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_view_deriver[
@@ -688,6 +793,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -697,6 +803,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -728,6 +835,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -746,6 +854,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_static_view[
@@ -767,6 +876,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -782,6 +892,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -827,6 +938,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -852,6 +964,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_exception_view[
@@ -881,6 +994,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -901,6 +1015,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_notfound_view[
@@ -928,6 +1043,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -949,6 +1065,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_forbidden_view[
@@ -974,6 +1091,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -994,6 +1112,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_websocket_view[
@@ -1010,6 +1129,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -1020,6 +1140,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     def add_subscriber[
@@ -1034,6 +1155,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         return MerConfig[
             ActionAppend[
@@ -1044,6 +1166,7 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()
 
     # -----------------------------------------------------------------------
@@ -1058,6 +1181,7 @@ struct MerConfig[
         Self.IdentityCaps,
         Self.IdentityPolicies,
         Self.TaskWidth,
+        Self.AppState,
     ]:
         """Execute all 4 Pyramid configuration phases at compile time; invalid configs fail to compile.
         """
@@ -1068,4 +1192,5 @@ struct MerConfig[
             Self.IdentityCaps,
             Self.IdentityPolicies,
             Self.TaskWidth,
+            Self.AppState,
         ]()

@@ -1750,6 +1750,101 @@ def validate_web_demand(
     return demand
 
 
+@fieldwise_init
+struct MerSegmentLeakEntry(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    """Per-segment zero-leak telemetry snapshot captured during `MerServer` teardown."""
+
+    var name: StaticString
+    var active_slots: Int
+    var active_bytes: Int
+    var refusals: Int
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+
+def _segment_leak_entry(
+    name: StaticString, mem: PreparedMemory
+) -> MerSegmentLeakEntry:
+    var u = mem.usage()
+    return MerSegmentLeakEntry(
+        name=name,
+        active_slots=u.active,
+        active_bytes=_segment_leaked_bytes(mem),
+        refusals=u.refusals,
+    )
+
+
+def collect_mer_segment_leaks[
+    Extensions: UInt32
+](segs: MerSegments[Extensions]) -> List[MerSegmentLeakEntry]:
+    """Collect per-segment zero-leak telemetry across all carved application segments."""
+    var entries = List[MerSegmentLeakEntry]()
+    entries.append(_segment_leak_entry(StaticString("asgi_rust"), segs.asgi_rust_mem))
+    entries.append(_segment_leak_entry(StaticString("asgi_driver"), segs.asgi_driver_mem))
+    entries.append(_segment_leak_entry(StaticString("asgi_payload"), segs.asgi_payload_mem))
+    entries.append(_segment_leak_entry(StaticString("asgi_cleanup"), segs.asgi_cleanup_mem))
+    entries.append(_segment_leak_entry(StaticString("control"), segs.control_mem))
+    comptime if ext_needs_tracing_seg(Extensions):
+        entries.append(
+            _segment_leak_entry(
+                StaticString("tracing"),
+                _rebind_budget_ref[PreparedMemory, origin_of(segs)](
+                    segs.tracing_mem
+                ),
+            )
+        )
+    comptime if ext_needs_otel_seg(Extensions):
+        entries.append(
+            _segment_leak_entry(
+                StaticString("otel"),
+                _rebind_budget_ref[PreparedMemory, origin_of(segs)](
+                    segs.otel_mem
+                ),
+            )
+        )
+    comptime if ext_needs_sql_seg(Extensions):
+        entries.append(
+            _segment_leak_entry(
+                StaticString("sql"),
+                _rebind_budget_ref[PreparedMemory, origin_of(segs)](
+                    segs.sql_mem
+                ),
+            )
+        )
+    comptime if ext_needs_identity_seg(Extensions):
+        entries.append(
+            _segment_leak_entry(
+                StaticString("identity"),
+                _rebind_budget_ref[PreparedMemory, origin_of(segs)](
+                    segs.identity_mem
+                ),
+            )
+        )
+    comptime if ext_needs_web_seg(Extensions):
+        entries.append(
+            _segment_leak_entry(
+                StaticString("web"),
+                _rebind_budget_ref[PreparedMemory, origin_of(segs)](
+                    segs.web_mem
+                ),
+            )
+        )
+    comptime if ext_needs_cache_seg(Extensions):
+        entries.append(
+            _segment_leak_entry(
+                StaticString("cache"),
+                _rebind_budget_ref[PreparedMemory, origin_of(segs)](
+                    segs.cache_mem
+                ),
+            )
+        )
+    return entries^
+
+
 def _segment_leaked_bytes(mem: PreparedMemory) -> Int:
     var u = mem.usage()
     if u.active == 0 and u.active_payload == 0:

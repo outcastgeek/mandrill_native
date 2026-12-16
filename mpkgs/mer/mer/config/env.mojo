@@ -27,7 +27,7 @@ from effect import (
     SharedSlot,
     Tracer,
 )
-from effect.core.capture import UnsafeAuditedCapture
+from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from asgi import (
     AsgiConnection,
     AsgiTokioRuntime,
@@ -64,14 +64,17 @@ from effect_server_identity import (
 )
 from effect_server_web import (
     CatalogRuntime,
+    OperationTracker,
     OutputCache,
     PreparedAvailability,
     PrometheusHost,
     ProtectedDashboard,
     RateLimiter,
+    RuntimeSampler,
     WebRuntimeHandle,
 )
 from .extensions import (
+    MER_CACHE_SEG_MASK,
     MER_EXT_AVAILABILITY,
     MER_EXT_DASHBOARD,
     MER_EXT_IDENTITY,
@@ -85,12 +88,6 @@ from .extensions import (
     MER_EXT_SQL,
     MER_EXT_TRACING,
     MER_EXT_WEB_SECURITY,
-    ext_has,
-    ext_needs_cache_seg,
-    ext_needs_identity_seg,
-    ext_needs_otel_seg,
-    ext_needs_sql_seg,
-    ext_needs_tracing_seg,
     validate_extension_dependencies,
 )
 
@@ -125,6 +122,7 @@ struct MerServices[
     IdCaps: UInt32 = CAP_ALL,
     IdPolicies: UInt32 = POL_ALL,
     TaskWidth: Int = 4,
+    AppState: Movable & Deinitable = NoneType,
 ](Movable, UnsafeAuditedCapture):
     """Shared host-lifetime services pinned in ONE `SharedSlot` inside `MerControlSeg`.
 
@@ -133,89 +131,103 @@ struct MerServices[
     """
 
     comptime TracingAllocField: Movable & Deinitable = (
-        RegionAllocator if ext_needs_tracing_seg(Self.Extensions) else NoneType
+        RegionAllocator if (Self.Extensions & MER_EXT_TRACING) != 0 else NoneType
     )
     comptime TracingBackendField: Movable & Deinitable = (
-        RustTracingBackend if ext_needs_tracing_seg(
-            Self.Extensions
-        ) else NoneType
+        RustTracingBackend if (
+            Self.Extensions & MER_EXT_TRACING
+        ) != 0 else NoneType
     )
     comptime OtelAllocField: Movable & Deinitable = (
-        RegionAllocator if ext_needs_otel_seg(Self.Extensions) else NoneType
+        RegionAllocator if (Self.Extensions & MER_EXT_OTEL) != 0 else NoneType
     )
     comptime OtelBackendField: Movable & Deinitable = (
-        OtelBackend if ext_needs_otel_seg(Self.Extensions) else NoneType
+        OtelBackend if (Self.Extensions & MER_EXT_OTEL) != 0 else NoneType
     )
     comptime TracerSvcField: Movable & Deinitable = (
-        Tracer[OtelTracingAdapter] if ext_needs_otel_seg(
-            Self.Extensions
-        ) else NoneType
+        Tracer[OtelTracingAdapter] if (
+            Self.Extensions & MER_EXT_OTEL
+        ) != 0 else NoneType
     )
     comptime LoggerSvcField: Movable & Deinitable = (
-        Logger[OtelLoggingAdapter] if ext_needs_otel_seg(
-            Self.Extensions
-        ) else NoneType
+        Logger[OtelLoggingAdapter] if (
+            Self.Extensions & MER_EXT_OTEL
+        ) != 0 else NoneType
     )
     comptime OtelRecorderField: Movable & Deinitable = (
-        OtelMetricRecorder if ext_needs_otel_seg(Self.Extensions) else NoneType
+        OtelMetricRecorder if (Self.Extensions & MER_EXT_OTEL) != 0 else NoneType
     )
     comptime SqlAllocField: Movable & Deinitable = (
-        RegionAllocator if ext_needs_sql_seg(Self.Extensions) else NoneType
+        RegionAllocator if (Self.Extensions & MER_EXT_SQL) != 0 else NoneType
     )
     comptime SharedTokioField: Movable & Deinitable = (
-        SharedTokioRuntime if ext_needs_sql_seg(Self.Extensions) else NoneType
+        SharedTokioRuntime if (Self.Extensions & MER_EXT_SQL) != 0 else NoneType
     )
     comptime SqlClientField: Movable & Deinitable = (
-        SqlClient if ext_needs_sql_seg(Self.Extensions) else NoneType
+        SqlClient if (Self.Extensions & MER_EXT_SQL) != 0 else NoneType
     )
     comptime IdentityAllocField: Movable & Deinitable = (
-        RegionAllocator if ext_needs_identity_seg(Self.Extensions) else NoneType
+        RegionAllocator if (
+            Self.Extensions & MER_EXT_IDENTITY
+        ) != 0 else NoneType
     )
     comptime IdentityHandleField: Movable & Deinitable = (
-        IdentityHandle[Self.IdCaps, Self.IdPolicies] if ext_needs_identity_seg(
-            Self.Extensions
-        ) else NoneType
+        IdentityHandle[Self.IdCaps, Self.IdPolicies] if (
+            Self.Extensions & MER_EXT_IDENTITY
+        ) != 0 else NoneType
     )
     comptime WebRtField: Movable & Deinitable = (
-        WebRuntimeHandle if ext_has(
-            Self.Extensions, MER_EXT_WEB_SECURITY
-        ) else NoneType
+        WebRuntimeHandle if (
+            Self.Extensions & MER_EXT_WEB_SECURITY
+        ) != 0 else NoneType
     )
     comptime PromHostField: Movable & Deinitable = (
-        PrometheusHost if ext_has(
-            Self.Extensions, MER_EXT_PROMETHEUS
-        ) else NoneType
+        PrometheusHost if (
+            Self.Extensions & MER_EXT_PROMETHEUS
+        ) != 0 else NoneType
     )
     comptime CacheAllocField: Movable & Deinitable = (
-        RegionAllocator if ext_needs_cache_seg(Self.Extensions) else NoneType
+        RegionAllocator if (
+            Self.Extensions & MER_CACHE_SEG_MASK
+        ) != 0 else NoneType
     )
     comptime OutputCacheField: Movable & Deinitable = (
-        OutputCache if ext_has(
-            Self.Extensions, MER_EXT_OUTPUT_CACHE
-        ) else NoneType
+        OutputCache if (
+            Self.Extensions & MER_EXT_OUTPUT_CACHE
+        ) != 0 else NoneType
     )
     comptime CatalogField: Movable & Deinitable = (
-        CatalogRuntime if ext_has(Self.Extensions, MER_EXT_LOCALE) else NoneType
+        CatalogRuntime if (Self.Extensions & MER_EXT_LOCALE) != 0 else NoneType
     )
     comptime AvailabilityField: Movable & Deinitable = (
-        PreparedAvailability if ext_has(
-            Self.Extensions, MER_EXT_AVAILABILITY
-        ) else NoneType
+        PreparedAvailability if (
+            Self.Extensions & MER_EXT_AVAILABILITY
+        ) != 0 else NoneType
     )
     comptime RateLimiterField: Movable & Deinitable = (
-        RateLimiter if ext_has(
-            Self.Extensions, MER_EXT_RATE_LIMIT
-        ) else NoneType
+        RateLimiter if (
+            Self.Extensions & MER_EXT_RATE_LIMIT
+        ) != 0 else NoneType
+    )
+    comptime TrackerField: Movable & Deinitable = (
+        OperationTracker if (
+            Self.Extensions & MER_EXT_DASHBOARD
+        ) != 0 else NoneType
+    )
+    comptime SamplerField: Movable & Deinitable = (
+        RuntimeSampler if (
+            Self.Extensions & MER_EXT_DASHBOARD
+        ) != 0 else NoneType
     )
     comptime DashboardField: Movable & Deinitable = (
-        ProtectedDashboard if ext_has(
-            Self.Extensions, MER_EXT_DASHBOARD
-        ) else NoneType
+        ProtectedDashboard if (
+            Self.Extensions & MER_EXT_DASHBOARD
+        ) != 0 else NoneType
     )
     comptime TasksField: Movable & Deinitable = (
-        MAXCPUProvider[Self.TaskWidth] if ext_has(
-            Self.Extensions, MER_EXT_MAX_TASKS
-        ) else NoneType
+        MAXCPUProvider[Self.TaskWidth] if (
+            Self.Extensions & MER_EXT_MAX_TASKS
+        ) != 0 else NoneType
     )
 
     # Core unconditional fields (present for every Mer application)
@@ -247,8 +259,11 @@ struct MerServices[
     var catalog: Self.CatalogField
     var availability: Self.AvailabilityField
     var rate_limiter: Self.RateLimiterField
+    var tracker: Self.TrackerField
+    var sampler: Self.SamplerField
     var dashboard: Self.DashboardField
     var tasks: Self.TasksField
+    var app_state: Self.AppState
 
     # Runtime render & RFC 9457 problem response bounds resolved from `MerResolvedPlan`
     var max_render_bytes: Int
@@ -256,7 +271,7 @@ struct MerServices[
 
     @staticmethod
     def audit_capture():
-        pass
+        require_owned_capture[Self.AppState]()
 
     def __init__(
         out self,
@@ -286,12 +301,16 @@ struct MerServices[
         var catalog: Self.CatalogField,
         var availability: Self.AvailabilityField,
         var rate_limiter: Self.RateLimiterField,
+        var tracker: Self.TrackerField,
+        var sampler: Self.SamplerField,
         var dashboard: Self.DashboardField,
         var tasks: Self.TasksField,
+        var app_state: Self.AppState,
         max_render_bytes: Int = 0,
         max_problem_bytes: Int = 0,
     ):
         validate_extension_dependencies[Self.Extensions]()
+        require_owned_capture[Self.AppState]()
         comptime assert (
             Self.TaskWidth > 0
         ), "MerServices TaskWidth must be strictly positive"
@@ -321,8 +340,11 @@ struct MerServices[
         self.catalog = catalog^
         self.availability = availability^
         self.rate_limiter = rate_limiter^
+        self.tracker = tracker^
+        self.sampler = sampler^
         self.dashboard = dashboard^
         self.tasks = tasks^
+        self.app_state = app_state^
         self.max_render_bytes = max_render_bytes
         self.max_problem_bytes = max_problem_bytes
 
@@ -337,7 +359,9 @@ struct MerServices[
         var clk: TokioSleepingClock,
         max_render_bytes: Int = 0,
         max_problem_bytes: Int = 0,
-    ) -> Self where Self.Extensions == MER_EXT_NONE:
+    ) -> Self where (
+        Self.Extensions == MER_EXT_NONE and Self.AppState == NoneType
+    ):
         """Minimal zero-extension constructor for core HTTP/WS/HTML applications.
         """
         return Self(
@@ -367,8 +391,11 @@ struct MerServices[
             rebind_var[Self.CatalogField](NoneType()),
             rebind_var[Self.AvailabilityField](NoneType()),
             rebind_var[Self.RateLimiterField](NoneType()),
+            rebind_var[Self.TrackerField](NoneType()),
+            rebind_var[Self.SamplerField](NoneType()),
             rebind_var[Self.DashboardField](NoneType()),
             rebind_var[Self.TasksField](NoneType()),
+            rebind_var[Self.AppState](NoneType()),
             max_render_bytes,
             max_problem_bytes,
         )
@@ -384,6 +411,7 @@ struct MerEnv[
     IdCaps: UInt32 = CAP_ALL,
     IdPolicies: UInt32 = POL_ALL,
     TaskWidth: Int = 4,
+    AppState: Movable & Deinitable = NoneType,
 ](
     HasAsgiHostMemory,
     HasAsgiPayloadMemory,
@@ -417,7 +445,11 @@ struct MerEnv[
     """
 
     comptime ServicesType = MerServices[
-        Self.Extensions, Self.IdCaps, Self.IdPolicies, Self.TaskWidth
+        Self.Extensions,
+        Self.IdCaps,
+        Self.IdPolicies,
+        Self.TaskWidth,
+        Self.AppState,
     ]
     comptime SharedServices = SharedSlot[Self.ServicesType]
     comptime ClockType = TokioSleepingClock
@@ -434,7 +466,7 @@ struct MerEnv[
 
     @staticmethod
     def audit_capture():
-        pass
+        require_owned_capture[Self.AppState]()
 
     def __init__(
         out self,
@@ -443,6 +475,7 @@ struct MerEnv[
         conn: Optional[AsgiConnection] = None,
     ):
         validate_extension_dependencies[Self.Extensions]()
+        require_owned_capture[Self.AppState]()
         comptime assert (
             Self.TaskWidth > 0
         ), "MerEnv TaskWidth must be strictly positive"
@@ -703,7 +736,9 @@ struct MerEnv[
 
     def cache_allocator(
         ref self,
-    ) -> ref[self] RegionAllocator where ext_needs_cache_seg(Self.Extensions):
+    ) -> ref[self] RegionAllocator where (
+        Self.Extensions & MER_CACHE_SEG_MASK
+    ) != 0:
         return _rebind_typed_ref[RegionAllocator, origin_of(self)](
             self.services.value().cache_alloc
         )
@@ -742,6 +777,24 @@ struct MerEnv[
             self.services.value().rate_limiter
         )
 
+    def tracker(
+        ref self,
+    ) -> ref[self] OperationTracker where (
+        Self.Extensions & MER_EXT_DASHBOARD
+    ) != 0:
+        return _rebind_typed_ref[OperationTracker, origin_of(self)](
+            self.services.value().tracker
+        )
+
+    def sampler(
+        ref self,
+    ) -> ref[self] RuntimeSampler where (
+        Self.Extensions & MER_EXT_DASHBOARD
+    ) != 0:
+        return _rebind_typed_ref[RuntimeSampler, origin_of(self)](
+            self.services.value().sampler
+        )
+
     def dashboard(
         ref self,
     ) -> ref[self] ProtectedDashboard where (
@@ -750,3 +803,12 @@ struct MerEnv[
         return _rebind_typed_ref[ProtectedDashboard, origin_of(self)](
             self.services.value().dashboard
         )
+
+    # -----------------------------------------------------------------------
+    # Conditional Application State Accessor (`with_app_state[T]()`)
+    # -----------------------------------------------------------------------
+
+    def app_state(
+        ref self,
+    ) -> ref[self] Self.AppState where Self.AppState != NoneType:
+        return _rebind[origin_of(self)](self.services.value().app_state)

@@ -115,7 +115,12 @@ def _clone_request_for_traversal[
         guard case .some(cn) = maybe_conn else:
             raise MemoryError(MemoryError.InvalidLayout)
         cloned = MerRequest[R].from_asgi(
-            sc, cn, req.construction_memory(), req.payload_allocator()
+            sc,
+            cn,
+            req.construction_memory(),
+            req.payload_allocator(),
+            max_render_bytes=req.max_render_bytes,
+            max_problem_bytes=req.max_problem_bytes,
         )
     else:
         cloned = MerRequest[R].dummy(
@@ -126,6 +131,8 @@ def _clone_request_for_traversal[
             query_string=req.query_string(),
             scheme=req.scheme(),
             host=req.host(),
+            max_render_bytes=req.max_render_bytes,
+            max_problem_bytes=req.max_problem_bytes,
         )
         cloned.set_dummy_raw_path(req.raw_path())
         cloned.set_dummy_client_host(req.client_host())
@@ -157,6 +164,12 @@ def _clone_request_for_traversal[
     cloned.subpath = req.subpath.copy()
     cloned.traversed = req.traversed.copy()
     cloned.virtual_root_path = req.virtual_root_path.copy()
+    cloned.context_type_name = req.context_type_name.copy()
+    cloned.set_context_acl_lineage(_acl_chain_copy(req.context_acl_lineage))
+    if case .some(ref csrf_tok) = req.expected_csrf_token:
+        cloned.set_expected_csrf_token(csrf_tok)
+    else:
+        cloned.expected_csrf_token = None
     cloned.locale_name = req.locale_name.copy()
     cloned.override_renderer = req.override_renderer.copy()
     if case .some(ref pid) = req.principal_id:
@@ -478,6 +491,7 @@ struct _EffectTraverseState[
         req.subpath = res.subpath.copy()
         req.traversed = res.traversed.copy()
         req.virtual_root_path = res.virtual_root_path_string()
+        req.set_context_acl_lineage(res.acl_lineage_child_to_root())
         _ = self.segments^
         return (res^, req^)
 
@@ -675,6 +689,7 @@ def _traverse_effect_impl[
             traversed=List[String](),
             virtual_root_path=vroot_segments^,
         )
+        req.set_context_acl_lineage(immediate.acl_lineage_child_to_root())
         return req.succeed[TraversalResult[Res], Res.Err](immediate^)
 
     var c: EffectConstruction[MerError[Res.Err], Res.Env]

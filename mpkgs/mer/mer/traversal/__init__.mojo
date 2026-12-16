@@ -19,9 +19,11 @@ from .resource import (
     Everyone,
     Locatable,
     MerAclAce,
+    MerEffectCallableRootFactory,
     MerResourceAttribute,
     MerResourceRecord,
     MerStaticAclAce,
+    MerSyncCallableRootFactory,
     RootFactory,
     SyncTraversable,
 )

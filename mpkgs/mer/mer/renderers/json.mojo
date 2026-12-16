@@ -7,6 +7,7 @@ Zero hand-concatenated JSON, zero magic caps, and zero silent clamps.
 """
 
 from effect import MemoryError, PreparedMemory, RegionAllocator
+from effect.core.capture import UnsafeAuditedCapture
 from effect.encoding.owned import EncodingBytes
 from effect.schema.codec import JsonWritingCodec
 from effect.schema.writer_state import JsonWriterPolicy
@@ -19,20 +20,18 @@ from effect_server_web import (
     json_output_to_asgi_bytes,
 )
 from ..events import MerRenderGlobals
-from ..http import MER_CT_APPLICATION_JSON, MerError, MerResponse
+from ..http import (
+    MER_CT_APPLICATION_JSON,
+    MerError,
+    MerJsonWritable,
+    MerResponse,
+    render_writable_json,
+    rfc8259_max_depth_for_bytes,
+)
 from .registry import MerRenderer
 
 
 comptime RENDERER_NAME_JSON: StaticString = StaticString("json")
-
-
-def _rfc8259_max_depth_for_bytes(max_bytes: Int) -> Int:
-    """Exact RFC 8259 grammatical nesting upper bound for a `max_bytes` UTF-8 payload.
-
-    Every nested JSON object (`{}`) or array (`[]`) consumes at least 2 UTF-8 bytes,
-    plus 1 level for the root value. Derived mathematically with zero magic constants.
-    """
-    return (max_bytes // 2) + 1
 
 
 struct JsonRenderer[S: JsonWritingCodec](MerRenderer, Movable):
@@ -110,7 +109,7 @@ struct JsonRenderer[S: JsonWritingCodec](MerRenderer, Movable):
         return Self(
             schema^,
             default_web_writer_policy(
-                max_bytes, _rfc8259_max_depth_for_bytes(max_bytes)
+                max_bytes, rfc8259_max_depth_for_bytes(max_bytes)
             ),
             control_memory^,
             status_code=status_code,
@@ -199,7 +198,7 @@ def render_schema_json[
             )
         depth = d
     else:
-        depth = _rfc8259_max_depth_for_bytes(max_bytes)
+        depth = rfc8259_max_depth_for_bytes(max_bytes)
 
     var writer_policy = default_web_writer_policy(max_bytes, depth)
     var body: AsgiBytes
@@ -264,3 +263,42 @@ def render_schema_json_string[
         )
     except web_err:
         raise MerError[NoneType].from_web(web_err)
+
+
+struct JsonWritableRenderer[T: MerJsonWritable](
+    Copyable, ImplicitlyCopyable, MerRenderer, Movable, UnsafeAuditedCapture
+):
+    """Built-in Pyramid `"json"` renderer (`application/json; charset=utf-8`) over any
+    `MerJsonWritable` value backed directly by `effect.schema.JsonWriter`.
+    """
+
+    comptime RendererName: StaticString = RENDERER_NAME_JSON
+    comptime Value = Self.T
+
+    var status_code: UInt16
+
+    @staticmethod
+    def audit_capture():
+        pass
+
+    def __init__(out self, status_code: UInt16 = UInt16(200)):
+        self.status_code = status_code
+
+    def default_content_type(self) -> StaticString:
+        return MER_CT_APPLICATION_JSON
+
+    def render(
+        self,
+        value: Self.Value,
+        globals: MerRenderGlobals,
+        alloc: RegionAllocator,
+        max_bytes: Int,
+    ) raises MerError[NoneType] -> MerResponse:
+        _ = globals
+        return render_writable_json[Self.T, NoneType](
+            value,
+            alloc.memory(),
+            alloc,
+            max_bytes,
+            status_code=self.status_code,
+        )

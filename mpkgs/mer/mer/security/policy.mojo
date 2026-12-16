@@ -6,11 +6,11 @@ Mirrors `pyramid.security` (`ISecurityPolicy`, `PermitsResult`, `Allowed`, `Deni
 zero ambient globals, and explicit `Env: HasMemory & Deinitable` association.
 """
 
-from effect import HasMemory
+from effect import Effect, HasMemory
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
+from ..acl import Authenticated, Everyone, MerAclAce
 from ..config import NO_PERMISSION_REQUIRED
-from ..http import MerRequest, MerResponse
-from ..traversal import Authenticated, Everyone, MerAclAce
+from ..http import MerError, MerRequest, MerResponse
 
 
 # Canonical principal prefix for role-derived principals (`role:<name>`).
@@ -295,6 +295,23 @@ trait MerSecurityPolicy(Deinitable, Movable):
         ...
 
 
+trait MerCallableSecurityPolicy:
+    """Zero-vtable `comptime` trait for effectful security policies invoked automatically
+    by `dispatch_compiled_main` / `dispatch_configured_main`.
+    """
+
+    comptime Env: HasMemory & Deinitable
+
+    @staticmethod
+    def check_permission[
+        E: Movable & Deinitable
+    ](
+        mut req: MerRequest[Self.Env],
+        permission: String,
+    ) -> Effect[MerPermissionResult, MerError[E], Self.Env]:
+        ...
+
+
 # ---------------------------------------------------------------------------
 # 4. Built-In Baseline Policies (`AllowAllSecurityPolicy`, `DenyAllSecurityPolicy`)
 # ---------------------------------------------------------------------------
@@ -302,6 +319,7 @@ trait MerSecurityPolicy(Deinitable, Movable):
 
 struct AllowAllSecurityPolicy[R: HasMemory & Deinitable](
     Copyable,
+    Defaultable,
     ImplicitlyCopyable,
     MerSecurityPolicy,
     Movable,
@@ -355,6 +373,7 @@ struct AllowAllSecurityPolicy[R: HasMemory & Deinitable](
 
 struct DenyAllSecurityPolicy[R: HasMemory & Deinitable](
     Copyable,
+    Defaultable,
     ImplicitlyCopyable,
     MerSecurityPolicy,
     Movable,

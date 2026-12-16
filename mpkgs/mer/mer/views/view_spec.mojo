@@ -404,6 +404,7 @@ struct RouteGroup[
     comptime IdentityCapsMask: UInt32 = Self.IdentityCaps
     comptime IdentityPoliciesMask: UInt32 = Self.IdentityPolicies
     comptime TaskWidthValue: Int = Self.TaskWidth
+    comptime AppStateType = NoneType
 
     def __init__(out self):
         pass

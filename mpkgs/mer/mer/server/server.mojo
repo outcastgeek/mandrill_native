@@ -15,9 +15,12 @@ Provides:
 """
 
 from std.collections import List
+from std.ffi import c_size_t
+from effect import Effect
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from effect.persistence import RateLimitPolicy
-from asgi import AsgiExtensions
+from asgi import AsgiExtensions, AsgiScope, CAsgiQuickReply
+from asgi.driver import make_fast_sync_addr
 from effect_sql import SqlConnectOptions
 from effect_server_identity import (
     IdentityAsgiHook,
@@ -50,9 +53,17 @@ from ..limits import MerResolvedPlan, ServerLimits
 from ..views import MerHandler
 from .hooks import (
     BoundAddress,
+    MerAppInitContext,
+    MerTeardownReport,
+    _touch_init_app_state,
     noop_configure_extensions,
+    noop_init_app_state,
     noop_lifespan_hook,
     noop_on_ready,
+    noop_on_ready_with_env,
+    noop_shutdown_effect,
+    noop_startup_effect,
+    noop_teardown_report,
 )
 from .runner import (
     MerLocaleCatalogConfig,
@@ -102,6 +113,7 @@ struct MerServer[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ) thin -> None = noop_lifespan_hook[
         MerEnv[
@@ -109,6 +121,7 @@ struct MerServer[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ],
     OnShutdown: def(
@@ -117,6 +130,7 @@ struct MerServer[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ) thin -> None = noop_lifespan_hook[
         MerEnv[
@@ -124,6 +138,7 @@ struct MerServer[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ],
     ConfigureExtensions: def(
@@ -133,6 +148,7 @@ struct MerServer[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ],
     ) thin raises -> None = noop_configure_extensions[
         MerEnv[
@@ -140,9 +156,92 @@ struct MerServer[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ],
     EnableProgramAllocator: Bool = False,
+    InitAppState: def(
+        MerAppInitContext[Cfg.ExtensionsMask]
+    ) thin raises MerError[E] -> Cfg.AppStateType = noop_init_app_state[
+        Cfg.ExtensionsMask, E, Cfg.AppStateType
+    ],
+    OnStartupEffect: def(
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ) thin -> Effect[
+        NoneType,
+        MerError[E],
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ] = noop_startup_effect[
+        E,
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ],
+    OnShutdownEffect: def(
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ) thin -> Effect[
+        NoneType,
+        MerError[E],
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ] = noop_shutdown_effect[
+        E,
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ],
+    OnTeardownReport: def(
+        MerTeardownReport
+    ) thin -> None = noop_teardown_report,
+    OnReadyWithEnv: def(
+        BoundAddress,
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ) thin -> None = noop_on_ready_with_env[
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ],
 ](Movable, UnsafeAuditedCapture):
     """Ready-to-serve `@mpkgs/mer` ASGI 3.0 server holding a resolved `MerResolvedPlan`.
 
@@ -156,6 +255,7 @@ struct MerServer[
         Self.Cfg.IdentityCapsMask,
         Self.Cfg.IdentityPoliciesMask,
         Self.Cfg.TaskWidthValue,
+        Self.Cfg.AppStateType,
     ]
 
     var bind_address: String
@@ -189,10 +289,13 @@ struct MerServer[
     var _availability: Optional[PreparedAvailability]
     var _rate_limit_config: Optional[MerRateLimitConfig]
     var _dashboard_policy: Optional[DashboardPolicy]
+    var _dashboard_sample_interval_ms: Int
+    var _fast_sync_addr: c_size_t
 
     @staticmethod
     def audit_capture():
         require_owned_capture[Self.E]()
+        require_owned_capture[Self.Cfg.AppStateType]()
         MerApp[Self.Cfg, Self.E].audit_capture()
         MerResolvedPlan.audit_capture()
 
@@ -211,6 +314,9 @@ struct MerServer[
         enable_asgi_fallback: Bool = True,
     ):
         comptime assert Self.MaxHeaders > 0, "MerServer MaxHeaders must be > 0"
+        _touch_init_app_state[
+            Self.Cfg.ExtensionsMask, Self.E, Self.Cfg.AppStateType
+        ](Self.InitAppState)
         self.bind_address = bind_address^
         self.root_path = root_path^
         self.app = app^
@@ -240,6 +346,8 @@ struct MerServer[
         self._availability = None
         self._rate_limit_config = None
         self._dashboard_policy = None
+        self._dashboard_sample_interval_ms = 0
+        self._fast_sync_addr = c_size_t(0)
 
     # -----------------------------------------------------------------------
     # Fluent Extension Runtime Builders (Zero Hidden Defaults / Zero Clamps)
@@ -368,9 +476,30 @@ struct MerServer[
         )
         return self^
 
-    def with_dashboard_policy(var self, var policy: DashboardPolicy) -> Self:
-        """Supply explicit `DashboardPolicy` for `MER_EXT_DASHBOARD`."""
+    def with_dashboard_policy(
+        var self,
+        var policy: DashboardPolicy,
+        sample_interval_ms: Int,
+    ) -> Self:
+        """Supply explicit `DashboardPolicy` and sampling interval (ms) for `MER_EXT_DASHBOARD`.
+        """
         self._dashboard_policy = policy^
+        self._dashboard_sample_interval_ms = sample_interval_ms
+        return self^
+
+    def with_fast_sync[
+        fast_sync_fn: def(
+            AsgiScope, Self.Env.SharedServices, mut CAsgiQuickReply
+        ) thin -> Int32
+    ](var self) -> Self:
+        """Attach a comptime-monomorphized Tier-1 1-FFI synchronous fast-path handler.
+
+        Requests returning `ASGI_DONE_QUICK_REPLY` settle in 1 FFI crossing; returning
+        `ASGI_PENDING` falls through cleanly to the compiled Pyramid `Effect` pipeline.
+        """
+        self._fast_sync_addr = make_fast_sync_addr[
+            MerError[Self.E], Self.Env, fast_sync_fn
+        ]()
         return self^
 
     # -----------------------------------------------------------------------
@@ -423,11 +552,15 @@ struct MerServer[
         ext_opts.availability = self._availability^
         ext_opts.rate_limit_config = self._rate_limit_config^
         ext_opts.dashboard_policy = self._dashboard_policy^
+        ext_opts.dashboard_sample_interval_ms = (
+            self._dashboard_sample_interval_ms
+        )
 
         var bind_addr = self.bind_address^
         var root_path = self.root_path^
         var app = self.app^
         var plan = self.plan^
+        var fast_sync_addr = self._fast_sync_addr
 
         serve_resolved_mer_app[
             Self.Cfg,
@@ -439,6 +572,11 @@ struct MerServer[
             Self.OnShutdown,
             Self.ConfigureExtensions,
             Self.EnableProgramAllocator,
+            Self.InitAppState,
+            Self.OnStartupEffect,
+            Self.OnShutdownEffect,
+            Self.OnTeardownReport,
+            Self.OnReadyWithEnv,
         ](
             bind_addr,
             root_path,
@@ -446,6 +584,7 @@ struct MerServer[
             plan,
             ext_opts,
             enable_asgi_fallback=enable_fallback,
+            fast_sync_addr=fast_sync_addr,
         )
 
 
@@ -481,6 +620,7 @@ def make_server[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ) thin -> None = noop_lifespan_hook[
         MerEnv[
@@ -488,6 +628,7 @@ def make_server[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ],
     OnShutdown: def(
@@ -496,6 +637,7 @@ def make_server[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ) thin -> None = noop_lifespan_hook[
         MerEnv[
@@ -503,6 +645,7 @@ def make_server[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ],
     ConfigureExtensions: def(
@@ -512,6 +655,7 @@ def make_server[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ],
     ) thin raises -> None = noop_configure_extensions[
         MerEnv[
@@ -519,6 +663,89 @@ def make_server[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ],
+    InitAppState: def(
+        MerAppInitContext[Cfg.ExtensionsMask]
+    ) thin raises MerError[E] -> Cfg.AppStateType = noop_init_app_state[
+        Cfg.ExtensionsMask, E, Cfg.AppStateType
+    ],
+    OnStartupEffect: def(
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ) thin -> Effect[
+        NoneType,
+        MerError[E],
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ] = noop_startup_effect[
+        E,
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ],
+    OnShutdownEffect: def(
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ) thin -> Effect[
+        NoneType,
+        MerError[E],
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ] = noop_shutdown_effect[
+        E,
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ],
+    OnTeardownReport: def(
+        MerTeardownReport
+    ) thin -> None = noop_teardown_report,
+    OnReadyWithEnv: def(
+        BoundAddress,
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ) thin -> None = noop_on_ready_with_env[
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ],
 ](
@@ -555,6 +782,11 @@ def make_server[
     OnShutdown,
     ConfigureExtensions,
     process_alloc_pct > 0,
+    InitAppState,
+    OnStartupEffect,
+    OnShutdownEffect,
+    OnTeardownReport,
+    OnReadyWithEnv,
 ]:
     """Validate host, port, and header bounds, resolve `limits.resolve_plan()`, and return `MerServer`.
 
@@ -565,6 +797,7 @@ def make_server[
     - Propagates any `MerBudgetError` from `limits.resolve_plan()` as `MerError[E].from_budget(...)`.
     """
     comptime assert MaxHeaders > 0, "make_server MaxHeaders must be > 0"
+    _touch_init_app_state[Cfg.ExtensionsMask, E, Cfg.AppStateType](InitAppState)
     if len(host.as_bytes()) == 0:
         _ = app^
         _ = limits^
@@ -624,6 +857,11 @@ def make_server[
         OnShutdown,
         ConfigureExtensions,
         process_alloc_pct > 0,
+        InitAppState,
+        OnStartupEffect,
+        OnShutdownEffect,
+        OnTeardownReport,
+        OnReadyWithEnv,
     ](
         bind_address=bind_address^,
         root_path=root_path.copy(),

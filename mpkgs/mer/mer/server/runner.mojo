@@ -15,11 +15,13 @@ applications (up to 11 application segments plus optional executable-root `MerPr
 from std.builtin.rebind import rebind_var
 from std.collections import Array, List
 from std.collections.string import StringSpan
+from std.ffi import c_size_t
 from max.gpu.host import DeviceContext
 from effect import (
     DiagnosticCapacity,
     DiagnosticOverflow,
     Diagnostics,
+    Effect,
     EffectConstruction,
     Exit,
     LogLevel,
@@ -44,9 +46,11 @@ from asgi import (
     activate_rust_global_allocator,
     ffi_install_aws_lc_on_active_allocator,
     run_effect_exit,
+    sql_aws_lc_allocator_usage,
 )
 from effect_tracing import RustTracingBackend
 from effect_otel import (
+    OTEL_PROVIDER_PREPARED_EXPORT_CONSOLE,
     OTEL_SPAN_LEVEL_DEBUG,
     OTEL_SPAN_LEVEL_ERROR,
     OTEL_SPAN_LEVEL_INFO,
@@ -75,7 +79,6 @@ from effect_server_web import (
     MessageContract,
     PreparedAvailability,
     PrometheusHost,
-    ProtectedDashboard,
     RawCatalogMessage,
     WebRuntimeHandle,
     WebSecurityConfig,
@@ -109,6 +112,8 @@ from ..config import (
     MerServices,
     carve_mer_segments,
     check_mer_zero_leaks,
+    collect_mer_segment_leaks,
+    ext_active_segment_count,
     ext_has,
     ext_needs_cache_seg,
     ext_needs_identity_seg,
@@ -120,11 +125,13 @@ from ..config import (
 from ..dispatch import dispatch_bound_ws
 from ..http import HttpError, MerError
 from ..includes import (
+    MerOtelDrainReport,
     drain_mer_otel_providers,
     install_mer_identity_endpoints,
     install_mer_identity_hook,
     install_mer_otel_hook_str,
     install_mer_web_security_hook,
+    prepare_mer_dashboard,
     prepare_mer_identity,
     prepare_mer_identity_sql,
     prepare_mer_otel_providers_str,
@@ -141,8 +148,15 @@ from ..routing import mount_asgi_table
 from ..views import MerHandler
 from .hooks import (
     BoundAddress,
+    MerAppInitContext,
+    MerTeardownReport,
     _mer_env_commit_uncommitted_error,
     _use_mer_host,
+    noop_init_app_state,
+    noop_on_ready_with_env,
+    noop_shutdown_effect,
+    noop_startup_effect,
+    noop_teardown_report,
 )
 
 
@@ -247,6 +261,7 @@ struct MerServerExtensionOptions(Movable, UnsafeAuditedCapture):
     var availability: Optional[PreparedAvailability]
     var rate_limit_config: Optional[MerRateLimitConfig]
     var dashboard_policy: Optional[DashboardPolicy]
+    var dashboard_sample_interval_ms: Int
 
     @staticmethod
     def audit_capture():
@@ -285,6 +300,7 @@ struct MerServerExtensionOptions(Movable, UnsafeAuditedCapture):
         self.availability = None
         self.rate_limit_config = None
         self.dashboard_policy = None
+        self.dashboard_sample_interval_ms = 0
 
 
 # ---------------------------------------------------------------------------
@@ -312,7 +328,7 @@ def _activate_process_allocator[
     proc_ctrl_opt: Optional[PreparedMemory],
     process_alloc_bytes: Int,
     process_alloc_alignment: Int,
-) raises MerError[E]:
+) raises MerError[E] -> StaticString:
     """Activate consumer-funded executable-root `ProgramAllocator` + AWS-LC native allocator.
     """
     guard case .some(ref proc_mem) = proc_mem_opt else:
@@ -352,6 +368,9 @@ def _activate_process_allocator[
             + String(Int(aws_lc_st))
             + ")"
         )
+    return StaticString("ok") if aws_lc_st == ASGI_AWS_LC_OK else StaticString(
+        "unsupported_target"
+    )
 
 
 def _prepare_max_cpu_contexts[W: Int]() raises -> Array[DeviceContext.CPU, W]:
@@ -432,13 +451,15 @@ struct _MerRuntimeHolders[
         flush_otel: Bool,
         fail_if_active_spans: Bool,
         verify_identity_grants: Bool,
-    ) -> Optional[String]:
+    ) -> Tuple[Optional[String], Optional[MerOtelDrainReport]]:
         """Release every initialized runtime handle and allocator in exact reverse order.
 
-        Returns the first teardown error message (if any) after STILL completing every
-        remaining handle release so regional segments never outlive active background tasks.
+        Returns the first teardown error message (if any) and optional `MerOtelDrainReport`
+        after STILL completing every remaining handle release so regional segments never
+        outlive active background tasks.
         """
         var teardown_err: Optional[String] = None
+        var otel_report: Optional[MerOtelDrainReport] = None
 
         # 1. Unmount D19 identity endpoints before draining sibling handles
         if self.id_endpoints_mount:
@@ -455,7 +476,7 @@ struct _MerRuntimeHolders[
         if self.otel_providers:
             var providers = self.otel_providers.take()
             try:
-                _ = drain_mer_otel_providers(
+                otel_report = drain_mer_otel_providers(
                     providers,
                     flush_before_close=flush_otel,
                     fail_if_active_spans=fail_if_active_spans,
@@ -556,7 +577,7 @@ struct _MerRuntimeHolders[
             var dm = self.driver_mem.take()
             _ = dm^
 
-        return teardown_err^
+        return (teardown_err^, otel_report^)
 
 
 # ---------------------------------------------------------------------------
@@ -574,6 +595,7 @@ def _prepare_and_serve_with_holders[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ],
     ],
     MaxHeaders: Int,
@@ -584,6 +606,7 @@ def _prepare_and_serve_with_holders[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ) thin -> None,
     OnShutdown: def(
@@ -592,6 +615,7 @@ def _prepare_and_serve_with_holders[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ) thin -> None,
     ConfigureExtensions: def(
@@ -601,9 +625,89 @@ def _prepare_and_serve_with_holders[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ],
     ) thin raises -> None,
     EnableProgramAllocator: Bool = False,
+    InitAppState: def(
+        MerAppInitContext[Cfg.ExtensionsMask]
+    ) thin raises MerError[E] -> Cfg.AppStateType = noop_init_app_state[
+        Cfg.ExtensionsMask, E, Cfg.AppStateType
+    ],
+    OnStartupEffect: def(
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ) thin -> Effect[
+        NoneType,
+        MerError[E],
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ] = noop_startup_effect[
+        E,
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ],
+    OnShutdownEffect: def(
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ) thin -> Effect[
+        NoneType,
+        MerError[E],
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ] = noop_shutdown_effect[
+        E,
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ],
+    OnReadyWithEnv: def(
+        BoundAddress,
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ) thin -> None = noop_on_ready_with_env[
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ],
 ](
     segs: MerSegments[Cfg.ExtensionsMask],
     mut res: _MerRuntimeHolders[Cfg.IdentityCapsMask, Cfg.IdentityPoliciesMask],
@@ -613,6 +717,7 @@ def _prepare_and_serve_with_holders[
     plan: MerResolvedPlan,
     ext_opts: MerServerExtensionOptions,
     enable_asgi_fallback: Bool,
+    fast_sync_addr: c_size_t = c_size_t(0),
 ) raises MerError[E] -> Exit[NoneType, MerError[E]]:
     """Initialize core + enabled extension handles into `res`, serve until shutdown, and return `Exit`.
 
@@ -624,8 +729,9 @@ def _prepare_and_serve_with_holders[
     comptime IdCaps = Cfg.IdentityCapsMask
     comptime IdPolicies = Cfg.IdentityPoliciesMask
     comptime TaskWidth = Cfg.TaskWidthValue
-    comptime EnvType = MerEnv[Ext, IdCaps, IdPolicies, TaskWidth]
-    comptime SvcType = MerServices[Ext, IdCaps, IdPolicies, TaskWidth]
+    comptime AppState = Cfg.AppStateType
+    comptime EnvType = MerEnv[Ext, IdCaps, IdPolicies, TaskWidth, AppState]
+    comptime SvcType = MerServices[Ext, IdCaps, IdPolicies, TaskWidth, AppState]
     comptime NeedsSharedTokio = (
         ext_needs_sql_seg(Ext)
         or ext_needs_identity_seg(Ext)
@@ -971,6 +1077,8 @@ def _prepare_and_serve_with_holders[
     var catalog_field: SvcType.CatalogField
     var availability_field: SvcType.AvailabilityField
     var rate_limiter_field: SvcType.RateLimiterField
+    var tracker_field: SvcType.TrackerField
+    var sampler_field: SvcType.SamplerField
     var dashboard_field: SvcType.DashboardField
     comptime if (Ext & MER_CACHE_SEG_MASK) != 0:
         var cache_mem: PreparedMemory
@@ -1082,12 +1190,38 @@ def _prepare_and_serve_with_holders[
                         " MerServer.with_dashboard_policy(...)"
                     )
                 )
+            if ext_opts.dashboard_sample_interval_ms <= 0:
+                raise MerError[E].config(
+                    String(
+                        "MerServer: MER_EXT_DASHBOARD requires positive"
+                        " sample_interval_ms via"
+                        " MerServer.with_dashboard_policy(...)"
+                    )
+                )
+            guard case .some(ref wrt) = res.web_rt else:
+                raise MerError[E].config(
+                    String(
+                        "MerServer: MER_EXT_DASHBOARD requires a"
+                        " WebRuntimeHandle (enable mer_web_security or"
+                        " mer_prometheus alongside mer_dashboard)"
+                    )
+                )
             try:
-                var dash = ProtectedDashboard.create(cache_mem, dash_pol.copy())
+                var dash_rt = prepare_mer_dashboard(
+                    wrt,
+                    cache_mem,
+                    dash_pol.copy(),
+                    ext_opts.dashboard_sample_interval_ms,
+                )
+                var trk, smp, dash = dash_rt^.into_parts()
+                tracker_field = rebind_var[SvcType.TrackerField](trk^)
+                sampler_field = rebind_var[SvcType.SamplerField](smp^)
                 dashboard_field = rebind_var[SvcType.DashboardField](dash^)
             except wb_err:
                 raise MerError[E].from_web(wb_err)
         else:
+            tracker_field = rebind_var[SvcType.TrackerField](NoneType())
+            sampler_field = rebind_var[SvcType.SamplerField](NoneType())
             dashboard_field = rebind_var[SvcType.DashboardField](NoneType())
 
         _ = cache_mem^
@@ -1097,6 +1231,8 @@ def _prepare_and_serve_with_holders[
         catalog_field = rebind_var[SvcType.CatalogField](NoneType())
         availability_field = rebind_var[SvcType.AvailabilityField](NoneType())
         rate_limiter_field = rebind_var[SvcType.RateLimiterField](NoneType())
+        tracker_field = rebind_var[SvcType.TrackerField](NoneType())
+        sampler_field = rebind_var[SvcType.SamplerField](NoneType())
         dashboard_field = rebind_var[SvcType.DashboardField](NoneType())
 
     var tasks_field: SvcType.TasksField
@@ -1114,6 +1250,43 @@ def _prepare_and_serve_with_holders[
             )
     else:
         tasks_field = rebind_var[SvcType.TasksField](NoneType())
+
+    # 4b. Initialize optional consumer `AppState` inside consumer-owned regional memory.
+    var init_cache_alloc: Optional[RegionAllocator] = None
+    comptime if ext_needs_cache_seg(Ext):
+        try:
+            init_cache_alloc = res.cache_alloc.value().try_clone()
+        except mem_err:
+            raise MerError[E].from_memory(mem_err)
+    var init_web_rt: Optional[WebRuntimeHandle] = None
+    comptime if ext_needs_web_seg(Ext):
+        try:
+            init_web_rt = res.web_rt.value().try_clone()
+        except mem_err:
+            raise MerError[E].from_memory(mem_err)
+    var init_otel_console = False
+    comptime if ext_needs_otel_seg(Ext):
+        if case .some(ref ot_lim) = plan.otel_limits:
+            init_otel_console = (
+                ot_lim.provider_mode == OTEL_PROVIDER_PREPARED_EXPORT_CONSOLE
+            )
+    var init_ctx: MerAppInitContext[Ext]
+    try:
+        init_ctx = MerAppInitContext[Ext](
+            control_mem=res.control_mem.value().try_clone(),
+            driver_mem=res.driver_mem.value().try_clone(),
+            payload_alloc=res.payload_alloc.value().try_clone(),
+            cache_alloc=init_cache_alloc^,
+            web_rt=init_web_rt^,
+            max_render_bytes=plan.max_render_bytes,
+            max_problem_bytes=plan.max_problem_bytes,
+            root_memory_bytes=plan.segment_plan.total_root_bytes,
+            otel_console=init_otel_console,
+        )
+    except mem_err:
+        raise MerError[E].from_memory(mem_err)
+    var app_state_field = InitAppState(init_ctx)
+    _ = init_ctx^
 
     # 5. Pack `MerServices` into ONE `SharedSlot` in `MerControlSeg` and build `MerEnv`.
     var svc_slot: SharedSlot[SvcType]
@@ -1147,8 +1320,11 @@ def _prepare_and_serve_with_holders[
             catalog_field^,
             availability_field^,
             rate_limiter_field^,
+            tracker_field^,
+            sampler_field^,
             dashboard_field^,
             tasks_field^,
+            app_state_field^,
             max_render_bytes=plan.max_render_bytes,
             max_problem_bytes=plan.max_problem_bytes,
         )
@@ -1273,7 +1449,7 @@ def _prepare_and_serve_with_holders[
     var policy = mer_asgi_policy_with_on_error[E, EnvType](
         plan.host_policy,
         _mer_env_commit_uncommitted_error[
-            E, Ext, IdCaps, IdPolicies, TaskWidth, MaxHeaders
+            E, Ext, IdCaps, IdPolicies, TaskWidth, MaxHeaders, AppState
         ],
     )
     var asgi_server = app.build_server_with_policy[
@@ -1290,12 +1466,15 @@ def _prepare_and_serve_with_holders[
         Optional(exts^),
         max_render_bytes=plan.max_render_bytes,
         max_problem_bytes=plan.max_problem_bytes,
+        fast_sync_addr=fast_sync_addr,
     )
     _ = app^
 
     var prog = asgi_server^.with_host[
         NoneType,
-        _use_mer_host[E, EnvType, OnReady],
+        _use_mer_host[
+            E, EnvType, OnReady, OnStartupEffect, OnShutdownEffect, OnReadyWithEnv
+        ],
         mer_on_memory_error[E],
     ](eff_c)
     var exit = run_effect_exit(prog^, env^)
@@ -1318,6 +1497,7 @@ def serve_resolved_mer_app[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ],
     ],
     MaxHeaders: Int,
@@ -1328,6 +1508,7 @@ def serve_resolved_mer_app[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ) thin -> None,
     OnShutdown: def(
@@ -1336,6 +1517,7 @@ def serve_resolved_mer_app[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ]
     ) thin -> None,
     ConfigureExtensions: def(
@@ -1345,9 +1527,92 @@ def serve_resolved_mer_app[
             Cfg.IdentityCapsMask,
             Cfg.IdentityPoliciesMask,
             Cfg.TaskWidthValue,
+            Cfg.AppStateType,
         ],
     ) thin raises -> None,
     EnableProgramAllocator: Bool = False,
+    InitAppState: def(
+        MerAppInitContext[Cfg.ExtensionsMask]
+    ) thin raises MerError[E] -> Cfg.AppStateType = noop_init_app_state[
+        Cfg.ExtensionsMask, E, Cfg.AppStateType
+    ],
+    OnStartupEffect: def(
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ) thin -> Effect[
+        NoneType,
+        MerError[E],
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ] = noop_startup_effect[
+        E,
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ],
+    OnShutdownEffect: def(
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ) thin -> Effect[
+        NoneType,
+        MerError[E],
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ] = noop_shutdown_effect[
+        E,
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ],
+    OnTeardownReport: def(
+        MerTeardownReport
+    ) thin -> None = noop_teardown_report,
+    OnReadyWithEnv: def(
+        BoundAddress,
+        mut MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ],
+    ) thin -> None = noop_on_ready_with_env[
+        MerEnv[
+            Cfg.ExtensionsMask,
+            Cfg.IdentityCapsMask,
+            Cfg.IdentityPoliciesMask,
+            Cfg.TaskWidthValue,
+            Cfg.AppStateType,
+        ]
+    ],
 ](
     bind_address: String,
     root_path: String,
@@ -1355,6 +1620,7 @@ def serve_resolved_mer_app[
     plan: MerResolvedPlan,
     ext_opts: MerServerExtensionOptions,
     enable_asgi_fallback: Bool = True,
+    fast_sync_addr: c_size_t = c_size_t(0),
 ) raises MerError[E]:
     """Carve active segments, prepare enabled extensions, serve until OS signal, and assert 0 leaks.
     """
@@ -1392,15 +1658,18 @@ def serve_resolved_mer_app[
     # 2. Optional executable-root Rust `ProgramAllocator` + AWS-LC native allocator
     #    (`comptime`-gated so apps without `process_alloc_pct > 0` emit zero references to
     #    `asgi-rust-program-allocator` symbols).
+    var aws_lc_status: StaticString = StaticString("disabled")
+    var program_allocator_enabled = False
     comptime if EnableProgramAllocator:
         if plan.segment_plan.process_alloc_bytes > 0:
             try:
-                _activate_process_allocator[E](
+                aws_lc_status = _activate_process_allocator[E](
                     segs.process_alloc_mem,
                     segs.process_alloc_ctrl_mem,
                     plan.segment_plan.process_alloc_bytes,
                     plan.segment_plan.process_alloc_alignment,
                 )
+                program_allocator_enabled = True
             except alloc_err:
                 _ = app^
                 _ = segs^
@@ -1431,6 +1700,11 @@ def serve_resolved_mer_app[
             OnStartup,
             OnShutdown,
             ConfigureExtensions,
+            EnableProgramAllocator,
+            InitAppState,
+            OnStartupEffect,
+            OnShutdownEffect,
+            OnReadyWithEnv,
         ](
             segs,
             res,
@@ -1440,20 +1714,74 @@ def serve_resolved_mer_app[
             plan,
             ext_opts,
             enable_asgi_fallback,
+            fast_sync_addr,
         )
     except run_err:
-        _ = res^.release_all(False, False, False)
+        var _td_err, _td_otel = res^.release_all(False, False, False)
+        _ = _td_err^
+        _ = _td_otel^
         _ = segs^
         _ = sealed^
         raise run_err^
 
     # 4. Strict reverse-order teardown & 0-leak verification across every active segment.
-    var teardown_err = res^.release_all(
+    var teardown_err, otel_report = res^.release_all(
         flush_otel=ext_opts.otel_flush_before_close,
         fail_if_active_spans=ext_opts.otel_fail_if_active_spans,
         verify_identity_grants=True,
     )
     var leaked = check_mer_zero_leaks[Ext](segs)
+    var segment_leaks = collect_mer_segment_leaks[Ext](segs)
+
+    var allocation_calls = UInt64(0)
+    var refused_calls = UInt64(0)
+    var deallocation_calls = UInt64(0)
+    var live_payload_bytes = UInt64(0)
+    var high_water_payload_bytes = UInt64(0)
+    var bootstrap_reserved_bytes = UInt64(0)
+    var process_reserved_bytes = UInt64(0)
+    var native_aws_lc_allocation_calls = UInt64(0)
+    var alloc_usage_err: Optional[MerError[E]] = None
+
+    comptime if EnableProgramAllocator:
+        if program_allocator_enabled:
+            try:
+                var usage = sql_aws_lc_allocator_usage()
+                allocation_calls = UInt64(usage.allocation_calls)
+                refused_calls = UInt64(usage.refused_calls)
+                deallocation_calls = UInt64(usage.deallocation_calls)
+                live_payload_bytes = UInt64(usage.live_payload_bytes)
+                high_water_payload_bytes = UInt64(
+                    usage.high_water_payload_bytes
+                )
+                bootstrap_reserved_bytes = UInt64(
+                    usage.bootstrap_reserved_bytes
+                )
+                process_reserved_bytes = UInt64(usage.process_reserved_bytes)
+                native_aws_lc_allocation_calls = UInt64(
+                    usage.native_aws_lc_allocation_calls
+                )
+            except asgi_err:
+                alloc_usage_err = MerError[E].from_asgi(asgi_err)
+
+    var report = MerTeardownReport(
+        active_segments=ext_active_segment_count(Ext),
+        leaked_bytes=leaked,
+        program_allocator_enabled=program_allocator_enabled,
+        allocation_calls=allocation_calls,
+        refused_calls=refused_calls,
+        deallocation_calls=deallocation_calls,
+        live_payload_bytes=live_payload_bytes,
+        high_water_payload_bytes=high_water_payload_bytes,
+        bootstrap_reserved_bytes=bootstrap_reserved_bytes,
+        process_reserved_bytes=process_reserved_bytes,
+        native_aws_lc_allocation_calls=native_aws_lc_allocation_calls,
+        aws_lc_status=aws_lc_status,
+        otel_report=otel_report^,
+        segment_leaks=segment_leaks^,
+    )
+    OnTeardownReport(report)
+
     _ = segs^
     _ = sealed^
 
@@ -1467,6 +1795,21 @@ def serve_resolved_mer_app[
             String("MerServer teardown detected regional memory leak (")
             + String(leaked)
             + " active bytes)"
+        )
+
+    if alloc_usage_err:
+        _ = exit^
+        raise alloc_usage_err.take()
+
+    if program_allocator_enabled and refused_calls != UInt64(0):
+        _ = exit^
+        raise MerError[E].config(
+            String(
+                "MerServer: executable-root ProgramAllocator recorded refused"
+                " calls ("
+            )
+            + String(refused_calls)
+            + ")"
         )
 
     if not exit.is_success():

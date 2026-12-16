@@ -447,6 +447,7 @@ def _cfg_control_slot_layout[Cfg: MerConfigSpec]() -> MemoryLayout:
         Cfg.IdentityCapsMask,
         Cfg.IdentityPoliciesMask,
         Cfg.TaskWidthValue,
+        Cfg.AppStateType,
     ]
     comptime Bridge = _PinnedBox[_FfiSegmentBridgeCtx[1]]
     return (
@@ -473,6 +474,7 @@ def _cfg_base_driver_layout[
         Cfg.IdentityCapsMask,
         Cfg.IdentityPoliciesMask,
         Cfg.TaskWidthValue,
+        Cfg.AppStateType,
     ]
     return (
         AsgiMojoDemand.driver_slot_layout_comptime[MerError[E], CfgEnv]()
@@ -1715,6 +1717,7 @@ struct ServerLimits[
             Self.Cfg.IdentityCapsMask,
             Self.Cfg.IdentityPoliciesMask,
             Self.Cfg.TaskWidthValue,
+            Self.Cfg.AppStateType,
         ]
         var driver_per_inv = (
             MER_STRUCTURAL_DRIVER_SLOTS_PER_INV

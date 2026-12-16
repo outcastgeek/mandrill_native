@@ -103,20 +103,25 @@ mer-hello-test = { cmd = "python3 examples/mer_hello/tests/verify_mer_hello.py -
 # ============================================================================
 # Mer Traversal CMS Example (`examples/mer_traversal_cms/`)
 # ============================================================================
+mer-cms-assets = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig assets", description = "Incrementally build Wiki/CMS @ui-sdk/web CSS/JS static assets and manifest.json with Vite into public/static/" }
+
+mer-cms-client-test = { cmd = "bun run --cwd examples/mer_traversal_cms/client test", description = "Run Vitest + jsdom @ui-sdk/web wiring & agent tests for examples/mer_traversal_cms/client" }
+
 mer-cms-check = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig check -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package"], description = "Compile-check examples/mer_traversal_cms without linking" }
+], depends-on = ["package", "mer-cms-assets"], description = "Compile-check examples/mer_traversal_cms without linking" }
 
 mer-cms-build = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package"], description = "Build examples/mer_traversal_cms binary (9 .mojoc packages + shared Cargo cache)" }
+], depends-on = ["package", "mer-cms-assets"], description = "Build examples/mer_traversal_cms binary (cached Vite assets + 9 .mojoc packages + shared Cargo cache)" }
 
-mer-cms-build-release = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast (-O3) examples/mer_traversal_cms binary" }
+mer-cms-build-release = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Doptimize=ReleaseFast", depends-on = ["package", "mer-cms-assets"], description = "Build ReleaseFast (-O3) examples/mer_traversal_cms binary" }
 
-mer-cms-run = { cmd = "./examples/mer_traversal_cms/zig-out/bin/mer_traversal_cms --host {{ host }} --port {{ port }}", args = [
+mer-cms-run = { cmd = "./examples/mer_traversal_cms/zig-out/bin/mer_traversal_cms --host {{ host }} --port {{ port }} --db-path {{ db_path }}", args = [
   { arg = "host", default = "127.0.0.1" },
   { arg = "port", default = "8081" },
-], depends-on = ["mer-cms-build"], description = "Build and launch the @mpkgs/mer Traversal CMS app (open http://127.0.0.1:8081)" }
+  { arg = "db_path", default = ":memory:" },
+], depends-on = ["mer-cms-build"], description = "Build and launch the @mpkgs/mer SQL + @ui-sdk/web Wiki/CMS app (open http://127.0.0.1:8081)" }
 
 mer-cms-test = { cmd = "python3 examples/mer_traversal_cms/tests/verify_mer_traversal_cms.py --binary examples/mer_traversal_cms/zig-out/bin/mer_traversal_cms", depends-on = ["mer-cms-build"], description = "Build and run the 14-check black-box E2E suite for examples/mer_traversal_cms" }
 

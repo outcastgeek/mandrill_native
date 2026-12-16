@@ -64,6 +64,7 @@ from asgi import (
     asgi_send_file_range,
     query_form_prepared_storage_bytes,
 )
+from effect_server_identity import SecretBytes
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +208,28 @@ struct MerFormParams(Movable, Sized, UnsafeAuditedCapture):
         """
         var pair = self.get_one(name)
         return pair.value_string()
+
+    def get_string(self, name: StaticString) -> Optional[String]:
+        """Return the first UTF-8 string value matching `name`, if present (alias for `get_first_string`).
+        """
+        return self.get_first_string(name)
+
+    def require_string(self, name: StaticString) raises AsgiError -> String:
+        """Return the sole UTF-8 string value matching `name`; raises `AsgiError.invalid()` if missing or duplicated (alias for `get_one_string`).
+        """
+        return self.get_one_string(name)
+
+    def extract_secret(
+        self, name: StaticString, secret_alloc: RegionAllocator
+    ) raises AsgiError -> SecretBytes:
+        """Extract the sole field value for `name` from decoded `asgi.FormData` bytes directly
+        into volatile-zeroed `SecretBytes` inside `secret_alloc` (zero heap `String` intermediate).
+        """
+        var pair = self.get_one(name)
+        try:
+            return SecretBytes.from_region(secret_alloc, pair.value_bytes())
+        except mem_err:
+            raise AsgiError.from_memory(mem_err)
 
     def get_optional_unique(
         self, name: StaticString

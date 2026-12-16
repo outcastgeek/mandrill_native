@@ -10,5 +10,13 @@ scratch/
 .pixi/
 /dist/
 .jj
+.qemu/
+.zbscanhelper.zig
+.DS_Store
+examples/*/public/static/
+*.mojoc
+*.db
+*.db-shm
+*.db-wal
 mpkgs/asgi/.tools/
 

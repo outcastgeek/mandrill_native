@@ -197,7 +197,7 @@ def project_scope_grant_to_identity(grant: ScopeIdentityGrant) -> MerIdentity:
 
 
 struct IdentitySecurityPolicy[R: HasMemory & Deinitable](
-    Copyable, MerSecurityPolicy, Movable, UnsafeAuditedCapture
+    Copyable, Defaultable, MerSecurityPolicy, Movable, UnsafeAuditedCapture
 ):
     """Pyramid 2.0 `MerSecurityPolicy` backed by `mpkgs/effect_server_identity` grants
     and `ACLHelper` lineage authorization.
@@ -221,9 +221,18 @@ struct IdentitySecurityPolicy[R: HasMemory & Deinitable](
         require_owned_capture[Self.R]()
         SameSite.audit_capture()
 
+    def __init__(out self):
+        self.cookie_name = String("")
+        self.cookie_path = String("/")
+        self.cookie_domain = String("")
+        self.cookie_secure = True
+        self.cookie_http_only = True
+        self.cookie_same_site = SAMESITE_LAX
+        self.cookie_max_age_secs = None
+
     def __init__(
         out self,
-        cookie_name: String = String(""),
+        cookie_name: String,
         cookie_path: String = String("/"),
         cookie_domain: String = String(""),
         cookie_secure: Bool = True,

@@ -9,6 +9,7 @@ Bridges a compile-time-verified `CommittedMerConfig` onto `mpkgs/asgi.AsgiServer
   WebSocket dispatch, and 0-leak teardown verification (`check_mer_zero_leaks`).
 """
 
+from std.ffi import c_size_t
 from effect import (
     Effect,
     EffectConstruction,
@@ -39,6 +40,7 @@ from asgi import (
     AsgiServer,
     AsgiTokioConfig,
     AsgiTokioRuntime,
+    CAsgiQuickReply,
     HTTP_UNSTARTED,
     HasAsgiHostMemory,
     HasAsgiPayloadMemory,
@@ -574,6 +576,7 @@ struct MerApp[
         Self.Cfg.IdentityCapsMask,
         Self.Cfg.IdentityPoliciesMask,
         Self.Cfg.TaskWidthValue,
+        Self.Cfg.AppStateType,
     ]
     comptime Introspector = MerIntrospector[
         Self.Cfg.ActionsType, Self.Cfg.ExtensionsMask
@@ -678,6 +681,7 @@ struct MerApp[
         var extensions: Optional[AsgiExtensions] = None,
         max_render_bytes: Int = 0,
         max_problem_bytes: Int = 0,
+        fast_sync_addr: c_size_t = c_size_t(0),
     ) -> AsgiServer[MerError[Self.E], R]:
         """Construct an inert `AsgiServer[MerError[E], R]` with an explicit `AsgiPolicy` and runtime bounds.
         """
@@ -702,7 +706,49 @@ struct MerApp[
             app_eff^,
             extensions^,
             options.root_path.copy(),
+            fast_sync_addr=fast_sync_addr,
         )
+
+    def build_server_with_policy_and_fast_sync[
+        R: HasCancellation
+        & HasTokioRuntime
+        & HasAsgiHostMemory
+        & HasAsgiPayloadMemory
+        & HasAsgiRequest
+        & HasAsgiRequestBinding
+        & Deinitable,
+        HttpHandler: MerHandler[Self.E, R],
+        MaxHeaders: Int,
+        FastSync: def(
+            AsgiScope, R.SharedServices, mut CAsgiQuickReply
+        ) thin -> Int32,
+        WsHandler: MerWsHandler[Self.E, R] = _default_deny_ws_handler[
+            Self.E, R
+        ],
+        OnStartup: def(mut R) thin -> None = _noop_lifespan_hook[R],
+        OnShutdown: def(mut R) thin -> None = _noop_lifespan_hook[R],
+    ](
+        self,
+        options: MerRuntimeOptions,
+        policy: AsgiPolicy[MerError[Self.E], R],
+        construction: EffectConstruction[MerError[Self.E], R],
+        var extensions: Optional[AsgiExtensions] = None,
+        max_render_bytes: Int = 0,
+        max_problem_bytes: Int = 0,
+    ) -> AsgiServer[MerError[Self.E], R]:
+        """Construct an inert `AsgiServer` wired to a comptime Tier-1 `FastSync` handler.
+        """
+        var server = self.build_server_with_policy[
+            R, HttpHandler, MaxHeaders, WsHandler, OnStartup, OnShutdown
+        ](
+            options,
+            policy,
+            construction,
+            extensions^,
+            max_render_bytes=max_render_bytes,
+            max_problem_bytes=max_problem_bytes,
+        )
+        return server^.with_fast_sync[FastSync]()
 
     def build_auto_server[
         R: HasCancellation
@@ -797,7 +843,10 @@ struct MerApp[
         self,
         options: MerRuntimeOptions,
         enable_asgi_fallback: Bool = True,
-    ) raises MerError[Self.E] where (Self.Cfg.ExtensionsMask == MER_EXT_NONE):
+    ) raises MerError[Self.E] where (
+        Self.Cfg.ExtensionsMask == MER_EXT_NONE
+        and Self.Cfg.AppStateType == NoneType
+    ):
         """One-call zero-boilerplate runner for minimal `MER_EXT_NONE` Pyramid applications.
 
         Validates consumer budgets & Rust FFI demand floors, carves only the 5 core

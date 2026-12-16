@@ -5,6 +5,7 @@ integration, and CSRF protection for `@mpkgs/mer` (`mer.security`).
 from .policy import (
     AllowAllSecurityPolicy,
     DenyAllSecurityPolicy,
+    MerCallableSecurityPolicy,
     MerIdentity,
     MerPermissionResult,
     MerSecurityPolicy,

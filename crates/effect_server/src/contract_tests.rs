@@ -410,3 +410,69 @@ fn sse_bounds_and_cursor() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+/// Language-neutral media offers remain acceptable against real browser `Accept-Language`
+/// headers without `*`, while explicit language-tagged offers still outrank them.
+#[test]
+fn language_neutral_offers_accept_browser_accept_language() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut browser_headers = http::HeaderMap::new();
+    browser_headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        ),
+    );
+    browser_headers.insert(
+        http::header::ACCEPT_LANGUAGE,
+        http::HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+
+    let neutral_offers = vec![
+        (http::HeaderValue::from_static("text/html"), None),
+        (http::HeaderValue::from_static("text/markdown"), None),
+        (http::HeaderValue::from_static("application/json"), None),
+    ];
+    assert_eq!(
+        crate::select_representation_from_headers(&neutral_offers, &browser_headers)?,
+        Some(0)
+    );
+
+    // Explicit language match still outranks a language-neutral fallback offer.
+    let mixed_offers = vec![
+        (http::HeaderValue::from_static("text/html"), None),
+        (
+            http::HeaderValue::from_static("text/html"),
+            Some(http::HeaderValue::from_static("en")),
+        ),
+    ];
+    assert_eq!(
+        crate::select_representation_from_headers(&mixed_offers, &browser_headers)?,
+        Some(1)
+    );
+
+    // Explicit `*;q=0` still excludes language-neutral offers.
+    let mut reject_wildcard = http::HeaderMap::new();
+    reject_wildcard.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("text/html"),
+    );
+    reject_wildcard.insert(
+        http::header::ACCEPT_LANGUAGE,
+        http::HeaderValue::from_static("fr, *;q=0"),
+    );
+    assert_eq!(
+        crate::select_representation_from_headers(&neutral_offers, &reject_wildcard)?,
+        None
+    );
+
+    // Explicit language-tagged mismatch still returns None (406).
+    let fr_only = vec![(
+        http::HeaderValue::from_static("text/html"),
+        Some(http::HeaderValue::from_static("fr")),
+    )];
+    assert_eq!(
+        crate::select_representation_from_headers(&fr_only, &browser_headers)?,
+        None
+    );
+    Ok(())
+}

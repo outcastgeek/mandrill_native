@@ -254,3 +254,4 @@ def apply_traversal_to_request[
     req.subpath = result.subpath.copy()
     req.traversed = result.traversed.copy()
     req.virtual_root_path = result.virtual_root_path_string()
+    req.set_context_acl_lineage(result.acl_lineage_child_to_root())
