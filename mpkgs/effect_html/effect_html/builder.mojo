@@ -8,7 +8,7 @@ CSRF tokens, locale hooks, and Datastar attributes require explicit capabilities
 
 from std.builtin.tuple import __TupleLike
 from std.collections.string import StringSpan
-from effect.core.capture import UnsafeAuditedCapture
+from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from .attrs import (
     ClassAttr,
     DatastarEventAttr,
@@ -21,6 +21,8 @@ from .attrs import (
     StaticBoolAttr,
     StyleAttr,
     UrlAttr,
+    emit_attrs_tuple,
+    validate_attr_tuple,
 )
 from .elements import (
     CommentNode,
@@ -49,7 +51,7 @@ from .elements import (
     VoidElement,
     WhenNode,
 )
-from .sink import TrustedHtml
+from .sink import HtmlSink, TrustedHtml
 
 # Capability bitflags
 comptime HTML_CAP_NONE: UInt32 = UInt32(0)
@@ -62,28 +64,184 @@ comptime HTML_CAP_ALL: UInt32 = (
 )
 
 
-struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
-    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+struct NoncedScriptSrcNode[
+    Attrs: __TupleLike & Movable & Deinitable,
+    nonce_origin: ImmOrigin,
+    src_origin: ImmOrigin,
+](HtmlNode, UnsafeAuditedCapture):
+    """External `<script src=\"...\">` automatically injecting CSP nonce and sanitizing `src` via `UrlAttr`.
+    """
+
+    var nonce: StringSpan[Self.nonce_origin]
+    var src: StringSpan[Self.src_origin]
+    var attrs: Self.Attrs
+    var module: Bool
+    var defer: Bool
+    var async_: Bool
+
+    @staticmethod
+    def audit_capture():
+        require_owned_capture[Self.Attrs]()
+        comptime assert (
+            Self
+            == NoncedScriptSrcNode[Self.Attrs, ImmStaticOrigin, ImmStaticOrigin]
+        ), "NoncedScriptSrcNode in Effect capture must have ImmStaticOrigin"
+
+    def __init__(
+        out self,
+        nonce: StringSpan[Self.nonce_origin],
+        src: StringSpan[Self.src_origin],
+        var attrs: Self.Attrs,
+        module: Bool = True,
+        defer: Bool = False,
+        async_: Bool = False,
+    ):
+        validate_attr_tuple[Self.Attrs]()
+        self.nonce = nonce
+        self.src = src
+        self.attrs = attrs^
+        self.module = module
+        self.defer = defer
+        self.async_ = async_
+
+    def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
+        var mark = sink.checkpoint()
+        sink.write_static["<script"]()
+        if self.module:
+            sink.write_static[' type="module"']()
+        if len(self.nonce.as_bytes()) > 0:
+            sink.write_static[' nonce="']()
+            sink.write_escaped_attr(self.nonce)
+            sink.write_byte(UInt8(ord('"')))
+        UrlAttr["src", Self.src_origin](self.src).emit_direct(sink)
+        if self.defer:
+            sink.write_static[" defer"]()
+        if self.async_:
+            sink.write_static[" async"]()
+        emit_attrs_tuple(self.attrs, sink)
+        sink.write_static["></script>"]()
+        if sink.has_error():
+            sink.rollback(mark)
+
+
+struct ScriptJsonDataNode[
+    Attrs: __TupleLike & Movable & Deinitable,
+    nonce_origin: ImmOrigin,
+    id_origin: ImmOrigin,
+    json_origin: ImmOrigin,
+](HtmlNode, UnsafeAuditedCapture):
+    """Typed `<script type=\"application/json\" [id=\"...\"] [nonce=\"...\"]>` with script-safe JSON escaping.
+    """
+
+    var nonce: StringSpan[Self.nonce_origin]
+    var id: StringSpan[Self.id_origin]
+    var attrs: Self.Attrs
+    var json: StringSpan[Self.json_origin]
+
+    @staticmethod
+    def audit_capture():
+        require_owned_capture[Self.Attrs]()
+        comptime assert (
+            Self
+            == ScriptJsonDataNode[
+                Self.Attrs, ImmStaticOrigin, ImmStaticOrigin, ImmStaticOrigin
+            ]
+        ), "ScriptJsonDataNode in Effect capture must have ImmStaticOrigin"
+
+    def __init__(
+        out self,
+        nonce: StringSpan[Self.nonce_origin],
+        id: StringSpan[Self.id_origin],
+        var attrs: Self.Attrs,
+        json: StringSpan[Self.json_origin],
+    ):
+        validate_attr_tuple[Self.Attrs]()
+        self.nonce = nonce
+        self.id = id
+        self.attrs = attrs^
+        self.json = json
+
+    def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
+        var mark = sink.checkpoint()
+        sink.write_static['<script type="application/json"']()
+        if len(self.id.as_bytes()) > 0:
+            sink.write_static[' id="']()
+            sink.write_escaped_attr(self.id)
+            sink.write_byte(UInt8(ord('"')))
+        emit_attrs_tuple(self.attrs, sink)
+        if len(self.nonce.as_bytes()) > 0:
+            sink.write_static[' nonce="']()
+            sink.write_escaped_attr(self.nonce)
+            sink.write_byte(UInt8(ord('"')))
+        sink.write_byte(UInt8(ord(">")))
+        sink.write_script_json_escaped(self.json)
+        sink.write_static["</script>"]()
+        if sink.has_error():
+            sink.rollback(mark)
+
+
+struct CspNonceMetaNode[nonce_origin: ImmOrigin](
+    Copyable, HtmlNode, ImplicitlyCopyable, UnsafeAuditedCapture
 ):
+    """`<meta property=\"csp-nonce\" nonce=\"...\">` emitted when request CSP nonce is non-empty.
+    """
+
+    var nonce: StringSpan[Self.nonce_origin]
+
+    @staticmethod
+    def audit_capture():
+        comptime assert (
+            Self == CspNonceMetaNode[ImmStaticOrigin]
+        ), "CspNonceMetaNode in Effect capture must have ImmStaticOrigin"
+
+    def __init__(out self, nonce: StringSpan[Self.nonce_origin]):
+        self.nonce = nonce
+
+    def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
+        if len(self.nonce.as_bytes()) == 0:
+            return
+        var mark = sink.checkpoint()
+        sink.write_static['<meta property="csp-nonce" nonce="']()
+        sink.write_escaped_attr(self.nonce)
+        sink.write_static['">']()
+        if sink.has_error():
+            sink.rollback(mark)
+
+
+struct HtmlBuilder[
+    Caps: UInt32 = HTML_CAP_NONE,
+    ctx_origin: ImmOrigin = ImmStaticOrigin,
+    csrf_origin: ImmOrigin = ctx_origin,
+    locale_origin: ImmOrigin = ctx_origin,
+](Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     """Unforgeable capability-scoped HTML5/SVG/Datastar builder (re-entrant, zero globals).
     """
 
     var _nonce: StringSpan[Self.ctx_origin]
-    var _csrf_token: StringSpan[Self.ctx_origin]
-    var _locale: StringSpan[Self.ctx_origin]
+    var _csrf_token: StringSpan[Self.csrf_origin]
+    var _locale: StringSpan[Self.locale_origin]
     var _csrf_field_name: StaticString
 
     @staticmethod
     def audit_capture():
         comptime assert (
-            Self == HtmlBuilder[Self.Caps, ImmStaticOrigin]
+            Self
+            == HtmlBuilder[
+                Self.Caps, ImmStaticOrigin, ImmStaticOrigin, ImmStaticOrigin
+            ]
         ), "HtmlBuilder stored in an Effect capture must have ImmStaticOrigin"
 
     def __init__(
         out self,
         nonce: StringSpan[Self.ctx_origin],
-        csrf_token: StringSpan[Self.ctx_origin],
-        locale: StringSpan[Self.ctx_origin],
+        csrf_token: StringSpan[Self.csrf_origin],
+        locale: StringSpan[Self.locale_origin],
         csrf_field_name: StaticString,
     ):
         self._nonce = nonce
@@ -114,7 +272,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
 
     @staticmethod
     def with_nonce[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](nonce: StringSpan[o]) -> HtmlBuilder[HTML_CAP_NONCE, o]:
         return HtmlBuilder[HTML_CAP_NONCE, o](
             nonce,
@@ -125,7 +283,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
 
     @staticmethod
     def with_csrf[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](token: StringSpan[o], csrf_field_name: StaticString) -> HtmlBuilder[
         HTML_CAP_CSRF, o
     ]:
@@ -138,7 +296,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
 
     @staticmethod
     def with_locale[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](locale: StringSpan[o]) -> HtmlBuilder[HTML_CAP_LOCALE, o]:
         return HtmlBuilder[HTML_CAP_LOCALE, o](
             StringSpan[o](),
@@ -149,21 +307,26 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
 
     @staticmethod
     def with_request_context[
-        TargetCaps: UInt32, o: ImmOrigin
+        TargetCaps: UInt32,
+        nonce_o: ImmOrigin = ImmStaticOrigin,
+        csrf_o: ImmOrigin = ImmStaticOrigin,
+        locale_o: ImmOrigin = ImmStaticOrigin,
     ](
         *,
         csrf_field_name: StaticString,
-        nonce: StringSpan[o] = StringSpan[o](),
-        csrf_token: StringSpan[o] = StringSpan[o](),
-        locale: StringSpan[o] = StringSpan[o](),
-    ) -> HtmlBuilder[TargetCaps, o]:
-        return HtmlBuilder[TargetCaps, o](
+        nonce: StringSpan[nonce_o] = StaticString(""),
+        csrf_token: StringSpan[csrf_o] = StaticString(""),
+        locale: StringSpan[locale_o] = StaticString(""),
+    ) -> HtmlBuilder[TargetCaps, nonce_o, csrf_o, locale_o]:
+        return HtmlBuilder[TargetCaps, nonce_o, csrf_o, locale_o](
             nonce, csrf_token, locale, csrf_field_name
         )
 
     def narrow[
         TargetCaps: UInt32
-    ](self) -> HtmlBuilder[TargetCaps, Self.ctx_origin]:
+    ](self) -> HtmlBuilder[
+        TargetCaps, Self.ctx_origin, Self.csrf_origin, Self.locale_origin
+    ]:
         """Covariantly narrow capabilities (dropping bits is allowed; escalation fails to compile).
         """
         comptime assert (
@@ -171,7 +334,9 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         ) == TargetCaps, (
             "HtmlBuilder.narrow cannot escalate capabilities beyond Self.Caps"
         )
-        return HtmlBuilder[TargetCaps, Self.ctx_origin](
+        return HtmlBuilder[
+            TargetCaps, Self.ctx_origin, Self.csrf_origin, Self.locale_origin
+        ](
             self._nonce,
             self._csrf_token,
             self._locale,
@@ -612,7 +777,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
     ](self, var attrs: A, json: StringSpan[json_origin]) -> ScriptJsonNode[
         A, Self.ctx_origin, json_origin
     ]:
-        """Emit `<script type=\"application/json\" nonce=\"...\">` with script-safe JSON escaping.
+        """Emit `<script type=\"application/json\" [nonce=\"...\"]>` with script-safe JSON escaping.
         """
         comptime assert (Self.Caps & HTML_CAP_NONCE) != UInt32(
             0
@@ -620,6 +785,77 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return ScriptJsonNode[A, Self.ctx_origin, json_origin](
             self._nonce, attrs^, json
         )
+
+    def script_json_data[
+        json_origin: ImmOrigin,
+        id_origin: ImmOrigin = ImmStaticOrigin,
+        //,
+        *As: AnyType,
+    ](
+        self,
+        json: StringSpan[json_origin],
+        var *extra: *As,
+        id: StringSpan[id_origin] = StaticString(""),
+    ) -> ScriptJsonDataNode[
+        Tuple[*As],
+        Self.ctx_origin,
+        id_origin,
+        json_origin,
+    ] where (
+        As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
+    ):
+        """Emit `<script type=\"application/json\" [id=\"...\"] [nonce=\"...\"]>` with script-safe JSON escaping.
+        """
+        comptime assert (Self.Caps & HTML_CAP_NONCE) != UInt32(
+            0
+        ), "script_json_data requires HTML_CAP_NONCE capability on HtmlBuilder"
+        return ScriptJsonDataNode[
+            Tuple[*As],
+            Self.ctx_origin,
+            id_origin,
+            json_origin,
+        ](
+            self._nonce,
+            id,
+            Tuple[*As](*extra^),
+            json,
+        )
+
+    def script_src[
+        src_o: ImmOrigin,
+        //,
+        *As: AnyType,
+    ](
+        self,
+        src_url: StringSpan[src_o],
+        var *extra: *As,
+        module: Bool = True,
+        defer: Bool = False,
+        async_: Bool = False,
+    ) -> NoncedScriptSrcNode[Tuple[*As], Self.ctx_origin, src_o] where (
+        As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
+    ):
+        """Emit `<script type=\"module\" nonce=\"...\" src=\"...\">` (requires `HTML_CAP_NONCE`, sanitizes `src`).
+        """
+        comptime assert (Self.Caps & HTML_CAP_NONCE) != UInt32(
+            0
+        ), "script_src requires HTML_CAP_NONCE capability on HtmlBuilder"
+        return NoncedScriptSrcNode[Tuple[*As], Self.ctx_origin, src_o](
+            self._nonce,
+            src_url,
+            Tuple[*As](*extra^),
+            module=module,
+            defer=defer,
+            async_=async_,
+        )
+
+    def csp_nonce_meta(self) -> CspNonceMetaNode[Self.ctx_origin]:
+        """Emit `<meta property=\"csp-nonce\" nonce=\"...\">` when nonce is non-empty (requires `HTML_CAP_NONCE`).
+        """
+        comptime assert (Self.Caps & HTML_CAP_NONCE) != UInt32(
+            0
+        ), "csp_nonce_meta requires HTML_CAP_NONCE capability on HtmlBuilder"
+        return CspNonceMetaNode[Self.ctx_origin](self._nonce)
 
     def style_inline[
         A: __TupleLike & Movable & Deinitable,
@@ -638,33 +874,33 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
 
     def csrf_hidden_input(
         self,
-    ) -> CsrfHiddenInputNode[ImmStaticOrigin, Self.ctx_origin]:
+    ) -> CsrfHiddenInputNode[ImmStaticOrigin, Self.csrf_origin]:
         """Emit hidden CSRF `<input>` using request token (requires `HTML_CAP_CSRF`).
         """
         comptime assert (Self.Caps & HTML_CAP_CSRF) != UInt32(
             0
         ), "csrf_hidden_input requires HTML_CAP_CSRF capability on HtmlBuilder"
-        return CsrfHiddenInputNode[ImmStaticOrigin, Self.ctx_origin](
+        return CsrfHiddenInputNode[ImmStaticOrigin, Self.csrf_origin](
             self._csrf_token, StringSpan(self._csrf_field_name)
         )
 
-    def locale(self) -> StringSpan[Self.ctx_origin]:
+    def locale(self) -> StringSpan[Self.locale_origin]:
         """Read request locale tag (requires `HTML_CAP_LOCALE`)."""
         comptime assert (Self.Caps & HTML_CAP_LOCALE) != UInt32(
             0
         ), "locale requires HTML_CAP_LOCALE capability on HtmlBuilder"
         return self._locale
 
-    def locale_attr(self) -> StaticAttr["lang", Self.ctx_origin]:
+    def locale_attr(self) -> StaticAttr["lang", Self.locale_origin]:
         """Emit `lang=\"<locale>\"` from request context (requires `HTML_CAP_LOCALE`).
         """
         comptime assert (Self.Caps & HTML_CAP_LOCALE) != UInt32(
             0
         ), "locale_attr requires HTML_CAP_LOCALE capability on HtmlBuilder"
-        return StaticAttr["lang", Self.ctx_origin](self._locale)
+        return StaticAttr["lang", Self.locale_origin](self._locale)
 
     def on_click[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](self, expr: StringSpan[o]) -> DatastarEventAttr["click", o]:
         """Datastar `data-on:click` handler (requires `HTML_CAP_DATASTAR`; chains with `; `).
         """
@@ -674,7 +910,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return DatastarEventAttr["click", o](expr)
 
     def on_event[
-        Event: StaticString, o: ImmOrigin
+        o: ImmOrigin, //, Event: StaticString
     ](self, expr: StringSpan[o]) -> DatastarEventAttr[Event, o]:
         """Datastar `data-on:<Event>` handler (supports modifiers like `keydown__window`).
         """
@@ -684,7 +920,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return DatastarEventAttr[Event, o](expr)
 
     def signals[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](self, json: StringSpan[o]) -> StaticAttr["data-signals", o]:
         """Datastar `data-signals` declaration (requires `HTML_CAP_DATASTAR`).
         """
@@ -694,7 +930,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return StaticAttr["data-signals", o](json)
 
     def bind[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](self, signal: StringSpan[o]) -> StaticAttr["data-bind", o]:
         """Datastar `data-bind` two-way binding (requires `HTML_CAP_DATASTAR`).
         """
@@ -704,7 +940,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return StaticAttr["data-bind", o](signal)
 
     def show[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](self, expr: StringSpan[o]) -> StaticAttr["data-show", o]:
         """Datastar `data-show` visibility expression (requires `HTML_CAP_DATASTAR`).
         """
@@ -714,7 +950,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return StaticAttr["data-show", o](expr)
 
     def data_text[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](self, expr: StringSpan[o]) -> StaticAttr["data-text", o]:
         """Datastar `data-text` reactive text expression (requires `HTML_CAP_DATASTAR`).
         """
@@ -724,7 +960,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return StaticAttr["data-text", o](expr)
 
     def data_class[
-        Cls: StaticString, o: ImmOrigin
+        o: ImmOrigin, //, Cls: StaticString
     ](self, expr: StringSpan[o]) -> DatastarPrefixedAttr["data-class:", Cls, o]:
         """Datastar `data-class:<Cls>` reactive class binding (requires `HTML_CAP_DATASTAR`).
         """
@@ -734,7 +970,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return DatastarPrefixedAttr["data-class:", Cls, o](expr)
 
     def data_attr[
-        Attr: StaticString, o: ImmOrigin
+        o: ImmOrigin, //, Attr: StaticString
     ](self, expr: StringSpan[o]) -> DatastarPrefixedAttr["data-attr:", Attr, o]:
         """Datastar `data-attr:<Attr>` reactive attribute binding (requires `HTML_CAP_DATASTAR`).
         """
@@ -744,7 +980,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return DatastarPrefixedAttr["data-attr:", Attr, o](expr)
 
     def data_effect[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](self, expr: StringSpan[o]) -> StaticAttr["data-effect", o]:
         """Datastar `data-effect` side-effect expression (requires `HTML_CAP_DATASTAR`).
         """
@@ -754,7 +990,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return StaticAttr["data-effect", o](expr)
 
     def data_init[
-        o: ImmOrigin
+        o: ImmOrigin, //
     ](self, expr: StringSpan[o]) -> StaticAttr["data-init", o]:
         """Datastar `data-init` initialization expression (requires `HTML_CAP_DATASTAR`).
         """
@@ -768,7 +1004,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
     # -----------------------------------------------------------------------
 
     def attr[
-        Name: StaticString, o: ImmOrigin
+        o: ImmOrigin, //, Name: StaticString
     ](self, value: StringSpan[o]) -> StaticAttr[Name, o]:
         return StaticAttr[Name, o](value)
 
@@ -778,7 +1014,7 @@ struct HtmlBuilder[Caps: UInt32, ctx_origin: ImmOrigin](
         return StaticBoolAttr[Name](enabled)
 
     def opt_attr[
-        Name: StaticString, o: ImmOrigin
+        o: ImmOrigin, //, Name: StaticString
     ](self, value: Optional[StringSpan[o]]) -> OptionalAttr[Name, o]:
         return OptionalAttr[Name, o](value)
 

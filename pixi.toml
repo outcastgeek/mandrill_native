@@ -83,13 +83,13 @@ cafe-test = { cmd = "python3 examples/full_stack_cafe/tests/verify_full_stack_ca
 # ============================================================================
 # Mer Hello World Example (`examples/mer_hello/`)
 # ============================================================================
-mer-hello-check = { cmd = "zig build --build-file examples/mer_hello/build.zig check -Doptimize={{ optimize }}", args = [
+mer-hello-check = { cmd = "zig build --build-file examples/mer_hello/build.zig check -Duse-dist-bundle=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
 ], depends-on = ["package"], description = "Compile-check examples/mer_hello without linking" }
 
-mer-hello-build = { cmd = "zig build --build-file examples/mer_hello/build.zig -Doptimize={{ optimize }}", args = [
+mer-hello-build = { cmd = "zig build --build-file examples/mer_hello/build.zig -Duse-dist-bundle=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package"], description = "Build examples/mer_hello binary (9 .mojoc packages + shared Cargo cache)" }
+], depends-on = ["package"], description = "Build examples/mer_hello binary (9 .mojoc packages + shared dist Rust bundle)" }
 
 mer-hello-build-release = { cmd = "zig build --build-file examples/mer_hello/build.zig -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast (-O3) examples/mer_hello binary" }
 
@@ -107,13 +107,13 @@ mer-cms-assets = { cmd = "zig build --build-file examples/mer_traversal_cms/buil
 
 mer-cms-client-test = { cmd = "bun run --cwd examples/mer_traversal_cms/client test", description = "Run Vitest + jsdom @ui-sdk/web wiring & agent tests for examples/mer_traversal_cms/client" }
 
-mer-cms-check = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig check -Doptimize={{ optimize }}", args = [
+mer-cms-check = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig check -Duse-dist-bundle=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
 ], depends-on = ["package", "mer-cms-assets"], description = "Compile-check examples/mer_traversal_cms without linking" }
 
-mer-cms-build = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Doptimize={{ optimize }}", args = [
+mer-cms-build = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Duse-dist-bundle=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package", "mer-cms-assets"], description = "Build examples/mer_traversal_cms binary (cached Vite assets + 9 .mojoc packages + shared Cargo cache)" }
+], depends-on = ["package", "mer-cms-assets"], description = "Build examples/mer_traversal_cms binary (cached Vite assets + 9 .mojoc packages + shared dist Rust bundle)" }
 
 mer-cms-build-release = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Doptimize=ReleaseFast", depends-on = ["package", "mer-cms-assets"], description = "Build ReleaseFast (-O3) examples/mer_traversal_cms binary" }
 

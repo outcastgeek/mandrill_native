@@ -74,6 +74,7 @@ from .config import (
 from .events import BeforeRenderEvent
 from .http import ANY, MerError, MerJsonWritable, MerRequest, MerResponse
 from .limits import ServerLimits
+from .routing import MerRoutes
 from .traversal import (
     MerEffectCallableRootFactory,
     MerSyncCallableRootFactory,
@@ -217,6 +218,11 @@ struct CommittedConfigurator[
         (mirrors Pyramid's `app = config.make_wsgi_app()`).
         """
         return MerApp[Self, E]()
+
+    def routes(self) -> MerRoutes[Self]:
+        """Return a zero-sized compile-time-verified `MerRoutes[Self]` helper.
+        """
+        return MerRoutes[Self]()
 
     def limits[
         memory: Int = 0,
@@ -3105,6 +3111,11 @@ struct Configurator[
             Self.TaskWidth,
             Self.AppState,
         ]()
+
+    def routes(self) -> MerRoutes[Self]:
+        """Return a zero-sized compile-time-verified `MerRoutes[Self]` helper.
+        """
+        return MerRoutes[Self]()
 
     # -----------------------------------------------------------------------
     # Seal & Validate at Compile Time (`commit()`)

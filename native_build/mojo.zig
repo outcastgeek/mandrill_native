@@ -57,6 +57,8 @@ pub const Library = struct {
     precompile_dep_step: ?*std.Build.Step = null,
     /// Optional extra generated file inputs whose content hashes invalidate `mojo precompile`.
     precompile_extra_inputs: []const std.Build.LazyPath = &.{},
+    /// Optional additional install step run alongside `packages` for this library.
+    package_extra_step: ?*std.Build.Step = null,
 };
 
 pub const ProjectConfig = struct {
@@ -149,6 +151,9 @@ pub fn configure(b: *std.Build, config: ProjectConfig) void {
         matched_lib = true;
         const install_pkg = b.addInstallFile(pkg, b.fmt("mojo/{s}.mojoc", .{lib.name}));
         pkgs_step.dependOn(&install_pkg.step);
+        if (lib.package_extra_step) |extra| {
+            pkgs_step.dependOn(extra);
+        }
     }
 
     if (!matched_lib) {

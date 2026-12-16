@@ -38,6 +38,8 @@ from .url_dispatch import (
     route_not_allowed_error,
 )
 from .reverse_url import (
+    MerBoundUrls,
+    MerRoutes,
     MerUrlParam,
     UrlCaptures0,
     UrlCaptures1,
@@ -57,6 +59,7 @@ from .reverse_url import (
     route_path,
     route_path_ffi,
     route_url,
+    routes,
 )
 from .fast_sync import (
     MerFastSyncRouter,

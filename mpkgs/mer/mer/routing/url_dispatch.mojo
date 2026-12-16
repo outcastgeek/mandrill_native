@@ -301,6 +301,12 @@ struct MerUrlDispatcher(Movable, UnsafeAuditedCapture):
     ](self, mut req: MerRequest[R]) -> MerRouteMatchResult:
         """Dispatch `req`, projecting Axum `EXT_ASGI_ROUTE_MATCH` when live or matching in order.
         """
+        if case .some(ref tbl) = self._asgi_table:
+            try:
+                req.attach_route_table(tbl)
+            except:
+                pass
+
         var live_opt = self._project_live_match(req)
         if case .some(var live_res) = live_opt^:
             Self._apply_match_to_request(req, live_res)
@@ -329,6 +335,12 @@ struct MerUrlDispatcher(Movable, UnsafeAuditedCapture):
     ](self, mut req: MerRequest[R], predicate: P) -> MerRouteMatchResult:
         """Dispatch `req` requiring `predicate.matches(req, candidate)` before accepting a route.
         """
+        if case .some(ref tbl) = self._asgi_table:
+            try:
+                req.attach_route_table(tbl)
+            except:
+                pass
+
         var live_opt = self._project_live_match(req)
         if case .some(var live_res) = live_opt^:
             if predicate.matches(req, live_res):

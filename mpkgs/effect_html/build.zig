@@ -160,7 +160,7 @@ fn addChecks(
         sources.dependOn(&command.step);
 
         if (std.mem.startsWith(u8, path, "tests/unit/test_")) {
-            const is_pure_core = std.mem.eql(u8, stem, "test_effect_html_core");
+            const is_pure_core = std.mem.eql(u8, stem, "test_effect_html_core") or std.mem.eql(u8, stem, "test_effect_html_dsl");
             const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
             cc.setCwd(b.path("."));
             cc.addFileArg(obj);

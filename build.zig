@@ -120,6 +120,7 @@ pub fn build(b: *std.Build) void {
         .targets = rust_supported_targets,
     };
     const want_mer_pkg = mojo.matches(lib_filter, "mer");
+    var mer_bundle_install_step: ?*std.Build.Step = null;
     const mer_staged: ?rust_floors.StagedMerPackage = if (want_mer_pkg) blk: {
         const rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, b.path("native_build"));
         const mer_bundle = rust.addBundle(rust_ctx, .{
@@ -162,6 +163,12 @@ pub fn build(b: *std.Build) void {
             },
             .cargo_args = &.{"--offline"},
         });
+        const opt_dir = @tagName(optimize);
+        const install_mer_bundle = b.addInstallFile(
+            mer_bundle.archive,
+            b.fmt("lib/{s}/libmer_runtime_test_bundle.a", .{opt_dir}),
+        );
+        mer_bundle_install_step = &install_mer_bundle.step;
         const probed = rust_floors.addProbedRustFloors(b, .{
             .archive = mer_bundle.archive,
             .archive_step = &mer_bundle.build.step,
@@ -194,6 +201,7 @@ pub fn build(b: *std.Build) void {
         .precompile_pkg_dir = if (mer_staged) |s| s.pkg_dir else null,
         .precompile_dep_step = if (mer_staged) |s| s.step else null,
         .precompile_extra_inputs = mer_extra_inputs,
+        .package_extra_step = mer_bundle_install_step,
     };
     const apps: []const mojo.App = if (packages_only) &.{} else &.{
         .{

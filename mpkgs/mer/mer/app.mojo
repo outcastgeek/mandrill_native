@@ -34,6 +34,7 @@ from asgi import (
     AsgiExtensions,
     AsgiHostCapacities,
     AsgiPolicy,
+    AsgiRouteTable,
     AsgiRustDemand,
     AsgiRustSegmentBudget,
     AsgiScope,
@@ -510,6 +511,7 @@ def build_mer_asgi_effect[
     construction: EffectConstruction[MerError[E], R],
     max_render_bytes: Int = 0,
     max_problem_bytes: Int = 0,
+    var mounted_table: Optional[AsgiRouteTable] = None,
 ) -> Effect[NoneType, MerError[E], R]:
     """Build the single reusable `Effect[NoneType, MerError[E], R]` ASGI 3.0 application.
 
@@ -523,9 +525,12 @@ def build_mer_asgi_effect[
     try:
         url_disp = MerUrlDispatcher.from_config[Cfg, E]()
     except cfg_err:
+        _ = mounted_table^
         return Effect[NoneType, MerError[E], R].from_result_once_with_storage(
             construction, Outcome[NoneType, MerError[E]].failure(cfg_err^)
         )
+    if case .some(var tbl) = mounted_table^:
+        url_disp.set_asgi_table(tbl^)
     var storage: PreparedMemory
     var shared_disp: SharedSlot[MerUrlDispatcher]
     try:
@@ -629,6 +634,7 @@ struct MerApp[
         ] = None,
         max_render_bytes: Int = 0,
         max_problem_bytes: Int = 0,
+        var mounted_table: Optional[AsgiRouteTable] = None,
     ) -> AsgiServer[MerError[Self.E], R]:
         """Construct the inert `AsgiServer[MerError[E], R]` bound to `HttpHandler`.
         """
@@ -645,6 +651,7 @@ struct MerApp[
             construction,
             max_render_bytes=max_render_bytes,
             max_problem_bytes=max_problem_bytes,
+            mounted_table=mounted_table^,
         )
         var policy = mer_asgi_policy[Self.E, R, MaxHeaders, MaxProblemBytes](
             options.host_policy, on_exit
@@ -682,6 +689,7 @@ struct MerApp[
         max_render_bytes: Int = 0,
         max_problem_bytes: Int = 0,
         fast_sync_addr: c_size_t = c_size_t(0),
+        var mounted_table: Optional[AsgiRouteTable] = None,
     ) -> AsgiServer[MerError[Self.E], R]:
         """Construct an inert `AsgiServer[MerError[E], R]` with an explicit `AsgiPolicy` and runtime bounds.
         """
@@ -698,6 +706,7 @@ struct MerApp[
             construction,
             max_render_bytes=max_render_bytes,
             max_problem_bytes=max_problem_bytes,
+            mounted_table=mounted_table^,
         )
         return AsgiServer[MerError[Self.E], R](
             options.bind_address.copy(),
@@ -942,12 +951,19 @@ struct MerApp[
             _ = sealed^
             raise MerError[Self.E].from_memory(mem_err)
 
+        var mounted_table: Optional[AsgiRouteTable] = None
         try:
             var mounted_disp = mount_asgi_table[Self.Cfg, Self.E](
                 exts, driver_mem, enable_asgi_fallback=enable_asgi_fallback
             )
+            try:
+                mounted_table = mounted_disp.clone_asgi_table()
+            except mem_err:
+                _ = mounted_disp^
+                raise MerError[Self.E].from_memory(mem_err)
             _ = mounted_disp^
         except mount_err:
+            _ = mounted_table^
             _ = exts^
             _ = root_cancel^
             _ = svc_slot^
@@ -968,6 +984,7 @@ struct MerApp[
                 driver_mem.try_clone(), mer_on_memory_error[Self.E]
             )
         except mem_err:
+            _ = mounted_table^
             _ = env^
             _ = exts^
             _ = asgi_rt^
@@ -987,7 +1004,7 @@ struct MerApp[
             _default_deny_ws_handler[Self.E, MerEnv[MER_EXT_NONE]],
             OnStartup,
             OnShutdown,
-        ](options, eff_c, Optional(exts^))
+        ](options, eff_c, Optional(exts^), mounted_table=mounted_table^)
         var run_eff = server^.run[mer_on_memory_error[Self.E]](eff_c)
         var exit = run_effect_exit(run_eff^, env^)
         _ = eff_c^

@@ -35,8 +35,11 @@ from asgi import (
     AsgiBytes,
     AsgiConnection,
     AsgiError,
+    AsgiRouteParam,
+    AsgiRouteTable,
     AsgiScope,
     CAsgiHeaderPair,
+    CAsgiParamPair,
     CAsgiSlice,
     FieldBounds,
     FormPolicy,
@@ -62,8 +65,16 @@ from effect_server_identity import ScopeIdentityGrant, read_scope_identity_grant
 from effect_otel import OtelRequestContext
 from effect_html import HtmlNode, render_to_allocation
 from ..acl import MerAclAce
+from ..config.actions import ACTION_ROUTE, MerActionSpec
+from ..config.configurator import MerConfigSpec
+from ..config.conflicts import resolve_conflicts
 from ..config.env import MerEnv
 from ..config.extensions import MER_EXT_NONE
+from ..config.introspector import (
+    active_route_full_pattern,
+    active_route_index,
+    active_static_view_prefix,
+)
 from .errors import HttpError, MerError
 from .json_writable import (
     MerJsonWritable,
@@ -90,6 +101,18 @@ from .response import (
     _mer_on_memory,
 )
 from .sse import read_sse_cursor_string
+from .url_helpers import (
+    QueryParam,
+    RouteParamSpec,
+    assert_valid_route_params,
+    assert_valid_static_view,
+    resolve_url_origin,
+    url_append_elements_query_anchor,
+    url_build_pattern_path_infallible,
+    url_build_resource_path,
+    url_is_external,
+    url_join_static_path,
+)
 from .validators import check_preconditions_raw, check_preconditions_scope
 
 
@@ -190,6 +213,20 @@ def _span_eq_static(
     return True
 
 
+def _upsert_kv(
+    mut keys: List[String],
+    mut values: List[String],
+    key: String,
+    value: String,
+):
+    for i in range(len(keys)):
+        if keys[i] == key:
+            values[i] = value.copy()
+            return
+    keys.append(key.copy())
+    values.append(value.copy())
+
+
 # ---------------------------------------------------------------------------
 # 1. Explicit Route Matchdict Entry (`MerMatchEntry`)
 # ---------------------------------------------------------------------------
@@ -271,6 +308,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
     var _matched_route_id: Optional[UInt32]
     var _matched_route_name: String
     var _matchdict: List[MerMatchEntry]
+    var _route_table: Optional[AsgiRouteTable]
 
     # Public Pyramid traversal / context / renderer / staged response metadata
     var view_name: String
@@ -294,6 +332,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
         require_owned_capture[RegionAllocator]()
         AsgiScope.audit_capture()
         AsgiConnection.audit_capture()
+        AsgiRouteTable.audit_capture()
         MerAclAce.audit_capture()
         MerHeader.audit_capture()
         MerMatchEntry.audit_capture()
@@ -344,6 +383,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
         self._matched_route_id = rid^
         self._matched_route_name = String("")
         self._matchdict = List[MerMatchEntry]()
+        self._route_table = None
         self.view_name = String("")
         self.subpath = List[String]()
         self.traversed = List[String]()
@@ -574,6 +614,20 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
     def set_matched_route(mut self, id: UInt32, name: String):
         self._matched_route_id = id
         self._matched_route_name = name.copy()
+
+    def attach_route_table(mut self, table: AsgiRouteTable) raises MemoryError:
+        """Attach a shared handle to the mounted Phase 0A `AsgiRouteTable` (1 atomic refcount bump).
+        """
+        self._route_table = table.try_clone()
+
+    def has_route_table(self) -> Bool:
+        """Return True iff this request carries a mounted Phase 0A `AsgiRouteTable`.
+        """
+        return Bool(self._route_table)
+
+    def route_table(ref self) -> ref[self] Optional[AsgiRouteTable]:
+        """Borrow this request's optional mounted Phase 0A `AsgiRouteTable`."""
+        return self._route_table
 
     def matchdict(self, key: StaticString) -> Optional[String]:
         """Look up a matched route capture by `key`.
@@ -1342,6 +1396,560 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
         """Build an HTTP 303 See Other redirect `MerResponse` targeting `location`.
         """
         return self.redirect(location, status_code=UInt16(303))
+
+    # -----------------------------------------------------------------------
+    # Pyramid `URLMethodsMixin` Reverse Routing & Redirect Helpers
+    # -----------------------------------------------------------------------
+
+    def _build_route_path_with_id[
+        E: Movable & Deinitable
+    ](
+        self,
+        route_id: Int,
+        pattern: StaticString,
+        keys: List[String],
+        values: List[String],
+        elements: List[String],
+        query: List[QueryParam],
+        anchor: StringSpan,
+    ) raises MerError[E] -> String:
+        """Delegate live reverse path encoding to Phase 0A `AsgiRouteTable.build_path`
+        in `self._payload_alloc` when mounted; otherwise use pure comptime-verified pattern builder.
+        """
+        if route_id >= 0:
+            if case .some(ref tbl) = self._route_table:
+                var n = len(keys)
+                var c_params = List[CAsgiParamPair](capacity=n)
+                for i in range(n):
+                    c_params.append(
+                        AsgiRouteParam.from_spans(
+                            keys[i].as_bytes(), values[i].as_bytes()
+                        )
+                    )
+                var path_alloc: RegionAllocation
+                try:
+                    path_alloc = tbl.build_path(
+                        UInt32(route_id), Span(c_params), self._payload_alloc
+                    )
+                except asgi_err:
+                    _ = c_params^
+                    raise MerError[E].from_asgi(asgi_err)
+                _ = c_params^
+                var base_path = String("") if len(path_alloc) == 0 else String(
+                    StringSpan(unsafe_from_utf8=path_alloc.as_span())
+                )
+                _ = path_alloc^
+                return url_append_elements_query_anchor(
+                    base_path, elements, query, anchor
+                )
+        return url_build_pattern_path_infallible(
+            pattern, keys, values, elements, query, anchor
+        )
+
+    def _origin_with_overrides(
+        self,
+        scheme: StringSpan,
+        host: StringSpan,
+        port: Int,
+        app_url: StringSpan,
+    ) -> String:
+        var req_root_path = String("")
+        if case .some(sc) = self._scope:
+            req_root_path = sc.root_path_string()
+        return resolve_url_origin(
+            self.scheme(),
+            self.host(),
+            req_root_path,
+            scheme=scheme,
+            host=host,
+            port=port,
+            app_url=app_url,
+        )
+
+    def _merge_matchdict_kv(
+        self,
+        override_keys: List[String],
+        override_values: List[String],
+    ) -> Tuple[List[String], List[String]]:
+        var cap = len(self._matchdict) + len(override_keys)
+        var keys = List[String](capacity=cap)
+        var values = List[String](capacity=cap)
+        if self._is_live:
+            if case .some(sc) = self._scope:
+                if case .some(rm) = read_scope_route_match(sc):
+                    for i in range(rm.capture_count):
+                        if case .some(cap_view) = rm.capture_at(i):
+                            _upsert_kv(
+                                keys,
+                                values,
+                                cap_view.name_string(),
+                                cap_view.value_string(),
+                            )
+        for i in range(len(self._matchdict)):
+            ref entry = self._matchdict[i]
+            _upsert_kv(keys, values, entry.key, entry.value)
+        var ov_n = len(override_keys)
+        for i in range(ov_n):
+            _upsert_kv(keys, values, override_keys[i], override_values[i])
+        return (keys^, values^)
+
+    def _route_path_cfg_kv[
+        Cfg: MerConfigSpec,
+        RouteName: StaticString,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        keys: List[String],
+        values: List[String],
+        elements: List[String],
+        query: List[QueryParam],
+        anchor: StringSpan,
+    ) raises MerError[E] -> String:
+        comptime rid = active_route_index[Cfg.ActionsType, RouteName]()
+        comptime pat = active_route_full_pattern[Cfg.ActionsType, RouteName]()
+        return self._build_route_path_with_id[E](
+            rid, pat, keys, values, elements, query, anchor
+        )
+
+    def _current_route_path_table_kv[
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        override_keys: List[String],
+        override_values: List[String],
+        elements: List[String],
+        query: List[QueryParam],
+        anchor: StringSpan,
+    ) raises MerError[E] -> String:
+        guard case .some(rid) = self._matched_route_id else:
+            raise MerError[E].not_found(
+                String("current request has no matched route")
+            )
+        if not Bool(self._route_table):
+            raise MerError[E].config(
+                String(
+                    "current_route_path requires a mounted AsgiRouteTable (use"
+                    " current_route_path_with_cfg or MerRoutes.bind on"
+                    " DummyRequest)"
+                )
+            )
+        var merged_keys, merged_values = self._merge_matchdict_kv(
+            override_keys, override_values
+        )
+        return self._build_route_path_with_id[E](
+            Int(rid),
+            StaticString(""),
+            merged_keys,
+            merged_values,
+            elements,
+            query,
+            anchor,
+        )
+
+    def _current_route_path_cfg_kv[
+        Cfg: MerConfigSpec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        override_keys: List[String],
+        override_values: List[String],
+        elements: List[String],
+        query: List[QueryParam],
+        anchor: StringSpan,
+    ) raises MerError[E] -> String:
+        var merged_keys, merged_values = self._merge_matchdict_kv(
+            override_keys, override_values
+        )
+        if Bool(self._route_table):
+            if case .some(rid) = self._matched_route_id:
+                return self._build_route_path_with_id[E](
+                    Int(rid),
+                    StaticString(""),
+                    merged_keys,
+                    merged_values,
+                    elements,
+                    query,
+                    anchor,
+                )
+
+        var target_name = self._matched_route_name.copy()
+        var has_name = target_name.byte_length() > 0
+        var has_id = False
+        var target_id = -1
+        if case .some(rid) = self._matched_route_id:
+            has_id = True
+            target_id = Int(rid)
+
+        comptime flat = TypeList[
+            Trait=MerActionSpec, Cfg.ActionsType.flat_types()
+        ]()
+        comptime resolved = resolve_conflicts[Cfg.ActionsType]()
+        var active_idx = 0
+        comptime for i in range(len(flat)):
+            comptime if flat[i].Kind == ACTION_ROUTE:
+                comptime if resolved.is_active(i):
+                    var matched = False
+                    if has_name:
+                        matched = _span_eq_static(
+                            target_name.as_bytes(), flat[i].RouteName
+                        )
+                    elif has_id:
+                        matched = active_idx == target_id
+                    if matched:
+                        comptime pat = active_route_full_pattern[
+                            Cfg.ActionsType, flat[i].RouteName
+                        ]()
+                        return url_build_pattern_path_infallible(
+                            pat,
+                            merged_keys,
+                            merged_values,
+                            elements,
+                            query,
+                            anchor,
+                        )
+                    active_idx += 1
+
+        raise MerError[E].not_found(
+            String("current request has no matched route")
+        )
+
+    def _static_path_cfg[
+        Cfg: MerConfigSpec,
+        Name: StaticString,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        subpath: StringSpan,
+        query: List[QueryParam],
+        anchor: StringSpan,
+    ) raises MerError[E] -> String:
+        assert_valid_static_view[Cfg, Name]()
+        comptime prefix = active_static_view_prefix[Cfg.ActionsType, Name]()
+        return url_join_static_path[E](prefix, subpath, query, anchor)
+
+    def _static_url_cfg[
+        Cfg: MerConfigSpec,
+        Name: StaticString,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        subpath: StringSpan,
+        query: List[QueryParam],
+        anchor: StringSpan,
+        scheme: StringSpan,
+        host: StringSpan,
+        port: Int,
+        app_url: StringSpan,
+    ) raises MerError[E] -> String:
+        var rel_or_ext = self._static_path_cfg[Cfg, Name, E](
+            subpath, query, anchor
+        )
+        if url_is_external(StringSpan(rel_or_ext)):
+            return rel_or_ext^
+        return (
+            self._origin_with_overrides(scheme, host, port, app_url)
+            + rel_or_ext
+        )
+
+    def route_path[
+        Cfg: MerConfigSpec,
+        //,
+        cfg: Cfg,
+        RouteName: StaticString,
+        *Ps: RouteParamSpec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        *params: *Ps,
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+    ) raises MerError[E] -> String:
+        """Compile-time-checked Pyramid `request.route_path` delegating live encoding to Phase 0A `AsgiRouteTable.build_path`.
+        """
+        comptime _ = cfg
+        assert_valid_route_params[Cfg, RouteName, *Ps]()
+        var keys = List[String](capacity=len(Ps))
+        var values = List[String](capacity=len(Ps))
+        comptime for i in range(len(Ps)):
+            keys.append(String(Ps[i].Key))
+            values.append(params[i].param_value_string())
+        return self._route_path_cfg_kv[Cfg, RouteName, E](
+            keys, values, elements, query, anchor
+        )
+
+    def route_url[
+        Cfg: MerConfigSpec,
+        //,
+        cfg: Cfg,
+        RouteName: StaticString,
+        *Ps: RouteParamSpec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        *params: *Ps,
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+        scheme: StringSpan = StaticString(""),
+        host: StringSpan = StaticString(""),
+        port: Int = 0,
+        app_url: StringSpan = StaticString(""),
+    ) raises MerError[E] -> String:
+        """Compile-time-checked Pyramid `request.route_url` with exact `scheme`/`host`/`port`/`app_url` overrides.
+        """
+        comptime _ = cfg
+        assert_valid_route_params[Cfg, RouteName, *Ps]()
+        var keys = List[String](capacity=len(Ps))
+        var values = List[String](capacity=len(Ps))
+        comptime for i in range(len(Ps)):
+            keys.append(String(Ps[i].Key))
+            values.append(params[i].param_value_string())
+        var rel = self._route_path_cfg_kv[Cfg, RouteName, E](
+            keys, values, elements, query, anchor
+        )
+        return self._origin_with_overrides(scheme, host, port, app_url) + rel
+
+    def current_route_path[
+        *Ps: RouteParamSpec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        *overrides: *Ps,
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+    ) raises MerError[E] -> String:
+        """Pyramid `request.current_route_path` using the mounted `AsgiRouteTable` and merged matchdict + `*overrides`.
+        """
+        var ov_keys = List[String](capacity=len(Ps))
+        var ov_values = List[String](capacity=len(Ps))
+        comptime for i in range(len(Ps)):
+            ov_keys.append(String(Ps[i].Key))
+            ov_values.append(overrides[i].param_value_string())
+        return self._current_route_path_table_kv[E](
+            ov_keys, ov_values, elements, query, anchor
+        )
+
+    def current_route_path_with_cfg[
+        Cfg: MerConfigSpec,
+        //,
+        cfg: Cfg,
+        *Ps: RouteParamSpec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        *overrides: *Ps,
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+    ) raises MerError[E] -> String:
+        """Pyramid `request.current_route_path` supporting both live `AsgiRouteTable` and zero-socket `DummyRequest` via `cfg`.
+        """
+        comptime _ = cfg
+        var ov_keys = List[String](capacity=len(Ps))
+        var ov_values = List[String](capacity=len(Ps))
+        comptime for i in range(len(Ps)):
+            ov_keys.append(String(Ps[i].Key))
+            ov_values.append(overrides[i].param_value_string())
+        return self._current_route_path_cfg_kv[Cfg, E](
+            ov_keys, ov_values, elements, query, anchor
+        )
+
+    def current_route_url[
+        *Ps: RouteParamSpec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        *overrides: *Ps,
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+        scheme: StringSpan = StaticString(""),
+        host: StringSpan = StaticString(""),
+        port: Int = 0,
+        app_url: StringSpan = StaticString(""),
+    ) raises MerError[E] -> String:
+        """Pyramid `request.current_route_url` using the mounted `AsgiRouteTable` with URL origin overrides.
+        """
+        var ov_keys = List[String](capacity=len(Ps))
+        var ov_values = List[String](capacity=len(Ps))
+        comptime for i in range(len(Ps)):
+            ov_keys.append(String(Ps[i].Key))
+            ov_values.append(overrides[i].param_value_string())
+        var rel = self._current_route_path_table_kv[E](
+            ov_keys, ov_values, elements, query, anchor
+        )
+        return self._origin_with_overrides(scheme, host, port, app_url) + rel
+
+    def current_route_url_with_cfg[
+        Cfg: MerConfigSpec,
+        //,
+        cfg: Cfg,
+        *Ps: RouteParamSpec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        *overrides: *Ps,
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+        scheme: StringSpan = StaticString(""),
+        host: StringSpan = StaticString(""),
+        port: Int = 0,
+        app_url: StringSpan = StaticString(""),
+    ) raises MerError[E] -> String:
+        """Pyramid `request.current_route_url` supporting both live `AsgiRouteTable` and zero-socket `DummyRequest` via `cfg`.
+        """
+        comptime _ = cfg
+        var ov_keys = List[String](capacity=len(Ps))
+        var ov_values = List[String](capacity=len(Ps))
+        comptime for i in range(len(Ps)):
+            ov_keys.append(String(Ps[i].Key))
+            ov_values.append(overrides[i].param_value_string())
+        var rel = self._current_route_path_cfg_kv[Cfg, E](
+            ov_keys, ov_values, elements, query, anchor
+        )
+        return self._origin_with_overrides(scheme, host, port, app_url) + rel
+
+    def resource_path(
+        self,
+        traversed: List[String],
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+        route_prefix: StringSpan = StaticString(""),
+    ) -> String:
+        """Pyramid `request.resource_path` automatically stripping `self.virtual_root_path` (VHM).
+        """
+        return url_build_resource_path(
+            traversed,
+            self.virtual_root_path,
+            elements,
+            query,
+            anchor,
+            route_prefix,
+        )
+
+    def resource_url(
+        self,
+        traversed: List[String],
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+        route_prefix: StringSpan = StaticString(""),
+        scheme: StringSpan = StaticString(""),
+        host: StringSpan = StaticString(""),
+        port: Int = 0,
+        app_url: StringSpan = StaticString(""),
+    ) -> String:
+        """Pyramid `request.resource_url` with automatic VHM stripping and URL origin overrides.
+        """
+        var rel = self.resource_path(
+            traversed,
+            elements=elements,
+            query=query,
+            anchor=anchor,
+            route_prefix=route_prefix,
+        )
+        return self._origin_with_overrides(scheme, host, port, app_url) + rel
+
+    def static_path[
+        Cfg: MerConfigSpec,
+        //,
+        cfg: Cfg,
+        Name: StaticString,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        subpath: StringSpan,
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+    ) raises MerError[E] -> String:
+        """Compile-time-checked Pyramid `request.static_path` with traversal protection and Vite prefix deduplication.
+        """
+        comptime _ = cfg
+        return self._static_path_cfg[Cfg, Name, E](subpath, query, anchor)
+
+    def static_url[
+        Cfg: MerConfigSpec,
+        //,
+        cfg: Cfg,
+        Name: StaticString,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        subpath: StringSpan,
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+        scheme: StringSpan = StaticString(""),
+        host: StringSpan = StaticString(""),
+        port: Int = 0,
+        app_url: StringSpan = StaticString(""),
+    ) raises MerError[E] -> String:
+        """Compile-time-checked Pyramid `request.static_url` with traversal protection and URL origin overrides.
+        """
+        comptime _ = cfg
+        return self._static_url_cfg[Cfg, Name, E](
+            subpath, query, anchor, scheme, host, port, app_url
+        )
+
+    def redirect_route[
+        Cfg: MerConfigSpec,
+        //,
+        cfg: Cfg,
+        RouteName: StaticString,
+        *Ps: RouteParamSpec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        *params: *Ps,
+        status_code: UInt16 = UInt16(302),
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+    ) raises MerError[E] -> MerResponse:
+        """Build a compile-time-checked HTTP redirect `MerResponse` targeting `RouteName`.
+        """
+        comptime _ = cfg
+        assert_valid_route_params[Cfg, RouteName, *Ps]()
+        var keys = List[String](capacity=len(Ps))
+        var values = List[String](capacity=len(Ps))
+        comptime for i in range(len(Ps)):
+            keys.append(String(Ps[i].Key))
+            values.append(params[i].param_value_string())
+        var loc = self._route_path_cfg_kv[Cfg, RouteName, E](
+            keys, values, elements, query, anchor
+        )
+        return self.redirect(loc, status_code=status_code)
+
+    def see_other_route[
+        Cfg: MerConfigSpec,
+        //,
+        cfg: Cfg,
+        RouteName: StaticString,
+        *Ps: RouteParamSpec,
+        E: Movable & Deinitable = NoneType,
+    ](
+        self,
+        *params: *Ps,
+        elements: List[String] = List[String](),
+        query: List[QueryParam] = List[QueryParam](),
+        anchor: StringSpan = StaticString(""),
+    ) raises MerError[E] -> MerResponse:
+        """Build a compile-time-checked HTTP 303 See Other redirect `MerResponse` targeting `RouteName`.
+        """
+        comptime _ = cfg
+        assert_valid_route_params[Cfg, RouteName, *Ps]()
+        var keys = List[String](capacity=len(Ps))
+        var values = List[String](capacity=len(Ps))
+        comptime for i in range(len(Ps)):
+            keys.append(String(Ps[i].Key))
+            values.append(params[i].param_value_string())
+        var loc = self._route_path_cfg_kv[Cfg, RouteName, E](
+            keys, values, elements, query, anchor
+        )
+        return self.see_other(loc)
 
     # -----------------------------------------------------------------------
     # Effect Construction & Memory Accessors

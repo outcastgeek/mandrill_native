@@ -99,9 +99,13 @@ from .config import (
     ViewIntrospectable,
     WebSecurityLimits,
     WsLimits,
+    active_route_full_pattern,
+    active_route_index,
+    active_static_view_prefix,
     carve_mer_segments,
     check_mer_zero_leaks,
     collect_mer_segment_leaks,
+    has_active_static_view,
     required_root_bytes,
 )
 from .configurator import CommittedConfigurator, Configurator
@@ -162,19 +166,29 @@ from .http import (
     MerSseStream,
     Method,
     OPTIONS,
+    OwnedRouteParam,
     PATCH,
     POST,
     PUT,
+    ParamKeyList,
+    QueryParam,
     Request,
     Response,
+    RouteParam,
+    RouteParamSpec,
     SAMESITE_LAX,
     SAMESITE_NONE,
     SAMESITE_STRICT,
     SAMESITE_UNSET,
     TRACE,
     ValidationErrorEntry,
+    assert_valid_route_params,
+    assert_valid_static_view,
     check_preconditions,
     commit_response_to_handle,
+    param,
+    qparam,
+    resolve_url_origin,
 )
 from .i18n import (
     CatalogRuntime,
@@ -246,9 +260,11 @@ from .renderers import (
     stream_suspense_response,
 )
 from .routing import (
+    MerBoundUrls,
     MerCompiledRoute,
     MerFastSyncRouter,
     MerRouteMatchResult,
+    MerRoutes,
     MerUrlDispatcher,
     MerUrlParam,
     RoutePredicate,
@@ -263,6 +279,7 @@ from .routing import (
     not_route_predicate,
     route_path,
     route_url,
+    routes,
 )
 from .security import (
     ACLHelper,

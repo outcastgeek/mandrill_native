@@ -33,6 +33,11 @@ case "$archive_out" in
     *) archive_out="$PWD/$archive_out" ;;
 esac
 export ZIG_RUST_TARGET="$rust_target" ZIG_RUST_ZIG="$zig_exe"
+# Match workspace root Cargo.toml `[profile.dev] debug = 0` so standalone bridge crates and
+# generated staticlib bundles share compiled `.rlib` hashes and avoid multi-GB debug archives.
+if [ "$profile" = "debug" ] && [ -z "${CARGO_PROFILE_DEV_DEBUG:-}" ]; then
+    export CARGO_PROFILE_DEV_DEBUG=0
+fi
 if [ -n "$zig_target" ]; then
     export ZIG_RUST_ZIG_TARGET="$zig_target"
     target_var=$(printf '%s' "$rust_target" | tr '[:lower:]-' '[:upper:]_')
@@ -203,5 +208,5 @@ fi
 mkdir -p "$(dirname "$archive_out")"
 if [ ! -e "$archive_out" ] || ! [ "$src_archive" -ef "$archive_out" ]; then
     rm -f "$archive_out"
-    ln "$src_archive" "$archive_out" 2>/dev/null || cp -f "$src_archive" "$archive_out"
+    cp -c "$src_archive" "$archive_out" 2>/dev/null || ln "$src_archive" "$archive_out" 2>/dev/null || cp -f "$src_archive" "$archive_out"
 fi

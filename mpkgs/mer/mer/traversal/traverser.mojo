@@ -160,6 +160,9 @@ def _clone_request_for_traversal[
         ref entry = req._matchdict[i]
         cloned.set_matchdict_entry(entry.key, entry.value)
 
+    if case .some(ref tbl) = req.route_table():
+        cloned.attach_route_table(tbl)
+
     cloned.view_name = req.view_name.copy()
     cloned.subpath = req.subpath.copy()
     cloned.traversed = req.traversed.copy()

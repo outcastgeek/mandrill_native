@@ -41,6 +41,7 @@ from asgi import (
     ASGI_AWS_LC_ERR_UNSUPPORTED_TARGET,
     ASGI_AWS_LC_OK,
     AsgiExtensions,
+    AsgiRouteTable,
     AsgiTokioRuntime,
     TokioSleepingClock,
     activate_rust_global_allocator,
@@ -1342,6 +1343,12 @@ def _prepare_and_serve_with_holders[
         res.driver_mem.value(),
         enable_asgi_fallback=enable_asgi_fallback,
     )
+    var mounted_table: Optional[AsgiRouteTable]
+    try:
+        mounted_table = mounted_disp.clone_asgi_table()
+    except mem_err:
+        _ = mounted_disp^
+        raise MerError[E].from_memory(mem_err)
     _ = mounted_disp^
 
     comptime if ext_needs_otel_seg(Ext):
@@ -1467,13 +1474,19 @@ def _prepare_and_serve_with_holders[
         max_render_bytes=plan.max_render_bytes,
         max_problem_bytes=plan.max_problem_bytes,
         fast_sync_addr=fast_sync_addr,
+        mounted_table=mounted_table^,
     )
     _ = app^
 
     var prog = asgi_server^.with_host[
         NoneType,
         _use_mer_host[
-            E, EnvType, OnReady, OnStartupEffect, OnShutdownEffect, OnReadyWithEnv
+            E,
+            EnvType,
+            OnReady,
+            OnStartupEffect,
+            OnShutdownEffect,
+            OnReadyWithEnv,
         ],
         mer_on_memory_error[E],
     ](eff_c)

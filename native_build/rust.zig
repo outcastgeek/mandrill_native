@@ -232,7 +232,7 @@ pub fn addBundle(context: Context, options: BundleOptions) Library {
         lib_rs.appendSlice(b.allocator, b.fmt("pub extern crate {s};\n", .{entry.crate_name})) catch @panic("out of memory");
     }
 
-    toml.appendSlice(b.allocator, "\n[profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 16\ndebug = false\n\n[workspace]\n") catch @panic("out of memory");
+    toml.appendSlice(b.allocator, "\n[profile.dev]\ndebug = 0\n\n[profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 16\ndebug = false\n\n[workspace]\n") catch @panic("out of memory");
     lib_rs.appendSlice(b.allocator, b.fmt(
         "\n#[unsafe(no_mangle)]\npub extern \"C\" fn {s}_bundle_abi_version() -> u32 {{\n    1\n}}\n",
         .{crate_ident},

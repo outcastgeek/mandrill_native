@@ -1365,7 +1365,7 @@ def emit_attrs_tuple[
 
 
 def attr[
-    Name: StaticString, o: ImmOrigin
+    o: ImmOrigin, //, Name: StaticString
 ](value: StringSpan[o]) -> StaticAttr[Name, o]:
     return StaticAttr[Name, o](value)
 

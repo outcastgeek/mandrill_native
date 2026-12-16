@@ -542,9 +542,11 @@ struct ScriptJsonNode[
         var mark = sink.checkpoint()
         sink.write_static['<script type="application/json"']()
         emit_attrs_tuple(self.attrs, sink)
-        sink.write_static[' nonce="']()
-        sink.write_escaped_attr(self.nonce)
-        sink.write_static['">']()
+        if len(self.nonce.as_bytes()) > 0:
+            sink.write_static[' nonce="']()
+            sink.write_escaped_attr(self.nonce)
+            sink.write_byte(UInt8(ord('"')))
+        sink.write_byte(UInt8(ord(">")))
         sink.write_script_json_escaped(self.json)
         sink.write_static["</script>"]()
         if sink.has_error():

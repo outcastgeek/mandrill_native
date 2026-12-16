@@ -7,6 +7,7 @@ Pyramid's `config.introspector` / `proutes` / `ptweens` / `pviews`.
 """
 
 from std.collections import Array, List
+from std.collections.string.string_span import get_static_string
 from .actions import (
     ACTION_DERIVER,
     ACTION_EXCEPTION_VIEW,
@@ -288,6 +289,86 @@ def active_route_capture_count[
                     flat[i].RoutePrefixType, flat[i].Pattern
                 ]()
     return -1
+
+
+def active_route_index[Actions: ActionList, RouteName: StaticString]() -> Int:
+    """Return exact 0-based `route_id` matching `MerUrlDispatcher.from_config`
+    iteration order (counting active `ACTION_ROUTE` entries), or -1 if unregistered.
+    """
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    var idx = 0
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_ROUTE:
+            comptime if resolved.is_active(i):
+                comptime if static_str_eq(flat[i].RouteName, RouteName):
+                    return idx
+                idx += 1
+    return -1
+
+
+def active_route_full_pattern[
+    Actions: ActionList, RouteName: StaticString
+]() -> StaticString:
+    """Return the active route's full pattern (including nested `.include[..., route_prefix=...]`
+    prefixes) as a `StaticString` at `comptime`, or `StaticString("")` if unregistered.
+    """
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_ROUTE and static_str_eq(
+            flat[i].RouteName, RouteName
+        ):
+            comptime if resolved.is_active(i):
+                comptime if flat[i].RoutePrefixType.Depth == 0:
+                    return flat[i].Pattern
+                else:
+                    comptime full = join_route_prefix_pattern[
+                        flat[i].RoutePrefixType, flat[i].Pattern
+                    ]()
+                    comptime if full.byte_length() == 0:
+                        return StaticString("")
+                    return get_static_string[full]()
+    return StaticString("")
+
+
+def has_active_static_view[Actions: ActionList, Name: StaticString]() -> Bool:
+    """Return True iff an active `ACTION_STATIC_VIEW` has `RouteName == Name`.
+    """
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_STATIC_VIEW and static_str_eq(
+            flat[i].RouteName, Name
+        ):
+            comptime if resolved.is_active(i):
+                return True
+    return False
+
+
+def active_static_view_prefix[
+    Actions: ActionList, Name: StaticString
+]() -> StaticString:
+    """Return the active `ACTION_STATIC_VIEW`'s prefix (`Pattern`) at `comptime`,
+    including any enclosing `route_prefix`, or `StaticString("")` if unregistered.
+    """
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_STATIC_VIEW and static_str_eq(
+            flat[i].RouteName, Name
+        ):
+            comptime if resolved.is_active(i):
+                comptime if flat[i].RoutePrefixType.Depth == 0:
+                    return flat[i].Pattern
+                else:
+                    comptime full = join_route_prefix_pattern[
+                        flat[i].RoutePrefixType, flat[i].Pattern
+                    ]()
+                    comptime if full.byte_length() == 0:
+                        return StaticString("")
+                    return get_static_string[full]()
+    return StaticString("")
 
 
 # ---------------------------------------------------------------------------
