@@ -20,6 +20,7 @@ struct _ObservationSource[A: Movable & Deinitable, E: Movable & Deinitable](
     var entry: SharedSlot[_PendingEntry[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

@@ -326,6 +326,7 @@ struct _DecodeField[F: EffectRecordField, B: RecordBacking, P: ErrorPolicy](
     var construction: EffectConstruction[Self.F.Error, Self.F.DecodeEnv]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.B]()
@@ -343,6 +344,7 @@ struct _CaptureChild[F: EffectRecordField, B: RecordBacking, P: ErrorPolicy](
     var before: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.B]()
@@ -592,6 +594,7 @@ struct _Combine[F: EffectRecordField, B: RecordBacking, P: ErrorPolicy](
         )
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.B]()
@@ -635,6 +638,7 @@ struct _AfterRest[F: EffectRecordField, B: RecordBacking, P: ErrorPolicy](
     var construction: EffectConstruction[Self.F.Error, Self.F.DecodeEnv]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.B]()
@@ -775,6 +779,7 @@ struct PreparedEffectRecordField[
     var rest: Self.Rest
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.G]()

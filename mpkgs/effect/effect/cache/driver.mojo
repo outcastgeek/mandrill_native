@@ -133,6 +133,7 @@ struct CacheLoadReservation[
     var notice_owner: Optional[SharedErasedLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -192,6 +193,7 @@ struct CacheDriver[
     ) thin -> Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -323,6 +325,7 @@ struct _LoadCapture[
     var context: RunContext
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -363,6 +366,7 @@ struct _LoadOperation[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The enclosing native graph owns R at its pinned address until this
         # pending cursor is settled and destroyed. No environment alias escapes.
@@ -481,6 +485,7 @@ struct _DriverData[
         _ = self.root^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.R]()
@@ -723,6 +728,7 @@ struct _LoadState[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Data.audit_capture()
 

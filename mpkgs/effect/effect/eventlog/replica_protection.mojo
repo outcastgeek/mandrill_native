@@ -35,6 +35,7 @@ struct ProtectionMetadata(Movable, UnsafeAuditedCapture):
     var nonce: EncodedBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SchemaString]()
         require_owned_capture[EncodedBytes]()
@@ -61,6 +62,7 @@ struct ProtectedReplicaPayload(Movable, UnsafeAuditedCapture):
     var ciphertext: EncodedBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaSessionId]()
         require_owned_capture[ProtectionMetadata]()
@@ -150,6 +152,7 @@ struct _SealInput(Movable, UnsafeAuditedCapture):
         self.input = (session^, plaintext^)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaSessionId]()
         require_owned_capture[EncodedBytes]()
@@ -163,6 +166,7 @@ struct _SealCall[P: ReplicaProtection](PendingOperation, UnsafeAuditedCapture):
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.P.Seal.A == ProtectedReplicaPayload
@@ -271,6 +275,7 @@ struct _OpenInput(Movable, UnsafeAuditedCapture):
         self.input = payload^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProtectedReplicaPayload]()
 
@@ -283,6 +288,7 @@ struct _OpenCall[P: ReplicaProtection](PendingOperation, UnsafeAuditedCapture):
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.P.Open.A == EncodedBytes

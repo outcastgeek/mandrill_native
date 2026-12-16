@@ -53,6 +53,7 @@ struct OrdinaryRecordBacking[R: OrdinaryObjectRepresentation](
     var memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
 

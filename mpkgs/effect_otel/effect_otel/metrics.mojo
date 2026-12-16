@@ -192,6 +192,7 @@ struct MetricDefinitionSpec(
     var latency_unit_code: UInt8
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -280,6 +281,7 @@ struct OtelMetricRecorder(MetricRecorder, UnsafeAuditedCapture):
     var _owner: SharedSlot[_OtelBridgeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

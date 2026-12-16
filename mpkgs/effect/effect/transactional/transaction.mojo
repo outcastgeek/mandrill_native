@@ -200,6 +200,7 @@ struct TransactionError[E: Movable & Deinitable](
     var memory: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -307,6 +308,7 @@ struct Transaction[A: Movable & Deinitable, E: Movable & Deinitable](
     ) thin raises JournalError -> Outcome[Self.A, Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -698,6 +700,7 @@ struct _AtomicCapture[A: Movable & Deinitable, E: Movable & Deinitable](
     var selected: Optional[TransactionDomain]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -722,6 +725,7 @@ struct _Atomic[Value: Movable & Deinitable, DomainError: Movable & Deinitable](
     var _reusing: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.DomainError]()
@@ -1002,6 +1006,7 @@ struct _ScopedRecipe[
     var cleanup: Optional[PreparedCleanupConfig[TransactionError[Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -1013,6 +1018,7 @@ struct _SelectedRelease[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var reserved: Optional[ReleaseJournal]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -1028,6 +1034,7 @@ struct _ReleaseCell[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var operation: Optional[_Atomic[NoneType, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -1037,6 +1044,7 @@ struct _Release[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var cell: SharedSlot[_ReleaseCell[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

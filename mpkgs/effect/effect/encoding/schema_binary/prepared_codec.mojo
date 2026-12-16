@@ -39,6 +39,7 @@ struct _Binding[C: PreparedCodec, F: def(var BinaryError) -> C.Error](
     var mapper: Self.F
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Closed resource fields own typed prepared inventories. Application
         # codec and mapper captures are independently audited, including refs.
@@ -65,6 +66,7 @@ struct PreparedBinaryCodec[
     var _unsafe_binding: SharedSlot[_Binding[Self.C, Self.F]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.F]()
@@ -461,6 +463,7 @@ struct _FinishHolder[C: PreparedCodec, F: def(var BinaryError) -> C.Error](
     var state: AtomicRef[Optional[_Finish[Self.C, Self.F]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.F]()

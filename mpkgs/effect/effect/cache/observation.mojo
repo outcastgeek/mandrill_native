@@ -274,6 +274,7 @@ struct CacheCleanup[E: Movable & Deinitable](
     var _spares: Optional[SlotLease[CleanupRecord[SharedValue[Self.E]]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

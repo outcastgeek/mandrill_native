@@ -60,6 +60,7 @@ struct _PullSourceReader[
     var pull_capture: SharedSlot[Self.P]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.A]()
@@ -101,6 +102,7 @@ struct _PullFactory[
     var cleanup: Optional[PreparedCleanupConfig[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.A]()
@@ -114,6 +116,7 @@ struct _PullWrapCapture[P: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var pull_capture: Optional[SharedSlot[Self.P]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
 
@@ -348,6 +351,7 @@ struct _LockedIterator[It: OwnedStreamIterator](Movable, UnsafeAuditedCapture):
     var iterator: Optional[Self.It]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.It]()
 
@@ -365,6 +369,7 @@ struct _DropIterator[It: OwnedStreamIterator, ErrorType: Movable & Deinitable](
     var held: Optional[_LockedIterator[Self.It]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.It]()
         require_owned_capture[Self.ErrorType]()
@@ -522,6 +527,7 @@ struct _AsyncHolder[S: AsyncStreamSource](Movable, UnsafeAuditedCapture):
     var busy: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -545,6 +551,7 @@ struct _AsyncPullOp[
     var failure: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.ErrorType]()
@@ -924,6 +931,7 @@ struct _MapBatchState[
     var out: Optional[PreparedValues[Self.B]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.B]()
@@ -1018,6 +1026,7 @@ struct _MapChunkCtx[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.E]()
@@ -1104,6 +1113,7 @@ struct _MappedReader[
     var capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.B]()
@@ -1144,6 +1154,7 @@ struct _MapEffectFactory[
     var capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1246,6 +1257,7 @@ struct _ProvidedReader[
     var capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1293,6 +1305,7 @@ struct _ProvideFactory[
     var capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1399,6 +1412,7 @@ struct _SharedMapper[
     var mapper: SharedSlot[Self.M]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.F]()
@@ -1424,6 +1438,7 @@ struct _MappedErrorReader[
     var cleanup: PreparedCleanupConfig[Self.F]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1490,6 +1505,7 @@ struct _MapErrorFactory[
     var mapper: SharedSlot[Self.M]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1511,6 +1527,7 @@ struct _MapErrorBind[
     var mapper: SharedSlot[Self.M]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1526,6 +1543,7 @@ struct _MapErrorWrap[F: Movable & Deinitable, M: Movable & Deinitable](
     var cleanup: Optional[PreparedCleanupConfig[Self.F]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.M]()
@@ -1675,6 +1693,7 @@ struct _CollectState[
     var ended: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1774,6 +1793,7 @@ struct _CollectLaunch[
     var limit: Optional[Int]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1833,6 +1853,7 @@ struct _CollectScopeInput[
     var limit: Optional[Int]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1916,6 +1937,7 @@ struct _ForEachState[
     var ended: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -2027,6 +2049,7 @@ struct _ForEachLaunch[
     var capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.C]()
@@ -2093,6 +2116,7 @@ struct _ForEachScopeInput[
     var capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

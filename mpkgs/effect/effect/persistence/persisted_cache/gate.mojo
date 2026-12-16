@@ -41,6 +41,7 @@ struct _State(Movable, UnsafeAuditedCapture):
         self.controls = controls.try_clone()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PersistedIdentity]()
         require_owned_capture[Semaphore]()
@@ -53,6 +54,7 @@ struct _Handle(Movable, UnsafeAuditedCapture):
     var semaphore: SharedSlot[Semaphore]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_State]()
 
@@ -85,6 +87,7 @@ struct CacheGatePermit(Movable, UnsafeAuditedCapture):
     var _handle: _Handle
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedSemaphorePermit]()
         require_owned_capture[_Handle]()
@@ -100,6 +103,7 @@ struct CacheGate(Movable, UnsafeAuditedCapture):
     var _state: SharedSlot[_State]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_State]()
 
@@ -174,6 +178,7 @@ struct _Capture(Movable, UnsafeAuditedCapture):
     var key: PersistedIdentity
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[CacheGate]()
         require_owned_capture[PersistedIdentity]()
@@ -187,6 +192,7 @@ struct _Acquire(PendingOperation, UnsafeAuditedCapture):
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Handle]()
         require_owned_capture[_AcquireEffect]()

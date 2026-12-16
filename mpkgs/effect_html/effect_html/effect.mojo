@@ -28,6 +28,7 @@ trait HasHtmlMemory(HasMemory):
         ...
 
 
+@inline(.always)
 def measure_html[
     Node: HtmlNode
 ](node: Node, max_bytes: Int) raises HtmlError -> Int:
@@ -38,6 +39,7 @@ def measure_html[
     return sink.finish()
 
 
+@inline(.always)
 def render_to_span[
     Node: HtmlNode, origin: MutOrigin
 ](node: Node, buf: Span[mut=True, UInt8, origin]) raises HtmlError -> Int:
@@ -48,6 +50,7 @@ def render_to_span[
     return sink.finish()
 
 
+@inline(.always)
 def render_to_allocation[
     Node: HtmlNode
 ](
@@ -71,6 +74,7 @@ def render_to_allocation[
     return region_alloc^
 
 
+@inline(.always)
 def measure_split_html[
     Node: HtmlNode
 ](
@@ -95,6 +99,7 @@ def measure_split_html[
     return (prefix_len, suffix_len)
 
 
+@inline(.always)
 def render_split_allocations[
     Node: HtmlNode
 ](
@@ -137,6 +142,7 @@ struct _RenderAllocCapture[Node: HtmlNode & UnsafeAuditedCapture](
     var max_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Node]()
 
@@ -187,6 +193,7 @@ struct _RenderEnvAllocCapture[C: Movable & Deinitable](
     var max_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 

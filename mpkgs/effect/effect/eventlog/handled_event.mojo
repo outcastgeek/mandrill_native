@@ -39,6 +39,7 @@ struct EventHandlerContext(Movable, UnsafeAuditedCapture):
     var occurred_at: UtcMillis
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EventJournalId]()
         require_owned_capture[AggregateId]()
@@ -65,6 +66,7 @@ struct _Aggregate[
     ) thin raises MemoryError -> AggregateId
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # new audits the exact selector before pairing its owning lease and thunk.
         require_owned_capture[EventDefinition[Self.P, Self.A, Self.D]]()
@@ -81,6 +83,7 @@ struct AggregateEvent[
     var _data: SharedSlot[_Aggregate[Self.P, Self.A, Self.D]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.A]()
@@ -160,6 +163,7 @@ struct _Handler[
     ) thin -> Effect[Outcome[Self.A, Self.D], Self.H, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # with_context audits F, then retains that same initialized F generation.
         require_owned_capture[AggregateEvent[Self.P, Self.A, Self.D]]()
@@ -247,6 +251,7 @@ struct HandledEvent[
     var _data: SharedSlot[_Handler[Self.P, Self.A, Self.D, Self.H, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.A]()

@@ -49,6 +49,7 @@ struct DeriverContext(
     var wrapper_name: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

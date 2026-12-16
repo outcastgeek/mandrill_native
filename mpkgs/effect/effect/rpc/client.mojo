@@ -102,6 +102,7 @@ struct RpcClientError[E: Movable & Deinitable, Backend: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.Backend]()
@@ -342,6 +343,7 @@ struct _Request[Q: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var input: Optional[Tuple[Self.Q, RpcMetadata]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
 
@@ -381,6 +383,7 @@ struct _Transport[
     var held: Optional[Self.Q]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.E]()
@@ -437,6 +440,7 @@ struct _Acquire[
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.Error]()
@@ -574,6 +578,7 @@ struct _Release[
     var value: Optional[_Call[Self.Q, Self.Domain, Self.B, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Call[Self.Q, Self.Domain, Self.B, Self.R]]()
 

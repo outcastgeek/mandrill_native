@@ -54,6 +54,7 @@ struct BinaryError(Movable, UnsafeAuditedCapture, Writable):
     comptime prepared_duplicate_key_error = 22
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: recursive edges contain only this closed typed error family;
         # external issue/text owners are independently audited here.

@@ -11,6 +11,7 @@ struct _PayloadCell[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var value: Optional[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atomic[Int64]]()
         require_owned_capture[Optional[Self.T]]()
@@ -64,6 +65,7 @@ struct _PayloadOwner[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _slot: Optional[SharedSlot[_PayloadCell[Self.T]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[SharedSlot[_PayloadCell[Self.T]]]]()
 

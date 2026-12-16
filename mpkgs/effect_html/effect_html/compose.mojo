@@ -22,6 +22,22 @@ from .attrs import (
     _bytes_eq,
     _emit_event_fragment,
 )
+from .children import (
+    HtmlEscapingWriter,
+    _Children1,
+    _Children2,
+    _Children3,
+    _Children4,
+    _Children5,
+    _Children6,
+    _Children7,
+    _Children8,
+    _Children9,
+    _Children10,
+    _Children11,
+    _Children12,
+    emit_child_item,
+)
 from .elements import EmptyNode, HtmlNode, WhenNode
 from .sink import HtmlSink, is_valid_html_attr
 
@@ -43,46 +59,8 @@ trait OpenableTag(Movable & Deinitable):
 
 
 # ---------------------------------------------------------------------------
-# 2. Zero-alloc HTML-escaping Writer & polymorphic child emission
+# 2. Polymorphic child pack & tuple validation/emission
 # ---------------------------------------------------------------------------
-
-
-struct HtmlEscapingWriter[
-    buf_origin: MutOrigin,
-    sink_origin: MutOrigin,
-](Writer):
-    """Zero-allocation `Writer` that HTML-escapes every byte directly into `HtmlSink`.
-    """
-
-    var _sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin]
-
-    def __init__(
-        out self,
-        sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin],
-    ):
-        self._sink = sink
-
-    def write_bytes(mut self, bytes: Span[mut=False, UInt8, _]):
-        self._sink[].write_escaped_bytes(bytes)
-
-    def write_string(mut self, string: StringSpan):
-        self._sink[].write_escaped_bytes(string.as_bytes())
-
-
-def emit_child_item[
-    T: AnyType, origin: MutOrigin
-](item: T, mut sink: HtmlSink[origin]):
-    """Emit a child item: `HtmlNode` via `emit_node`, or `Writable` via zero-alloc HTML escaping.
-    """
-    comptime if conforms_to(T, HtmlNode):
-        item.emit_node(sink)
-    elif conforms_to(T, Writable):
-        if not sink.is_emitting():
-            return
-        var writer = HtmlEscapingWriter(Pointer(to=sink))
-        item.write_to(writer)
-    else:
-        comptime assert False, "HTML child must conform to HtmlNode or Writable"
 
 
 def validate_child_pack[*Cs: AnyType]():
@@ -107,6 +85,7 @@ def validate_child_tuple[Children: __TupleLike & Movable & Deinitable]():
         ), "Every HTML child must conform to HtmlNode or Writable"
 
 
+@inline(.always)
 def emit_child_tuple[
     Children: __TupleLike & Movable & Deinitable, origin: MutOrigin
 ](children: Children, mut sink: HtmlSink[origin]):
@@ -142,13 +121,16 @@ struct RefNode[Inner: HtmlNode, origin: ImmOrigin](
 
     var _ptr: Pointer[Self.Inner, Self.origin]
 
+    @inline(.always)
     def __init__(out self, ptr: Pointer[Self.Inner, Self.origin]):
         self._ptr = ptr
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         self._ptr[].emit_node(sink)
 
 
+@inline(.always)
 def ref_node[
     Inner: HtmlNode, o: ImmOrigin
 ](ref[o] inner: Inner) -> RefNode[Inner, o]:
@@ -177,10 +159,12 @@ struct EitherNode[T: AnyType, F: AnyType](
     var when_false: Self.F
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.F]()
 
+    @inline(.always)
     def __init__(
         out self,
         condition: Bool,
@@ -197,6 +181,7 @@ struct EitherNode[T: AnyType, F: AnyType](
         self.when_true = when_true^
         self.when_false = when_false^
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         if self.condition:
             emit_child_item(self.when_true, sink)
@@ -204,6 +189,7 @@ struct EitherNode[T: AnyType, F: AnyType](
             emit_child_item(self.when_false, sink)
 
 
+@inline(.always)
 def either[
     T: AnyType, F: AnyType
 ](condition: Bool, var when_true: T, var when_false: F) -> EitherNode[
@@ -219,6 +205,40 @@ def either[
     return EitherNode[T, F](condition, when_true^, when_false^)
 
 
+struct WhenGroup[Children: HtmlNode](HtmlNode, UnsafeAuditedCapture):
+    """Zero-Tuple conditional node emitting `Children` when `condition == True`.
+    """
+
+    var condition: Bool
+    var children: Self.Children
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.Children]()
+
+    @inline(.always)
+    def __init__(out self, condition: Bool, var children: Self.Children):
+        self.condition = condition
+        self.children = children^
+
+    @inline(.always)
+    def or_else[
+        Alt: AnyType
+    ](deinit self, var alt: Alt) -> EitherNode[
+        Self.Children, Alt
+    ] where conforms_to(Alt, Movable) and conforms_to(Alt, Deinitable):
+        return EitherNode[Self.Children, Alt](
+            self.condition, self.children^, alt^
+        )
+
+    @inline(.always)
+    def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not self.condition:
+            return
+        self.children.emit_node(sink)
+
+
 struct WhenMulti[*Cs: AnyType](HtmlNode, UnsafeAuditedCapture) where (
     Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
 ):
@@ -229,14 +249,17 @@ struct WhenMulti[*Cs: AnyType](HtmlNode, UnsafeAuditedCapture) where (
     var children: Tuple[*Self.Cs]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         audit_child_tuple[Tuple[*Self.Cs]]()
 
+    @inline(.always)
     def __init__(out self, condition: Bool, var children: Tuple[*Self.Cs]):
         validate_child_pack[*Self.Cs]()
         self.condition = condition
         self.children = children^
 
+    @inline(.always)
     def or_else[
         Alt: AnyType
     ](deinit self, var alt: Alt) -> EitherNode[
@@ -248,6 +271,7 @@ struct WhenMulti[*Cs: AnyType](HtmlNode, UnsafeAuditedCapture) where (
             self.condition, FragMulti[*Self.Cs](self.children^), alt^
         )
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         if not self.condition:
             return
@@ -261,6 +285,137 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
 
     var condition: Bool
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> WhenGroup[_Children1[C0]]:
+        return WhenGroup[_Children1[C0]](self.condition, _Children1[C0](c0^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> WhenGroup[_Children2[C0, C1]]:
+        return WhenGroup[_Children2[C0, C1]](
+            self.condition, _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> WhenGroup[
+        _Children3[C0, C1, C2]
+    ]:
+        return WhenGroup[_Children3[C0, C1, C2]](
+            self.condition, _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> WhenGroup[
+        _Children4[C0, C1, C2, C3]
+    ]:
+        return WhenGroup[_Children4[C0, C1, C2, C3]](
+            self.condition, _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> WhenGroup[_Children5[C0, C1, C2, C3, C4]]:
+        return WhenGroup[_Children5[C0, C1, C2, C3, C4]](
+            self.condition,
+            _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> WhenGroup[_Children6[C0, C1, C2, C3, C4, C5]]:
+        return WhenGroup[_Children6[C0, C1, C2, C3, C4, C5]](
+            self.condition,
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> WhenGroup[_Children7[C0, C1, C2, C3, C4, C5, C6]]:
+        return WhenGroup[_Children7[C0, C1, C2, C3, C4, C5, C6]](
+            self.condition,
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> WhenGroup[_Children8[C0, C1, C2, C3, C4, C5, C6, C7]]:
+        return WhenGroup[_Children8[C0, C1, C2, C3, C4, C5, C6, C7]](
+            self.condition,
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> WhenMulti[*Cs] where (
@@ -269,11 +424,13 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
         return WhenMulti[*Cs](self.condition, Tuple[*Cs](*children^))
 
 
+@inline(.always)
 def when[Inner: HtmlNode](condition: Bool, var inner: Inner) -> WhenNode[Inner]:
     """Conditional single-node helper (`when(cond, node)`)."""
     return WhenNode[Inner](condition, inner^)
 
 
+@inline(.always)
 def when(condition: Bool) -> WhenGate:
     """Conditional multi-child gate (`when(cond)[child1, child2, ...]`)."""
     return WhenGate(condition)
@@ -288,13 +445,16 @@ struct FragMulti[*Cs: AnyType](HtmlNode, UnsafeAuditedCapture) where (
     var children: Tuple[*Self.Cs]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         audit_child_tuple[Tuple[*Self.Cs]]()
 
+    @inline(.always)
     def __init__(out self, var children: Tuple[*Self.Cs]):
         validate_child_pack[*Self.Cs]()
         self.children = children^
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_tuple(self.children, sink)
 
@@ -305,9 +465,241 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
     def __init__(out self):
         pass
 
+    @inline(.always)
     def __call__(self) -> EmptyNode:
         return EmptyNode()
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> _Children1[C0]:
+        return _Children1[C0](c0^)
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> _Children2[C0, C1]:
+        return _Children2[C0, C1](c0^, c1^)
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> _Children3[C0, C1, C2]:
+        return _Children3[C0, C1, C2](c0^, c1^, c2^)
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> _Children4[
+        C0, C1, C2, C3
+    ]:
+        return _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> _Children5[C0, C1, C2, C3, C4]:
+        return _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> _Children6[C0, C1, C2, C3, C4, C5]:
+        return _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^)
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> _Children7[C0, C1, C2, C3, C4, C5, C6]:
+        return _Children7[C0, C1, C2, C3, C4, C5, C6](
+            c0^, c1^, c2^, c3^, c4^, c5^, c6^
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> _Children8[C0, C1, C2, C3, C4, C5, C6, C7]:
+        return _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+            c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]:
+        return _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+            c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]:
+        return _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+            c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10]:
+        return _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+            c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11]:
+        return _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+            c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+        )
+
+    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> FragMulti[*Cs] where (
@@ -350,6 +742,7 @@ struct PrefixedStaticAttr[
     var value: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self
@@ -435,6 +828,7 @@ struct PrefixedWritableAttr[
     var value: Self.V
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.V]()
 
@@ -516,6 +910,7 @@ struct OptionalPrefixedAttr[
     var value: Optional[StringSpan[Self.origin]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self
@@ -598,6 +993,7 @@ struct OptionalUrlAttr[Name: StaticString, origin: ImmOrigin](
     var value: Optional[StringSpan[Self.origin]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert Self == OptionalUrlAttr[Self.Name, ImmStaticOrigin], (
             "OptionalUrlAttr stored in an Effect capture must have"
@@ -660,23 +1056,28 @@ struct ConditionalAttr[A: HtmlAttr](HtmlAttr, UnsafeAuditedCapture):
     var attr: Self.A
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 
+    @inline(.always)
     def __init__(out self, condition: Bool, var attr: Self.A):
         self.condition = condition
         self.attr = attr^
 
+    @inline(.always)
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
         if self.condition:
             self.attr.emit_direct(sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         if self.condition:
             self.attr.emit_class_parts(sink, has_any)
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -688,12 +1089,14 @@ struct ConditionalAttr[A: HtmlAttr](HtmlAttr, UnsafeAuditedCapture):
         if self.condition:
             self.attr.emit_style_parts(sink, has_any, last_semicolon)
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         if self.condition:
             self.attr.collect_event_suffixes(names)
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -709,6 +1112,7 @@ struct ConditionalAttr[A: HtmlAttr](HtmlAttr, UnsafeAuditedCapture):
             )
 
 
+@inline(.always)
 def nonempty_attr[
     o: ImmOrigin, //, Name: StaticString
 ](val: StringSpan[o]) -> OptionalAttr[Name, o]:
@@ -719,6 +1123,7 @@ def nonempty_attr[
     return OptionalAttr[Name, o](Optional(val))
 
 
+@inline(.always)
 def nonempty_url_attr[
     o: ImmOrigin, //, Name: StaticString
 ](val: StringSpan[o]) -> OptionalUrlAttr[Name, o]:
@@ -729,6 +1134,7 @@ def nonempty_url_attr[
     return OptionalUrlAttr[Name, o](Optional(val))
 
 
+@inline(.always)
 def data[
     o: ImmOrigin, //, Suffix: StaticString
 ](val: StringSpan[o]) -> PrefixedStaticAttr["data-", Suffix, o]:
@@ -737,6 +1143,7 @@ def data[
     return PrefixedStaticAttr["data-", Suffix, o](val)
 
 
+@inline(.always)
 def data_w[
     Suffix: StaticString, V: Writable & Movable & Deinitable
 ](var val: V) -> PrefixedWritableAttr["data-", Suffix, V]:
@@ -745,6 +1152,7 @@ def data_w[
     return PrefixedWritableAttr["data-", Suffix, V](val^)
 
 
+@inline(.always)
 def data_nonempty[
     o: ImmOrigin, //, Suffix: StaticString
 ](val: StringSpan[o]) -> OptionalPrefixedAttr["data-", Suffix, o]:
@@ -754,6 +1162,7 @@ def data_nonempty[
     return OptionalPrefixedAttr["data-", Suffix, o](Optional(val))
 
 
+@inline(.always)
 def aria[
     o: ImmOrigin, //, Suffix: StaticString
 ](val: StringSpan[o]) -> PrefixedStaticAttr["aria-", Suffix, o]:
@@ -762,6 +1171,7 @@ def aria[
     return PrefixedStaticAttr["aria-", Suffix, o](val)
 
 
+@inline(.always)
 def aria_w[
     Suffix: StaticString, V: Writable & Movable & Deinitable
 ](var val: V) -> PrefixedWritableAttr["aria-", Suffix, V]:
@@ -770,6 +1180,7 @@ def aria_w[
     return PrefixedWritableAttr["aria-", Suffix, V](val^)
 
 
+@inline(.always)
 def when_attr[A: HtmlAttr](cond: Bool, var attr: A) -> ConditionalAttr[A]:
     """Emit `attr` only when `cond` is True (participates in class/style/event merging).
     """
@@ -793,6 +1204,7 @@ struct OpenTagScope[
     var _sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin]
     var _opened: Bool
 
+    @inline(.always)
     def __init__(
         out self,
         var tag: Self.OpenT,
@@ -802,10 +1214,12 @@ struct OpenTagScope[
         self._sink = sink
         self._opened = False
 
+    @inline(.always)
     def __enter__(mut self):
         self._tag.emit_open(self._sink[])
         self._opened = True
 
+    @inline(.always)
     def __exit__(mut self):
         if self._opened:
             self._tag.emit_close(self._sink[])
@@ -821,24 +1235,29 @@ struct HtmlWriter[
 
     var _sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin]
 
+    @inline(.always)
     def __init__(
         out self,
         sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin],
     ):
         self._sink = sink
 
+    @inline(.always)
     def emit[Node: HtmlNode](mut self, node: Node):
         """Emit any `HtmlNode` into the underlying `HtmlSink`."""
         node.emit_node(self._sink[])
 
+    @inline(.always)
     def __lshift__[T: AnyType](mut self, item: T):
         """Emit any `HtmlNode` or `Writable` directly (`w << li[...]`)."""
         emit_child_item(item, self._sink[])
 
+    @inline(.always)
     def text[o: ImmOrigin, //](mut self, content: StringSpan[o]):
         """Emit HTML-escaped text directly into the underlying `HtmlSink`."""
         self._sink[].write_escaped_bytes(content.as_bytes())
 
+    @inline(.always)
     def write_writable[T: Writable](mut self, value: T):
         """Format and HTML-escape any `Writable` directly into the underlying `HtmlSink`.
         """
@@ -847,11 +1266,13 @@ struct HtmlWriter[
         var writer = HtmlEscapingWriter(self._sink)
         value.write_to(writer)
 
+    @inline(.always)
     def has_error(self) -> Bool:
         """Return True if the underlying `HtmlSink` has recorded a sticky `HtmlError`.
         """
         return self._sink[].has_error()
 
+    @inline(.always)
     def open[
         OpenT: OpenableTag
     ](mut self, var open_tag: OpenT) -> OpenTagScope[
@@ -872,14 +1293,17 @@ struct BlockNode[
 
     var _f: Self.F
 
+    @inline(.always)
     def __init__(out self, var f: Self.F):
         self._f = f^
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var writer = HtmlWriter(Pointer(to=sink))
         self._f(writer)
 
 
+@inline(.always)
 def block[
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so]) -> None
 ](var f: F) -> BlockNode[F]:
@@ -901,6 +1325,7 @@ struct EachBlockNode[
     var items: Span[mut=False, Self.T, Self.io]
     var _f: Self.F
 
+    @inline(.always)
     def __init__(
         out self,
         items: Span[mut=False, Self.T, Self.io],
@@ -909,6 +1334,7 @@ struct EachBlockNode[
         self.items = items
         self._f = f^
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var writer = HtmlWriter(Pointer(to=sink))
         for i in range(len(self.items)):
@@ -917,6 +1343,7 @@ struct EachBlockNode[
                 return
 
 
+@inline(.always)
 def each_block[
     T: Copyable & Deinitable,
     io: ImmOrigin,
@@ -929,6 +1356,7 @@ def each_block[
     return EachBlockNode[T, io, F](items, f^)
 
 
+@inline(.always)
 def each[
     T: Copyable & Deinitable,
     io: ImmOrigin,
@@ -951,6 +1379,7 @@ struct ForEachNode[
     var items: Span[mut=False, Self.T, Self.io]
     var _f: Self.F
 
+    @inline(.always)
     def __init__(
         out self,
         items: Span[mut=False, Self.T, Self.io],
@@ -959,6 +1388,7 @@ struct ForEachNode[
         self.items = items
         self._f = f^
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var writer = HtmlWriter(Pointer(to=sink))
         for i in range(len(self.items)):
@@ -980,6 +1410,7 @@ struct ForEachIndexedNode[
     var items: Span[mut=False, Self.T, Self.io]
     var _f: Self.F
 
+    @inline(.always)
     def __init__(
         out self,
         items: Span[mut=False, Self.T, Self.io],
@@ -988,6 +1419,7 @@ struct ForEachIndexedNode[
         self.items = items
         self._f = f^
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var writer = HtmlWriter(Pointer(to=sink))
         for i in range(len(self.items)):
@@ -996,6 +1428,7 @@ struct ForEachIndexedNode[
                 return
 
 
+@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     io: ImmOrigin,
@@ -1006,6 +1439,7 @@ def for_each[
     return ForEachNode[T, io, F](items, f^)
 
 
+@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     io: ImmOrigin,
@@ -1016,6 +1450,7 @@ def for_each[
     return ForEachNode[T, io, F](Span(items), f^)
 
 
+@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     N: Int,
@@ -1027,6 +1462,7 @@ def for_each[
     return ForEachNode[T, io, F](Span(items), f^)
 
 
+@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     io: ImmOrigin,
@@ -1039,6 +1475,7 @@ def for_each[
     return ForEachIndexedNode[T, io, F](items, f^)
 
 
+@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     io: ImmOrigin,
@@ -1051,6 +1488,7 @@ def for_each[
     return ForEachIndexedNode[T, io, F](Span(items), f^)
 
 
+@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     N: Int,
@@ -1179,6 +1617,7 @@ struct ChainedWrapper[
     var inner: Self.Inner
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Outer]()
         require_owned_capture[Self.Inner]()
@@ -1207,6 +1646,7 @@ struct WrappedHtml[
     var inner: Self.Inner
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.W]()
         require_owned_capture[Self.Inner]()
@@ -1227,6 +1667,7 @@ struct _StatelessPipeWrap[
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1258,6 +1699,7 @@ struct Wrap[
     var wrapper: Self.W
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.W]()
 
@@ -1302,6 +1744,87 @@ struct Wrap[
         """
         return WrappedHtml[Self.W, View](self.wrapper^, view^)
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable
+    ](deinit self, var c0: C0) -> WrappedHtml[Self.W, _Children1[C0]]:
+        return WrappedHtml[Self.W, _Children1[C0]](
+            self.wrapper^, _Children1[C0](c0^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](deinit self, var c0: C0, var c1: C1) -> WrappedHtml[
+        Self.W, _Children2[C0, C1]
+    ]:
+        return WrappedHtml[Self.W, _Children2[C0, C1]](
+            self.wrapper^, _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](deinit self, var c0: C0, var c1: C1, var c2: C2) -> WrappedHtml[
+        Self.W, _Children3[C0, C1, C2]
+    ]:
+        return WrappedHtml[Self.W, _Children3[C0, C1, C2]](
+            self.wrapper^, _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](
+        deinit self, var c0: C0, var c1: C1, var c2: C2, var c3: C3
+    ) -> WrappedHtml[Self.W, _Children4[C0, C1, C2, C3]]:
+        return WrappedHtml[Self.W, _Children4[C0, C1, C2, C3]](
+            self.wrapper^, _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        deinit self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> WrappedHtml[Self.W, _Children5[C0, C1, C2, C3, C4]]:
+        return WrappedHtml[Self.W, _Children5[C0, C1, C2, C3, C4]](
+            self.wrapper^,
+            _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> WrappedHtml[Self.W, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return WrappedHtml[Self.W, _Children6[C0, C1, C2, C3, C4, C5]](
+            self.wrapper^,
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](deinit self, var *children: *Cs) -> WrappedHtml[
@@ -1450,6 +1973,7 @@ struct WrappedNode[
     var ctx: Self.Wrapper.Ctx
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Inner]()
         require_owned_capture[Self.Wrapper.Ctx]()
@@ -1475,6 +1999,7 @@ struct BoundPipe[
     var view: Self.View
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert Self.Wrapper.Ctx == NoneType, (
             "BoundPipe with non-NoneType Ctx must be called with (ctx) before"
@@ -1575,6 +2100,83 @@ struct HtmlPipe[
         """
         return BoundPipe[Self.Wrapper, View](view^)
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundPipe[Self.Wrapper, _Children1[C0]]:
+        return BoundPipe[Self.Wrapper, _Children1[C0]](_Children1[C0](c0^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundPipe[
+        Self.Wrapper, _Children2[C0, C1]
+    ]:
+        return BoundPipe[Self.Wrapper, _Children2[C0, C1]](
+            _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundPipe[
+        Self.Wrapper, _Children3[C0, C1, C2]
+    ]:
+        return BoundPipe[Self.Wrapper, _Children3[C0, C1, C2]](
+            _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundPipe[
+        Self.Wrapper, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundPipe[Self.Wrapper, _Children4[C0, C1, C2, C3]](
+            _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundPipe[Self.Wrapper, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundPipe[Self.Wrapper, _Children5[C0, C1, C2, C3, C4]](
+            _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundPipe[Self.Wrapper, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundPipe[Self.Wrapper, _Children6[C0, C1, C2, C3, C4, C5]](
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^)
+        )
+
+    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundPipe[
@@ -1638,6 +2240,7 @@ def pipe[
     return HtmlPipe[ComposedWrapper[W1, ComposedWrapper[W2, W3]]]()
 
 
+@inline(.always)
 def pipe[
     W1: HtmlWrapper, W2: HtmlWrapper, W3: HtmlWrapper, W4: HtmlWrapper
 ]() -> HtmlPipe[
@@ -1653,6 +2256,7 @@ def pipe[
     ]()
 
 
+@inline(.always)
 def pipe[
     W1: HtmlWrapper,
     W2: HtmlWrapper,
@@ -1680,6 +2284,7 @@ def pipe[
     ]()
 
 
+@inline(.always)
 def pipe[
     W1: HtmlWrapper,
     W2: HtmlWrapper,
@@ -1710,6 +2315,7 @@ def pipe[
     return HtmlPipe[ComposedWrapper[W1, Tail1]]()
 
 
+@inline(.always)
 def _apply_step_wrapper[
     W: AnyType, Inner: HtmlNode, o: MutOrigin
 ](wrapper: W, inner: Inner, mut sink: HtmlSink[o]):
@@ -1746,6 +2352,7 @@ struct _ThreadWrapStep[
     var _tup: Pointer[Tuple[*Self.Ws], Self.tup_origin]
     var _inner: Pointer[Self.Inner, Self.inner_origin]
 
+    @inline(.always)
     def __init__(
         out self,
         tup: Pointer[Tuple[*Self.Ws], Self.tup_origin],
@@ -1754,6 +2361,7 @@ struct _ThreadWrapStep[
         self._tup = tup
         self._inner = inner
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         comptime if Self.idx >= len(Self.Ws):
             self._inner[].emit_node(sink)
@@ -1777,9 +2385,11 @@ struct ThreadWrap[*Ws: AnyType](NodeWrapper, UnsafeAuditedCapture) where (
     var wrappers: Tuple[*Self.Ws]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Tuple[*Self.Ws]]()
 
+    @inline(.always)
     def __init__(out self, var wrappers: Tuple[*Self.Ws]):
         comptime for i in range(len(Self.Ws)):
             comptime assert conforms_to(Self.Ws[i], NodeWrapper) or conforms_to(
@@ -1790,6 +2400,7 @@ struct ThreadWrap[*Ws: AnyType](NodeWrapper, UnsafeAuditedCapture) where (
             )
         self.wrappers = wrappers^
 
+    @inline(.always)
     def wrap[
         Inner: HtmlNode, o: MutOrigin
     ](self, inner: Inner, mut sink: HtmlSink[o]):
@@ -1808,9 +2419,11 @@ struct _ThreadNodeStep[
 ):
     var _tup: Pointer[Tuple[*Self.Steps], Self.tup_origin]
 
+    @inline(.always)
     def __init__(out self, tup: Pointer[Tuple[*Self.Steps], Self.tup_origin]):
         self._tup = tup
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         comptime last = len(Self.Steps) - 1
         comptime if Self.idx == last:
@@ -1831,9 +2444,11 @@ struct ThreadNode[*Steps: AnyType](HtmlNode, UnsafeAuditedCapture) where (
     var steps: Tuple[*Self.Steps]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Tuple[*Self.Steps]]()
 
+    @inline(.always)
     def __init__(out self, var steps: Tuple[*Self.Steps]):
         comptime assert (
             len(Self.Steps) >= 1
@@ -1851,6 +2466,7 @@ struct ThreadNode[*Steps: AnyType](HtmlNode, UnsafeAuditedCapture) where (
         ), "Final step in thread(...) must conform to HtmlNode or Writable"
         self.steps = steps^
 
+    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var step = _ThreadNodeStep[0, origin_of(self.steps), *Self.Steps](
             Pointer(to=self.steps)
@@ -1858,6 +2474,7 @@ struct ThreadNode[*Steps: AnyType](HtmlNode, UnsafeAuditedCapture) where (
         step.emit_node(sink)
 
 
+@inline(.always)
 def chain[
     *Ws: AnyType
 ](var *wrappers: *Ws) -> Wrap[ThreadWrap[*Ws]] where (
@@ -1868,6 +2485,7 @@ def chain[
     return Wrap[ThreadWrap[*Ws]](ThreadWrap[*Ws](Tuple[*Ws](*wrappers^)))
 
 
+@inline(.always)
 def thread[
     *Steps: AnyType
 ](var *steps: *Steps) -> ThreadNode[*Steps] where (

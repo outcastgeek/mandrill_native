@@ -29,6 +29,7 @@ struct _ShutdownState[S: WebSocket](Movable, UnsafeAuditedCapture):
     var context: Optional[RunContext]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S.Dispose]()
 
@@ -76,6 +77,7 @@ struct _Shutdown[S: WebSocket](Movable, UnsafeAuditedCapture):
     var claimed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S.Dispose]()
 

@@ -49,6 +49,7 @@ struct EffectStreamSource[
     ) thin -> Stream[Self.A, Self.StreamE, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Each function is constructor-paired with its checked owned factory.
         require_owned_capture[Self.A]()

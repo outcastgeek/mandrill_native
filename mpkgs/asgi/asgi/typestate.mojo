@@ -109,6 +109,7 @@ struct _HandlePendingOp[
     var handle_inv: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Inner]()
         require_owned_capture[Self.Out]()
@@ -147,6 +148,7 @@ struct _HandleOpCapture[
     var handle_inv: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.InnerCap]()
 
@@ -221,6 +223,7 @@ struct HttpResponseHandle[
     var _invocation: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -690,6 +693,7 @@ struct WsSessionHandle[phase: Int = WS_CONNECTING](
     var _invocation: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -902,6 +906,7 @@ struct LifespanHandle[phase: Int = LIFESPAN_STARTING](
     var _invocation: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

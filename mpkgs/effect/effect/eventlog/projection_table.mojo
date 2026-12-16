@@ -57,6 +57,7 @@ struct _ProjectionTable[T: Movable & Deinitable, capacity: Int](
         self.limit = limit
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

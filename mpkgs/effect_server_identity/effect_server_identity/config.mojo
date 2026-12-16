@@ -100,6 +100,7 @@ struct IdentityCapacity(
     var grants_per_admitted_lane: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -147,6 +148,7 @@ struct IdentitySegmentBudget(
     var records_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -159,6 +161,7 @@ struct GrantPolicy(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var recent_lifetime_secs: Int64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -170,6 +173,7 @@ struct StaticGrantPolicy[SelfLifetimeSecs: Int64, RecentLifetimeSecs: Int64](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -211,6 +215,7 @@ struct CookiePolicy(Copyable, Movable, UnsafeAuditedCapture):
     var cookie_header_limit_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -234,6 +239,7 @@ struct PasswordCryptoConfig(
     var iterations: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -257,6 +263,7 @@ struct IdentityServiceConfig(Copyable, Movable, UnsafeAuditedCapture):
     var key_repo_owner: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

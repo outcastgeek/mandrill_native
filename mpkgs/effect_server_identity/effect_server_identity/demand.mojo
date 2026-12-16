@@ -55,6 +55,7 @@ struct IdentityDemand(
     var min_records_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -82,6 +82,7 @@ struct _ResolverState[
     var configuration: Optional[_PreparedConfiguration[Self.Q, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Runner[Self.Q, Self.A, Self.E, Self.R]]()
 
@@ -222,6 +223,7 @@ struct _ReleaseResolver[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.State]()
 
@@ -318,6 +320,7 @@ struct _ReleaseCapture[
     var gate: BlockingSpinLock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ResolverState[Self.Q, Self.A, Self.E, Self.R]]()
 
@@ -374,6 +377,7 @@ struct _MakeCapture[
     var configuration: Optional[_PreparedConfiguration[Self.Q, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Runner[Self.Q, Self.A, Self.E, Self.R]]()
 
@@ -402,6 +406,7 @@ struct _MakeResolver[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.State]()
 
@@ -572,6 +577,7 @@ struct RequestResolver[
     var _root: SharedSlot[_ResolverState[Self.Q, Self.A, Self.E, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ResolverState[Self.Q, Self.A, Self.E, Self.R]]()
 
@@ -844,6 +850,7 @@ struct _QueryInput[
     var gate: BlockingSpinLock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Request[Self.Q, Self.A, Self.E]]()
 
@@ -874,6 +881,7 @@ struct _QueryCapture[
     var prepared_output: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ResolverState[Self.Q, Self.A, Self.E, Self.R]]()
         require_owned_capture[_QueryInput[Self.Q, Self.A, Self.E]]()
@@ -921,6 +929,7 @@ struct _ResolveMany[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Root]()
 
@@ -1580,6 +1589,7 @@ struct _ResolveOne[
     var inner: _ResolveMany[Self.Q, Self.Value, Self.Domain, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             _ResolveMany[Self.Q, Self.Value, Self.Domain, Self.R]

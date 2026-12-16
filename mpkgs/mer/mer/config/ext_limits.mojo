@@ -265,6 +265,7 @@ struct WsLimits(
     var max_write_buffer_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -417,6 +418,7 @@ struct TracingLimits(Copyable, Movable, UnsafeAuditedCapture):
     var raw_capacity: Optional[TracingCapacity]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -579,6 +581,7 @@ struct OtelLimits(Copyable, Movable, UnsafeAuditedCapture):
     var raw_export_limits: Optional[OtelExportLimits]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -853,6 +856,7 @@ struct SqlLimits(Copyable, Movable, UnsafeAuditedCapture):
     var raw_capacities: Optional[SqlCapacities]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1018,6 +1022,7 @@ struct IdentityLimits(Copyable, Movable, UnsafeAuditedCapture):
     var raw_capacity: Optional[IdentityCapacity]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1131,6 +1136,7 @@ struct WebSecurityLimits(Copyable, Movable, UnsafeAuditedCapture):
     var raw_capacities: Optional[WebCapacities]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1325,6 +1331,7 @@ struct CacheLimits(
     var max_entry_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

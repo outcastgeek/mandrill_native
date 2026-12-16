@@ -154,6 +154,7 @@ struct PreparedProjectionSnapshot(Movable, UnsafeAuditedCapture):
     var state: SharedPreparedBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -267,6 +268,7 @@ struct PreparedMemoryProjectionStore[projections: Int](
     var identity_limit: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

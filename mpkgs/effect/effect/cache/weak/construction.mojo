@@ -62,6 +62,7 @@ struct _OrdinaryLoad[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -84,6 +85,7 @@ struct _PreparedLoad[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -142,6 +144,7 @@ struct _TypedMapper[E: Movable & Deinitable, Mapper: def(MemoryError) -> E](
     var owner: SharedSlot[Self.Mapper]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Mapper]()
         require_owned_capture[Self.E]()
@@ -167,6 +170,7 @@ struct _Parts[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -189,6 +193,7 @@ struct _IndexBox[
     var parts: Optional[_Parts[Self.K, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Parts[Self.K, Self.A, Self.E].audit_capture()
 
@@ -212,6 +217,7 @@ struct _Install[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -225,6 +231,7 @@ struct _CloseClaim[
     var cache: WeakCache[Self.K, Self.A, Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -318,6 +325,7 @@ struct _StoredCache[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -365,6 +373,7 @@ struct _Setup[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -380,6 +389,7 @@ struct _Ready[Value: Movable & Deinitable, Error: Movable & Deinitable](
     var result: Optional[Outcome[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Value]()
         require_owned_capture[Self.Error]()

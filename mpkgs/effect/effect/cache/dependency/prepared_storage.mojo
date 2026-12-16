@@ -44,6 +44,7 @@ struct PreparedDependencyStorage[
     var values: PreparedSharedValuePool[Self.A]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.D]()

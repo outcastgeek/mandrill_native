@@ -335,6 +335,7 @@ struct _Invocation[
     var body: SharedSlot[Self.Body]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Body]()
         require_owned_capture[WorkflowCompensation[Self.A, Self.E]]()
@@ -638,6 +639,7 @@ struct _OriginalBody[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Private pending cursor pins original R until graph/context retirement.
         require_owned_capture[Self.A]()
@@ -752,6 +754,7 @@ struct _FailureState[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Original]()
         require_owned_capture[Self.RunError]()

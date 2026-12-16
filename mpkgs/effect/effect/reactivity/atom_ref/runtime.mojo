@@ -77,6 +77,7 @@ struct AtomRef[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _mutation: Semaphore
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[AtomRegistry]()

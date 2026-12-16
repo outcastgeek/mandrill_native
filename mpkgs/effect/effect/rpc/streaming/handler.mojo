@@ -20,6 +20,7 @@ struct RpcStreamContext(Movable, UnsafeAuditedCapture):
     var metadata: RpcMetadata
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcCallId]()
         require_owned_capture[RpcMetadata]()
@@ -45,6 +46,7 @@ struct RpcStreamHandler[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             RpcStreamOperation[Self.Q, Self.C, Self.T, Self.E]
@@ -146,6 +148,7 @@ struct _ProvidedPull[
     var construction: EffectConstruction[Self.E, Self.Outer]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         RpcStreamProducer[Self.C, Self.T, Self.E, Self.Inner].audit_capture()
         require_owned_capture[Self.P]()
@@ -178,6 +181,7 @@ struct _PullProjection[
     var construction: EffectConstruction[Self.E, Self.Outer]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.T]()
@@ -243,6 +247,7 @@ struct _ProvidedOpen[
     var construction: EffectConstruction[Self.E, Self.Outer]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         # owner/invoke are moved together from the already audited handler.

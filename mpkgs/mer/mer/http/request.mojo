@@ -241,6 +241,7 @@ struct MerMatchEntry(
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -326,6 +327,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
     var max_problem_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
         require_owned_capture[PreparedMemory]()
@@ -1965,6 +1967,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
         """
         return self._payload_alloc
 
+    @inline(.always)
     def effect_construction[
         E: Movable & Deinitable = NoneType
     ](self) raises MemoryError -> EffectConstruction[MerError[E], Self.R]:
@@ -1974,6 +1977,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
             self._construction.try_clone(), _mer_on_memory[E]
         )
 
+    @inline(.always)
     def succeed[
         A: Movable & Deinitable,
         E: Movable & Deinitable = NoneType,
@@ -1994,6 +1998,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
             c, Outcome[A, MerError[E]].success(value^)
         )
 
+    @inline(.always)
     def fail[
         A: Movable & Deinitable,
         E: Movable & Deinitable = NoneType,
@@ -2014,6 +2019,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
             c, Outcome[A, MerError[E]].failure(err^)
         )
 
+    @inline(.always)
     def http_error[
         A: Movable & Deinitable,
         E: Movable & Deinitable = NoneType,

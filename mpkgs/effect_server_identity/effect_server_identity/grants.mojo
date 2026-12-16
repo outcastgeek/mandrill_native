@@ -36,6 +36,7 @@ struct Uuid16(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var bytes: Array[UInt8, 16]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -102,6 +103,7 @@ struct SelfGrant(Movable, UnsafeAuditedCapture):
     var _owns_release: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -144,6 +146,7 @@ struct ProtectedRequestGrant(Movable, UnsafeAuditedCapture):
     var _owns_release: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -184,6 +187,7 @@ struct RecentSelfGrant(Movable, UnsafeAuditedCapture):
     var _user_id: Uuid16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -213,6 +217,7 @@ struct PendingLoginGrant(Movable, UnsafeAuditedCapture):
     var _grant_id: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -239,6 +244,7 @@ struct EnrollmentGrant(Movable, UnsafeAuditedCapture):
     var options_json: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -266,6 +272,7 @@ struct VerifiedExternalGrant(Movable, UnsafeAuditedCapture):
     var _grant_id: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -292,6 +299,7 @@ struct PermissionGrant(Movable, UnsafeAuditedCapture):
     var revision: Uuid16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -321,6 +329,7 @@ struct ScopeGrant(Movable, UnsafeAuditedCapture):
     var revision: Uuid16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -350,6 +359,7 @@ struct RoleGrant(Movable, UnsafeAuditedCapture):
     var revision: Uuid16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -379,6 +389,7 @@ struct CompletedLogin(Movable, UnsafeAuditedCapture):
     var _user_id: Uuid16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -410,6 +421,7 @@ struct RegisteredAccount(Copyable, Movable, UnsafeAuditedCapture):
     var username: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -432,6 +444,7 @@ struct LoginResult(Movable, UnsafeAuditedCapture):
     var user_id: Uuid16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -471,6 +484,7 @@ struct SplitGrants(Movable, UnsafeAuditedCapture):
     var recent: RecentSelfGrant
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -487,6 +501,7 @@ struct CookieSignInResult(Movable, UnsafeAuditedCapture):
     var set_cookie_header: SecretBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -503,6 +518,7 @@ struct CookieAuthResult(Movable, UnsafeAuditedCapture):
     var renewal_or_removal_cookie: Optional[SecretBytes]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -533,6 +549,7 @@ struct BearerTokens(Movable, UnsafeAuditedCapture):
     var expires_in_secs: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -559,6 +576,7 @@ struct StoredSessionResult(Movable, UnsafeAuditedCapture):
     var revision: Uuid16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -573,6 +591,7 @@ struct AntiforgeryBundle(Movable, UnsafeAuditedCapture):
     var response_json: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -596,6 +615,7 @@ struct AccountSummary(Copyable, Movable, UnsafeAuditedCapture):
     var two_factor_enabled: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -629,6 +649,7 @@ struct RoleView(Copyable, Movable, UnsafeAuditedCapture):
     var name: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -646,6 +667,7 @@ struct PageListing(Copyable, Movable, UnsafeAuditedCapture):
     var names_csv: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -664,6 +686,7 @@ struct PreferenceDocument(Copyable, Movable, UnsafeAuditedCapture):
     var payload: List[UInt8]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -698,6 +721,7 @@ struct ScopeIdentityGrant(Copyable, Movable, UnsafeAuditedCapture):
     var permissions_csv: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

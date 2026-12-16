@@ -22,6 +22,7 @@ struct ReplicaReadRequest(Movable, UnsafeAuditedCapture):
     var limit: ReplicaLimit
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaId]()
         require_owned_capture[JournalStream]()

@@ -117,6 +117,7 @@ struct _Core(Movable, UnsafeAuditedCapture):
     var overflow: DiagnosticOverflow
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedDiagnostic]()
         require_owned_capture[PreparedBytePool]()

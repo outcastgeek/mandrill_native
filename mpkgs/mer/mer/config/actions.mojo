@@ -6,6 +6,7 @@ sequence of typed configuration actions across arbitrary `include()` nesting dep
 """
 
 from std.builtin.variadics import _MLIR
+from std.collections import Array
 from asgi import ASGI_METHOD_ALL_STANDARD_MASK
 
 # ---------------------------------------------------------------------------
@@ -267,28 +268,44 @@ def include_paths_equal[A: PathList, B: PathList]() -> Bool:
     return True
 
 
-def format_include_path[P: PathList]() -> String:
-    """Format a `PathList` as a human-readable slash-separated path for introspection.
-    """
+@inline(.always)
+def _path_list_table[P: PathList]() -> Array[StaticString, P.Depth]:
     comptime segs = TypeList[Trait=PathSegmentSpec, P.segment_types()]()
-    var out = String("")
+    var out = Array[StaticString, P.Depth](fill=StaticString(""))
     comptime for i in range(len(segs)):
+        out[i] = segs[i].SegmentValue
+    return out^
+
+
+def _format_include_path_raw(
+    segs: Span[mut=False, StaticString, _],
+) -> String:
+    var out = String("")
+    for i in range(len(segs)):
         out += "/"
-        out += String(segs[i].SegmentValue)
+        out += String(segs[i])
     if out.byte_length() == 0:
         return String("/")
     return out^
 
 
-def join_route_prefix_pattern[
-    Prefix: PathList, Pattern: StaticString
-]() -> String:
-    """Join `route_prefix` segments with a route `Pattern` using normalized `/` boundaries.
+@inline(.always)
+def format_include_path[P: PathList]() -> String:
+    """Format a `PathList` as a human-readable slash-separated path for introspection.
     """
-    comptime segs = TypeList[Trait=PathSegmentSpec, Prefix.segment_types()]()
+    comptime if P.Depth == 0:
+        return String("/")
+    var arr = _path_list_table[P]()
+    return _format_include_path_raw(Span(arr))
+
+
+def _join_route_prefix_pattern_raw(
+    segs: Span[mut=False, StaticString, _],
+    pattern: StaticString,
+) -> String:
     var out = String("")
-    comptime for i in range(len(segs)):
-        var seg = String(segs[i].SegmentValue)
+    for i in range(len(segs)):
+        var seg = String(segs[i])
         if seg.byte_length() > 0:
             if out.byte_length() > 0 and out.as_bytes()[
                 out.byte_length() - 1
@@ -301,7 +318,7 @@ def join_route_prefix_pattern[
                 if seg.as_bytes()[0] != UInt8(ord("/")):
                     out += "/"
                 out += seg
-    var pat = String(Pattern)
+    var pat = String(pattern)
     if out.byte_length() == 0:
         return pat^
     if pat.byte_length() == 0 or pat == "/":
@@ -318,6 +335,18 @@ def join_route_prefix_pattern[
             out += "/"
             out += pat
     return out^
+
+
+@inline(.always)
+def join_route_prefix_pattern[
+    Prefix: PathList, Pattern: StaticString
+]() -> String:
+    """Join `route_prefix` segments with a route `Pattern` using normalized `/` boundaries.
+    """
+    comptime if Prefix.Depth == 0:
+        return String(Pattern)
+    var arr = _path_list_table[Prefix]()
+    return _join_route_prefix_pattern_raw(Span(arr), Pattern)
 
 
 # ---------------------------------------------------------------------------

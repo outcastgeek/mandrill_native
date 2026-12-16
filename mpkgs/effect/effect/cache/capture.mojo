@@ -14,6 +14,7 @@ struct CacheCapture[
     var _arm: Variant[Cache[Self.K, Self.A, Self.E], CacheRefusal[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Cache[Self.K, Self.A, Self.E]]()
 

@@ -76,6 +76,7 @@ struct Sink[
     var _mapper: def(MemoryError) thin -> Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # new checks the exact C before pairing its owner with the typed shim.
         require_owned_capture[Self.A]()

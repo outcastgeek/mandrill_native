@@ -51,6 +51,7 @@ struct StoredLookup[A: Movable & Deinitable, E: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

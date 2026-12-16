@@ -11,6 +11,7 @@ struct SchemaText(Movable, Sized, UnsafeAuditedCapture):
     var _owner: Variant[SharedPreparedBytes, SharedSlot[EncodingBytes]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
         require_owned_capture[SharedSlot[EncodingBytes]]()

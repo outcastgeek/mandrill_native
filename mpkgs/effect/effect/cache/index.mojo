@@ -67,6 +67,7 @@ struct CacheList[T: Movable & Deinitable](Movable, Sized, UnsafeAuditedCapture):
     var prepared: Optional[PoolLease[PreparedValues[Self.T]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -306,6 +307,7 @@ struct PreparedCacheIndex[T: Movable & Deinitable, D: Movable & Deinitable](
     var maximum_active: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.D]()

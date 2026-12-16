@@ -40,6 +40,7 @@ struct PreparedLatch(Movable, UnsafeAuditedCapture):
     var _listeners: Optional[PreparedMemory]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The only retained state is an owned completion with no payload.
         pass
@@ -163,6 +164,7 @@ struct LatchWait[
     var _settled_state: Optional[Deferred[NoneType, NoneType]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The state and listener slots are both owned. Failure is produced by
         # thin callbacks, never retained in this operation.
@@ -284,6 +286,7 @@ struct _AwaitLatch[Failure: Movable & Deinitable](
     var _refusal: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Wait.audit_capture()
         # Refusal stores only the allocation error's numeric metadata.
@@ -386,6 +389,7 @@ struct Latch(Movable, UnsafeAuditedCapture):
     var _flag: PreparedLatch
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PreparedLatch.audit_capture()
 

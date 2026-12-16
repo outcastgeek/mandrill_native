@@ -209,6 +209,7 @@ struct RpcWireError(Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SchemaIssue]()
 
@@ -423,6 +424,7 @@ struct RpcEnvelope(Movable, UnsafeAuditedCapture):
     var metadata: RpcMetadata
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JsonValue]()
         require_owned_capture[RpcMetadata]()

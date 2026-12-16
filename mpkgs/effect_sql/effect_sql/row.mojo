@@ -200,6 +200,7 @@ struct SqlRowSet(Movable, UnsafeAuditedCapture):
     var _handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

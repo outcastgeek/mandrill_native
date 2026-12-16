@@ -26,6 +26,7 @@ struct NativeAtomProgramContext[E: Movable & Deinitable, R: HasMemory](
     var tracking: AtomReadContext
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[GraphFutureContext[Self.E, Self.R]]()
         require_owned_capture[AtomReadContext]()

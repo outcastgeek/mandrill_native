@@ -74,6 +74,7 @@ struct RouteEntry(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var id: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -126,6 +127,7 @@ struct StaticRouteTable[N: Int, routes: Array[RouteEntry, N]](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

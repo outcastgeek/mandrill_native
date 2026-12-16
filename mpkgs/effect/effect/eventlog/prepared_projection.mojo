@@ -149,6 +149,7 @@ struct PreparedProjection[F: Movable & Deinitable](
     ) thin -> Outcome[NoneType, Self.F]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 

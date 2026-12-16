@@ -43,6 +43,7 @@ struct PreparedPartitionedSemaphore[
     var _unsafe_state: SharedSlot[_PartitionState[Self.K]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _PartitionState[Self.K].audit_capture()
 

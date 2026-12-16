@@ -40,6 +40,7 @@ struct PersistedCacheMemory[E: Movable & Deinitable](
     var _failure: CachePolicy[NoneType, Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

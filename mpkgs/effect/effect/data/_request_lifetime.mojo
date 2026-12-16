@@ -24,6 +24,7 @@ struct _ResolverLifetime[E: Movable & Deinitable](
     var busy: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -69,6 +70,7 @@ struct _CloseLifetime[Domain: Movable & Deinitable](
     var _loss_result: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Domain]()
 
@@ -189,6 +191,7 @@ struct _LifetimeCapture[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var gate: BlockingSpinLock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

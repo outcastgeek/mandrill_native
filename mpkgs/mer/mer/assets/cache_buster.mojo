@@ -176,6 +176,7 @@ struct NoopCacheBuster(
     """Identity cache buster returning `subpath` unchanged."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -202,6 +203,7 @@ struct QueryStringCacheBuster(
     var token: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -279,6 +281,7 @@ struct ManifestCacheBuster(
     var _url_prefix: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -445,6 +448,7 @@ struct EmbeddedViteCacheBuster[
     var etag_param: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         EmbeddedViteAssets[Self.LookupSymbol].audit_capture()
         ManifestCacheBuster.audit_capture()

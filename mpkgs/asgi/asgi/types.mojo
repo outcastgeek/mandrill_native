@@ -191,6 +191,7 @@ struct _ExtensionListOwner(Movable, UnsafeAuditedCapture):
     var handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -209,6 +210,7 @@ struct AsgiExtensions(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_ExtensionListOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -325,6 +327,7 @@ struct AsgiHeaderView(
     var value: CAsgiSlice
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -356,6 +359,7 @@ struct AsgiExtensionView(
     var opaque_handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -378,6 +382,7 @@ struct AsgiScope(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var _view: CAsgiScopeHeaderView
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Handle is valid strictly while the enclosing Mojo invocation driver lives.
         pass
@@ -626,6 +631,7 @@ struct AsgiEvent(Movable, UnsafeAuditedCapture):
     var payload: AsgiBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -695,6 +701,7 @@ struct AsgiConnection(
     var _scope: AsgiScope
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -725,6 +732,7 @@ struct AsgiBoundAddress(Copyable, Movable, UnsafeAuditedCapture):
     var _port: UInt16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -761,6 +769,7 @@ struct AsgiHost(Copyable, Movable, UnsafeAuditedCapture):
     var _addr: AsgiBoundAddress
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

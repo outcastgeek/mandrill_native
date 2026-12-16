@@ -165,6 +165,7 @@ struct StoredValue(Movable, UnsafeAuditedCapture):
     var expires_at: Optional[UtcMillis]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
         require_owned_capture[UtcMillis]()
@@ -184,6 +185,7 @@ struct StoreEntry(Movable, UnsafeAuditedCapture):
     var revision: StoreRevision
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[StoredValue]()
         require_owned_capture[StoreRevision]()
@@ -221,6 +223,7 @@ struct StoreRead(Movable, UnsafeAuditedCapture):
     var entry: Optional[StoreEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[StoreEntry]()
 
@@ -297,6 +300,7 @@ struct CompareExchange(Copyable, Movable, UnsafeAuditedCapture):
         return Self(value=Self.Case(_Conflict(actual)))
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[StoreRevision]()
 
@@ -317,6 +321,7 @@ struct StoreRequest(Movable, UnsafeAuditedCapture):
     var output: Optional[PreparedMemory]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
         require_owned_capture[StoredValue]()
@@ -380,6 +385,7 @@ struct CompareExchangeRequest(Movable, UnsafeAuditedCapture):
         return self.key^, self.expected.copy(), self.replacement^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
         require_owned_capture[StoreRevision]()
@@ -397,6 +403,7 @@ struct BatchReadItem[B: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         return self.key^, self.result^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
         require_owned_capture[Outcome[StoreRead, Self.B]]()
@@ -422,6 +429,7 @@ struct StoreResponse[B: Movable & Deinitable = StoreError](
     var batch: Optional[PreparedValues[BatchReadItem[Self.B]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[StoreRead]()
         require_owned_capture[StoreEntry]()

@@ -55,6 +55,7 @@ struct TweenSpec(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var under_anchor: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

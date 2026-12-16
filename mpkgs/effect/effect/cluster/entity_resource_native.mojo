@@ -42,6 +42,7 @@ struct _EntityFuture[F: NativeEntityPlanBodyFactory](
     var owner: ClusterOwner
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 
@@ -84,6 +85,7 @@ struct _NativePlan[F: NativeEntityPlanBodyFactory](
     var construction: EffectConstruction[Self.F.Error, Self.F.Environment]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 

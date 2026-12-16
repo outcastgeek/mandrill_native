@@ -38,6 +38,7 @@ struct PubSubSubscriptionMemory[T: Movable & Deinitable](
     var links: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -125,6 +126,7 @@ struct PubSubSubscriptionStorage[T: Movable & Deinitable](
     var hub: PreparedPubSub[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

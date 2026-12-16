@@ -35,6 +35,7 @@ struct MemoryBudgetBlueprint[
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -159,6 +160,7 @@ struct SegmentDecl[Tag: AnyType, Bytes: Int](
     comptime ByteCap = Self.Bytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -185,6 +187,7 @@ struct ProgramBudgetProof[
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

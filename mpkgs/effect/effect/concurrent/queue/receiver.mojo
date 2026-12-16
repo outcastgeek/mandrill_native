@@ -61,6 +61,7 @@ struct PreparedQueueReceiver[T: Movable & Deinitable](
     var _terminal: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[PreparedQueueTake[Self.T]]()

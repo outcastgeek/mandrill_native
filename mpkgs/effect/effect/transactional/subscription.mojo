@@ -134,6 +134,7 @@ struct TxSubscription[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_owner: SharedSlot[_Cursor[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -258,6 +259,7 @@ struct _Next[T: Movable & Deinitable](PendingOperation, UnsafeAuditedCapture):
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -457,6 +459,7 @@ struct TxSubscriptionRef[T: Movable & Deinitable](
     var _unsafe_cell: TxRef[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 

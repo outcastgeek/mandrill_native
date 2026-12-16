@@ -187,6 +187,7 @@ struct EventEnvelope(Movable, UnsafeAuditedCapture):
     var occurred_at: UtcMillis
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EventJournalId]()
         require_owned_capture[AggregateId]()
@@ -316,6 +317,7 @@ struct AppendDecision(Movable, UnsafeAuditedCapture):
         return Self(_StaleDecision(actual))
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalEntry]()
 
@@ -351,6 +353,7 @@ struct EventInspection(Movable, UnsafeAuditedCapture):
         return Self(_DecisionTag[3]())
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalEntry]()
 

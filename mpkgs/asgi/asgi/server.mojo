@@ -47,6 +47,7 @@ struct _UseHostCapture[
     var native_error: def(AsgiError) thin -> Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -123,6 +124,7 @@ struct AsgiServer[
     var fast_sync_addr: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()

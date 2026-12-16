@@ -40,6 +40,7 @@ struct _Target[
     var published: Atomic[Int64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             BoxedCodec[Self.A, Self.Encoded, Self.D, Self.R]
@@ -57,6 +58,7 @@ struct _Owner[
     var owner: Variant[SharedSlot[Self.Target], WeakSlot[Self.Target]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Target]()
 
@@ -101,6 +103,7 @@ struct _Forward[C: RawCodec](RawCodec, UnsafeAuditedCapture):
     var default: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[

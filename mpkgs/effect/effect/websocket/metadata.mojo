@@ -46,6 +46,7 @@ struct _ProtocolCell(Movable, UnsafeAuditedCapture):
     var used: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -109,6 +110,7 @@ struct WebSocketMetadataMemory(Movable, UnsafeAuditedCapture):
     var descriptions: SlotPool[PreparedValues[UInt8]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -263,6 +265,7 @@ struct WebSocketTextStorage(Movable, UnsafeAuditedCapture):
     var slot: Optional[PoolLease[PreparedValues[UInt8]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -293,6 +296,7 @@ struct WebSocketMetadataText(Movable, Sized, UnsafeAuditedCapture, Writable):
         self.slot = slot^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -377,6 +381,7 @@ struct WebSocketProtocols(Iterable, Movable, Sized, UnsafeAuditedCapture):
         self.slot = slot^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -451,6 +456,7 @@ struct WebSocketProtocol(Movable, UnsafeAuditedCapture):
     var index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -57,6 +57,7 @@ struct MemoryWorkflowEngine[K: EncodedValue, B: EncodedValue](
         self._state = unsafe_state^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_State[Self.K, Self.B]]()
 

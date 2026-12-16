@@ -28,6 +28,7 @@ struct QueryState[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var seen_revision: Optional[UInt64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 

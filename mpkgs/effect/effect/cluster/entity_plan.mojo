@@ -64,6 +64,7 @@ struct EntityPlanContext[E: Movable & Deinitable, R: HasMemory & Deinitable](
     var _owner: ClusterOwner
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[GraphFutureContext[Self.E, Self.R]]()
         require_owned_capture[ClusterOwner]()

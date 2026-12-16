@@ -32,6 +32,7 @@ struct PubSubShutdownMemory[T: Movable & Deinitable](
     var rows: SlotPool[_BoundShutdownRow[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_BoundShutdownRow[Self.T]]()
 
@@ -82,6 +83,7 @@ struct PubSubShutdownStorage[T: Movable & Deinitable](
     var rows: SlotPool[_BoundShutdownRow[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedPubSub[Self.T]]()
         require_owned_capture[_BoundShutdownRow[Self.T]]()

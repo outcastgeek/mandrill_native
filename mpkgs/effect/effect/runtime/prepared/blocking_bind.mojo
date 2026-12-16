@@ -88,6 +88,7 @@ struct PreparedBlockingBind[
     var factory_capture: Self.F
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.L.Error == Self.E

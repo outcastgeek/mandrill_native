@@ -81,6 +81,7 @@ struct _HttpEchoOp[
     var pending_more_body: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -251,6 +252,7 @@ struct _HttpEchoCapture[
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -346,6 +348,7 @@ struct _WsEchoOp[
     var pending_is_text: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -501,6 +504,7 @@ struct _WsEchoCapture[
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -581,6 +585,7 @@ struct _ReadHttpBodyBoundedOp[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
         require_owned_capture[EncodingBytes]()
@@ -712,6 +717,7 @@ struct _ReadHttpBodyCapture(Movable, UnsafeAuditedCapture):
     var control_memory: Optional[PreparedMemory]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

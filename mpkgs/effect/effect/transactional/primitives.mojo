@@ -63,6 +63,7 @@ struct TxSemaphore(Movable, UnsafeAuditedCapture):
     var _unsafe_cell: TxRef[UInt]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # The only payload is an immutable unsigned permit count.
 
@@ -214,6 +215,7 @@ struct _DeferredValue[T: Movable & Deinitable](
     var completed: Optional[PreparedTxValue[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -227,6 +229,7 @@ struct TxDeferred[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_cell: TxRef[_DeferredValue[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 

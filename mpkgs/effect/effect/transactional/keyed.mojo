@@ -30,6 +30,7 @@ struct _Entry[K: Movable & Deinitable, V: Movable & Deinitable](
     var value: PreparedTxValue[Self.V]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.K]()
         require_tx_value[Self.V]()
@@ -54,6 +55,7 @@ struct TxHashMap[
         return Self.prepare(domain, domain._unsafe_values)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.K]()
         require_tx_value[Self.V]()
@@ -268,6 +270,7 @@ struct TxHashSet[T: Movable & Deinitable & Equatable & Hashable](
         return Self.prepare(domain, domain._unsafe_values)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -377,6 +380,7 @@ struct TxPriorityQueue[
         )
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.K]()
         require_tx_value[Self.V]()

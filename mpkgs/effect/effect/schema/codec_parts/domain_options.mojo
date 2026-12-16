@@ -35,6 +35,7 @@ struct _Plan[C: DomainCodecProtocol, R: HasMemory](
     var construction: EffectConstruction[Self.C.Error, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 
@@ -102,6 +103,7 @@ struct DomainOptionalCodec[C: DomainCodecProtocol](
     var metadata: SchemaAst
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 
@@ -184,6 +186,7 @@ struct _NullableDecode[C: DomainCodecProtocol, P: def(C.Encoded) -> Bool](
     var construction: EffectConstruction[Self.C.Error, Self.C.DecodeEnv]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.P]()
@@ -198,6 +201,7 @@ struct _NullableEncode[C: DomainCodecProtocol, N: def() -> C.Encoded](
     var construction: EffectConstruction[Self.C.Error, Self.C.EncodeEnv]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.N]()
@@ -257,6 +261,7 @@ struct DomainNullableCodec[
     var metadata: SchemaAst
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.P]()

@@ -76,6 +76,7 @@ from ..core.capture import require_owned_capture, UnsafeAuditedCapture
 
 struct PubSubError(Copyable, Movable, UnsafeAuditedCapture, Writable):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -226,6 +227,7 @@ struct PayloadView[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     """Immutable view retaining its actual unique payload cell across owners."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -253,6 +255,7 @@ struct SubscriptionEvent[T: Movable & Deinitable](
     Movable, UnsafeAuditedCapture
 ):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -286,6 +289,7 @@ struct SubscriptionEvent[T: Movable & Deinitable](
 
 struct _Subscriber[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -323,6 +327,7 @@ struct _Subscriber[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 @fieldwise_init
 struct _Registry[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -334,6 +339,7 @@ struct _Registry[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
 struct _RegistryOwner[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -370,6 +376,7 @@ comptime _PreparedShutdownRow[T: Movable & Deinitable] = _ShutdownRow[
 
 struct _Hub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -575,6 +582,7 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     """Bounded Backpressure hub with caller-selected physical inventories."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -1440,6 +1448,7 @@ struct PreparedSubscription[T: Movable & Deinitable](
     Movable, UnsafeAuditedCapture
 ):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -1574,6 +1583,7 @@ struct PreparedSubscriptionTake[T: Movable & Deinitable](
         )
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: hub/subscriber and delivery owners retain each private
         # link until unlink/retirement; application T still requires evidence.
@@ -1737,6 +1747,7 @@ struct PreparedPublication[T: Movable & Deinitable](
     var _unsafe_registration: Optional[NotificationRegistration]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -1812,6 +1823,7 @@ struct _Delivery[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var notification: Optional[Notification]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -1845,6 +1857,7 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var deliveries: PreparedValues[_Delivery[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -2309,6 +2322,7 @@ struct PreparedPublish[T: Movable & Deinitable](
     var _rejected: Optional[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

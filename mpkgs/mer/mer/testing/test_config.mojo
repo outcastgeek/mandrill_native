@@ -75,6 +75,7 @@ struct MerTestFailurePolicy[DomainE: Movable & Deinitable = NoneType](
     comptime E = MerError[Self.DomainE]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.DomainE]()
 
@@ -214,6 +215,7 @@ struct MerTestHarness[
     var memory: MerDummyMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         MerUrlDispatcher.audit_capture()

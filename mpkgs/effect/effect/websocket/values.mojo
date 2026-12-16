@@ -18,6 +18,7 @@ struct WebSocketNativeBytes(Movable, Sized, UnsafeAuditedCapture):
     var _arm: Variant[List[UInt8], String]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Variant[List[UInt8], String]]()
 
@@ -63,6 +64,7 @@ struct _RegionalBytes(Movable, UnsafeAuditedCapture):
     var owner: SharedSlot[PreparedValues[UInt8]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[PreparedValues[UInt8]]]()
 
@@ -89,6 +91,7 @@ struct WebSocketBytes(Movable, Sized, UnsafeAuditedCapture):
     var _arm: _ByteOwner
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ByteOwner]()
 
@@ -239,6 +242,7 @@ struct WebSocketText(Movable, Sized, UnsafeAuditedCapture, Writable):
     var _arm: Variant[String, SharedSlot[String], WebSocketBytes, RegionalText]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             Variant[String, SharedSlot[String], WebSocketBytes, RegionalText]
@@ -383,6 +387,7 @@ struct WebSocketMessage(Movable, Sized, UnsafeAuditedCapture):
     var _arm: Variant[WebSocketText, WebSocketBytes]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WebSocketText]()
         require_owned_capture[WebSocketBytes]()
@@ -423,6 +428,7 @@ struct WebSocketCloseInfo(Movable, UnsafeAuditedCapture):
     var description: Optional[WebSocketMetadataText]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -437,6 +443,7 @@ struct WebSocketReceive(Movable, UnsafeAuditedCapture):
     var _arm: Variant[WebSocketMessage, WebSocketCloseInfo]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -502,6 +509,7 @@ struct WebSocketDataFrame(Movable, UnsafeAuditedCapture):
     var end: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -515,6 +523,7 @@ struct WebSocketFrame(Movable, UnsafeAuditedCapture):
     var _arm: Variant[WebSocketDataFrame, WebSocketCloseInfo]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -569,6 +578,7 @@ struct WebSocketConnectOptions(Movable, UnsafeAuditedCapture):
     var limits: WebSocketLimits
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -586,6 +596,7 @@ struct MessageBuffer(Movable, UnsafeAuditedCapture):
     var _cell: Optional[PoolLease[PreparedValues[UInt8]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

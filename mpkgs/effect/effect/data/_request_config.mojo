@@ -15,6 +15,7 @@ struct _PreparedConfiguration[
     ) thin -> RequestResolverError[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedResolverIndex[Self.Q, Self.A, Self.E]]()
 

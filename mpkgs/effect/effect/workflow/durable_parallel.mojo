@@ -103,6 +103,7 @@ struct _Mode[
         return Self.plain(self.arm[_Plain[Self.EE, Self.B, Self.T]].map)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # A checked scalar retry policy and thin function addresses carry no
         # environment or application-value borrow in either closed arm.
@@ -129,6 +130,7 @@ struct _Map[
     var construction: EffectConstruction[Self.T, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WorkflowActivityId]()
         require_owned_capture[EffectConstruction[Self.T, Self.R]]()
@@ -276,6 +278,7 @@ struct _State[
         return self.output^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             PreparedValues[
@@ -483,6 +486,7 @@ struct _Plan[
     var mode: _Mode[Self.R.Engine.Error, Self.B, Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             PreparedValues[

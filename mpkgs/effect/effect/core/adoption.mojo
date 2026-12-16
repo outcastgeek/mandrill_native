@@ -23,6 +23,7 @@ struct _AdoptionRecipe[
     var capture: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -46,6 +47,7 @@ struct _AdoptAcquired[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the canonical pending node retains its source recipe and
         # borrowed run environment until this child cursor has retired. The

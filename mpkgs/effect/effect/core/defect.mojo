@@ -712,6 +712,7 @@ struct _DiagnosticData(Movable, UnsafeAuditedCapture, Writer):
     var utf8: Optional[Utf8Diagnostic]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # The only payload is owned byte backing and its initialized length.
 
@@ -877,6 +878,7 @@ struct Defect(Equatable, Movable, UnsafeAuditedCapture, Writable):
     var _unsafe_cause: _Cause
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Every erased variant contains only fixed facts or owned immutable
         # text. No application payload or external borrow is erased.
@@ -1393,6 +1395,7 @@ struct PreparedPanicPool(Movable, UnsafeAuditedCapture):
     var _unsafe_registry: SharedSlot[_DiagnosticRegistry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Fixed owning cells and immutable metadata, no user captures.
 
@@ -1587,6 +1590,7 @@ struct PreparedPanicReservation(Movable, UnsafeAuditedCapture):
     var _overflow: PanicMessageOverflow
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1648,6 +1652,7 @@ struct PreparedUtf8DiagnosticPool(Movable, UnsafeAuditedCapture):
     var _unsafe_pool: PreparedPanicPool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PreparedPanicPool.audit_capture()
 
@@ -1704,6 +1709,7 @@ struct PreparedUtf8DiagnosticReservation(Movable, UnsafeAuditedCapture):
     var _unsafe_cell: PoolLease[_DiagnosticData]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

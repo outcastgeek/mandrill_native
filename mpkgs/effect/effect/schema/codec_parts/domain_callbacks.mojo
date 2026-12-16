@@ -22,6 +22,7 @@ struct _Callbacks[
     var validate: Self.Validate
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Decode]()
         require_owned_capture[Self.Encode]()

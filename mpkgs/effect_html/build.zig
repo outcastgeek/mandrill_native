@@ -6,11 +6,6 @@ const native_build = @import("native_build");
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const mojo = b.option([]const u8, "mojo", "Mojo compiler executable") orelse "mojo";
-    const use_dist_package = b.option(
-        bool,
-        "use-dist-package",
-        "Reuse precompiled ../../dist/mojo/effect_html.mojoc instead of double-precompiling locally",
-    ) orelse false;
     const asgi_archive = b.option(
         []const u8,
         "asgi-archive",
@@ -18,41 +13,11 @@ pub fn build(b: *std.Build) void {
     );
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
-    const mojo_threads = native_build.mojo.resolveMojoThreads(b, "1");
+    const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
     const dist_mojo_dir = absolutePath(b, "../../dist/mojo");
     const effect_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect.mojoc"));
     const asgi_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/asgi.mojoc"));
-
-    // -----------------------------------------------------------------------
-    // 1. Precompile portable `effect_html.mojoc` against dist/mojo/{effect,asgi}.mojoc
-    // -----------------------------------------------------------------------
-    const pkg_step = b.step("package", "Precompile portable zig-out/mojo/effect_html.mojoc");
-    const precompile = b.addSystemCommand(&.{
-        mojo,
-        "precompile",
-        "-I",
-        dist_mojo_dir,
-    });
-    precompile.setCwd(b.path("."));
-    precompile.addDirectoryArg(b.path("effect_html"));
-    native_build.mojo.trackMojoDir(b, precompile, "effect_html", .{});
-    precompile.addFileInput(effect_mojoc);
-    precompile.addFileInput(asgi_mojoc);
-    precompile.addArg("-o");
-    const local_pkg_file = precompile.addOutputFileArg("effect_html.mojoc");
-    const install_pkg = b.addInstallFile(local_pkg_file, "mojo/effect_html.mojoc");
-    pkg_step.dependOn(&install_pkg.step);
-
-    const pkg_file: std.Build.LazyPath = if (use_dist_package)
-        b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_html.mojoc"))
-    else
-        local_pkg_file;
-
-    const pkg_inc_dir: ?std.Build.LazyPath = if (use_dist_package) null else blk: {
-        const pkg_dir_wf = b.addWriteFiles();
-        _ = pkg_dir_wf.addCopyFile(local_pkg_file, "effect_html.mojoc");
-        break :blk pkg_dir_wf.getDirectory();
-    };
+    const pkg_file = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_html.mojoc"));
 
     // Tracked ASGI Rust archive via shared workspace Cargo cache (never uncached Dir.accessAbsolute!).
     const asgi_archive_lp: std.Build.LazyPath = if (asgi_archive) |explicit|
@@ -82,7 +47,6 @@ pub fn build(b: *std.Build) void {
         effect_mojoc,
         asgi_mojoc,
         pkg_file,
-        pkg_inc_dir,
         asgi_archive_lp,
     ) catch |err| @panic(@errorName(err));
 }
@@ -97,7 +61,6 @@ fn addChecks(
     effect_mojoc: std.Build.LazyPath,
     asgi_mojoc: std.Build.LazyPath,
     pkg_file: std.Build.LazyPath,
-    pkg_inc_dir: ?std.Build.LazyPath,
     asgi_archive_lp: std.Build.LazyPath,
 ) !void {
     const sources = b.step("check-sources", "Compile positive effect_html test sources to cached objects");
@@ -120,13 +83,12 @@ fn addChecks(
         const path = b.fmt("tests/{s}", .{entry.path});
 
         if (std.mem.indexOf(u8, path, "/negative/") != null) {
-            const lazy_incs: []const std.Build.LazyPath = if (pkg_inc_dir) |inc| &.{inc} else &.{};
             const neg = native_build.mojo.addNegativeCompileTest(
                 b,
                 mojo,
                 path,
                 &.{dist_mojo_dir},
-                lazy_incs,
+                &.{},
                 &.{ pkg_file, effect_mojoc, asgi_mojoc },
             );
             negatives.dependOn(&neg.step);
@@ -144,10 +106,6 @@ fn addChecks(
             "--emit",
             "object",
         });
-        if (pkg_inc_dir) |inc| {
-            command.addArg("-I");
-            command.addDirectoryArg(inc);
-        }
         command.addArgs(&.{ "-I", dist_mojo_dir });
         command.setCwd(b.path("."));
         command.addFileInput(pkg_file);

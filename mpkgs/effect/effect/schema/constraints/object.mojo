@@ -88,6 +88,7 @@ struct ObjectConstraintsCodec[
     var writing: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Item]()
         require_owned_capture[Self.P]()

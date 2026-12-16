@@ -150,6 +150,7 @@ struct PersistenceError[B: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._case = value^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[SchemaIssue]()

@@ -28,6 +28,7 @@ struct _ShutdownRow[S: Movable & Deinitable, V: Movable & Deinitable](
     var retired: PreparedValues[Self.V]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.V]()

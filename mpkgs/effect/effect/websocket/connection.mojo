@@ -87,6 +87,7 @@ struct _Inner[S: WebSocket](Movable, UnsafeAuditedCapture):
     var gate: BlockingSpinLock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.S.Dispose]()
@@ -101,6 +102,7 @@ struct _SendCapture[S: WebSocket](Movable, UnsafeAuditedCapture):
     var message: WebSocketMessage
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -120,6 +122,7 @@ struct _Send[S: WebSocket](PendingOperation, UnsafeAuditedCapture):
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.S.Send]()
@@ -300,6 +303,7 @@ struct _ReceiveCapture[S: WebSocket](Movable, UnsafeAuditedCapture):
     var owner: SharedSlot[_Inner[Self.S]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -320,6 +324,7 @@ struct _Receive[S: WebSocket](PendingOperation, UnsafeAuditedCapture):
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.S.Receive]()
@@ -563,6 +568,7 @@ struct WebSocketConnection[S: WebSocket](Movable, UnsafeAuditedCapture):
     var _inner: SharedSlot[_Inner[Self.S]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 

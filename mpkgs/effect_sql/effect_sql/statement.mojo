@@ -112,6 +112,7 @@ struct StaticIdentifier[Name: StaticString](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -147,6 +148,7 @@ struct StaticCol[Name: StaticString](
     comptime ColName = Self.Name
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -168,6 +170,7 @@ struct SqlParamValue(Copyable, Movable, UnsafeAuditedCapture):
     var blob_val: List[UInt8]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -265,6 +268,7 @@ struct OneShotStatement(Movable, UnsafeAuditedCapture):
     var _params: List[SqlParamValue]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -315,6 +319,7 @@ struct SqlPredicate(Movable, UnsafeAuditedCapture):
     var _params: List[SqlParamValue]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -398,6 +403,7 @@ struct StatementBuilder(Movable, UnsafeAuditedCapture):
     var _params: List[SqlParamValue]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -495,6 +501,7 @@ struct StaticInsert[Table: StaticString, Cols: __TupleLike](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -540,6 +547,7 @@ struct StaticUpdate[Table: StaticString, Cols: __TupleLike](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -581,6 +589,7 @@ struct SqlBatch(Movable, UnsafeAuditedCapture):
     var _statements: List[OneShotStatement]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

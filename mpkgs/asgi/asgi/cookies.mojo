@@ -36,6 +36,7 @@ struct SameSite(
     var code: UInt8
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -73,6 +74,7 @@ struct CookieSpec(Copyable, Movable, UnsafeAuditedCapture):
     var is_deletion: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

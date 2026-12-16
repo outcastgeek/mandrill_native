@@ -79,6 +79,7 @@ struct AtomRegistryError(Movable, UnsafeAuditedCapture, Writable):
     comptime Disposed = 10
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Closed owned identity and publication metadata.
 

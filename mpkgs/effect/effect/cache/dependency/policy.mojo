@@ -21,6 +21,7 @@ struct DependencyEqual[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _arm: Variant[def(Self.T, Self.T) thin -> Bool, _Equality[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -87,6 +88,7 @@ struct DependencyFailurePolicy[E: Movable & Deinitable](
     var _arm: Variant[def(Self.E) thin -> Bool, _FailurePolicy[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -193,6 +195,7 @@ struct DependencyCachePolicy[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.D]()
@@ -263,6 +266,7 @@ struct DependencyCacheCoalescingPolicy[
     var dependency_equal: DependencyEqual[Self.D]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.D]()
@@ -335,6 +339,7 @@ struct PreparedDependencyPolicy[
     var dependency_equal: DependencyEqual[Self.D]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.D]()

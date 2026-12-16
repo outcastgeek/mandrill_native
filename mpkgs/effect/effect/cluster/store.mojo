@@ -145,6 +145,7 @@ struct PreparedClusterStore[
         self._state = unsafe_state^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: prepare installs the complete locked state and counted owner.
         require_owned_capture[Self.K]()

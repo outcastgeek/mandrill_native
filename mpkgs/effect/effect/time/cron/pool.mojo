@@ -30,6 +30,7 @@ struct PreparedOccurrenceBatch(Movable, Sized, UnsafeAuditedCapture):
     var _lease: PoolLease[PreparedValues[CalendarOccurrence]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PoolLease[PreparedValues[CalendarOccurrence]]]()
 
@@ -62,6 +63,7 @@ struct PreparedOccurrencePool(Movable, UnsafeAuditedCapture):
     var _slots: SlotPool[PreparedValues[CalendarOccurrence]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SlotPool[PreparedValues[CalendarOccurrence]]]()
 

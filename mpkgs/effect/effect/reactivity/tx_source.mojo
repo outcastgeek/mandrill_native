@@ -46,6 +46,7 @@ struct _Cursor[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var state: SharedSlot[_State[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.A]()
 
@@ -141,6 +142,7 @@ struct _Reader[A: Movable & Deinitable, R: HasMemory](
     var cursor: ResourceValue[_Cursor[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.A]()
 
@@ -184,6 +186,7 @@ struct _Read[A: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[TxSubscriptionError, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.A]()
 
@@ -241,6 +244,7 @@ struct _Admission[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var state: Optional[Reservation[_State[Self.A]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.A]()
 
@@ -280,6 +284,7 @@ struct _Factory[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var cleanup: PreparedCleanupConfig[TxSubscriptionError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.A]()
 
@@ -339,6 +344,7 @@ struct TxSubscriptionSource[A: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[TxSubscriptionError, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.A]()
 

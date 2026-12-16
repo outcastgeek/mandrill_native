@@ -11,6 +11,7 @@ struct PubSubValue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _arm: Variant[SharedSlot[Self.T], PreparedPayloadView[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[Self.T]]()
         require_owned_capture[PreparedPayloadView[Self.T]]()

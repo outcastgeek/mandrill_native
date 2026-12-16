@@ -39,6 +39,7 @@ struct _Directions[
     var encode: Self.Encode
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Decode]()
         require_owned_capture[Self.Encode]()

@@ -18,6 +18,7 @@ struct IterablePull[
     var _next: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -110,6 +111,7 @@ struct PreparedIterator[T: Movable & Deinitable](
     var _values: PreparedValues[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[PreparedValues[Self.T]]()
@@ -130,6 +132,7 @@ struct IteratorPull[Iterator: OwnedStreamIterator, E: Movable & Deinitable](
     var _iterator: Optional[Self.Iterator]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Iterator]()
         require_owned_capture[Self.Item]()

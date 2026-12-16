@@ -120,6 +120,7 @@ struct StoredWorkflowHandle[K: WorkflowStoredValue](
     var version: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -178,6 +179,7 @@ struct EncodedWorkflowOutcome[B: WorkflowStoredValue](
     var payload: Self.B
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
 
@@ -317,6 +319,7 @@ struct StoredWorkflowWakeReason[K: WorkflowStoredValue](
     Movable, UnsafeAuditedCapture
 ):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 

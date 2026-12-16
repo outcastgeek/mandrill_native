@@ -455,6 +455,7 @@ struct MerFastSyncRouter[
     comptime FastSyncRouteCount: Int = count_fast_sync_routes[Self.Cfg]()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -23,6 +23,7 @@ struct FutureCancellationForwarding(Movable, UnsafeAuditedCapture):
     var _token: Optional[CancellationForwardRegistration]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_RunWake]()
         require_owned_capture[_WakeForwardRegistration]()
@@ -76,6 +77,7 @@ struct FutureCancellation(Movable, UnsafeAuditedCapture):
             self._request.close()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: counted wake/link owners contain no application borrows.
         pass

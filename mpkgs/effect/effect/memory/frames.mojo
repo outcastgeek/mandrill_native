@@ -49,6 +49,7 @@ struct RunFrames(HasMemory, Movable, UnsafeAuditedCapture):
         return Self(work^, cleanup^)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: both fields own checked physical regions, never payload views.
         pass

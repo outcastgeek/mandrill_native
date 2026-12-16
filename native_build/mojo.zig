@@ -101,10 +101,17 @@ pub const default_targets = [_]TargetSpec{
     .{ .name = "windows-x86_64", .group = "windows", .mojo_triple = "x86_64-pc-windows-gnu", .zig_triple = "x86_64-windows-gnu", .ext = ".exe", .runner = .{ .qemu = .{ .arch = "x86_64", .mode = "windows" } } },
 };
 
-pub fn configure(b: *std.Build, config: ProjectConfig) void {
+pub const default_mojo_threads: []const u8 = "4";
+
+pub const ConfiguredProject = struct {
+    pkgs: []const std.Build.LazyPath,
+};
+
+pub fn configure(b: *std.Build, config: ProjectConfig) ConfiguredProject {
     const app_filter = sharedStringOption(b, "app", "App name or 'all' (default: all)") orelse "all";
     const target_filter = sharedStringOption(b, "target-name", "Target name, group (macos/ios/linux/android/windows), or 'all' (default: all)") orelse "all";
     const target_accelerator = sharedStringOption(b, "target-accelerator", "Optional Mojo --target-accelerator value (e.g. 'none')");
+    const mojo_threads = resolveMojoThreads(b, default_mojo_threads);
 
     const lib_filter = sharedStringOption(b, "library", "Library name or 'all'") orelse "all";
     const pkgs_step = b.step("packages", "Precompile portable Mojo packages");
@@ -292,7 +299,7 @@ pub fn configure(b: *std.Build, config: ProjectConfig) void {
 
             // 1. Compile the project's main.mojo to an object file.
             const src_dir = b.path(app.src_dir);
-            const mojo_cmd = b.addSystemCommand(&.{ "mojo", "build" });
+            const mojo_cmd = b.addSystemCommand(&.{ "mojo", "build", "--num-threads", mojo_threads });
             if (target_accelerator) |accel| mojo_cmd.addArgs(&.{ "--target-accelerator", accel });
             mojo_cmd.addFileArg(src_dir.path(b, "main.mojo"));
             trackMojoSources(b, mojo_cmd, src_dir);
@@ -377,6 +384,7 @@ pub fn configure(b: *std.Build, config: ProjectConfig) void {
         b.getInstallStep().dependOn(&fail.step);
         run_qemu_step.dependOn(&fail.step);
     }
+    return .{ .pkgs = pkgs };
 }
 
 const NativeArtifacts = struct {
@@ -396,7 +404,8 @@ const NativeArtifacts = struct {
         if (self.object) |object| return object;
         const src_dir = b.path(lib.src_dir);
         const pkg_dir = src_dir.path(b, std.fs.path.basename(lib.src_dir));
-        const compile = b.addSystemCommand(&.{ "mojo", "build" });
+        const mojo_threads = resolveMojoThreads(b, default_mojo_threads);
+        const compile = b.addSystemCommand(&.{ "mojo", "build", "--num-threads", mojo_threads });
         if (target_accelerator) |accel| compile.addArgs(&.{ "--target-accelerator", accel });
         compile.addFileArg(src_dir.path(b, "native.mojo"));
         compile.addArg("-I");
@@ -496,7 +505,8 @@ const NativeArtifacts = struct {
         _ = self;
         const src_dir = b.path(lib.src_dir);
         const consumer_src = src_dir.path(b, lib.abi_consumer.?);
-        const compile = b.addSystemCommand(&.{ "mojo", "build", "--num-threads", "1", "-O1" });
+        const mojo_threads = resolveMojoThreads(b, default_mojo_threads);
+        const compile = b.addSystemCommand(&.{ "mojo", "build", "--num-threads", mojo_threads, "-O1" });
         if (target_accelerator) |accel| compile.addArgs(&.{ "--target-accelerator", accel });
         compile.addFileArg(consumer_src);
         if (lib.abi_header) |header| compile.addFileInput(src_dir.path(b, header));
@@ -743,7 +753,7 @@ fn openSourceDir(b: *std.Build, source: std.Build.LazyPath) !std.Io.Dir {
     return dir;
 }
 
-fn addPackageImport(command: *std.Build.Step.Run, pkg: std.Build.LazyPath) void {
+pub fn addPackageImport(command: *std.Build.Step.Run, pkg: std.Build.LazyPath) void {
     command.addArg("-I");
     command.addDirectoryArg(pkg.dirname());
     command.addFileInput(pkg);
@@ -835,17 +845,19 @@ pub fn addNegativeCompileTest(
     input_files: []const std.Build.LazyPath,
 ) *std.Build.Step.Run {
     const stem = std.fs.path.stem(src_path);
+    const mojo_threads = resolveMojoThreads(b, default_mojo_threads);
     const neg = b.addSystemCommand(&.{
         "sh",
         "-c",
-        "mojo_bin=\"$1\"; src=\"$2\"; stamp=\"$3\"; shift 3; " ++
+        "mojo_bin=\"$1\"; threads=\"$2\"; src=\"$3\"; stamp=\"$4\"; shift 4; " ++
             "tmp_obj=\"${stamp}.tmp.o\"; " ++
-            "\"$mojo_bin\" build --target-accelerator none --num-threads 1 -O0 --emit object \"$@\" \"$src\" -o \"$tmp_obj\" >/dev/null 2>&1; " ++
+            "\"$mojo_bin\" build --target-accelerator none --num-threads \"$threads\" -O0 --emit object \"$@\" \"$src\" -o \"$tmp_obj\" >/dev/null 2>&1; " ++
             "rc=$?; rm -f \"$tmp_obj\"; " ++
             "if [ $rc -eq 1 ]; then printf 'ok\\n' > \"$stamp\"; exit 0; fi; " ++
             "rm -f \"$stamp\"; echo \"NEGATIVE TEST EXPECTED EXIT 1 BUT GOT $rc: $src\"; exit 1",
         "_",
         mojo_exe,
+        mojo_threads,
     });
     neg.setCwd(b.path("."));
     neg.addFileArg(b.path(src_path));

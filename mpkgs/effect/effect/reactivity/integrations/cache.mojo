@@ -54,6 +54,7 @@ struct AtomCacheError[E: Movable & Deinitable, C: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[AtomError[Self.E]]()
         require_owned_capture[Self.C]()
@@ -124,6 +125,7 @@ struct AtomCache[
     var _refresh_gate: Semaphore
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
         require_owned_capture[Semaphore]()
@@ -224,6 +226,7 @@ struct _Refresh[
     var force: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[AtomCache[Self.A, Self.E, Self.R]]()
 
@@ -236,6 +239,7 @@ struct _Timed[
     var now: UtcMillis
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Refresh[Self.A, Self.E, Self.R]]()
 
@@ -248,6 +252,7 @@ struct _Finished[
     var status: PayloadView[AsyncResult[Self.A, AtomError[Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[AtomCache[Self.A, Self.E, Self.R]]()
         require_owned_capture[

@@ -142,6 +142,7 @@ struct _MAXStartStorage[J: ParallelJob, E: Movable & Deinitable, width: Int](
     var callbacks: Array[Optional[_NativeCallbackStorage], Self.width]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.J]()
         require_owned_capture[Self.E]()
@@ -215,6 +216,7 @@ struct MAXCPUProvider[width: Int](Movable, UnsafeAuditedCapture):
         return MemoryLayout.of[_MAXProviderControl[Self.width]]()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: checked MAX contexts own refcounted native handles. Raw
         # upstream context construction is already an explicit unsafe boundary.
@@ -477,6 +479,7 @@ struct MAXParallelOperation[
     var _requested_interrupt: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: only internal batch pointers/context handles are opaque here;
         # retained admitted owners outlive callbacks and typed custody transfer.
@@ -1485,6 +1488,7 @@ struct _EffectRaceWitness(Movable, UnsafeAuditedCapture):
         self.right_protected = Atomic(Int64(0))
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1516,6 +1520,7 @@ struct _EffectExecutionContext(Movable, UnsafeAuditedCapture):
     var cancellation: Optional[Cancellation]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[TraceContext]()
@@ -1572,6 +1577,7 @@ struct _EffectForkResult[
     var race_index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Native task borrows only this stable owned record. All application
         # data is recursively checked; destructor waits before retiring it.
@@ -1625,6 +1631,7 @@ struct _EffectForkJob[
     var result: SharedSlot[_EffectForkResult[Self.A, Self.E, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_EffectForkResult[Self.A, Self.E, Self.R]]()
 
@@ -1706,6 +1713,7 @@ struct EffectFiberOperation[
     var _result: SharedSlot[_EffectForkResult[Self.A, Self.P.E, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.P.E]()
@@ -1848,6 +1856,7 @@ struct _EffectStartStorage[
     var execution: _EffectExecutionContext
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.P.E]()

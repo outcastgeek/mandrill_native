@@ -68,6 +68,7 @@ struct PreparedBlockingOperation[
         self.done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # MAX already audits application jobs/results/errors and owns its
         # admitted native callback metadata. No environment pointer is stored.

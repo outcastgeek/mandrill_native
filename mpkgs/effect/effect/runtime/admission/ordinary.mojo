@@ -25,6 +25,7 @@ struct ProviderAdmissionReservation(Movable, UnsafeAuditedCapture):
     var _drained: PreparedLatch
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Reservation[_AdmissionState]]()
         require_owned_capture[PreparedLatch]()
@@ -46,6 +47,7 @@ struct ProviderAdmission(Movable, UnsafeAuditedCapture):
     var _prepared: PreparedProviderAdmission
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedProviderAdmission]()
 

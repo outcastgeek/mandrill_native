@@ -50,6 +50,7 @@ struct _CacheClaim[
     var registration: Optional[CacheRegistration]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -160,6 +161,7 @@ struct _DefectOperation[
     var reason: Optional[Defect]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Value]()
         require_owned_capture[Self.Domain]()
@@ -202,6 +204,7 @@ struct _RetainedLoad[
     var owner: SharedSlot[Self.Load]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
 
@@ -220,6 +223,7 @@ struct _BorrowedLoad[
     var owner: SharedSlot[Self.Load]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
 
@@ -239,6 +243,7 @@ struct _OwnedLoad[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
 
@@ -275,6 +280,7 @@ struct _PreparedLoad[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
 
@@ -402,6 +408,7 @@ struct _MakeCapture[
     var active_limit: Optional[UInt]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -416,6 +423,7 @@ struct _RejectionState[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var reason: Optional[FailureReason[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         # The canonical invocation retains the paired scope/R through join.
@@ -447,6 +455,7 @@ struct _RejectionJoin[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _driver: Optional[Self.Driver]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.Driver]()
@@ -533,6 +542,7 @@ struct _Made[
         self._rejections = unsafe_rejections^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.Value]()

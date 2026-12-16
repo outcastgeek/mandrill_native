@@ -92,6 +92,7 @@ struct _RenderBytesCapture[Node: HtmlNode & UnsafeAuditedCapture](
     var max_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Node]()
 
@@ -142,6 +143,7 @@ struct _RenderEnvBytesCapture[C: Movable & Deinitable](
     var max_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 
@@ -274,6 +276,7 @@ struct HtmlStreamPlan(
     var max_tail_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -293,6 +296,7 @@ struct _StreamStepHeadCap[
     var tail_node: Self.TailNode
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.HeadNode]()
         require_owned_capture[Self.TailNode]()
@@ -346,6 +350,7 @@ struct _StreamStepSlotCap[
     var tail_node: Self.TailNode
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.TailNode]()
         require_owned_capture[Self.SlotVal]()
@@ -391,6 +396,7 @@ struct _StreamStepRenderSlotCap[
     var tail_node: Self.TailNode
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.TailNode]()
         require_owned_capture[Self.SlotCtx]()
@@ -430,6 +436,7 @@ struct _StreamStepTailCap[TailNode: HtmlNode & UnsafeAuditedCapture](
     var tail_node: Self.TailNode
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.TailNode]()
 

@@ -45,6 +45,7 @@ struct ACLHelper(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     """Exact Pyramid `ACLHelper` over child-to-root resource ACL lineages."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

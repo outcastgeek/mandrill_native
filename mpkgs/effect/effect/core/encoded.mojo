@@ -28,6 +28,7 @@ struct EncodedBytes(EncodedValue, UnsafeAuditedCapture):
         return self.storage^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the immutable owner retains its occupied prepared buffer cell.
         require_owned_capture[SharedPreparedBytes]()

@@ -555,6 +555,7 @@ struct MerResolvedPlan(Movable, UnsafeAuditedCapture):
     var cache_limits: Optional[CacheLimits]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerSegmentPlan.audit_capture()
         AsgiTokioConfig.audit_capture()
@@ -711,6 +712,7 @@ struct ServerLimits[
     var ws: Self.WsField
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

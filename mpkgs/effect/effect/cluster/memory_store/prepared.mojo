@@ -111,6 +111,7 @@ struct MemoryClusterMessageStore[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 

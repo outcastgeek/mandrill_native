@@ -171,6 +171,7 @@ struct MerRenderContext(
     var max_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

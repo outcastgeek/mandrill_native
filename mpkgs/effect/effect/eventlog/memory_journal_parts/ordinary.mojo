@@ -124,6 +124,7 @@ struct MemoryEventJournal(JournalCompaction, UnsafeAuditedCapture):
     var _retention: MemoryRetentionAuthority
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
         require_owned_capture[JournalEntry]()
@@ -398,6 +399,7 @@ struct MemoryJournalOperation(PendingOperation, UnsafeAuditedCapture):
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[MemoryEventJournal]()
         require_owned_capture[JournalRequest]()
@@ -502,6 +504,7 @@ struct MemoryCompactionOperation(PendingOperation, UnsafeAuditedCapture):
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[MemoryEventJournal]()
 

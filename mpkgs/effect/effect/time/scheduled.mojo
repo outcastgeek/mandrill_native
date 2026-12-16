@@ -74,6 +74,7 @@ struct _Capture[
     var retry_failure: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: recipe constructors validate captures before their erasure.
         require_owned_capture[Effect[Self.A, Self.E, Self.R]]()
@@ -121,6 +122,7 @@ struct _Iteration[
     var _stage: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the cursor borrows the retained recipe/R until retirement.
         # Validate every application payload hidden behind its owning headers.

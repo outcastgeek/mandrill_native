@@ -13,6 +13,7 @@ struct StoredDefect(Movable, UnsafeAuditedCapture):
     var _message: SharedSlot[EncodingBytes]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[EncodingBytes]]()
 
@@ -87,6 +88,7 @@ struct StoredPrimary[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _arm: Variant[_Succeeded, _Expected[Self.E], StoredDefect, _Interrupted]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -141,6 +143,7 @@ struct StoredCleanup[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _arm: Variant[_Expected[Self.E], StoredDefect, _Interrupted]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -191,6 +194,7 @@ struct StoredFinalization[E: Movable & Deinitable](
     var rest: PreparedValues[StoredCleanup[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -207,6 +211,7 @@ struct StoredOutcome[A: Movable & Deinitable, E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

@@ -59,6 +59,7 @@ struct _LiveHostState[
     var extensions: Optional[AsgiExtensions]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
         require_owned_capture[Self.R]()
@@ -97,6 +98,7 @@ struct _LiveHostLease[
     var _slot: SharedSlot[_LiveHostState[Self.Err, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
         require_owned_capture[Self.R]()
@@ -139,6 +141,7 @@ struct _HostStartCapture[
     var on_memory: def(MemoryError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
         require_owned_capture[Self.R]()
@@ -209,6 +212,7 @@ struct _HostStartOp[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
         require_owned_capture[Self.R]()
@@ -460,6 +464,7 @@ struct _HostDrainCapture[
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
         require_owned_capture[Self.R]()
@@ -488,6 +493,7 @@ struct _HostDrainOp[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
         require_owned_capture[Self.R]()
@@ -619,6 +625,7 @@ struct _WaitForCancelOp[Err: Movable & Deinitable](
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -658,6 +665,7 @@ struct _WaitForCancelOp[Err: Movable & Deinitable](
 @fieldwise_init
 struct _UnitCap(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

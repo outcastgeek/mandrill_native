@@ -84,6 +84,7 @@ struct PreparedRpcOperation[C: PreparedRpcPayloadCodec](
     var _codec: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 
@@ -179,6 +180,7 @@ struct PreparedRpcClientError[E: Movable & Deinitable, B: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.B]()
@@ -220,6 +222,7 @@ struct PreparedRpcClient[C: PreparedRpcPayloadCodec](
     var memory: PreparedRpcMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 
@@ -357,6 +360,7 @@ struct _Running[C: PreparedRpcPayloadCodec, T: PreparedRpcChannel](
         self.initial = initial^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.T.Operation.A == PreparedRpcExchange
@@ -601,6 +605,7 @@ struct _Pending[C: PreparedRpcPayloadCodec, T: PreparedRpcChannel](
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Running[Self.C, Self.T].audit_capture()
 

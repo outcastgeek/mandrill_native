@@ -125,6 +125,7 @@ struct _Modify[
     var loss_context: Optional[RunContext]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
         require_owned_capture[Self.B]()

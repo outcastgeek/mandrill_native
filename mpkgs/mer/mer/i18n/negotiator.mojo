@@ -299,6 +299,7 @@ struct DefaultLocaleNegotiator(LocaleNegotiator, Movable, UnsafeAuditedCapture):
     var _json_policy: Optional[I18nJsonPolicy]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         CultureSet.audit_capture()
         CatalogRuntime.audit_capture()
@@ -544,6 +545,7 @@ struct MatchdictLocaleNegotiator(
     var _catalog: Optional[CatalogRuntime]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         CultureSet.audit_capture()
         CatalogRuntime.audit_capture()
@@ -812,6 +814,7 @@ struct FixedLocaleNegotiator(
     var locale: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

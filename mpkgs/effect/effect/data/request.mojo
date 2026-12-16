@@ -34,6 +34,7 @@ struct Request[
     var _payload: Self.Q
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.A]()
@@ -79,6 +80,7 @@ struct RequestBatchInput[
     var _values: PreparedValues[Request[Self.Q, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Request[Self.Q, Self.A, Self.E].audit_capture()
 

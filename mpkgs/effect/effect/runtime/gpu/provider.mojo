@@ -38,6 +38,7 @@ struct _GPUState(Movable, UnsafeAuditedCapture):
     var submissions: Atomic[Int64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[BlockingSpinLock]()
         require_owned_capture[Bool]()
@@ -60,6 +61,7 @@ struct _DeviceClaim(Movable, UnsafeAuditedCapture):
     var _bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[SharedSlot[_GPUState]]]()
         require_owned_capture[Int]()
@@ -112,6 +114,7 @@ struct GPUProvider(Movable, UnsafeAuditedCapture):
     var _device_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the fixed stock MAX handle owns its upstream context; no
         # application reference is erased. All application metadata is audited.

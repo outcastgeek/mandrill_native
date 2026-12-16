@@ -23,6 +23,7 @@ struct MutationMemory[F: MutationMode](Movable, UnsafeAuditedCapture):
     var after_capacity: Optional[def(MemoryError) thin -> Self.F.AfterError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F.Error]()
         require_owned_capture[Self.F.AfterError]()

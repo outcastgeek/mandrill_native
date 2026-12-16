@@ -20,6 +20,7 @@ struct Durable[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         self._effect = unsafe_effect^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Effect[Self.A, Self.E, Self.R]]()
 
@@ -156,6 +157,7 @@ struct DurableContext[E: Movable & Deinitable, R: HasMemory](
         self._graph = unsafe_graph^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[GraphFutureContext[Self.E, Self.R]]()
 

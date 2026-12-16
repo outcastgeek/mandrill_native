@@ -30,6 +30,7 @@ struct AdmittedScheduledNative[
         self.done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.G.Value == Outcome[Self.B, Self.E]

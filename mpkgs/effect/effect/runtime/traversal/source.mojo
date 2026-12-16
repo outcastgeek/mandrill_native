@@ -46,6 +46,7 @@ struct _Programs[
     var _programs: SharedSlot[PreparedValues[Effect[Self.A, Self.E, Self.R]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -95,6 +96,7 @@ struct _Values[
     var _capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.C]()
@@ -137,6 +139,7 @@ struct _QueueCursor[It: EffectIterator](Movable, UnsafeAuditedCapture):
     var iterator: Optional[Self.It]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.It]()
         require_owned_capture[Self.It.Item]()
@@ -161,6 +164,7 @@ struct _Queue[
     var _capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.It]()
         require_owned_capture[Self.Ticket]()

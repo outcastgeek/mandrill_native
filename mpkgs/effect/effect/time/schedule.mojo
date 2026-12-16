@@ -218,6 +218,7 @@ struct Schedule(ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var _timing: Variant[_Recurs, _Spaced, _Exponential]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the closed counter sum contains only scalar duration/factor state.
         pass

@@ -74,6 +74,7 @@ struct _ThinFactory[
         pass
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -267,6 +268,7 @@ struct TransportFuture[
     var _state: SlotLease[Self.State]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.Factory.Input == Self.I

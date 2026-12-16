@@ -135,6 +135,7 @@ struct _State[N: Int](Movable, UnsafeAuditedCapture):
     var rejected_control: Atomic[UInt64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Fixed arrays and stock atomic/lock state own no borrowed payloads.
         pass
@@ -237,6 +238,7 @@ struct Admission[N: Int](Movable, UnsafeAuditedCapture):
     var _state: SharedSlot[_State[Self.N]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -372,6 +374,7 @@ struct AdmissionBundle[N: Int](Movable, UnsafeAuditedCapture):
         self._control = unsafe_control^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -418,6 +421,7 @@ struct BackedAdmission[N: Int, A: Movable & Deinitable](
     var _bundle: AdmissionBundle[Self.N]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 

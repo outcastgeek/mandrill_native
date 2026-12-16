@@ -40,6 +40,7 @@ struct StreamBufferOptions(Equatable, ImplicitlyCopyable, UnsafeAuditedCapture):
     var pull_batch: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -68,6 +69,7 @@ struct _BufferQueue[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var producer_wake_1: Optional[_RunWake]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 
@@ -121,6 +123,7 @@ struct _OfferOp[Item: Movable & Deinitable, ErrorType: Movable & Deinitable](
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Item]()
         require_owned_capture[Self.ErrorType]()
@@ -195,6 +198,7 @@ struct _OfferCell[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var item: Optional[Self.A]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 
@@ -229,6 +233,7 @@ struct _ProducerState[
     var ended: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -413,6 +418,7 @@ struct _BufferedReaderState[
     var memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -461,6 +467,7 @@ struct _BufferedPullOp[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Item]()
         require_owned_capture[Self.ErrorType]()
@@ -704,6 +711,7 @@ struct _BufferedStreamReader[
     var state: SharedSlot[_BufferedReaderState[Self.A, Self.E, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -767,6 +775,7 @@ struct _BufferFactory[
     var options: StreamBufferOptions
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -783,6 +792,7 @@ struct _BufferAfterOpen[
     var options: StreamBufferOptions
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -799,6 +809,7 @@ struct _BufferWrapWithConstruction[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -940,6 +951,7 @@ struct _MergeFactory[
     var options: StreamBufferOptions
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -957,6 +969,7 @@ struct _MergeAfterLeft[
     var options: StreamBufferOptions
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -974,6 +987,7 @@ struct _MergeAfterRight[
     var options: StreamBufferOptions
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -992,6 +1006,7 @@ struct _MergeAfterLeftFork[
     var batch: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1009,6 +1024,7 @@ struct _MergeAfterRightFork[
     var batch: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

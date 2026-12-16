@@ -72,6 +72,7 @@ struct NativeTaskObserver[
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.Op.E == FailureReason[Self.E]
@@ -196,6 +197,7 @@ struct NativePoolTasks[
     var _root: SharedSlot[_NativePoolRoot[Self.ServiceR, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.ServiceR]()
         require_owned_capture[Self.E]()
@@ -526,6 +528,7 @@ struct _QueuedState[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -739,6 +742,7 @@ struct _QueuedChild[
     var state: Optional[SharedSlot[Self.State]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.State.audit_capture()
 

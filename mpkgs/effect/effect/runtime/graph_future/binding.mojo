@@ -34,6 +34,7 @@ struct _Request[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var on_memory: def(MemoryError) thin -> Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -204,6 +205,7 @@ struct Binding[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var _queued: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Request[Self.A, Self.E, Self.R].audit_capture()
 

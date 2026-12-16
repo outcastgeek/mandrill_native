@@ -91,6 +91,7 @@ struct _Sink(Movable, UnsafeAuditedCapture):
     var finish: def(SharedErasedLease) thin raises SchemaIssue
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The two thin functions are static exact-S dispatch, with no captured
         # context or borrowed span. Construction audits S before erasing its

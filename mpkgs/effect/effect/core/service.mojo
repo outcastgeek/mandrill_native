@@ -56,6 +56,7 @@ struct _ErasedProviderMap[P: Movable & Deinitable, E: Movable & Deinitable](
     ) thin -> Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Paired exclusively with an audited SharedSlot[M] at selection time.
         require_owned_capture[Self.P]()
@@ -160,6 +161,7 @@ struct _EffectOpFactory[
     var operation: Self.O
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.A]()
@@ -201,6 +203,7 @@ struct _SyncOpFactory[
     var on_error: Self.N
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.A]()
@@ -245,6 +248,7 @@ struct _MappedPendingOp[
     var mapper: _ErasedProviderMap[Self.P, Self.ErrorType]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Value]()
         require_owned_capture[Self.X]()
@@ -310,6 +314,7 @@ struct _FutureOpState[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             _MappedPendingOp[
@@ -335,6 +340,7 @@ struct _OnceFutureOp[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             _MappedPendingOp[
@@ -412,6 +418,7 @@ struct _FutureOpFactory[
     var on_error: Self.N
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.A]()
@@ -485,6 +492,7 @@ struct ServiceOperation[
     var _factory: Self.O
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.O.Service == Self.S
@@ -620,6 +628,7 @@ struct _ServiceResourceRelease[
     var env_slot: SharedSlot[_ReleaseEnvironment[NoneType, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.P]()
@@ -667,6 +676,7 @@ struct ServiceResource[
     var release: Self.D
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.T]()
@@ -796,6 +806,7 @@ struct ApplicationEffect[
     var program: Effect[Self.A, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.A]()
@@ -829,6 +840,7 @@ struct ServiceContext[
     var _cleanup: Optional[PreparedCleanupConfig[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.P]()
@@ -996,6 +1008,7 @@ struct _SelectCapture[
     var capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.P]()
@@ -1051,6 +1064,7 @@ struct _BodyRunInput[
     var capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.P]()

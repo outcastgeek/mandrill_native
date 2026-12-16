@@ -41,6 +41,7 @@ struct _State(Movable, UnsafeAuditedCapture):
     var storage: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Fixed stock gate and scalar policies; every queued defect owns its cause.
         require_owned_capture[Defect]()

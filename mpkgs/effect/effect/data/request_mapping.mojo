@@ -35,6 +35,7 @@ struct PreparedCompletion[A: Movable & Deinitable, E: Movable & Deinitable](
     var _retained: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

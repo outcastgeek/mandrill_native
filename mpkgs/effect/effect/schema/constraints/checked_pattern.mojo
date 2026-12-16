@@ -43,6 +43,7 @@ struct CheckedPattern(CheckedStringPattern, UnsafeAuditedCapture):
         self._prepared = unsafe_prepared^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SchemaText]()
         require_owned_capture[CompiledPattern]()

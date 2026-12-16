@@ -71,6 +71,7 @@ struct QueryOperations[A: Movable & Deinitable, E: Movable & Deinitable](
     var execution: PreparedScopedExecution[ReactiveQueryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -94,6 +95,7 @@ struct ReactiveQueryMemory[A: Movable & Deinitable, E: Movable & Deinitable](
     var operations: SharedSlot[QueryOperations[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

@@ -151,7 +151,7 @@ def compile_fixture(
     var output = run(
         "cd "
         + quote(directory)
-        + " && MODULAR_CRASH_REPORTING_ENABLED=0 mojo build --num-threads 1 -O1"
+        + " && MODULAR_CRASH_REPORTING_ENABLED=0 mojo build --num-threads 4 -O1"
         " --emit object -o consumer.o"
         + includes
         + " "

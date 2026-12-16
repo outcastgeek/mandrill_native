@@ -101,6 +101,7 @@ struct PreparedJsonArrayCodec[
     var inner: Self.Inner
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Inner.audit_capture()
 

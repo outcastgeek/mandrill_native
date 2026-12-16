@@ -76,6 +76,7 @@ struct PersistedRecordError(Movable, UnsafeAuditedCapture):
     var _arm: Variant[_Codec, _VersionMismatch]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SchemaIssue]()
 
@@ -152,6 +153,7 @@ struct Persistable[
     var memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.I]()
         require_owned_capture[Self.A]()

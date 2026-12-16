@@ -85,6 +85,7 @@ struct CachePolicy[K: Movable & Deinitable, E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.E]()
@@ -205,6 +206,7 @@ struct CacheTtl[A: Movable & Deinitable, E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -351,6 +353,7 @@ struct CacheAdmission[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _arm: Variant[NoneType, _BoundedAdmission[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

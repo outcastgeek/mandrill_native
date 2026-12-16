@@ -82,6 +82,7 @@ struct MerWebSocketSession[phase: Int = WS_CONNECTING](
     var _scope: AsgiScope
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         WsSessionHandle[Self.phase].audit_capture()
         AsgiScope.audit_capture()

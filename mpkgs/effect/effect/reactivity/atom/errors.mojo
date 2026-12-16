@@ -76,6 +76,7 @@ struct AtomError[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._arm = unsafe_arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Every case owns its payload; retained failures own a checked shared
         # indirection rather than borrowing the original evaluator's error.

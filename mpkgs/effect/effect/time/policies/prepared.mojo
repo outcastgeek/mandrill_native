@@ -79,6 +79,7 @@ struct _Data[
     var transition: Self.T
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.I]()
@@ -98,6 +99,7 @@ struct PreparedSchedule[
     var _data: SharedSlot[_Data[Self.S, Self.I, Self.O, Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Data[Self.S, Self.I, Self.O, Self.T]]()
 
@@ -249,6 +251,7 @@ struct PreparedScheduleSeries[
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Data[Self.S, Self.I, Self.O, Self.T]]()
         require_owned_capture[Self.X]()

@@ -23,6 +23,7 @@ struct _Call[S: Movable & Deinitable, C: Movable & Deinitable](
         self.claimed = Atomic(0)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.C]()

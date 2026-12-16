@@ -44,6 +44,7 @@ struct PreparedAtomOwner(Movable, UnsafeAuditedCapture):
     var _stamp: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -61,6 +62,7 @@ struct PreparedAtomEvaluation(Movable, UnsafeAuditedCapture):
     var _observed: PoolLease[PreparedValues[Observation]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -175,6 +177,7 @@ struct PreparedAtomRegistry(Movable, UnsafeAuditedCapture):
     var _identity_limit: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -36,6 +36,7 @@ struct _RpcName[Role: AnyType](
         self._text = unsafe_validated^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         TextIdentity[Self.Role].audit_capture()
 

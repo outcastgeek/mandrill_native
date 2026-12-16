@@ -217,6 +217,7 @@ struct IdentitySecurityPolicy[R: HasMemory & Deinitable](
     var cookie_max_age_secs: Optional[Int64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
         SameSite.audit_capture()

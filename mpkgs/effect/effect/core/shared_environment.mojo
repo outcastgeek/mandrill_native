@@ -26,6 +26,7 @@ struct _Environment[R: HasMemory & Deinitable](Movable, UnsafeAuditedCapture):
     var gate: Semaphore
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
 
@@ -39,6 +40,7 @@ struct SharedEnvironment[Inner: HasMemory & Deinitable](
     var _state: SharedSlot[_Environment[Self.Inner]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Inner]()
 
@@ -134,6 +136,7 @@ struct _Recipe[
     var target: EffectConstruction[Self.E, Self.Outer]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Inner]()
         require_owned_capture[Self.C]()
@@ -166,6 +169,7 @@ struct _Run[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Recipe]()
 

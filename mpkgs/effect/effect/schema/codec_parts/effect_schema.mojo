@@ -51,6 +51,7 @@ struct _Parse[C: HasSchemaAst](Movable, UnsafeAuditedCapture):
     var policy: ParsePolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 

@@ -324,6 +324,7 @@ struct CSqlParam(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var bytes: CMojoSlice
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -417,6 +418,7 @@ struct CSqlBatchStatement(
     var param_count: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -439,6 +441,7 @@ struct CSqlMigrationEntry(
     var down_sql: CMojoSlice
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

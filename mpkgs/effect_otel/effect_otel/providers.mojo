@@ -115,6 +115,7 @@ struct OtelPartitionUsage(
     var refusals: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -174,6 +175,7 @@ struct OtelMemoryReport(
     var active_control_frames: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -244,6 +246,7 @@ struct PreparedLifecycleReport(
     var shutdown_order: Array[UInt8, OTEL_ORDER_SLOTS]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -334,6 +337,7 @@ struct OtelInMemoryStats(
     var log_shutdown_called: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -410,6 +414,7 @@ struct OtelExportStats(
     var discarded_metric_batches: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -472,6 +477,7 @@ struct Propagation(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_OtelBridgeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -614,6 +620,7 @@ struct PreparedOwnedProviders(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_OtelBridgeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

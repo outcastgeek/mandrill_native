@@ -60,6 +60,7 @@ struct _Once[C: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self.value = value^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 
@@ -76,6 +77,7 @@ struct ClusterClient[
     var policy: RpcEnvelopePolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcOperation[Self.Q, Self.A, Self.E]]()
 
@@ -487,6 +489,7 @@ struct _Submit[
     var construction: Self.Construction
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.Client]()
@@ -533,6 +536,7 @@ struct _Poll[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             ClusterClient[Self.Q, Self.A, Self.E, Self.Backend]
@@ -546,6 +550,7 @@ struct _Acknowledge(Movable, UnsafeAuditedCapture):
     var observer: _ErasedIdentity
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ErasedIdentity]()
 
@@ -563,6 +568,7 @@ struct EntityProxy[
     var _client: SharedSlot[Self.Client]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Client]()
 

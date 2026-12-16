@@ -16,6 +16,7 @@ struct AtomRefMemory[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var execution: PreparedScopedExecution[AtomRefError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[SubscriptionRefMemory[Self.A]]()

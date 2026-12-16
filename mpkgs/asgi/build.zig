@@ -143,8 +143,8 @@ fn addConsumerChecks(
     const unit_bins = b.step("build-unit-tests", "Build runnable Mojo ASGI unit/policy/with_host test binaries");
     const gateway_bin = b.step("build-gateway", "Build runnable 512 MB ASGI gateway example binary");
     const mojo_exe = b.option([]const u8, "mojo", "Mojo compiler executable") orelse "mojo";
-    const test_threads = native_build.mojo.resolveMojoThreads(b, "1");
-    const gateway_threads = native_build.mojo.resolveMojoThreads(b, "4");
+    const test_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
+    const gateway_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
     const package_dir = absolutePath(b, "../../dist/mojo");
     const effect_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect.mojoc"));
     const asgi_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/asgi.mojoc"));

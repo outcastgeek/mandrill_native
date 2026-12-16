@@ -31,6 +31,7 @@ struct _IdleBorrow[T: Movable & Deinitable, E: Movable & Deinitable](
     var lazy: Optional[SharedSlot[_Entry[Self.T, Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -55,6 +56,7 @@ struct PreparedPoolSnapshot[T: Movable & Deinitable, E: Movable & Deinitable](
     var _entries: PreparedValues[_IdleBorrow[Self.T, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -213,6 +215,7 @@ struct _Inspection[
     var busy: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -295,6 +298,7 @@ struct PreparedPoolSnapshots[T: Movable & Deinitable, E: Movable & Deinitable](
     var _slots: SlotPool[PreparedPoolSnapshot[Self.T, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -376,6 +380,7 @@ struct _PooledInspection[
     var predicate: Self.Predicate
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -436,6 +441,7 @@ struct _OrdinaryInspection[
     var predicate: Self.Predicate
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()

@@ -25,6 +25,7 @@ struct _Call[C: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self.value = value^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: CAS admits one owner of the optional payload; all captures
         # remain retained by the graph until their invocation is complete.

@@ -37,6 +37,7 @@ struct PreparedSyncBind[
     var factory_capture: Self.F
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.L]()
         require_owned_capture[Self.F]()

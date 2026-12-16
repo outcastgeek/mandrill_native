@@ -186,6 +186,7 @@ struct _Variant[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var matches: def(Pointer[UInt8, MutUntrackedOrigin], Self.T) thin -> Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         # The matcher thunk and erased owner are paired from P below. The

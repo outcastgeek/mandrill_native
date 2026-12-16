@@ -59,6 +59,7 @@ struct SchemaReference(Movable, UnsafeAuditedCapture):
     var _controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the weak header has exact _AstNode provenance; no application
         # payload is hidden in this closed representation. Name is an owner.
@@ -196,6 +197,7 @@ struct _AstNode(Movable, UnsafeAuditedCapture):
     var pattern_kind: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: all recursive edges are closed typed SchemaAst/WeakSlot links.
         # Their constructors install only owned framework metadata. Audit the
@@ -408,6 +410,7 @@ struct SchemaAst(Movable, UnsafeAuditedCapture):
     var _preparation: SharedSlot[_AstPreparation]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _AstNode.audit_capture()
 

@@ -33,6 +33,7 @@ struct HttpProblem(Copyable, Movable, UnsafeAuditedCapture):
     var instance: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

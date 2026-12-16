@@ -760,6 +760,7 @@ struct QueueDeadLetterReason(Movable, UnsafeAuditedCapture):
         return Self.corrupt_payload()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
 
@@ -862,6 +863,7 @@ struct QueueRecordState(Movable, UnsafeAuditedCapture):
         return self._arm[_DeadLetter].reason
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[QueueClaimToken]()
         require_owned_capture[QueueDeadLetterReason]()
@@ -1040,5 +1042,6 @@ struct QueueSettlementAction(Movable, UnsafeAuditedCapture):
         return self._arm^.unwrap[_DeadLetterAction]().take_reason()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[QueueDeadLetterReason]()

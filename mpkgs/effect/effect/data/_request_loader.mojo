@@ -67,6 +67,7 @@ struct _PreparedLoader[
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.Value]()
@@ -194,6 +195,7 @@ struct _LoaderCell[Op: PendingOperation](Movable, UnsafeAuditedCapture):
     var _lock: BlockingSpinLock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Op]()
 
@@ -229,6 +231,7 @@ struct _TakeLoader[
     var _loader: Optional[Self.Loader]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Loader]()
 

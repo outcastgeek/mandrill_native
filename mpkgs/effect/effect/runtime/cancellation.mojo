@@ -30,6 +30,7 @@ struct _ChildLink(Movable, UnsafeAuditedCapture):
     var weak: WeakSlot[_State]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Generation-checked owning metadata; no application payload.
 
@@ -42,6 +43,7 @@ struct _ChildGroup(Movable, UnsafeAuditedCapture):
     var links: PreparedValues[_ChildLink]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -54,6 +56,7 @@ struct _Observer(Movable, UnsafeAuditedCapture):
     var driver: Optional[_RunWake]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Native handles belong to their suspended upstream coroutine.
 
@@ -98,6 +101,7 @@ struct _State(Movable, UnsafeAuditedCapture):
     var forward: Optional[Pointer[_Forward, MutUntrackedOrigin]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # All recursive links retain fixed cancellation metadata only.
 
@@ -239,6 +243,7 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
     var _unsafe_state: SharedSlot[_State]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Checked metadata owners, including weak generation links.
 
@@ -705,6 +710,7 @@ struct CancellationForwardRegistration(Movable, UnsafeAuditedCapture):
         return Self(unsafe_source=source^, unsafe_shared_record=record^)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -744,6 +750,7 @@ struct OwnedCancellationWait(Movable, UnsafeAuditedCapture):
         self._record = unsafe_record^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # The token and pinned observer own every native registration.
 
@@ -840,6 +847,7 @@ struct PreparedCancellationBank(Movable, UnsafeAuditedCapture):
     var _links: Optional[SlotPool[_ChildGroup]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Only fixed cancellation metadata and owning generation links.
 
@@ -1074,6 +1082,7 @@ struct PreparedCancellationPool(Movable, UnsafeAuditedCapture):
     var _bank: PreparedCancellationBank
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1111,6 +1120,7 @@ struct PreparedCancellationTree(Movable, UnsafeAuditedCapture):
     var _bank: PreparedCancellationBank
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1210,6 +1220,7 @@ struct LoaderCancellation(Movable, UnsafeAuditedCapture):
     var _bank: Optional[PreparedCancellationBank]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1281,6 +1292,7 @@ struct PreparedCancellationSignalWait(Movable, UnsafeAuditedCapture):
     var _ready: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1331,6 +1343,7 @@ struct PreparedCancellationWait(Movable, UnsafeAuditedCapture):
     var _result: Optional[PreparedCancellationObservation]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1366,6 +1379,7 @@ struct PreparedCancellation(Movable, UnsafeAuditedCapture):
     var _bank: PreparedCancellationBank
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

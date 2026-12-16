@@ -21,6 +21,7 @@ struct PreparedTxRef[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _reference: TxRef[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 

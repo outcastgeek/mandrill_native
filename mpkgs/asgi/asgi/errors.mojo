@@ -35,6 +35,7 @@ struct AsgiError(
     var available: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

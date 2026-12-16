@@ -16,6 +16,7 @@ zig = ">=0.17.1,<0.18"
 
 [activation.env]
 MODULAR_CRASH_REPORTING_ENABLED = "0"
+ZIG_LOCAL_CACHE_DIR = "$PIXI_PROJECT_ROOT/.zig-cache"
 ZIG_GLOBAL_CACHE_DIR = "$PIXI_PROJECT_ROOT/.zig-cache/global"
 CARGO_TARGET_DIR = "$PIXI_PROJECT_ROOT/target"
 
@@ -31,9 +32,10 @@ list = { cmd = "zig build list", description = "List registered apps, libraries,
 # ============================================================================
 # Mojo Package Precompilation & Native Library Builds (Powered by build.zig)
 # ============================================================================
-package = { cmd = "zig build -p dist packages -Dlibrary={{ library }} -Dpackages-only=true", args = [
+package = { cmd = "zig build -p dist packages -Dlibrary={{ library }} -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "library", default = "all" },
-], description = "Precompile one or all portable Mojo packages into dist/mojo/" }
+  { arg = "optimize", default = "Debug" },
+], description = "Incrementally precompile changed Mojo packages into dist/mojo/ and shared Rust bundle into dist/lib/" }
 
 build-libraries = { cmd = "zig build -p dist libraries -Dlibrary={{ library }} -Dtarget-name={{ target }} -Doptimize={{ optimize }}", args = [
   { arg = "library", default = "all" },
@@ -56,21 +58,21 @@ qemu-setup-x86_64 = { cmd = "zig build qemu-setup-x86_64", description = "Provis
 
 # ============================================================================
 # Full-Stack Cafe Example (`examples/full_stack_cafe/`)
-# Pipeline: Cached Vite (`cafe-assets`) + 9 Mojo packages (`package`) -> Zig/Mojo embed (`cafe-build`)
+# Single unified root Zig DAG: Vite assets + all 9 .mojoc packages + tracked Rust bundle
 # ============================================================================
-cafe-assets = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig assets", description = "Incrementally build Cafe CSS/JS static assets and manifest.json with Vite into public/static/" }
+cafe-assets = { cmd = "zig build cafe-assets -Dpackages-only=true", description = "Incrementally build Cafe CSS/JS static assets and manifest.json with Vite into public/static/" }
 
-cafe-check = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig check -Doptimize={{ optimize }}", args = [
+cafe-check = { cmd = "zig build cafe-check -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package", "cafe-assets"], description = "Compile-check examples/full_stack_cafe without linking" }
+], depends-on = ["cafe-assets"], description = "Incrementally compile-check examples/full_stack_cafe without linking" }
 
-cafe-build = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig -Doptimize={{ optimize }}", args = [
+cafe-build = { cmd = "zig build cafe -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package", "cafe-assets"], description = "Build examples/full_stack_cafe binary (cached Vite assets + 9 .mojoc packages + shared Cargo cache)" }
+], depends-on = ["cafe-assets"], description = "Incrementally build full_stack_cafe into root zig-out/bin/ via the single shared DAG" }
 
-cafe-build-release = { cmd = "zig build --build-file examples/full_stack_cafe/build.zig -Doptimize=ReleaseFast", depends-on = ["package", "cafe-assets"], description = "Build ReleaseFast (-O3) examples/full_stack_cafe binary" }
+cafe-build-release = { cmd = "zig build cafe -Dpackages-only=true -Doptimize=ReleaseFast", depends-on = ["cafe-assets"], description = "Incrementally build ReleaseFast (-O3) full_stack_cafe into root zig-out/bin/" }
 
-cafe-run = { cmd = "./examples/full_stack_cafe/zig-out/bin/full_stack_cafe --host {{ host }} --port {{ port }} --metrics-port {{ metrics_port }} --memory-mb {{ memory_mb }} --db-path {{ db_path }}", args = [
+cafe-run = { cmd = "./zig-out/bin/full_stack_cafe --host {{ host }} --port {{ port }} --metrics-port {{ metrics_port }} --memory-mb {{ memory_mb }} --db-path {{ db_path }}", args = [
   { arg = "port", default = "8080" },
   { arg = "metrics_port", default = "9091" },
   { arg = "memory_mb", default = "512" },
@@ -78,54 +80,87 @@ cafe-run = { cmd = "./examples/full_stack_cafe/zig-out/bin/full_stack_cafe --hos
   { arg = "db_path", default = ":memory:" },
 ], depends-on = ["cafe-build"], description = "Build and launch the Full-Stack Cafe web app (open http://127.0.0.1:8080)" }
 
-cafe-test = { cmd = "python3 examples/full_stack_cafe/tests/verify_full_stack_cafe.py --binary examples/full_stack_cafe/zig-out/bin/full_stack_cafe", depends-on = ["cafe-build"], description = "Build and run the full end-to-end black-box Cafe integration suite" }
+cafe-test = { cmd = "python3 examples/full_stack_cafe/tests/verify_full_stack_cafe.py --binary zig-out/bin/full_stack_cafe", depends-on = ["cafe-build"], description = "Build and run the full end-to-end black-box Cafe integration suite" }
 
 # ============================================================================
 # Mer Hello World Example (`examples/mer_hello/`)
 # ============================================================================
-mer-hello-check = { cmd = "zig build --build-file examples/mer_hello/build.zig check -Duse-dist-bundle=true -Doptimize={{ optimize }}", args = [
+mer-hello-check = { cmd = "zig build mer-hello-check -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package"], description = "Compile-check examples/mer_hello without linking" }
+], description = "Incrementally compile-check examples/mer_hello without linking" }
 
-mer-hello-build = { cmd = "zig build --build-file examples/mer_hello/build.zig -Duse-dist-bundle=true -Doptimize={{ optimize }}", args = [
+mer-hello-build = { cmd = "zig build mer-hello -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package"], description = "Build examples/mer_hello binary (9 .mojoc packages + shared dist Rust bundle)" }
+], description = "Incrementally build mer_hello into root zig-out/bin/ via the single shared DAG" }
 
-mer-hello-build-release = { cmd = "zig build --build-file examples/mer_hello/build.zig -Doptimize=ReleaseFast", depends-on = ["package"], description = "Build ReleaseFast (-O3) examples/mer_hello binary" }
+mer-hello-build-release = { cmd = "zig build mer-hello -Dpackages-only=true -Doptimize=ReleaseFast", description = "Incrementally build ReleaseFast (-O3) mer_hello into root zig-out/bin/" }
 
-mer-hello-run = { cmd = "./examples/mer_hello/zig-out/bin/mer_hello --host {{ host }} --port {{ port }}", args = [
+mer-hello-run = { cmd = "./zig-out/bin/mer_hello --host {{ host }} --port {{ port }}", args = [
   { arg = "host", default = "127.0.0.1" },
   { arg = "port", default = "8080" },
 ], depends-on = ["mer-hello-build"], description = "Build and launch the minimal @mpkgs/mer Hello World server (open http://127.0.0.1:8080)" }
 
-mer-hello-test = { cmd = "python3 examples/mer_hello/tests/verify_mer_hello.py --binary examples/mer_hello/zig-out/bin/mer_hello", depends-on = ["mer-hello-build"], description = "Build and run the black-box E2E suite for examples/mer_hello" }
+mer-hello-test = { cmd = "python3 examples/mer_hello/tests/verify_mer_hello.py --binary zig-out/bin/mer_hello", depends-on = ["mer-hello-build"], description = "Build and run the black-box E2E suite for examples/mer_hello" }
 
 # ============================================================================
 # Mer Traversal CMS Example (`examples/mer_traversal_cms/`)
 # ============================================================================
-mer-cms-assets = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig assets", description = "Incrementally build Wiki/CMS @ui-sdk/web CSS/JS static assets and manifest.json with Vite into public/static/" }
+mer-cms-assets = { cmd = "zig build mer-cms-assets -Dpackages-only=true", description = "Incrementally build Wiki/CMS @ui-sdk/web CSS/JS static assets and manifest.json with Vite into public/static/" }
 
 mer-cms-client-test = { cmd = "bun run --cwd examples/mer_traversal_cms/client test", description = "Run Vitest + jsdom @ui-sdk/web wiring & agent tests for examples/mer_traversal_cms/client" }
 
-mer-cms-check = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig check -Duse-dist-bundle=true -Doptimize={{ optimize }}", args = [
+mer-cms-check = { cmd = "zig build mer-cms-check -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package", "mer-cms-assets"], description = "Compile-check examples/mer_traversal_cms without linking" }
+], depends-on = ["mer-cms-assets"], description = "Incrementally compile-check examples/mer_traversal_cms without linking" }
 
-mer-cms-build = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Duse-dist-bundle=true -Doptimize={{ optimize }}", args = [
+mer-cms-build = { cmd = "zig build mer-cms -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["package", "mer-cms-assets"], description = "Build examples/mer_traversal_cms binary (cached Vite assets + 9 .mojoc packages + shared dist Rust bundle)" }
+], depends-on = ["mer-cms-assets"], description = "Incrementally build mer_traversal_cms into root zig-out/bin/ via the single shared DAG" }
 
-mer-cms-build-release = { cmd = "zig build --build-file examples/mer_traversal_cms/build.zig -Doptimize=ReleaseFast", depends-on = ["package", "mer-cms-assets"], description = "Build ReleaseFast (-O3) examples/mer_traversal_cms binary" }
+mer-cms-build-release = { cmd = "zig build mer-cms -Dpackages-only=true -Doptimize=ReleaseFast", depends-on = ["mer-cms-assets"], description = "Incrementally build ReleaseFast (-O3) mer_traversal_cms into root zig-out/bin/" }
 
-mer-cms-run = { cmd = "./examples/mer_traversal_cms/zig-out/bin/mer_traversal_cms --host {{ host }} --port {{ port }} --db-path {{ db_path }}", args = [
+mer-cms-run = { cmd = "./zig-out/bin/mer_traversal_cms --host {{ host }} --port {{ port }} --db-path {{ db_path }}", args = [
   { arg = "host", default = "127.0.0.1" },
   { arg = "port", default = "8081" },
   { arg = "db_path", default = ":memory:" },
 ], depends-on = ["mer-cms-build"], description = "Build and launch the @mpkgs/mer SQL + @ui-sdk/web Wiki/CMS app (open http://127.0.0.1:8081)" }
 
-mer-cms-test = { cmd = "python3 examples/mer_traversal_cms/tests/verify_mer_traversal_cms.py --binary examples/mer_traversal_cms/zig-out/bin/mer_traversal_cms", depends-on = ["mer-cms-build"], description = "Build and run the 14-check black-box E2E suite for examples/mer_traversal_cms" }
+mer-cms-test = { cmd = "python3 examples/mer_traversal_cms/tests/verify_mer_traversal_cms.py --binary zig-out/bin/mer_traversal_cms", depends-on = ["mer-cms-build"], description = "Build and run the 14-check black-box E2E suite for examples/mer_traversal_cms" }
 
 examples-test = { depends-on = ["mer-hello-test", "mer-cms-test", "cafe-test"], description = "Build and run all three example E2E suites" }
+
+# ============================================================================
+# Unified Workspace Package Checks & Tests (Root .pixi / .zig-cache / zig-out)
+# ============================================================================
+mer-check = { cmd = "zig build --build-file mpkgs/mer/build.zig --cache-dir .zig-cache -p zig-out check-sources check-negative -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Check mer positive sources and compile-fail negative proofs using shared root cache" }
+
+mer-build-tests = { cmd = "zig build --build-file mpkgs/mer/build.zig --cache-dir .zig-cache -p zig-out build-core-tests build-unit-tests -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Build all mer core and runtime unit test binaries into root zig-out/bin/" }
+
+mer-test = { cmd = "./zig-out/bin/test_mer_config && ./zig-out/bin/test_mer_http && ./zig-out/bin/test_mer_routing_traversal && ./zig-out/bin/test_mer_views && ./zig-out/bin/test_mer_tweens_events && ./zig-out/bin/test_mer_renderers && ./zig-out/bin/test_mer_security_assets_i18n && ./zig-out/bin/test_mer_testing_harness && ./zig-out/bin/test_mer_ergonomics && ./zig-out/bin/test_mer_reverse_routing && ./zig-out/bin/test_mer_i18n_dsl", depends-on = ["mer-check", "mer-build-tests"], description = "Run the full mer compile, negative-proof, core, and runtime test suite from root" }
+
+web-check = { cmd = "zig build --build-file mpkgs/effect_server_web/build.zig --cache-dir .zig-cache -p zig-out check-sources check-negative -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Check effect_server_web positive sources and negative proofs using shared root cache" }
+
+web-build-tests = { cmd = "zig build --build-file mpkgs/effect_server_web/build.zig --cache-dir .zig-cache -p zig-out build-unit-tests -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Build effect_server_web runtime test binaries into root zig-out/bin/" }
+
+web-test = { cmd = "./zig-out/bin/test_web_runtime", depends-on = ["web-check", "web-build-tests"], description = "Run the effect_server_web compile, negative-proof, and runtime ASGI test suite from root" }
+
+html-check = { cmd = "zig build --build-file mpkgs/effect_html/build.zig --cache-dir .zig-cache -p zig-out check-sources check-negative -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Check effect_html positive sources and negative proofs using shared root cache" }
+
+html-build-tests = { cmd = "zig build --build-file mpkgs/effect_html/build.zig --cache-dir .zig-cache -p zig-out build-unit-tests -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], depends-on = ["package"], description = "Build effect_html unit test binaries into root zig-out/bin/" }
+
+html-test = { cmd = "./zig-out/bin/test_effect_html_core && ./zig-out/bin/test_effect_html_dsl && ./zig-out/bin/test_effect_html_runtime", depends-on = ["html-check", "html-build-tests"], description = "Run the effect_html compile, negative-proof, and runtime test suite from root" }
 
 # ============================================================================
 # Convenience Aliases

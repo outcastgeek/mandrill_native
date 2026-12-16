@@ -87,6 +87,7 @@ struct HttpBodyRead[B: HttpBody, ErrorType: Movable & Deinitable](
     var _initial: Optional[HttpBodyReadError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.B.Read]()
@@ -352,6 +353,7 @@ struct HttpResponse[B: HttpBody, E: Movable & Deinitable](
     var _frames: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.B.Close]()
@@ -499,6 +501,7 @@ struct _TextCapture[
     var on_capacity: def(MemoryError) thin -> Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.NativeE]()
@@ -523,6 +526,7 @@ struct _Text[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.NativeE]()

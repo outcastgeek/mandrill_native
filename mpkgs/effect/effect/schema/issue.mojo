@@ -325,6 +325,7 @@ struct SchemaIssue(Movable, UnsafeAuditedCapture, Writable):
     var version_actual: Optional[UInt64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Children/record edges contain only this closed issue family. Text
         # owners are checked independently; no arbitrary payload is erased.

@@ -36,6 +36,7 @@ struct RpcServiceMiddlewareError[
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.H]()
@@ -355,6 +356,7 @@ struct RpcServiceMiddleware[
     ) thin -> Effect[Self.S, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.E]()

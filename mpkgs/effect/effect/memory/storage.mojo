@@ -571,6 +571,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
     var _unsafe_header: _HeaderPointer
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning header; only checked construction or explicit unsafe input.
         """
@@ -684,40 +685,29 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
     def __deinit__(deinit self):
         _release(self._unsafe_header)
 
-    def _validate_slot_layout[T: AnyType](self) raises MemoryError:
+    def _validate_slot_layout_raw(
+        self, size: Int, alignment: Int
+    ) raises MemoryError:
         # These layout fields are immutable for the life of the slab.
         var header = self._unsafe_header
-        if align_of[T]() > header[].alignment:
+        if alignment > header[].alignment:
             raise MemoryError(
                 MemoryError.UnsupportedAlignment,
-                align_of[T](),
+                alignment,
                 header[].alignment,
             )
-        if size_of[T]() > header[].slot_bytes:
+        if size > header[].slot_bytes:
             raise MemoryError(
-                MemoryError.ValueTooLarge, size_of[T](), header[].slot_bytes
+                MemoryError.ValueTooLarge, size, header[].slot_bytes
             )
 
-    def reserve[
-        T: Movable & Deinitable
-    ](self) raises MemoryError -> Reservation[T]:
-        var header = self._unsafe_header
-        var gate = _Gate(header)
-        return self._reserve_with_gate[T](gate^)
+    @inline(.always)
+    def _validate_slot_layout[T: AnyType](self) raises MemoryError:
+        self._validate_slot_layout_raw(size_of[T](), align_of[T]())
 
-    def _try_reserve_nonblocking[
-        T: Movable & Deinitable
-    ](self) raises MemoryError -> Reservation[T]:
-        var gate = _Gate.try_acquire(self._unsafe_header)
-        if not gate:
-            # Statistics are guarded by this same gate. A Busy observation
-            # cannot mutate them without defeating nonblocking admission.
-            raise MemoryError(MemoryError.Busy)
-        return self._reserve_with_gate[T](gate.take())
-
-    def _reserve_slot_locked[
-        T: Movable & Deinitable
-    ](self) raises MemoryError -> Int:
+    def _reserve_slot_locked_raw(
+        self, size: Int, alignment: Int
+    ) raises MemoryError -> Int:
         # Internal: caller MUST hold _Gate(self._unsafe_header).
         var header = self._unsafe_header
         header[].attempts += Int(header[].attempts < _MAX)
@@ -730,7 +720,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             _count_reason(header, MemoryError.Sealed)
             raise MemoryError(MemoryError.Sealed)
         try:
-            self._validate_slot_layout[T]()
+            self._validate_slot_layout_raw(size, alignment)
         except error:
             header[].refusals += Int(header[].refusals < _MAX)
             _count_reason(header, error.code)
@@ -744,12 +734,12 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
                 record[].owners = 1
                 record[].span = 1
                 record[].generation += 1
-                record[].bytes = size_of[T]()
+                record[].bytes = size
                 header[].active += 1
                 header[].active_cells += 1
                 if header[].active_cells > header[].peak_cells:
                     header[].peak_cells = header[].active_cells
-                header[].payload += size_of[T]()
+                header[].payload += size
                 if header[].payload > header[].peak:
                     header[].peak = header[].payload
                 return index
@@ -758,12 +748,63 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
         _count_reason(header, MemoryError.NoSlot)
         raise MemoryError(MemoryError.NoSlot)
 
+    def _reserve_index_with_gate(
+        self, size: Int, alignment: Int, var gate: _Gate
+    ) raises MemoryError -> Int:
+        # Both admission paths own exactly one guard through every return.
+        var index = self._reserve_slot_locked_raw(size, alignment)
+        _ = gate^
+        return index
+
+    def _reserve_index_blocking(
+        self, size: Int, alignment: Int
+    ) raises MemoryError -> Int:
+        var gate = _Gate(self._unsafe_header)
+        return self._reserve_index_with_gate(size, alignment, gate^)
+
+    def _try_reserve_index_nonblocking(
+        self, size: Int, alignment: Int
+    ) raises MemoryError -> Int:
+        var gate = _Gate.try_acquire(self._unsafe_header)
+        if not gate:
+            # Statistics are guarded by this same gate. A Busy observation
+            # cannot mutate them without defeating nonblocking admission.
+            raise MemoryError(MemoryError.Busy)
+        return self._reserve_index_with_gate(size, alignment, gate.take())
+
+    @inline(.always)
+    def reserve[
+        T: Movable & Deinitable
+    ](self) raises MemoryError -> Reservation[T]:
+        var index = self._reserve_index_blocking(size_of[T](), align_of[T]())
+        return Reservation[T](
+            unsafe_header=self._unsafe_header, unsafe_index=index
+        )
+
+    @inline(.always)
+    def _try_reserve_nonblocking[
+        T: Movable & Deinitable
+    ](self) raises MemoryError -> Reservation[T]:
+        var index = self._try_reserve_index_nonblocking(
+            size_of[T](), align_of[T]()
+        )
+        return Reservation[T](
+            unsafe_header=self._unsafe_header, unsafe_index=index
+        )
+
+    @inline(.always)
+    def _reserve_slot_locked[
+        T: Movable & Deinitable
+    ](self) raises MemoryError -> Int:
+        return self._reserve_slot_locked_raw(size_of[T](), align_of[T]())
+
+    @inline(.always)
     def _reserve_with_gate[
         T: Movable & Deinitable
     ](self, var gate: _Gate) raises MemoryError -> Reservation[T]:
-        # Both admission paths own exactly one guard through every return.
-        var index = self._reserve_slot_locked[T]()
-        _ = gate^
+        var index = self._reserve_index_with_gate(
+            size_of[T](), align_of[T](), gate^
+        )
         return Reservation[T](
             unsafe_header=self._unsafe_header, unsafe_index=index
         )
@@ -1408,6 +1449,7 @@ struct Reservation[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Recursively validate the retained payload before stored erasure."""
         require_owned_capture[Self.T]()
@@ -1450,6 +1492,7 @@ struct Reservation[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             Self.T
         ]()
 
+    @inline(.always)
     def _unsafe_finish_external_write(deinit self) -> SlotLease[Self.T]:
         """Unsafe: commit the exact T already written by the paired producer.
 
@@ -1468,6 +1511,7 @@ struct Reservation[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         _ = self._unsafe_index
         return SlotLease[Self.T](unsafe_header=header, unsafe_index=index)
 
+    @inline(.always)
     def initialize(deinit self, var value: Self.T) -> SlotLease[Self.T]:
         var header = self._unsafe_header
         var index = self._unsafe_index
@@ -1490,10 +1534,12 @@ struct SlotLease[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Recursively validate the retained payload before stored erasure."""
         require_owned_capture[Self.T]()
 
+    @inline(.always)
     def __init__(out self, *, unsafe_header: _HeaderPointer, unsafe_index: Int):
         """Unsafe: transfer exactly one live admitted owner at this valid index.
 
@@ -1503,6 +1549,7 @@ struct SlotLease[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._unsafe_header = unsafe_header
         self._unsafe_index = unsafe_index
 
+    @inline(.always)
     def __deinit__(deinit self):
         comptime if conforms_to(Self.T, TrivialRegisterPassable):
             _return_trivial(self._unsafe_header, self._unsafe_index)
@@ -1555,12 +1602,14 @@ struct SlotLease[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         _ = self._unsafe_header
         _ = self._unsafe_index
 
+    @inline(.always)
     def erase(deinit self) -> ErasedLease:
         """Forget T only after its stored ownership evidence has been checked.
         """
         require_owned_capture[Self.T]()
         return self^._unsafe_erase()
 
+    @inline(.always)
     def _unsafe_erase(deinit self) -> ErasedLease:
         """Unsafe: caller proves payload origins remain valid through retirement.
 
@@ -1581,6 +1630,7 @@ struct SharedSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Recursively validate the retained payload before stored erasure."""
         require_owned_capture[Self.T]()
@@ -1795,6 +1845,7 @@ struct WeakSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_generation: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -1887,6 +1938,7 @@ struct ErasedLease(Movable, UnsafeAuditedCapture):
     var _unsafe_index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning header; only checked construction or explicit unsafe input.
         """
@@ -2025,18 +2077,9 @@ struct ErasedLease(Movable, UnsafeAuditedCapture):
         _ = gate
         return SharedErasedLease(unsafe_header=header, unsafe_index=index)
 
-    def _unsafe_transform[
-        T: Movable & Deinitable,
-        U: Movable & Deinitable,
-        Transform: def(var T) -> U,
-    ](mut self, transform: Transform) raises MemoryError:
-        """Replace one uniquely owned initialized value without readmission.
-
-        Unsafe: the caller pairs T with the current constructor and ensures no
-        references to T remain. The nonraising callback runs outside the gate.
-        Layout refusal leaves the original value and witness untouched; region
-        closure prevents new admission but does not invalidate this live owner.
-        """
+    def _begin_transform_raw(
+        mut self, size: Int, alignment: Int
+    ) raises MemoryError:
         var header = self._unsafe_header
         var index = self._unsafe_index
         var gate = _Gate(header)
@@ -2050,36 +2093,56 @@ struct ErasedLease(Movable, UnsafeAuditedCapture):
             or record[].span != 1
         ):
             raise MemoryError(MemoryError.InvalidLayout)
-        if align_of[U]() > header[].alignment:
+        if alignment > header[].alignment:
             raise MemoryError(
                 MemoryError.UnsupportedAlignment,
-                align_of[U](),
+                alignment,
                 header[].alignment,
             )
-        if size_of[U]() > header[].slot_bytes:
+        if size > header[].slot_bytes:
             raise MemoryError(
-                MemoryError.ValueTooLarge, size_of[U](), header[].slot_bytes
+                MemoryError.ValueTooLarge, size, header[].slot_bytes
             )
-        var payload = _checked_add(
-            header[].payload - record[].bytes, size_of[U]()
-        )
+        var payload = _checked_add(header[].payload - record[].bytes, size)
         record[].initialized = False
-        record[].bytes = size_of[U]()
+        record[].bytes = size
         header[].payload = payload
         header[].peak = max(header[].peak, payload)
         _ = gate
+
+    def _finish_transform_raw(mut self, drop: _Drop):
+        var header = self._unsafe_header
+        var index = self._unsafe_index
+        var publish = _Gate(header)
+        var record = _record(header, index)
+        record[].drop = drop
+        record[].initialized = True
+        _ = publish
+
+    @inline(.always)
+    def _unsafe_transform[
+        T: Movable & Deinitable,
+        U: Movable & Deinitable,
+        Transform: def(var T) -> U,
+    ](mut self, transform: Transform) raises MemoryError:
+        """Replace one uniquely owned initialized value without readmission.
+
+        Unsafe: the caller pairs T with the current constructor and ensures no
+        references to T remain. The nonraising callback runs outside the gate.
+        Layout refusal leaves the original value and witness untouched; region
+        closure prevents new admission but does not invalidate this live owner.
+        """
+        self._begin_transform_raw(size_of[U](), align_of[U]())
         var value = (
             self._unsafe_data().unsafe_bitcast[T]().unsafe_take_pointee()
         )
         var converted = transform(value^)
         self._unsafe_data().unsafe_bitcast[U]().unsafe_write(converted^)
-        var publish = _Gate(header)
-        record[].drop = _destroy[U]
-        record[].initialized = True
-        _ = publish
+        self._finish_transform_raw(_destroy[U])
         # Keep this owner live until the untracked publication guard releases.
         _ = self._unsafe_header
 
+    @inline(.always)
     def unsafe_take[T: Movable & Deinitable](deinit self) -> T:
         """Internal: T must equal the initialization type; consumes the value.
         """
@@ -2131,6 +2194,7 @@ struct SlotPool[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Recursively validate the retained payload before stored erasure."""
         require_owned_capture[Self.T]()
@@ -2373,6 +2437,7 @@ struct PhysicalPoolLease[T: Movable & Deinitable](
     var _lease: SlotLease[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Recursively validate the retained payload before stored erasure."""
         require_owned_capture[Self.T]()
@@ -2510,6 +2575,7 @@ struct BorrowedMemory[origin: MutOrigin](Movable):
         """
         return self._unsafe_memory^
 
+    @inline(.always)
     def reserve[
         T: Movable & Deinitable
     ](self) raises MemoryError -> BorrowedReservation[T, Self.origin]:
@@ -2532,6 +2598,7 @@ struct BorrowedReservation[T: Movable & Deinitable, origin: MutOrigin](Movable):
     var _unsafe_reservation: Reservation[Self.T]
     var _backing: Pointer[UInt8, Self.origin]
 
+    @inline(.always)
     def initialize(
         deinit self, var value: Self.T
     ) -> BorrowedLease[Self.T, Self.origin]:
@@ -2548,9 +2615,11 @@ struct BorrowedLease[T: Movable & Deinitable, origin: MutOrigin](Movable):
     var _unsafe_lease: SlotLease[Self.T]
     var _backing: Pointer[UInt8, Self.origin]
 
+    @inline(.always)
     def value(ref self) -> ref[self] Self.T:
         return self._unsafe_lease.value()
 
+    @inline(.always)
     def share(deinit self) -> BorrowedSharedSlot[Self.T, Self.origin]:
         return BorrowedSharedSlot[Self.T, Self.origin](
             self._unsafe_lease^.share(), self._backing
@@ -2562,9 +2631,11 @@ struct BorrowedSharedSlot[T: Movable & Deinitable, origin: MutOrigin](Movable):
     var _unsafe_shared: SharedSlot[Self.T]
     var _backing: Pointer[UInt8, Self.origin]
 
+    @inline(.always)
     def value(self) -> ref[self] Self.T:
         return self._unsafe_shared.value()
 
+    @inline(.always)
     def try_clone(self) raises MemoryError -> Self:
         return Self(self._unsafe_shared.try_clone(), self._backing)
 
@@ -2576,6 +2647,7 @@ struct UninitializedSlot(Movable, UnsafeAuditedCapture):
     var _unsafe_index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Owns allocation metadata; no application payload exists yet.
 
@@ -2587,7 +2659,7 @@ struct UninitializedSlot(Movable, UnsafeAuditedCapture):
     def __deinit__(deinit self):
         _return(self._unsafe_header, self._unsafe_index)
 
-    def fits[T: Movable & Deinitable](self) -> Bool:
+    def _fits_raw(self, size: Int, alignment: Int) -> Bool:
         var header = self._unsafe_header
         var index = self._unsafe_index
         var gate = _Gate(header)
@@ -2597,19 +2669,24 @@ struct UninitializedSlot(Movable, UnsafeAuditedCapture):
             and not record[].initialized
             and not record[].shared
             and record[].span > 0
-            and record[].bytes >= size_of[T]()
-            and (Int(_data(header, index)) & (align_of[T]() - 1)) == 0
+            and record[].bytes >= size
+            and (Int(_data(header, index)) & (alignment - 1)) == 0
         )
         _ = gate^
         _ = self._unsafe_header
         return result
 
+    @inline(.always)
+    def fits[T: Movable & Deinitable](self) -> Bool:
+        return self._fits_raw(size_of[T](), align_of[T]())
+
+    @inline(.always)
     def into_reservation[
         T: Movable & Deinitable
     ](deinit self) raises MemoryError -> Reservation[T]:
         """Retype only empty accepted storage; closure does not revoke admission.
         """
-        if not self.fits[T]():
+        if not self._fits_raw(size_of[T](), align_of[T]()):
             raise MemoryError(MemoryError.InvalidLayout)
         var header = self._unsafe_header
         var index = self._unsafe_index
@@ -2624,6 +2701,7 @@ struct BufferLease(Movable, Sized, UnsafeAuditedCapture):
     var _unsafe_lease: ErasedLease
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning header; only checked construction or explicit unsafe input.
         """
@@ -2681,6 +2759,7 @@ struct SharedErasedLease(Movable, UnsafeAuditedCapture):
     var _unsafe_index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning header; only checked construction or explicit unsafe input.
         """
@@ -2984,6 +3063,7 @@ struct ReturnWaker(Movable, UnsafeAuditedCapture):
     var _unsafe_notify: def(_BytePointer) thin -> None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Safe factory checks the concrete T before paired erasure. The only
         # alternative constructor explicitly transfers that unsafe invariant.
@@ -3032,6 +3112,7 @@ struct _ReturnListener(Movable, UnsafeAuditedCapture):
     var target: Optional[ReturnWaker]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReturnWaker]()
 
@@ -3074,6 +3155,7 @@ struct ReturnListenerPool(Movable, UnsafeAuditedCapture):
     var _pool: SlotPool[_ReturnListener]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SlotPool[_ReturnListener]]()
 
@@ -3127,6 +3209,7 @@ struct ReturnSubscription(Movable, UnsafeAuditedCapture):
         self._listener = unsafe_listener^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[PoolLease[_ReturnListener]]()

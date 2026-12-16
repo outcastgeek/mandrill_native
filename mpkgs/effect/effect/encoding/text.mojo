@@ -13,6 +13,7 @@ struct RegionalText(Movable, Sized, UnsafeAuditedCapture, Writable):
     var _owner: SharedSlot[EncodingBytes]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[EncodingBytes]]()
 

@@ -95,6 +95,7 @@ struct _QueueState[capacity: Int](Movable, UnsafeAuditedCapture):
         self.generation = 0
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[QueueRecord]()
 
@@ -180,6 +181,7 @@ struct QueueScanPage(Movable, UnsafeAuditedCapture):
         return self.records^, self.next_after.copy()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[QueueRecord]()
 
@@ -202,6 +204,7 @@ struct MemoryPersistedQueueStore[capacity: Int = 0](
         self._state = state^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[QueueRecord]()
 
@@ -642,6 +645,7 @@ struct MemoryQueueOperation[capacity: Int](
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[QueueRequest]()
         require_owned_capture[QueueRecord]()
@@ -742,6 +746,7 @@ struct _QueueLayerFactory[capacity: Int](Movable, UnsafeAuditedCapture):
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
 

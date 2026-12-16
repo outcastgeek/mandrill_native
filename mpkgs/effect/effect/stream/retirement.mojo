@@ -26,6 +26,7 @@ struct _StreamState[P: PreparedStreamPull](Movable, UnsafeAuditedCapture):
     var _report: Optional[Exit[NoneType, Self.P.Error]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _require_owned_pull[Self.P]()
         require_owned_capture[SlotLease[Self.P]]()
@@ -116,6 +117,7 @@ struct _StreamShutdown[P: PreparedStreamPull](Movable, UnsafeAuditedCapture):
     var _driver: Optional[Self.Driver]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _require_owned_pull[Self.P]()
         require_owned_capture[SharedSlot[_StreamState[Self.P]]]()

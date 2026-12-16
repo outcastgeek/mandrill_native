@@ -308,6 +308,7 @@ struct PreparedResolvedBatch[A: Movable & Deinitable, E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -354,6 +355,7 @@ struct PreparedRequestBatch[
     var _failure: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.A]()

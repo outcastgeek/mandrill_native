@@ -23,6 +23,7 @@ struct AtomSource[
     var construction: EffectConstruction[Self.ReadError, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
 

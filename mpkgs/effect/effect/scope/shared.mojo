@@ -70,6 +70,7 @@ struct SharedScope[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._state = unsafe_state^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -335,6 +336,7 @@ struct SharedRegistration[
         self._done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert Self.Op.A == NoneType, "release must return None"
         comptime assert (
@@ -488,6 +490,7 @@ struct ScopeClosedWait[Error: Movable & Deinitable](
         self._record = unsafe_record^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Error]()
 
@@ -611,6 +614,7 @@ struct ScopeCloseOperation[Error: Movable & Deinitable](
         self._done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Error]()
 

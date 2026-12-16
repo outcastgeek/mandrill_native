@@ -86,6 +86,7 @@ struct HeaderBuf[MaxHeaders: Int](Copyable, Movable, UnsafeAuditedCapture):
     var count: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -176,6 +177,7 @@ struct _ReceiveOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -228,6 +230,7 @@ struct _ErrMapperCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -276,6 +279,7 @@ struct _SendHttpStartOp[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -334,6 +338,7 @@ struct _HttpStartCapture[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -392,6 +397,7 @@ struct _SendHttpBodyOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -463,6 +469,7 @@ struct _HttpBodyCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -516,6 +523,7 @@ struct _SendHttpTrailersOp[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -570,6 +578,7 @@ struct _HttpTrailersCapture[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -627,6 +636,7 @@ struct _SendHttpCompleteOp[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -716,6 +726,7 @@ struct _HttpCompleteCapture[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -788,6 +799,7 @@ struct _SendWsAcceptOp[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -842,6 +854,7 @@ struct _WsAcceptCapture[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -895,6 +908,7 @@ struct _SendWsFrameOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -965,6 +979,7 @@ struct _WsFrameCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1018,6 +1033,7 @@ struct _SendWsCloseOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1069,6 +1085,7 @@ struct _WsCloseCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1116,6 +1133,7 @@ struct _SendLifespanOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1163,6 +1181,7 @@ struct _LifespanCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1220,6 +1239,7 @@ struct _TokioSleepOp[Err: Movable & Deinitable](
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1329,6 +1349,7 @@ struct _SleepCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1378,6 +1399,7 @@ struct _TokioBlockingOp[Err: Movable & Deinitable](
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1491,6 +1513,7 @@ struct _BlockingCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1546,6 +1569,7 @@ struct TokioClockSleep(PendingOperation, UnsafeAuditedCapture):
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1664,6 +1688,7 @@ struct TokioSleepingClock(SleepingClock, UnsafeAuditedCapture):
     var _monotonic: MonotonicClock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

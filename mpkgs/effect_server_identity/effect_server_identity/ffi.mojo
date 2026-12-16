@@ -372,6 +372,7 @@ struct CIdentityAuthRequirement(
     var secondary: CIdentitySlice
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -399,6 +400,7 @@ struct CIdentityProtectedRoute(
     var pad5: UInt8
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -474,6 +476,7 @@ struct CIdentityHeaderPair(
     var value: CIdentitySlice
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -53,6 +53,7 @@ struct EntityResourcePlan[
     var _refusal: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -454,6 +455,7 @@ struct EntityResourceError[E: Movable & Deinitable, B: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.B]()
@@ -505,6 +507,7 @@ struct EntityResource[
     var _construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -808,6 +811,7 @@ struct _Admission[
         self.on_memory = on_memory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.EType]()

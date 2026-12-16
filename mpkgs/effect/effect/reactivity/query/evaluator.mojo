@@ -12,6 +12,7 @@ struct QueryEvaluator[
     var invoke: def(SharedErasedLease) thin -> Effect[Self.A, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

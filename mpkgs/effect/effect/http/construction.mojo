@@ -316,6 +316,7 @@ struct FetchFailure(Movable, UnsafeAuditedCapture):
     var _arm: Self.Arm
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -394,6 +395,7 @@ struct HttpResponseContext[E: Movable & Deinitable](
     var memory: HttpResponseMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -443,6 +445,7 @@ struct _RequestCapture[
     var provider_frames: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.Mapper]()
@@ -465,6 +468,7 @@ struct _RequestOperation[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.Send.A == Self.A

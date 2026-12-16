@@ -21,6 +21,7 @@ struct FoldValue[S: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_owner: SlotLease[Self.S]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe owner evidence: checked initialization gives the lease one S.
         """
@@ -65,6 +66,7 @@ struct FoldOperation[
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe control layout: source and accumulator owners survive close.
         """

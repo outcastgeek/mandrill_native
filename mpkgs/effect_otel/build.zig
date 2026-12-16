@@ -94,7 +94,6 @@ pub fn addOtelBackend(
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const mojo_exe = b.option([]const u8, "mojo", "Mojo compiler executable") orelse "mojo";
-    const use_dist_package = b.option(bool, "use-dist-package", "Consume precompiled ../../dist/mojo/effect_otel.mojoc directly instead of re-precompiling locally") orelse false;
 
     const support_dir = b.dependency("native_build", .{}).path(".");
     const rust_ctx = native_build.rust.createWithSupport(b, b.graph.host, optimize, support_dir);
@@ -140,29 +139,12 @@ pub fn build(b: *std.Build) void {
     const install_bundle = b.addInstallFile(asgi_bundle.archive, "native/libeffect_otel_asgi_bundle.a");
     bundle_step.dependOn(&install_bundle.step);
 
-    // 3. Precompile portable `effect_otel.mojoc` against `dist/mojo/` (or reuse dist directly).
+    // 3. Consume workspace `dist/mojo/*.mojoc` packages directly (built incrementally by root `package`).
     const dist_dir = absolutePath(b, "../../dist/mojo");
     const effect_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect.mojoc"));
     const tracing_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_tracing.mojoc"));
     const asgi_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/asgi.mojoc"));
-
-    const precompile = b.addSystemCommand(&.{ mojo_exe, "precompile" });
-    precompile.addDirectoryArg(b.path("effect_otel"));
-    precompile.addArgs(&.{ "-I", dist_dir });
-    precompile.addFileInput(effect_mojoc);
-    precompile.addFileInput(tracing_mojoc);
-    precompile.addFileInput(asgi_mojoc);
-    native_build.mojo.trackMojoDir(b, precompile, "effect_otel", .{ .track_root_dir = true });
-    precompile.addArg("-o");
-    const local_mojoc = precompile.addOutputFileArg("effect_otel.mojoc");
-    const install_pkg = b.addInstallFile(local_mojoc, "mojo/effect_otel.mojoc");
-    const pkg_step = b.step("package", "Precompile portable effect_otel.mojoc against dist/mojo");
-    pkg_step.dependOn(&install_pkg.step);
-
-    const otel_mojoc = if (use_dist_package)
-        b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_otel.mojoc"))
-    else
-        local_mojoc;
+    const otel_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_otel.mojoc"));
 
     // 4. Positive compile checks, compile-fail negative tests, and runnable unit/ASGI binaries.
     addConsumerChecks(
@@ -176,7 +158,6 @@ pub fn build(b: *std.Build) void {
         tracing_mojoc,
         asgi_mojoc,
         otel_mojoc,
-        use_dist_package,
     ) catch |err| @panic(@errorName(err));
 }
 
@@ -191,14 +172,13 @@ fn addConsumerChecks(
     tracing_mojoc: std.Build.LazyPath,
     asgi_mojoc: std.Build.LazyPath,
     otel_mojoc: std.Build.LazyPath,
-    use_dist_package: bool,
 ) !void {
     const sources = b.step("check-sources", "Compile positive effect_otel Mojo test sources to cached objects");
     const negatives = b.step("check-negative", "Verify compile-fail negative tests are rejected by Mojo 1.3");
     const unit_bins = b.step("build-unit-tests", "Build runnable Mojo effect_otel standalone and ASGI test binaries");
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
-    const mojo_threads = native_build.mojo.resolveMojoThreads(b, "1");
+    const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
 
     const directory = b.root.openDir(b.graph.io, "tests", .{ .iterate = true }) catch return;
     defer directory.close(b.graph.io);
@@ -219,7 +199,7 @@ fn addConsumerChecks(
                 mojo_exe,
                 path,
                 &.{dist_dir},
-                if (use_dist_package) &.{} else &.{otel_mojoc.dirname()},
+                &.{},
                 &.{ effect_mojoc, tracing_mojoc, asgi_mojoc, otel_mojoc },
             );
             negatives.dependOn(&neg.step);
@@ -239,10 +219,6 @@ fn addConsumerChecks(
             "-I",
             dist_dir,
         });
-        if (!use_dist_package) {
-            command.addArg("-I");
-            command.addDirectoryArg(otel_mojoc.dirname());
-        }
         command.setCwd(b.path("."));
         command.addFileInput(effect_mojoc);
         command.addFileInput(tracing_mojoc);

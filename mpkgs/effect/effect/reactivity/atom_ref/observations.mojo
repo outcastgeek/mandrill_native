@@ -85,6 +85,7 @@ struct AtomReadContext(Movable, UnsafeAuditedCapture):
     var _state: SharedSlot[_ReadState]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_ReadState]]()
 

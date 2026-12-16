@@ -49,6 +49,7 @@ struct TracingCapacity(
     var span_level: UInt8
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -210,6 +211,7 @@ struct TracingSegmentBudget(
     var controls_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -219,6 +219,7 @@ struct _SqlOpCapture(Movable, UnsafeAuditedCapture):
     var init_error: Optional[SqlError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -284,6 +285,7 @@ struct _SqlPendingOp[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -898,6 +900,7 @@ struct SqlSyncStatsSnapshot(
     var has_last_push: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -926,6 +929,7 @@ struct MigrationStep(Copyable, Movable, UnsafeAuditedCapture):
     var no_tx: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -979,6 +983,7 @@ struct DirtyMigrationInfo(Copyable, Movable, UnsafeAuditedCapture):
     var _checksum_buf: Array[UInt8, DIRTY_MIGRATION_CHECKSUM_BUF_LEN]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1081,6 +1086,7 @@ struct _SqlClientOwner(Movable, UnsafeAuditedCapture):
     var control_memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1110,6 +1116,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_SqlClientOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1243,6 +1250,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
 
     # ---- Lazy non-blocking Effect operations (PendingOperation + ReturnWaker) ----
 
+    @inline(.always)
     def execute[
         R: HasMemory & Deinitable
     ](
@@ -1264,6 +1272,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def scalar_i64[
         R: HasMemory & Deinitable
     ](
@@ -1285,6 +1294,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def scalar_text[
         R: HasMemory & Deinitable
     ](
@@ -1306,6 +1316,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def query_rows[
         R: HasMemory & Deinitable
     ](
@@ -1327,6 +1338,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def batch[
         R: HasMemory & Deinitable
     ](
@@ -1348,6 +1360,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def open_session[
         R: HasMemory & Deinitable
     ](self, construction: EffectConstruction[SqlError, R]) -> Effect[
@@ -1365,6 +1378,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def open_cursor[
         R: HasMemory & Deinitable
     ](
@@ -1386,6 +1400,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def sync_push[
         R: HasMemory & Deinitable
     ](self, construction: EffectConstruction[SqlError, R]) -> Effect[
@@ -1403,6 +1418,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def sync_pull[
         R: HasMemory & Deinitable
     ](self, construction: EffectConstruction[SqlError, R]) -> Effect[
@@ -1420,6 +1436,7 @@ struct SqlClient(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def sync_checkpoint[
         R: HasMemory & Deinitable
     ](self, construction: EffectConstruction[SqlError, R]) -> Effect[
@@ -1565,6 +1582,7 @@ struct SqlSession(Movable, UnsafeAuditedCapture):
     var _handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1576,6 +1594,7 @@ struct SqlSession(Movable, UnsafeAuditedCapture):
         if self._handle != c_size_t(0):
             ffi_sql_session_destroy(self._handle)
 
+    @inline(.always)
     def execute[
         R: HasMemory & Deinitable
     ](
@@ -1594,6 +1613,7 @@ struct SqlSession(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def scalar_i64[
         R: HasMemory & Deinitable
     ](
@@ -1612,6 +1632,7 @@ struct SqlSession(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def scalar_text[
         R: HasMemory & Deinitable
     ](
@@ -1630,6 +1651,7 @@ struct SqlSession(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def query_rows[
         R: HasMemory & Deinitable
     ](
@@ -1648,6 +1670,7 @@ struct SqlSession(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def batch[
         R: HasMemory & Deinitable
     ](
@@ -1666,6 +1689,7 @@ struct SqlSession(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def open_cursor[
         R: HasMemory & Deinitable
     ](
@@ -1684,6 +1708,7 @@ struct SqlSession(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def begin_transaction[
         R: HasMemory & Deinitable
     ](self, construction: EffectConstruction[SqlError, R]) -> Effect[
@@ -1700,6 +1725,7 @@ struct SqlSession(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def close[
         R: HasMemory & Deinitable
     ](deinit self, construction: EffectConstruction[SqlError, R]) -> Effect[
@@ -1738,6 +1764,7 @@ struct SqlTransaction(Movable, UnsafeAuditedCapture):
     var _handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1839,6 +1866,7 @@ struct SqlTransaction(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def savepoint[
         R: HasMemory & Deinitable
     ](self, construction: EffectConstruction[SqlError, R]) -> Effect[
@@ -1853,6 +1881,7 @@ struct SqlTransaction(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def commit[
         R: HasMemory & Deinitable
     ](deinit self, construction: EffectConstruction[SqlError, R]) -> Effect[
@@ -1873,6 +1902,7 @@ struct SqlTransaction(Movable, UnsafeAuditedCapture):
             ),
         )
 
+    @inline(.always)
     def rollback[
         R: HasMemory & Deinitable
     ](deinit self, construction: EffectConstruction[SqlError, R]) -> Effect[
@@ -1906,6 +1936,7 @@ struct SqlSavepoint(Movable, UnsafeAuditedCapture):
     var _handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -2055,6 +2086,7 @@ struct SqlCursor(Movable, UnsafeAuditedCapture):
     var _handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -2122,6 +2154,7 @@ struct SqlMigrator(Movable, UnsafeAuditedCapture):
     var _client_keepalive: SqlClient
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

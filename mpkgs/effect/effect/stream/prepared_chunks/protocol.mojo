@@ -11,6 +11,7 @@ struct PreparedChunk[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _values: Optional[PreparedChunkValues[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[PreparedChunkValues[Self.A]]()

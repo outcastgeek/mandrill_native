@@ -43,6 +43,7 @@ struct EventGroupError(Movable, UnsafeAuditedCapture):
         return Self(Self.StorageRefused, memory=error^)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EventTag]()
         require_owned_capture[MemoryError]()
@@ -81,6 +82,7 @@ struct EventGroup[capacity: Int = -1](Movable, UnsafeAuditedCapture):
             self._ordinary = CacheList[_RegisteredEvent](memory)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EventGroupId]()
         require_owned_capture[EventTag]()

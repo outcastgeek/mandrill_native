@@ -2,6 +2,7 @@ const std = @import("std");
 const mojo = @import("native_build/mojo.zig");
 const rust = @import("native_build/rust.zig");
 const rust_floors = @import("native_build/rust_floors.zig");
+const examples = @import("native_build/examples.zig");
 const asgi = @import("mpkgs/asgi/build.zig");
 const effect = @import("mpkgs/effect/build.zig");
 const effect_tracing = @import("mpkgs/effect_tracing/build.zig");
@@ -121,6 +122,7 @@ pub fn build(b: *std.Build) void {
     };
     const want_mer_pkg = mojo.matches(lib_filter, "mer");
     var mer_bundle_install_step: ?*std.Build.Step = null;
+    var mer_bundle_lib: ?rust.Library = null;
     const mer_staged: ?rust_floors.StagedMerPackage = if (want_mer_pkg) blk: {
         const rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, b.path("native_build"));
         const mer_bundle = rust.addBundle(rust_ctx, .{
@@ -163,7 +165,8 @@ pub fn build(b: *std.Build) void {
             },
             .cargo_args = &.{"--offline"},
         });
-        const opt_dir = @tagName(optimize);
+        mer_bundle_lib = mer_bundle;
+        const opt_dir = if (optimize == .debug) "debug" else "release";
         const install_mer_bundle = b.addInstallFile(
             mer_bundle.archive,
             b.fmt("lib/{s}/libmer_runtime_test_bundle.a", .{opt_dir}),
@@ -229,7 +232,10 @@ pub fn build(b: *std.Build) void {
             mer_library,
         },
     };
-    mojo.configure(b, config);
+    const configured = mojo.configure(b, config);
+    if (mer_bundle_lib) |mb| {
+        examples.configure(b, optimize, configured.pkgs, mb);
+    }
     if (!packages_only) {
         effect.addPatternBackend(b, mojo, rust);
         asgi.addAsgiBackend(b, mojo, rust, optimize);

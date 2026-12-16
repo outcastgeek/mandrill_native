@@ -56,6 +56,7 @@ struct ResourceBinding[
         self._release = unsafe_release^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.T]()
@@ -290,6 +291,7 @@ struct _ReleaseCallback[
     ) thin raises FailureReason[Self.E] -> Self.Release
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.T]()
@@ -328,6 +330,7 @@ struct _UseCallback[
     ) thin -> Effect[Self.A, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.U]()
         require_owned_capture[Self.T]()
@@ -356,6 +359,7 @@ struct _UseResource[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             _ReleaseCallback[Self.C, Self.T, Self.E, Self.Release]
@@ -503,6 +507,7 @@ struct _OwnedEffectAcquire[
         self._context = context^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.T]()
@@ -600,6 +605,7 @@ struct ResourceAdmission[
         self._operation = unsafe_operation^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Operation.audit_capture()
 

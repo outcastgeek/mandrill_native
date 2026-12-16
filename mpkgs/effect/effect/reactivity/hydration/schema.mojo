@@ -39,6 +39,7 @@ struct HydrationSchema[T: Movable & Deinitable](
     var _controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 

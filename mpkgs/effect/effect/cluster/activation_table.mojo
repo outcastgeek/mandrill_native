@@ -52,6 +52,7 @@ struct ProviderActivationStatus[K: EncodedValue](Movable, UnsafeAuditedCapture):
     var phase: ActivationPhase
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -96,6 +97,7 @@ struct ProviderActivationDecision[K: EncodedValue](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -199,6 +201,7 @@ struct ActivationTable[K: EncodedValue](Movable, UnsafeAuditedCapture):
     var identity_limit: UInt
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 

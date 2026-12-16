@@ -271,6 +271,7 @@ struct _TargetMap[
     var apply: def(var DurableRetryError[Self.EE, Self.BE]) thin -> Self.T
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EffectConstruction[Self.T, Self.R]]()
         # apply is an exact typed thin address, with no captured owner/origin.

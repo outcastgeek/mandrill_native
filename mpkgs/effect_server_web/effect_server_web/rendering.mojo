@@ -81,6 +81,7 @@ struct WebHtmlContext(Copyable, Movable, UnsafeAuditedCapture):
     var csrf_token: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

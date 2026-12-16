@@ -36,6 +36,7 @@ struct _ActiveRuns(Movable, UnsafeAuditedCapture):
     var entries: PoolLease[PreparedValues[Optional[ClusterAddress]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ClusterAddress]()
 
@@ -46,6 +47,7 @@ struct _ActiveRun(Movable, UnsafeAuditedCapture):
     var index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ActiveRuns]()
 
@@ -66,6 +68,7 @@ struct PreparedClusterClaimToken(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[ClaimToken]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ClaimToken]()
 
@@ -85,6 +88,7 @@ struct PreparedClusterRunnerMemory(Movable, UnsafeAuditedCapture):
     var per_entity: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ActiveRuns]()
         require_owned_capture[ClaimToken]()
@@ -205,6 +209,7 @@ struct PreparedClusterDelivery(Movable, UnsafeAuditedCapture):
     var _active: _ActiveRun
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_RawClaim[_ErasedIdentity]]()
         require_owned_capture[PreparedClusterPayloadReservation]()
@@ -302,6 +307,7 @@ struct PreparedClusterRunnerError[
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.C]()
@@ -577,6 +583,7 @@ struct _Config[
         self.input = input^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Store]()
         require_owned_capture[Self.T]()
@@ -634,6 +641,7 @@ struct _Pending[
         self.done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         check_prepared_executor[Self.T]()
         require_owned_capture[Self.T.Operation]()

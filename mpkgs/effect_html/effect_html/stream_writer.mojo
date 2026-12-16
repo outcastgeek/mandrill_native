@@ -177,6 +177,7 @@ struct _SplitPrefixCap[
     var slot_ctx: Self.SlotCtx
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.SlotVal]()
         require_owned_capture[Self.SlotCtx]()
@@ -227,6 +228,7 @@ struct _SplitAfterPrefixCap[
     var slot_ctx: Self.SlotCtx
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.SlotVal]()
         require_owned_capture[Self.SlotCtx]()
@@ -267,6 +269,7 @@ struct _SplitRenderCap[SlotCtx: Movable & Deinitable](
     var slot_ctx: Self.SlotCtx
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.SlotCtx]()
 

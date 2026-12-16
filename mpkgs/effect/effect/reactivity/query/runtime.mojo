@@ -182,6 +182,7 @@ struct QueryReader[
     var cursor: ResourceValue[_Cursor[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReactiveQuery[Self.A, Self.E, Self.R]]()
         require_owned_capture[_Cursor[Self.A]]()

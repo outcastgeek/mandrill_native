@@ -17,14 +17,17 @@ struct PreparedValues[T: Movable & Deinitable](
     var _unsafe_head: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
     @staticmethod
+    @inline(.always)
     def empty() -> Self:
         """Construct zero-capacity ownership without requesting memory."""
         return Self()
 
+    @inline(.always)
     def __init__(out self):
         require_owned_capture[Self.T]()
         self._unsafe_buffer = None

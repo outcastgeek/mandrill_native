@@ -28,6 +28,7 @@ struct _PartitionEntry[K: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var semaphore: Semaphore
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         Semaphore.audit_capture()
@@ -43,6 +44,7 @@ struct _PartitionState[K: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var capacity: PositiveWeight
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _PartitionEntry[Self.K].audit_capture()
         SemaphoreMemory.audit_capture()

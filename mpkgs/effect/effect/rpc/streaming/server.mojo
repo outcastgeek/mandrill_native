@@ -84,6 +84,7 @@ struct RpcStreamServerError[E: Movable & Deinitable, B: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.B]()
@@ -214,6 +215,7 @@ struct _First(Movable, UnsafeAuditedCapture):
         self.bytes = bytes^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EncodingBytes]()
 
@@ -227,6 +229,7 @@ struct _Close[E: Movable & Deinitable, B: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -281,6 +284,7 @@ struct _Input[
     var first: Optional[SharedSlot[_First]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             RpcStreamHandler[Self.Q, Self.C, Self.T, Self.E, Self.R]
@@ -314,6 +318,7 @@ struct _State[
         self.phase = 0
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Input[Self.Q, Self.C, Self.T, Self.E, Self.R, Self.S].audit_capture()
 
@@ -853,6 +858,7 @@ struct RpcStreamServer[
     var policy: RpcEnvelopePolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             RpcStreamHandler[Self.Q, Self.C, Self.T, Self.E, Self.R]

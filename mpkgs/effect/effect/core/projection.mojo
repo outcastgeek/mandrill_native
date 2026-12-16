@@ -17,6 +17,7 @@ struct _ProjectedRecipe[
     var capture: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

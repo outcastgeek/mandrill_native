@@ -9,6 +9,7 @@ from ...core.capture import UnsafeAuditedCapture, require_owned_capture
 @fieldwise_init
 struct _SchemaIdentityMap(Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -16,6 +17,7 @@ struct _SchemaIdentityMap(Movable, UnsafeAuditedCapture):
 @fieldwise_init
 struct _SchemaIdentityClassify(Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -27,6 +29,7 @@ struct CheckedMap[C: PreparedCodec, F: Movable & Deinitable](
     var callback: Self.F
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         comptime if Self.F == _SchemaIdentityMap:
@@ -65,6 +68,7 @@ struct CheckedClassify[C: PreparedCodec, G: Movable & Deinitable](
     var callback: Self.G
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.G]()
         comptime if Self.G == _SchemaIdentityClassify:

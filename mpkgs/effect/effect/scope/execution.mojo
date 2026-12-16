@@ -15,6 +15,7 @@ struct PreparedScopedExecution[E: Movable & Deinitable](
     var frames: RunFrames
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[PreparedScopePool[Self.E]]()

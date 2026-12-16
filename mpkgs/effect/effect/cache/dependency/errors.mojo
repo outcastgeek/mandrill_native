@@ -35,6 +35,7 @@ struct DependencyCacheError[E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

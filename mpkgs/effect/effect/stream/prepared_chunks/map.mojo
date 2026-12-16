@@ -37,6 +37,7 @@ struct MapPreparedBatches[
     var _cleanup: Optional[Reservation[CleanupRecord[Self.Error]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.P.Item == Self.F.Input

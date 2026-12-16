@@ -52,6 +52,7 @@ struct _Ready[T: Movable & Deinitable](PendingOperation, UnsafeAuditedCapture):
     var result: Optional[Exit[Self.T, MemoryRateLimitError]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

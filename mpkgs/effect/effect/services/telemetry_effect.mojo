@@ -110,6 +110,7 @@ struct _ContextBody[
     var construction: Optional[EffectConstruction[Self.E, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The sole erased borrow points to the same parent R retained by the
         # admitted pending frame. The child cursor retires before its recipe.
@@ -345,6 +346,7 @@ struct _SpanOperation[
     var began: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ContextBody[Self.A, Self.ErrorType, Self.R]]()
         require_owned_capture[Self.R.TracerType]()

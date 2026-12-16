@@ -283,6 +283,7 @@ struct _EffectRenderCapture[R: HasMemory & Deinitable](
     var max_render_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[RegionAllocator]()

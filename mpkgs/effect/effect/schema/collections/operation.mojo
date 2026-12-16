@@ -45,6 +45,7 @@ struct OperationHandle[S: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_OperationCell[Self.S]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 

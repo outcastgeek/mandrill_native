@@ -56,6 +56,7 @@ struct IdentityPartitionUsage(
     var refusals: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -87,6 +88,7 @@ struct IdentityMemorySnapshot(
     var records: IdentityPartitionUsage
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

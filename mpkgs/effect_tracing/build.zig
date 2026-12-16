@@ -93,7 +93,6 @@ pub fn addTracingBackend(
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const mojo_exe = b.option([]const u8, "mojo", "Mojo compiler executable") orelse "mojo";
-    const use_dist_package = b.option(bool, "use-dist-package", "Consume precompiled ../../dist/mojo/effect_tracing.mojoc directly instead of re-precompiling locally") orelse false;
 
     const support_dir = b.dependency("native_build", .{}).path(".");
     const rust_ctx = native_build.rust.createWithSupport(b, b.graph.host, optimize, support_dir);
@@ -110,24 +109,7 @@ pub fn build(b: *std.Build) void {
 
     const effect_dist_dir = absolutePath(b, "../../dist/mojo");
     const effect_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect.mojoc"));
-
-    // Precompile portable effect_tracing.mojoc locally (for standalone `zig build package`),
-    // or consume the single authoritative `../../dist/mojo/effect_tracing.mojoc` when requested.
-    const precompile = b.addSystemCommand(&.{ mojo_exe, "precompile" });
-    precompile.addDirectoryArg(b.path("effect_tracing"));
-    precompile.addArgs(&.{ "-I", effect_dist_dir });
-    precompile.addFileInput(effect_mojoc);
-    native_build.mojo.trackMojoDir(b, precompile, "effect_tracing", .{ .track_root_dir = true });
-    precompile.addArg("-o");
-    const local_mojoc = precompile.addOutputFileArg("effect_tracing.mojoc");
-    const install_pkg = b.addInstallFile(local_mojoc, "mojo/effect_tracing.mojoc");
-    const pkg_step = b.step("package", "Precompile portable effect_tracing.mojoc against dist/mojo/effect.mojoc");
-    pkg_step.dependOn(&install_pkg.step);
-
-    const tracing_mojoc = if (use_dist_package)
-        b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_tracing.mojoc"))
-    else
-        local_mojoc;
+    const tracing_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_tracing.mojoc"));
 
     addConsumerChecks(
         b,
@@ -137,7 +119,6 @@ pub fn build(b: *std.Build) void {
         effect_dist_dir,
         effect_mojoc,
         tracing_mojoc,
-        use_dist_package,
     ) catch |err| @panic(@errorName(err));
 }
 
@@ -149,14 +130,13 @@ fn addConsumerChecks(
     effect_dist_dir: []const u8,
     effect_mojoc: std.Build.LazyPath,
     tracing_mojoc: std.Build.LazyPath,
-    use_dist_package: bool,
 ) !void {
     const sources = b.step("check-sources", "Compile positive effect_tracing Mojo test sources to cached objects");
     const negatives = b.step("check-negative", "Verify compile-fail negative tests are rejected by Mojo 1.3");
     const unit_bins = b.step("build-unit-tests", "Build runnable Mojo effect_tracing unit test binaries");
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
-    const mojo_threads = native_build.mojo.resolveMojoThreads(b, "1");
+    const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
 
     const directory = b.root.openDir(b.graph.io, "tests", .{ .iterate = true }) catch return;
     defer directory.close(b.graph.io);
@@ -177,7 +157,7 @@ fn addConsumerChecks(
                 mojo_exe,
                 path,
                 &.{effect_dist_dir},
-                if (use_dist_package) &.{} else &.{tracing_mojoc.dirname()},
+                &.{},
                 &.{ effect_mojoc, tracing_mojoc },
             );
             negatives.dependOn(&neg.step);
@@ -197,10 +177,6 @@ fn addConsumerChecks(
             "-I",
             effect_dist_dir,
         });
-        if (!use_dist_package) {
-            command.addArg("-I");
-            command.addDirectoryArg(tracing_mojoc.dirname());
-        }
         command.setCwd(b.path("."));
         command.addFileInput(effect_mojoc);
         command.addFileInput(tracing_mojoc);

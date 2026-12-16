@@ -23,6 +23,7 @@ struct _Stage[F: MutationMode](Movable, UnsafeAuditedCapture):
     var after_capacity: Optional[def(MemoryError) thin -> Self.F.AfterError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F.AfterError]()
         # The thin capacity function has no borrowed or owned environment.

@@ -28,6 +28,7 @@ struct ReplicaCursorKey(Movable, UnsafeAuditedCapture):
     var stream: JournalStream
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaId]()
         require_owned_capture[JournalStream]()
@@ -124,6 +125,7 @@ struct _State(Movable, UnsafeAuditedCapture):
         self.capacity = capacity.value()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaCursorKey]()
 
@@ -165,6 +167,7 @@ struct MemoryReplicaCursorStore(
     var _state: SharedSlot[_State]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_State]()
 
@@ -272,6 +275,7 @@ struct _Ready[Value: Movable & Deinitable](
     var result: Optional[Exit[Self.Value, MemoryReplicaCursorError]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Value]()
 
@@ -313,6 +317,7 @@ struct _CursorInput(Movable, UnsafeAuditedCapture):
     var next: JournalCursor
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaCursorKey]()
 

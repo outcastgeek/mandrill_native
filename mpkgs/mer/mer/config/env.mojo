@@ -258,6 +258,7 @@ struct MerServices[
     var max_problem_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.AppState]()
 
@@ -453,6 +454,7 @@ struct MerEnv[
     var conn: Optional[AsgiConnection]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.AppState]()
 

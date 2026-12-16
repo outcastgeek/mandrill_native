@@ -179,6 +179,7 @@ struct _State[K: EncodedValue, B: EncodedValue](Movable, UnsafeAuditedCapture):
         self.prepared = storage^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.B]()

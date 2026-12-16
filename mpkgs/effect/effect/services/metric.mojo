@@ -236,6 +236,7 @@ struct MetricLabels(Comparable, Movable, UnsafeAuditedCapture):
     var _labels: Optional[SharedSlot[_OwnedLabels]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[SharedSlot[_OwnedLabels]]]()
 
@@ -609,6 +610,7 @@ struct PreparedMetricError(
     comptime DuplicateLabel = 4
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[MetricError]()
         require_owned_capture[MemoryError]()
@@ -702,6 +704,7 @@ struct PreparedMetricDraft[labels: Int](Movable, UnsafeAuditedCapture):
     var _label_limit: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedText]()
         require_owned_capture[MetricKind]()
@@ -812,6 +815,7 @@ struct _Identity[labels: Int](Movable, UnsafeAuditedCapture):
     var domain: MetricDomain
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedBytes]()
         require_owned_capture[_Label]()
@@ -907,6 +911,7 @@ struct _MetricState[series: Int, labels: Int](Movable, UnsafeAuditedCapture):
     var count: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Reviewed fixed lock and inline array; every occupied entry owns its
         # immutable identity. There are no retained borrowed application values.
@@ -939,6 +944,7 @@ struct _Snapshot[series: Int, labels: Int](Movable, UnsafeAuditedCapture):
     var count: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMetricSeries[Self.labels]]()
 
@@ -1494,6 +1500,7 @@ struct _MemoryMetrics(Movable, UnsafeAuditedCapture):
     var entries: PreparedValues[MetricSeries]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[MetricSeries]()
 

@@ -59,6 +59,7 @@ struct ProblemJsonRenderer(
     comptime Value = HttpError
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

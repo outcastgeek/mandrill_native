@@ -37,6 +37,7 @@ struct RpcOperation[
     var _key: Optional[_Key[Self.Q]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.A]()

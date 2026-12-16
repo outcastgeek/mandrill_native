@@ -129,6 +129,7 @@ struct QueryParam(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -256,6 +256,7 @@ struct HttpHeaders(Iterable, Movable, Sized, UnsafeAuditedCapture):
     var _owner: Optional[SharedSlot[HttpHeadersBuilder]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Immutable typed table and retained pool lease; all bytes are owned.
         pass

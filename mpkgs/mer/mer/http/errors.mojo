@@ -69,6 +69,7 @@ struct ValidationErrorEntry(
     var message: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -117,6 +118,7 @@ struct HttpError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var validation_errors: List[ValidationErrorEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         ValidationErrorEntry.audit_capture()
 
@@ -655,6 +657,7 @@ struct _MerMessageArm(Copyable, Movable, UnsafeAuditedCapture):
     var detail: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -679,6 +682,7 @@ struct MerError[E: Movable & Deinitable = NoneType](
     var _payload: Self._Payload
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         HttpError.audit_capture()
         AsgiError.audit_capture()

@@ -63,6 +63,7 @@ struct RpcProtocolError[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -156,6 +157,7 @@ struct _Entry[E: Movable & Deinitable, R: HasMemory](
     ) thin -> Effect[EncodedBytes, RpcProtocolError[Self.E], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcOperationSpec]()
         require_owned_capture[Self.E]()
@@ -285,6 +287,7 @@ struct RpcProtocol[E: Movable & Deinitable, R: HasMemory](
     var _memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

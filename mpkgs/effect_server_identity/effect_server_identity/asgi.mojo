@@ -52,6 +52,7 @@ struct AuthRequirement(Copyable, Movable, UnsafeAuditedCapture):
     var secondary: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -130,6 +131,7 @@ struct ProtectedRouteRule(Copyable, Movable, UnsafeAuditedCapture):
     var requirements: List[AuthRequirement]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -299,6 +301,7 @@ struct IdentityAsgiHook(Copyable, Movable, UnsafeAuditedCapture):
     var routes: List[ProtectedRouteRule]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -323,6 +326,7 @@ struct IdentityAsgiHook(Copyable, Movable, UnsafeAuditedCapture):
     def add_route(mut self, var rule: ProtectedRouteRule):
         self.routes.append(rule^)
 
+    @inline(.always)
     def install[
         Caps: UInt32, Policies: UInt32
     ](

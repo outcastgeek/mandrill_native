@@ -68,6 +68,7 @@ struct _ReadyOperation[
         self._unsafe_environment = unsafe_environment
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.A]()
@@ -111,6 +112,7 @@ struct Ready[
     var capture: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.A]()
@@ -169,6 +171,7 @@ struct _ThenOperation[
         self.done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.L.Error == Self.N.Error
@@ -284,6 +287,7 @@ struct Then[
     var factory_capture: Self.F
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Operation.audit_capture()
 

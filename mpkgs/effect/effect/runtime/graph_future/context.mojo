@@ -22,6 +22,7 @@ struct GraphFutureContext[E: Movable & Deinitable, R: HasMemory](
     var cancellation: FutureCancellation
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -132,6 +133,7 @@ struct _Cooperate[ErrorType: Movable & Deinitable](
     var interrupted: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[FutureCancellation]()
 

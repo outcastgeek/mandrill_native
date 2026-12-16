@@ -77,6 +77,7 @@ struct _OptionalCall[Policy: FieldPolicy](Movable, UnsafeAuditedCapture):
     var owner: FieldRef[Self.Policy]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Policy]()
 
@@ -257,6 +258,7 @@ struct _DefaultCheck[Policy: FieldPolicy, C: PreparedCodec](
     var construction: EffectConstruction[Self.Policy.Error, Self.Policy.Env]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Policy]()
         require_owned_capture[Self.C]()
@@ -275,6 +277,7 @@ struct _DefaultValue[Policy: FieldPolicy, C: PreparedCodec](
         return self.check^, self.value^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Policy]()
         require_owned_capture[Self.C]()

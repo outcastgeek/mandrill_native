@@ -52,6 +52,7 @@ struct _IndexStorage[
     var claimed: Atomic[Int64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.A]()
@@ -77,6 +78,7 @@ struct _IndexClaim[
     var storage: SharedSlot[_IndexStorage[Self.Q, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_IndexStorage[Self.Q, Self.A, Self.E]]()
 
@@ -96,6 +98,7 @@ struct PreparedResolverIndex[
     var _storage: SharedSlot[_IndexStorage[Self.Q, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_IndexStorage[Self.Q, Self.A, Self.E]]()
 

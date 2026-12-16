@@ -111,6 +111,7 @@ struct MerRuntimeOptions(Copyable, Movable, UnsafeAuditedCapture):
     var segment_plan: MerSegmentPlan
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -149,6 +150,7 @@ struct _ErrCapture[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var err: MerError[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -324,6 +326,7 @@ struct _DispatchCapture(Movable, UnsafeAuditedCapture):
     var max_problem_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[MerUrlDispatcher]]()
 
@@ -343,6 +346,7 @@ struct _CommitCap(Movable, UnsafeAuditedCapture):
     var draft: MerResponseDraft
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         AsgiConnection.audit_capture()
         MerResponseDraft.audit_capture()
@@ -591,6 +595,7 @@ struct MerApp[
     var exceptions: MerExceptionDispatcher
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -1046,6 +1051,7 @@ struct MerApp[
             _ = exit^
 
 
+@inline(.always)
 def make_asgi_app[
     Cfg: MerConfigSpec,
     //,

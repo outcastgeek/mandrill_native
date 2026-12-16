@@ -29,6 +29,7 @@ struct _TypedTransform[
     var memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[PreparedMemory]()

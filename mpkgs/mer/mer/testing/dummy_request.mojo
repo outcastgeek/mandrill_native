@@ -96,6 +96,7 @@ struct DummyTestEnv(HasMemory, Movable, UnsafeAuditedCapture):
     var _trace: Optional[AtomicRef[List[String]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: `_mem` retains its prepared slab and optional `_trace` retains
         # an `AtomicRef` cell of owned `List[String]` entries in that same slab.
@@ -173,6 +174,7 @@ struct MerDummyMemory(Movable, UnsafeAuditedCapture):
     var _payload_alloc: RegionAllocator
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[RegionAllocator]()
@@ -455,6 +457,7 @@ struct DummyRequest[R: HasMemory & Deinitable = DummyTestEnv](
     var _req: MerRequest[Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerRequest[Self.R].audit_capture()
 

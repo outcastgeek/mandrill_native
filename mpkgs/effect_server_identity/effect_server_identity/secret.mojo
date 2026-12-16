@@ -22,6 +22,7 @@ struct SecretBytes(Movable, UnsafeAuditedCapture):
     var _len: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

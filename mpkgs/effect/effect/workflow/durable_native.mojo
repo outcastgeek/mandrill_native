@@ -51,6 +51,7 @@ struct _BodyCell[F: _BodyRoles](Movable, UnsafeAuditedCapture):
     var factory: Optional[Self.F]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 
@@ -77,6 +78,7 @@ struct _DurableFuture[F: _BodyRoles, once: Bool](
     var scope: SharedScope[Self.GraphError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 
@@ -131,6 +133,7 @@ struct _BodyRun[F: _BodyRoles, once: Bool](Movable, UnsafeAuditedCapture):
     var construction: EffectConstruction[Self.F.Error, Self.F.Environment]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 

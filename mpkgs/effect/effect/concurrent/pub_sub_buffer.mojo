@@ -23,6 +23,7 @@ struct _SubscriberBuffer[T: Movable & Deinitable](
     var _closed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PubSubValue[Self.T]]()
 

@@ -152,6 +152,7 @@ struct MerTeardownReport(Copyable, Movable, UnsafeAuditedCapture):
     var segment_leaks: List[MerSegmentLeakEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerOtelDrainReport.audit_capture()
         MerSegmentLeakEntry.audit_capture()
@@ -466,6 +467,7 @@ struct _MerEnvErrCapture[E: Movable & Deinitable](
     var err: MerError[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

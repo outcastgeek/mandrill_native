@@ -15,6 +15,7 @@ Follows authentic Pyramid localization architecture:
   strictly via typed `effect_html.link` + `effect_html.attr` + `effect_html.href`.
 """
 
+from std.collections import Array
 from std.collections.string import StringSpan
 from effect_html import HtmlNode, HtmlSink, attr, href, link
 from effect_server_web import I18nSchema, TemplateArgLookup, ascii_lower_byte
@@ -263,20 +264,26 @@ struct _PluralArgTupleLookup[o: ImmOrigin, *ExtraArgs: AnyType](
 # ---------------------------------------------------------------------------
 
 
-struct LocalizedMsg[Key: StaticString, o: ImmOrigin, *Args: AnyType](
+struct LocalizedMsg[o: ImmOrigin, *Args: AnyType](
     HtmlNode, Movable, Writable
 ) where (
     Args.all_conforms_to[Movable]() and Args.all_conforms_to[Deinitable]()
 ):
     """Zero-allocation localized message streaming directly into `HtmlSink` or any `Writer`.
+
+    `Key` is validated at `comptime` by `MerTranslator.t[Key](...)` and stored as a `.rodata`
+    `StaticString` field so all zero-arg translations share one monomorphized `HtmlNode` type.
     """
 
     var _loc: Pointer[MerLocalizer, Self.o]
+    var _key: StaticString
     var _args: Tuple[*Self.Args]
 
+    @inline(.always)
     def __init__(
         out self,
         loc: Pointer[MerLocalizer, Self.o],
+        key: StaticString,
         var args: Tuple[*Self.Args],
     ):
         comptime for i in range(len(Self.Args)):
@@ -284,20 +291,23 @@ struct LocalizedMsg[Key: StaticString, o: ImmOrigin, *Args: AnyType](
                 Self.Args[i], I18nArgSpec
             ), "LocalizedMsg arguments must conform to I18nArgSpec"
         self._loc = loc
+        self._key = key
         self._args = args^
 
     def write_to(self, mut writer: Some[Writer]):
         comptime if len(Self.Args) == 0:
-            self._loc[].format_static_into(Self.Key, writer)
+            self._loc[].format_static_into(self._key, writer)
         else:
             var lookup = _ArgTupleLookup[origin_of(self._args), *Self.Args](
                 Pointer(to=self._args)
             )
-            self._loc[].format_into_lookup(Self.Key, lookup, writer)
+            self._loc[].format_into_lookup(self._key, lookup, writer)
 
+    @inline(.always)
     def write_repr_to(self, mut writer: Some[Writer]):
         self.write_to(writer)
 
+    @inline(.always)
     def emit_node[so: MutOrigin](self, mut sink: HtmlSink[so]):
         if not sink.is_emitting():
             return
@@ -311,24 +321,27 @@ struct LocalizedMsg[Key: StaticString, o: ImmOrigin, *Args: AnyType](
 
 
 struct LocalizedPluralMsg[
-    SingKey: StaticString,
-    PlurKey: StaticString,
     o: ImmOrigin,
     *ExtraArgs: AnyType,
 ](HtmlNode, Movable, Writable) where (
     ExtraArgs.all_conforms_to[Movable]()
     and ExtraArgs.all_conforms_to[Deinitable]()
 ):
-    """Zero-allocation pluralized localized message selecting `SingKey` (`count == 1`) or `PlurKey`.
+    """Zero-allocation pluralized localized message selecting `sing_key` (`count == 1`) or `plur_key`.
     """
 
     var _loc: Pointer[MerLocalizer, Self.o]
+    var _sing_key: StaticString
+    var _plur_key: StaticString
     var _count: Int
     var _extra: Tuple[*Self.ExtraArgs]
 
+    @inline(.always)
     def __init__(
         out self,
         loc: Pointer[MerLocalizer, Self.o],
+        sing_key: StaticString,
+        plur_key: StaticString,
         count: Int,
         var extra: Tuple[*Self.ExtraArgs],
     ):
@@ -337,11 +350,13 @@ struct LocalizedPluralMsg[
                 Self.ExtraArgs[i], I18nArgSpec
             ), "LocalizedPluralMsg extra arguments must conform to I18nArgSpec"
         self._loc = loc
+        self._sing_key = sing_key
+        self._plur_key = plur_key
         self._count = count
         self._extra = extra^
 
     def write_to(self, mut writer: Some[Writer]):
-        var chosen = Self.SingKey if self._count == 1 else Self.PlurKey
+        var chosen = self._sing_key if self._count == 1 else self._plur_key
         var lookup = _PluralArgTupleLookup[
             origin_of(self._extra), *Self.ExtraArgs
         ](self._count, Pointer(to=self._extra))
@@ -377,17 +392,30 @@ def _trim_trailing_slash_str(s: StringSpan) -> String:
     return String(StringSpan(unsafe_from_utf8=raw[0:end]))
 
 
+def _schema_locale_array[
+    Schema: I18nSchema
+]() -> Array[StaticString, Schema.LOCALE_COUNT]:
+    var out = Array[StaticString, Schema.LOCALE_COUNT](fill=StaticString(""))
+    comptime for i in range(Schema.LOCALE_COUNT):
+        out[i] = Schema.locale_at(i)
+    return out^
+
+
 struct SeoLocaleLinksNode[
-    Schema: I18nSchema, orig_o: ImmOrigin, path_o: ImmOrigin
+    LocaleCount: Int, orig_o: ImmOrigin, path_o: ImmOrigin
 ](HtmlNode, Movable):
     """Typed `effect_html` node emitting `<link rel="canonical">` and `<link rel="alternate" hreflang=...>`
     strictly via `effect_html.link`, `effect_html.attr`, and `effect_html.href` (zero raw HTML strings).
+
+    Parameterized only by `LocaleCount: Int` (never the full `I18nSchema` type tree) so enclosing
+    `<head>` trees stay compact and avoid symbol bloat.
     """
 
     var origin: StringSpan[Self.orig_o]
     var current_path: StringSpan[Self.path_o]
     var canonical_lang: String
     var default_locale: StaticString
+    var locales: Array[StaticString, Self.LocaleCount]
 
     def __init__(
         out self,
@@ -395,11 +423,13 @@ struct SeoLocaleLinksNode[
         current_path: StringSpan[Self.path_o],
         var canonical_lang: String,
         default_locale: StaticString,
+        var locales: Array[StaticString, Self.LocaleCount],
     ):
         self.origin = origin
         self.current_path = current_path
         self.canonical_lang = canonical_lang^
         self.default_locale = default_locale
+        self.locales = locales^
 
     def emit_node[so: MutOrigin](self, mut sink: HtmlSink[so]):
         if not sink.is_emitting():
@@ -415,8 +445,8 @@ struct SeoLocaleLinksNode[
         if sink.has_error():
             return
 
-        comptime for i in range(Self.Schema.LOCALE_COUNT):
-            comptime loc_tag = Self.Schema.locale_at(i)
+        for i in range(Self.LocaleCount):
+            var loc_tag = self.locales[i]
             var switched = replace_leading_locale_segment(
                 self.current_path, loc_tag
             )
@@ -438,6 +468,26 @@ struct SeoLocaleLinksNode[
             href(StringSpan(def_href)),
             rel=StaticString("alternate"),
         ).emit_node(sink)
+
+
+def seo_locale_links[
+    orig_o: ImmOrigin, path_o: ImmOrigin, //, Schema: I18nSchema
+](
+    origin: StringSpan[orig_o],
+    current_path: StringSpan[path_o],
+    var canonical_lang: String,
+    default_locale: StaticString,
+) -> SeoLocaleLinksNode[Schema.LOCALE_COUNT, orig_o, path_o]:
+    """Construct a schema-erased `SeoLocaleLinksNode` from `Schema`'s compile-time locale list.
+    """
+    comptime locales = _schema_locale_array[Schema]()
+    return SeoLocaleLinksNode[Schema.LOCALE_COUNT, orig_o, path_o](
+        origin,
+        current_path,
+        canonical_lang^,
+        default_locale,
+        materialize[locales](),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -496,16 +546,35 @@ struct MerTranslator[
                 return False
         return n == pn or raw[pn] == UInt8(ord("-"))
 
+    @inline(.always)
+    def t[Key: StaticString](self) -> LocalizedMsg[Self.o]:
+        """Fast 0-arg compile-time-verified `LocalizedMsg` avoiding variadic tuple construction.
+        """
+        assert_valid_i18n_call[Self.Schema, Key]()
+        return LocalizedMsg[Self.o](self._loc, Key, Tuple[]())
+
+    @inline(.always)
     def t[
         Key: StaticString, *Args: AnyType
-    ](self, var *args: *Args) -> LocalizedMsg[Key, Self.o, *Args] where (
+    ](self, var *args: *Args) -> LocalizedMsg[Self.o, *Args] where (
         Args.all_conforms_to[Movable]() and Args.all_conforms_to[Deinitable]()
     ):
         """Build a zero-allocation compile-time-verified `LocalizedMsg` (`HtmlNode` + `Writable`).
         """
         assert_valid_i18n_call[Self.Schema, Key, *Args]()
-        return LocalizedMsg[Key, Self.o, *Args](self._loc, Tuple[*Args](*args^))
+        return LocalizedMsg[Self.o, *Args](
+            self._loc, Key, Tuple[*Args](*args^)
+        )
 
+    @inline(.always)
+    def str[Key: StaticString](self) -> String:
+        """Render a 0-arg compile-time-verified translation immediately to an owned `String`.
+        """
+        assert_valid_i18n_call[Self.Schema, Key]()
+        var msg = LocalizedMsg[Self.o](self._loc, Key, Tuple[]())
+        return msg.to_string()
+
+    @inline(.always)
     def str[
         Key: StaticString, *Args: AnyType
     ](self, var *args: *Args) -> String where (
@@ -514,17 +583,29 @@ struct MerTranslator[
         """Render a compile-time-verified translation immediately to an owned `String`.
         """
         assert_valid_i18n_call[Self.Schema, Key, *Args]()
-        var msg = LocalizedMsg[Key, Self.o, *Args](
-            self._loc, Tuple[*Args](*args^)
+        var msg = LocalizedMsg[Self.o, *Args](
+            self._loc, Key, Tuple[*Args](*args^)
         )
         return msg.to_string()
 
+    @inline(.always)
+    def plural[
+        SingKey: StaticString,
+        PlurKey: StaticString,
+    ](self, count: Int) -> LocalizedPluralMsg[Self.o]:
+        """Fast 0-extra-arg compile-time-verified `LocalizedPluralMsg`."""
+        assert_valid_i18n_plural[Self.Schema, SingKey, PlurKey]()
+        return LocalizedPluralMsg[Self.o](
+            self._loc, SingKey, PlurKey, count, Tuple[]()
+        )
+
+    @inline(.always)
     def plural[
         SingKey: StaticString,
         PlurKey: StaticString,
         *ExtraArgs: AnyType,
     ](self, count: Int, var *extra_args: *ExtraArgs) -> LocalizedPluralMsg[
-        SingKey, PlurKey, Self.o, *ExtraArgs
+        Self.o, *ExtraArgs
     ] where (
         ExtraArgs.all_conforms_to[Movable]()
         and ExtraArgs.all_conforms_to[Deinitable]()
@@ -533,8 +614,12 @@ struct MerTranslator[
         `SingKey` when `count == 1` else `PlurKey`.
         """
         assert_valid_i18n_plural[Self.Schema, SingKey, PlurKey, *ExtraArgs]()
-        return LocalizedPluralMsg[SingKey, PlurKey, Self.o, *ExtraArgs](
-            self._loc, count, Tuple[*ExtraArgs](*extra_args^)
+        return LocalizedPluralMsg[Self.o, *ExtraArgs](
+            self._loc,
+            SingKey,
+            PlurKey,
+            count,
+            Tuple[*ExtraArgs](*extra_args^),
         )
 
     def path[
@@ -631,10 +716,10 @@ struct MerTranslator[
         origin: StringSpan[orig_o],
         current_path: StringSpan[path_o],
         default_locale: StaticString,
-    ) -> SeoLocaleLinksNode[Self.Schema, orig_o, path_o]:
+    ) -> SeoLocaleLinksNode[Self.Schema.LOCALE_COUNT, orig_o, path_o]:
         """Build a typed `effect_html` `<link rel="canonical">` + `<link rel="alternate" hreflang=...>` node.
         """
-        return SeoLocaleLinksNode[Self.Schema, orig_o, path_o](
+        return seo_locale_links[Self.Schema](
             origin, current_path, self.lang(), default_locale
         )
 

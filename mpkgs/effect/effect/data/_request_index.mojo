@@ -21,6 +21,7 @@ struct _GroupSettlement(Movable, UnsafeAuditedCapture):
         self.ready = Atomic(Int64(0))
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # exact inline atomic scalar; no application data
 
@@ -150,6 +151,7 @@ struct _PendingIndex[A: Movable & Deinitable, E: Movable & Deinitable](
     var _state: SharedSlot[_IndexState[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Entries own typed identities and canonical Deferred exits; no borrowed
         # payload or callback is erased into this counted registry.

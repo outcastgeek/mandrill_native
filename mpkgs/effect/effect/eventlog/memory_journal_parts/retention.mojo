@@ -157,6 +157,7 @@ struct CompactionPermit(Movable, UnsafeAuditedCapture):
     var through: JournalCursor
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
 
@@ -166,6 +167,7 @@ struct MemoryRetentionAuthority(Movable, UnsafeAuditedCapture):
     var _state: SharedSlot[RetentionState]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
         require_owned_capture[RetentionConsumerId]()

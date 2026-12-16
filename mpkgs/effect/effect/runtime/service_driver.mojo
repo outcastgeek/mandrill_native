@@ -109,6 +109,7 @@ struct _ServiceDriver[
     var _started: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Worker owns metadata only; the enclosing service joins before its
         # constructor-paired lifecycle target can be destroyed.

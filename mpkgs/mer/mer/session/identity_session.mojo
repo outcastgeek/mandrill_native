@@ -41,6 +41,7 @@ struct IdentitySessionBridge(
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

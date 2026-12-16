@@ -20,6 +20,7 @@ struct CloseInvalidationSubscription(PendingOperation, UnsafeAuditedCapture):
     var subscription: Optional[PreparedSubscription[PreparedInvalidationBatch]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PreparedSubscription[PreparedInvalidationBatch].audit_capture()
 

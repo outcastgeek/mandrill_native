@@ -66,4 +66,5 @@ from .dsl import (
     assert_valid_i18n_call,
     assert_valid_i18n_plural,
     make_translator,
+    seo_locale_links,
 )

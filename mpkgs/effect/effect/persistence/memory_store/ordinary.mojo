@@ -131,6 +131,7 @@ struct MemoryKeyValueStore(ConditionalKeyValueStore, UnsafeAuditedCapture):
     var _state: SharedSlot[_State]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
         require_owned_capture[StoreEntry]()
@@ -364,6 +365,7 @@ struct MemoryStoreOperation(PendingOperation, UnsafeAuditedCapture):
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[StoreRequest]()
         require_owned_capture[CompareExchangeRequest]()

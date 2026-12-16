@@ -17,6 +17,7 @@ struct _TakeRequestOperation[
     var _operation: Optional[Self.Op]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.E == FailureReason[RequestResolverError[Self.Domain]]

@@ -22,6 +22,7 @@ struct _SharedValueCell[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var payload: Self.T
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -33,6 +34,7 @@ struct SharedValue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_SharedValueCell[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -106,6 +108,7 @@ struct WeakValue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var owner: WeakSlot[_SharedValueCell[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -125,6 +128,7 @@ struct PreparedSharedValueReservation[T: Movable & Deinitable](
     var _reservation: Reservation[_SharedValueCell[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -152,6 +156,7 @@ struct PreparedSharedValuePool[T: Movable & Deinitable](
     var _memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -196,6 +201,7 @@ struct Cell[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -241,6 +247,7 @@ struct CellLease[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _reservation: Reservation[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -252,6 +259,7 @@ struct CellPool[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

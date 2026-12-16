@@ -42,6 +42,7 @@ struct _ContextCounts(Movable, UnsafeAuditedCapture):
     var issues: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Fixed stock lock plus three scalar counters.
 
@@ -63,6 +64,7 @@ struct _ContextPath(Movable, UnsafeAuditedCapture):
     var _unsafe_values: PreparedValues[IssueSegment]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[IssueSegment]()
 

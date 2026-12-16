@@ -109,6 +109,7 @@ struct PreparedWorkflowEngine[
         self._state = unsafe_state^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: only prepare installs a fully initialized locked state owner.
         require_owned_capture[Self.K]()

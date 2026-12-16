@@ -28,6 +28,7 @@ struct CachePartition(Equatable, Movable, UnsafeAuditedCapture):
         self._arm = unsafe_arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The closed sum owns either no payload or a retained immutable buffer.
         pass

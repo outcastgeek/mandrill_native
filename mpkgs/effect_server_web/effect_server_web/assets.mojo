@@ -42,6 +42,7 @@ struct ViteAssetPolicy(
     var immutable_cache_control: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -62,6 +63,7 @@ struct EmbeddedViteAsset(
     var is_immutable: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -93,6 +95,7 @@ struct EmbeddedViteAssets[
     var policy: ViteAssetPolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

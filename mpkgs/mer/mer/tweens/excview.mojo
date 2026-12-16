@@ -243,6 +243,7 @@ struct MerExceptionRequestSnapshot(Movable, UnsafeAuditedCapture):
     var max_problem_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[RegionAllocator]()
@@ -453,6 +454,7 @@ struct _ExcviewDispatchCapture(Movable, UnsafeAuditedCapture):
     var max_problem_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerExceptionRequestSnapshot.audit_capture()
         MerExceptionDispatcher.audit_capture()

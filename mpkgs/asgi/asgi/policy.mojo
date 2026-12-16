@@ -34,6 +34,7 @@ struct AsgiPolicy[E: Movable & Deinitable, R: HasMemory & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()

@@ -75,6 +75,7 @@ struct BoxedPureCodec[
     var equality: Optional[_Equality[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Every thin thunk is paired with its exact audited typed owner at
         # construction. No application value or borrowed context is erased.
@@ -560,6 +561,7 @@ struct _ThinDecode[A: Movable & Deinitable, Encoded: Movable & Deinitable](
     var callback: def(Self.Encoded) thin -> Outcome[Self.A, SchemaIssue]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # A thin program address has no captured environment or borrowed data.
         require_owned_capture[Self.A]()
@@ -576,6 +578,7 @@ struct _ThinEncode[A: Movable & Deinitable, Encoded: Movable & Deinitable](
     var callback: def(Self.A) thin -> Outcome[Self.Encoded, SchemaIssue]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.Encoded]()

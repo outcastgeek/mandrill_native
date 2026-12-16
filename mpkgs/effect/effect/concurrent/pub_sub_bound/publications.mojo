@@ -63,6 +63,7 @@ struct PubSubPublicationMemory[T: Movable & Deinitable](
     var payloads: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_PublicationRow[Self.T]]()
 
@@ -128,6 +129,7 @@ struct PubSubPublicationStorage[T: Movable & Deinitable](
     var payloads: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedPubSub[Self.T]]()
         require_owned_capture[_PublicationRow[Self.T]]()
@@ -161,6 +163,7 @@ struct PreparedCandidateFailure(Movable, UnsafeAuditedCapture):
     var _arm: Variant[PubSubError, Defect]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PubSubError]()
 
@@ -228,6 +231,7 @@ struct PreparedPublishFactory[T: Movable & Deinitable, F: Movable & Deinitable](
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.F]()

@@ -51,6 +51,7 @@ struct SqlPartitionUsage(
     var refusals: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -83,6 +84,7 @@ struct SqlMemorySnapshot(
     var cleanup: SqlPartitionUsage
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

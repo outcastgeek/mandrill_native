@@ -65,6 +65,7 @@ struct _ScheduledState[
         self.interrupted = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.G]()
         require_owned_capture[Self.B]()
@@ -104,6 +105,7 @@ struct _ScheduledLaunch[
     var state: SharedSlot[Self.State]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.V]()
@@ -188,6 +190,7 @@ struct _ScheduledOperation[
         self.done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Job.audit_capture()
         Self.Job.Base.Operation.audit_capture()
@@ -363,6 +366,7 @@ struct ScheduledSuccessor[
     var value: Self.V
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.G.Value == Outcome[Self.B, Self.E]

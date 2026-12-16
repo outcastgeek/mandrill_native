@@ -183,6 +183,7 @@ struct HttpHeader(Copyable, Movable, UnsafeAuditedCapture):
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -269,6 +270,7 @@ struct _IdentityOwner(Movable, UnsafeAuditedCapture):
     var control_memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -310,6 +312,7 @@ struct _IdentityOpCapture(Movable, UnsafeAuditedCapture):
     var consumed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -389,6 +392,7 @@ struct _IdentityPendingOp[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1484,9 +1488,11 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
     var _owner: SharedSlot[_IdentityOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
+    @inline(.always)
     def __init__(out self, var owner: SharedSlot[_IdentityOwner]):
         self._owner = owner^
 
@@ -1590,9 +1596,11 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
             ffi_identity_destroy(raw)
             raise IdentityError.from_memory(err)
 
+    @inline(.always)
     def try_clone(self) raises MemoryError -> Self:
         return Self(self._owner.try_clone())
 
+    @inline(.always)
     def raw_handle(self) -> c_size_t:
         return self._owner.value().handle
 

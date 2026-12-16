@@ -80,6 +80,7 @@ struct Element[
     var children: Self.Children
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         require_owned_capture[Self.Children]()
@@ -126,6 +127,7 @@ struct VoidElement[
     var attrs: Self.Attrs
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
 
@@ -159,6 +161,7 @@ struct TextAreaElement[
     var value: StringSpan[Self.value_origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         comptime assert Self == TextAreaElement[Self.Attrs, ImmStaticOrigin], (
@@ -201,6 +204,7 @@ struct TextNode[origin: ImmOrigin](
     var text: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == TextNode[ImmStaticOrigin]
@@ -219,6 +223,7 @@ struct StaticTextNode[Text: StaticString](
     """Compile-time static text node (still HTML-escaped into `HtmlSink`)."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -237,6 +242,7 @@ struct IntTextNode(
     var value: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -255,6 +261,7 @@ struct TrustedHtmlNode[origin: ImmOrigin](
     var html: TrustedHtml[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         TrustedHtml[Self.origin].audit_capture()
 
@@ -269,6 +276,7 @@ struct EmptyNode(Copyable, HtmlNode, ImplicitlyCopyable, UnsafeAuditedCapture):
     """Zero-byte empty HTML node."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -286,6 +294,7 @@ struct WhenNode[Inner: HtmlNode](HtmlNode, UnsafeAuditedCapture):
     var inner: Self.Inner
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Inner]()
 
@@ -304,6 +313,7 @@ struct OptionalNode[Inner: HtmlNode](HtmlNode, UnsafeAuditedCapture):
     var inner: Optional[Self.Inner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Inner]()
 
@@ -323,6 +333,7 @@ struct Fragment[Children: __TupleLike & Movable & Deinitable](
     var children: Self.Children
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Children]()
 
@@ -396,6 +407,7 @@ struct EachRangeNode[
     var ctx: Self.Ctx
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Ctx]()
 
@@ -420,6 +432,7 @@ struct CommentNode[origin: ImmOrigin](
     var text: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == CommentNode[ImmStaticOrigin]
@@ -445,6 +458,7 @@ struct DoctypeNode(
     """HTML5 `<!DOCTYPE html>` declaration."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -473,6 +487,7 @@ struct NoncedScriptNode[
     var code: StringSpan[Self.code_origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         comptime assert (
@@ -519,6 +534,7 @@ struct ScriptJsonNode[
     var json: StringSpan[Self.json_origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         comptime assert (
@@ -566,6 +582,7 @@ struct NoncedStyleNode[
     var css: StringSpan[Self.css_origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         comptime assert (
@@ -610,6 +627,7 @@ struct CsrfHiddenInputNode[
     var token: StringSpan[Self.token_origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == CsrfHiddenInputNode[ImmStaticOrigin, ImmStaticOrigin]
@@ -659,6 +677,7 @@ struct ShadowRootNode[
     var children: Self.Children
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         require_owned_capture[Self.Children]()
@@ -698,6 +717,7 @@ struct StreamOutletNode(
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

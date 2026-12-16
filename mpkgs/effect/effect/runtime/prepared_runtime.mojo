@@ -50,6 +50,7 @@ struct ConstructionSite[T: Movable & Deinitable, key: Int = 0](
     var _slot: SlotLease[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -70,6 +71,7 @@ struct ConstructionVacancy[T: Movable & Deinitable](
     var _reservation: Reservation[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -93,6 +95,7 @@ struct PreparedConstructionPool(Movable, UnsafeAuditedCapture):
     var _shape: ConstructionShape
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -138,6 +141,7 @@ struct ReservedOnceReservation[T: Movable & Deinitable](
     var _reservation: Reservation[Optional[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -154,6 +158,7 @@ struct ReservedOnce[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _slot: SharedSlot[Optional[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -215,6 +220,7 @@ struct PreparedContextualFutureReservation[
     var _memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -240,6 +246,7 @@ struct PreparedOutputOwnerView[
     var _slot: SharedSlot[Exit[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -260,6 +267,7 @@ struct PreparedOutputOwnerReservation[
     var _reservation: Reservation[Exit[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -281,6 +289,7 @@ struct PreparedOutput[A: Movable & Deinitable, E: Movable & Deinitable](
     var _slot: SharedSlot[Exit[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -342,6 +351,7 @@ struct PreparedRunPlan(Movable, UnsafeAuditedCapture):
     var demand: PreparedRunDemand
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -399,6 +409,7 @@ struct PreparedInvocation[
     var plan: PreparedRunPlan
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -418,6 +429,7 @@ struct PreparedRun[
     var plan: PreparedRunPlan
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -436,6 +448,7 @@ struct PreparedNativeReservation[T: Movable & Deinitable](
     var _reservation: Reservation[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -453,6 +466,7 @@ struct PreparedNativeAdmission[T: Movable & Deinitable](
     var context: FutureContext
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -468,6 +482,7 @@ struct PreparedNativeFuture[Op: PendingOperation](
     var _slot: SlotLease[Self.Op]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Op.A]()
         require_owned_capture[Self.Op.E]()
@@ -502,6 +517,7 @@ struct LeasedRunResult[A: Movable & Deinitable, E: Movable & Deinitable](
     var _slot: SlotLease[Exit[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -521,6 +537,7 @@ struct LeasedRunFuture[Op: PendingOperation](
     var _slot: SlotLease[Self.Op]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Op.A]()
         require_owned_capture[Self.Op.E]()

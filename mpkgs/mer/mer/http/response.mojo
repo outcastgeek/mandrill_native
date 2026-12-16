@@ -199,6 +199,7 @@ struct MerHeader(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -255,6 +256,7 @@ struct MerResponseDraft(Copyable, Movable, UnsafeAuditedCapture):
     var vary: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerHeader.audit_capture()
         MerCookie.audit_capture()
@@ -454,6 +456,7 @@ struct MerResponse(Movable, UnsafeAuditedCapture):
     var location: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerHeader.audit_capture()
         MerCookie.audit_capture()
@@ -931,6 +934,7 @@ struct MerPinnedResponseHeaders(Movable, UnsafeAuditedCapture):
     var _backing: RegionAllocation
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         RegionAllocation.audit_capture()
 

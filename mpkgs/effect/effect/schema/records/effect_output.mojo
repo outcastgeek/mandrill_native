@@ -40,6 +40,7 @@ struct _Plan[
     var construction: EffectConstruction[Self.F.Error, Self.F.EncodeEnv]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.B]()
@@ -66,6 +67,7 @@ struct _Begin[
         return self.plan^, self.value^, self.omitted, self.context^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.F.Head]()
@@ -166,6 +168,7 @@ struct _Place[
     var gate: BlockingSpinLock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.B]()
@@ -417,6 +420,7 @@ struct _Tail[
     var plan: _Plan[Self.F, Self.B, Self.P, Self.direction]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.F.Tail.PreparedValues]()
@@ -434,6 +438,7 @@ struct _After[
     var plan: _Plan[Self.F, Self.B, Self.P, Self.direction]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[OutputHead[Self.F, Self.direction]]()
@@ -461,6 +466,7 @@ struct _CombineOutput[
         return self.first^, self.second^, self.before_rest, self.plan^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[OutputHead[Self.F, Self.direction]]()

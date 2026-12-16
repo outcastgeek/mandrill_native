@@ -77,6 +77,7 @@ struct PreparedScopeOwner[E: Movable & Deinitable](
     var _owner: ScopeOwner[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -101,6 +102,7 @@ struct PreparedScopePool[E: Movable & Deinitable](
     var panic_pool: Optional[PreparedPanicPool]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

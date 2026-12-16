@@ -54,6 +54,7 @@ struct OtelAsgiStats(
     var last_span_id: OtelSpanId
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -118,6 +119,7 @@ struct OtelRequestContext(Copyable, Movable, UnsafeAuditedCapture, Writable):
     var opaque_handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

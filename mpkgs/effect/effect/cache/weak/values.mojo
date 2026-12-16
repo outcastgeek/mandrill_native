@@ -17,6 +17,7 @@ struct WeakEnvironment(HasMemory, UnsafeAuditedCapture):
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
 
@@ -63,6 +64,7 @@ struct Key[
     var load: Optional[Effect[Self.A, Self.E, WeakEnvironment]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -152,6 +154,7 @@ struct WeakCacheValue[
     var _value: SharedValue[Self.A]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()

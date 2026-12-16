@@ -85,6 +85,7 @@ struct MerOtelRuntime(Movable, UnsafeAuditedCapture):
     var logger: Logger[OtelLoggingAdapter]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -129,6 +130,7 @@ struct MerOtelDrainReport(Copyable, Movable, UnsafeAuditedCapture):
     var order_valid: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

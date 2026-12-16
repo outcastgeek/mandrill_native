@@ -32,6 +32,7 @@ struct PreparedPayloadPool[T: Movable & Deinitable](
     var _slots: SlotPool[_PayloadCell[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[SlotPool[_PayloadCell[Self.T]]]()

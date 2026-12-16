@@ -33,6 +33,7 @@ struct SchemaElement[C: ContextualCodec & HasSchemaAst](
     var codec: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 

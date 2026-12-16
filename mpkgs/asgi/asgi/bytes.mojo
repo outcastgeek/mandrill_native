@@ -116,6 +116,7 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
     var _handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Owns either a 'static pointer, a pinned RegionAllocation slot handle, or a
         # Rust ForeignLease handle — never a borrowed stack/application reference.

@@ -70,6 +70,7 @@ struct DurableChildError[EE: Movable & Deinitable, BE: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.EE]()
         require_owned_capture[Self.BE]()
@@ -118,6 +119,7 @@ struct RecordedChild[B: EncodedValue](Movable, UnsafeAuditedCapture):
     var encoded_input: Self.B
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WorkflowRunId]()
         require_owned_capture[Self.B]()
@@ -182,6 +184,7 @@ struct _Request[R: HasMemory & HasWorkflowEngine](
     var construction: EffectConstruction[Self.R.Engine.Error, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         RecordedChild[Self.R.Engine.Bytes].audit_capture()
 
@@ -252,6 +255,7 @@ struct _WaitRequest[R: HasMemory & HasWorkflowEngine](
     var construction: EffectConstruction[Self.R.Engine.Error, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WorkflowRunId]()
 
@@ -433,6 +437,7 @@ struct _ChildState[
         self.construction = construction^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.I]()
         Self.Executable.audit_capture()

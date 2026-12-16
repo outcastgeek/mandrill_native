@@ -45,6 +45,7 @@ struct SqlDemand(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var min_cleanup_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

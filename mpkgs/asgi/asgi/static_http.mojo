@@ -114,6 +114,7 @@ struct StaticHeader[
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -144,6 +145,7 @@ struct HttpStatus[code: Int](
     """Compile-time validated HTTP status code (100..=599)."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -164,6 +166,7 @@ struct BodyStatus[code: Int](
     """Compile-time validated HTTP status permitted to carry a response body."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -187,6 +190,7 @@ struct StaticMethod[method: StaticString](
     """Compile-time validated uppercase HTTP method token."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -205,6 +209,7 @@ struct ProtocolSpec[
     """Compile-time validated server protocol & timeout combination."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -44,6 +44,7 @@ struct PrometheusHostConfig(Copyable, Movable, UnsafeAuditedCapture):
     var panic_message_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -138,6 +139,7 @@ struct _PrometheusHostOwner(Movable, UnsafeAuditedCapture):
     var handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -157,6 +159,7 @@ struct PrometheusHost(Movable, UnsafeAuditedCapture):
     var _bound: CWebBoundAddr
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -33,6 +33,7 @@ struct _WakeCell(Movable, UnsafeAuditedCapture):
     var forward: Optional[Pointer[_ForwardWake, MutUntrackedOrigin]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Closed native readiness metadata, same proof as _RunWake: the await
         # borrow keeps a coroutine frame live, external_waker owns a checked
@@ -52,6 +53,7 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_WakeCell]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Owning metadata only. Every intrusive link is retained by a
         # registration that unlinks under this same cell's gate before drop.
@@ -346,6 +348,7 @@ struct _WakeForwardRegistration(Movable, UnsafeAuditedCapture):
     var record: SlotLease[_ForwardWake]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Constructor-paired owned registration. Its only raw pointers are
         # metadata links synchronized by the retained source's gate.

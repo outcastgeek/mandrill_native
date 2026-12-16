@@ -85,6 +85,7 @@ struct ProjectionCaseError[F: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 
@@ -121,6 +122,7 @@ struct _Registered[S: Movable & Deinitable, F: Movable & Deinitable](
     ) thin -> Outcome[Self.S, ProjectionCaseError[Self.F]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProjectionAccepted]()
         require_owned_capture[Self.S]()

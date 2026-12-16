@@ -95,6 +95,7 @@ struct OtelBatchLimits(
     var interval_ms: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -213,6 +214,7 @@ struct OtelCapacity(
     var context_slots: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -507,6 +509,7 @@ struct OtelExportLimits(
     var max_attributes_per_link: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -610,6 +613,7 @@ struct OtelSegmentBudget(
     var shutdown_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

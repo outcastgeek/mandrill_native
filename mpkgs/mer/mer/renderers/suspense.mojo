@@ -107,6 +107,7 @@ struct SplitHtmlDocument(Movable, UnsafeAuditedCapture):
     var suffix: RegionAllocation
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RegionAllocation]()
 
@@ -342,6 +343,7 @@ struct SuspenseRenderer[
     var status_code: UInt16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -478,6 +480,7 @@ struct _DsdSlotStreamCtx(
     var slot_name: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

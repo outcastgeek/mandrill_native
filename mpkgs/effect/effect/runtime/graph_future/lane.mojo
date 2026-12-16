@@ -23,6 +23,7 @@ struct _Node[R: HasMemory](Movable, UnsafeAuditedCapture):
     var next: Optional[SlotLease[Self]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -42,6 +43,7 @@ struct _State[R: HasMemory](Movable, UnsafeAuditedCapture):
         self.wake = wake^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -60,6 +62,7 @@ struct GraphLane[R: HasMemory](Movable, UnsafeAuditedCapture):
     var _memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

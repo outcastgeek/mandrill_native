@@ -28,6 +28,7 @@ struct Chunk[A: Movable & Deinitable](Movable, Sized, UnsafeAuditedCapture):
     var _values: Optional[PreparedValues[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 
@@ -100,6 +101,7 @@ struct ChunkIntoIter[A: Movable & Deinitable](
     var _chunk: Chunk[Self.A]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 
@@ -138,6 +140,7 @@ struct StreamReader[
     var _close: Effect[NoneType, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -206,6 +209,7 @@ struct _ReaderCell[P: EffectStreamReader](Movable, UnsafeAuditedCapture):
     var source: Optional[SlotLease[Self.P]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
 
@@ -222,6 +226,7 @@ struct _Call[P: EffectStreamReader, E: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.E]()
@@ -278,6 +283,7 @@ struct _Attempt[
     var reader: Optional[StreamReader[Self.A, Self.E, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.A]()
@@ -415,6 +421,7 @@ struct _OpenRequest[
     ) thin -> Effect[StreamReader[Self.A, Self.E, Self.R], Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -453,6 +460,7 @@ struct Stream[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var _mapper: def(MemoryError) thin -> Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

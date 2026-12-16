@@ -23,6 +23,7 @@ struct MappedValue[B: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_owner: SlotLease[Self.B]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe owner evidence: the initialized stage lease owns exactly B."""
         require_owned_capture[Self.B]()
@@ -65,6 +66,7 @@ struct MapPull[
     var _ended: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe layout: source/storage owners outlive every pending callback.
         """
@@ -182,6 +184,7 @@ struct FilterPull[
     var _ended: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe layout: only the recursively checked upstream value is stored.
         """
@@ -266,6 +269,7 @@ struct MapEffectPull[
     var _interrupt_delivered: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.P.Item]()
@@ -457,6 +461,7 @@ struct ProvidedPull[
     var _pull_environment: Optional[Self.Inner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.Item]()
@@ -546,6 +551,7 @@ struct MapErrorPull[
     var _source: Self.P
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.Item]()

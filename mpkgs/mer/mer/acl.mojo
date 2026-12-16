@@ -52,6 +52,7 @@ struct MerStaticAclAce(
     var permission: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -102,6 +103,7 @@ struct MerAclAce(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var permission: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

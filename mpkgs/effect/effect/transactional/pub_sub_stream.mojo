@@ -31,6 +31,7 @@ struct _Release[T: Movable & Deinitable](
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -81,6 +82,7 @@ struct _Pull[T: Movable & Deinitable](PendingOperation, UnsafeAuditedCapture):
     var initial: Optional[Exit[Self.A, TxPubSubError]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -128,6 +130,7 @@ struct _Reader[T: Movable & Deinitable, R: HasMemory & Deinitable](
     var memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
         require_owned_capture[ResourceValue[TxPubSubSubscription[Self.T]]]()
@@ -207,6 +210,7 @@ struct _Factory[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var cleanup: PreparedCleanupConfig[TxPubSubError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -220,6 +224,7 @@ struct _ReaderCapture(Movable, UnsafeAuditedCapture):
         self.memory = memory^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
 

@@ -13,6 +13,7 @@ struct PreparedPayloadReservation[T: Movable & Deinitable](
     var _owner: _PayloadOwner[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[_PayloadOwner[Self.T]]()
@@ -63,6 +64,7 @@ struct PreparedPayloadLink[T: Movable & Deinitable](
     var _owner: _PayloadOwner[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[_PayloadOwner[Self.T]]()
@@ -100,6 +102,7 @@ struct PreparedPayloadView[T: Movable & Deinitable](
     var _owner: _PayloadOwner[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[_PayloadOwner[Self.T]]()

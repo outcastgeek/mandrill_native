@@ -17,6 +17,7 @@ struct RegionAllocator(Movable, UnsafeAuditedCapture):
     var _preparation: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
 

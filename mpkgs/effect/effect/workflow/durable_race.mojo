@@ -337,6 +337,7 @@ struct _Mapped[
     var map: def(var DurableRaceError[Self.X, Self.B]) thin -> Self.T
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WorkflowActivityId]()
         require_owned_capture[EffectConstruction[Self.T, Self.R]]()
@@ -386,6 +387,7 @@ struct _Record[
     ) thin -> Self.T
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WorkflowRunId]()
         require_owned_capture[WorkflowRaceId]()
@@ -490,6 +492,7 @@ struct _First[
     ) thin -> Self.T
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WorkflowRunId]()
         require_owned_capture[WorkflowRaceId]()

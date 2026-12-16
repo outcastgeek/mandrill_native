@@ -51,6 +51,7 @@ struct _Notification[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var cleanup: Optional[PreparedCleanupConfig[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -117,6 +118,7 @@ struct _PreparedNotification[E: Movable & Deinitable](
     var fence: Optional[AtomChanges]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[AtomChanges]()
@@ -322,6 +324,7 @@ struct _Action(Movable, UnsafeAuditedCapture):
     var owner: Optional[UInt64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -431,6 +434,7 @@ struct _Dispose(Movable, UnsafeAuditedCapture):
     var mode: PubSubShutdown
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

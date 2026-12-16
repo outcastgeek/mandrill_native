@@ -28,6 +28,7 @@ struct _Capture[
     var idle_ttl: Optional[Duration]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()

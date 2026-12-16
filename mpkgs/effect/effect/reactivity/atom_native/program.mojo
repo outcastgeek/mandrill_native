@@ -31,6 +31,7 @@ struct _AtomFutureFactory[F: NativeAtomBodyFactory](
     var scope: SharedScope[Self.F.Error]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 
@@ -70,6 +71,7 @@ struct _BodyRun[F: NativeAtomBodyFactory](Movable, UnsafeAuditedCapture):
     var construction: EffectConstruction[Self.F.Error, Self.F.Environment]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 

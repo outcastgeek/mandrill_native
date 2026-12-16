@@ -77,6 +77,7 @@ struct MerRenderGlobalEntry(
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -117,6 +118,7 @@ struct MerRenderGlobals(
     var _entries: List[MerRenderGlobalEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerRenderGlobalEntry.audit_capture()
 
@@ -246,6 +248,7 @@ struct ApplicationCreatedEvent(
     var enabled_extensions_mask: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -319,6 +322,7 @@ struct NewRequestEvent(
     var host: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -389,6 +393,7 @@ struct BeforeTraversalEvent(
     var traverse_path: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -456,6 +461,7 @@ struct ContextFoundEvent(
     var traversed: List[String]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -535,6 +541,7 @@ struct BeforeRenderEvent(
     var globals: MerRenderGlobals
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerRenderGlobals.audit_capture()
 
@@ -622,6 +629,7 @@ struct NewResponseEvent(
     var route_name: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

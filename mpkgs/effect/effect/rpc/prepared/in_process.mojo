@@ -83,6 +83,7 @@ struct PreparedRpcServerError(Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.ServerError]()
 
@@ -164,6 +165,7 @@ struct PreparedInProcessRpcChannel[
     var wire: PreparedRpcWire
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.H]()

@@ -126,6 +126,7 @@ struct AlwaysTrueRoutePredicate(
     """Unconditional identity predicate (always matches)."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -151,6 +152,7 @@ struct RequestMethodRoutePredicate(
     var allow_head_for_get: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -183,6 +185,7 @@ struct HeaderRoutePredicate(
     var expected_value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -223,6 +226,7 @@ struct AcceptRoutePredicate(
     var language: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -338,6 +342,7 @@ struct PathInfoPrefixPredicate(
     var prefix: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -370,6 +375,7 @@ struct QueryParamRoutePredicate(
     var expected_value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -424,6 +430,7 @@ struct XhrRoutePredicate(
     var expected: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -453,6 +460,7 @@ struct CustomHeaderExistsPredicate(
     var name: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

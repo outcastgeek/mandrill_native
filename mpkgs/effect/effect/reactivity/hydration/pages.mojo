@@ -282,6 +282,7 @@ struct PreparedHydrationStorage[B: Movable & Deinitable](
         self.capacity = capacity
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[PreparedHydrationRecord]()

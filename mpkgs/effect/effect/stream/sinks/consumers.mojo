@@ -27,6 +27,7 @@ struct _Recipe[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.B]()
@@ -46,6 +47,7 @@ struct _Seed[
     var reader: StreamReader[Self.A, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Recipe[Self.A, Self.B, Self.E, Self.R, Self.C]]()
 
@@ -65,6 +67,7 @@ struct _State[
     var ended: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Recipe[Self.A, Self.B, Self.E, Self.R, Self.C]]()
 

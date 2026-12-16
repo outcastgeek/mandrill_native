@@ -39,6 +39,7 @@ struct ConditionalOutcome(
     var code: UInt8
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -75,6 +76,7 @@ struct ResourceValidators(Copyable, Movable, UnsafeAuditedCapture):
     var last_modified_unix_secs: Int64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -121,6 +123,7 @@ struct ValidatorEvaluation(Movable, UnsafeAuditedCapture):
     var last_modified_header: RegionAllocation
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

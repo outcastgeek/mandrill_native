@@ -84,6 +84,7 @@ struct MerUrlParam(
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

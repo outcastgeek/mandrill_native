@@ -141,6 +141,7 @@ struct PreparedMemoryEventJournal(Movable, UnsafeAuditedCapture):
     var _page_width: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedState]()
         require_owned_capture[PreparedJournalEntry]()

@@ -29,6 +29,7 @@ struct CacheKey[K: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var identity: PersistedIdentity
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -73,6 +74,7 @@ struct _Loader[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
         require_owned_capture[Self.K]()
@@ -127,6 +129,7 @@ struct _Build[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -149,6 +152,7 @@ struct PersistedCache[
     var gate: CacheGate
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()

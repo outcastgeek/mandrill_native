@@ -100,6 +100,7 @@ struct RegionalHttpBody[B: HttpBody](HttpBody, UnsafeAuditedCapture):
     var owner: SharedSlot[Self.B]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
 
@@ -381,6 +382,7 @@ struct HttpResponseClose[B: HttpBody, ErrorType: Movable & Deinitable](
         self._done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.B.Close]()

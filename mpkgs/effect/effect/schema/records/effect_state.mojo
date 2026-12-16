@@ -204,6 +204,7 @@ struct FieldRef[F: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_field: Pointer[Self.F, ImmUntrackedOrigin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: only root/project construct this exact typed interior pointer;
         # every copy retains the original immutable descriptor's admitted owner.
@@ -524,6 +525,7 @@ struct RecordState[B: RecordBacking](Movable, UnsafeAuditedCapture):
     var diagnostics: RecordDiagnostics
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.B.Input]()

@@ -47,6 +47,7 @@ struct PreparedDependencyPool[D: Movable & Deinitable](
     var logical_width: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
 
@@ -127,6 +128,7 @@ struct PreparedDependencyWriter[D: Movable & Deinitable](
     var observed: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
 
@@ -178,6 +180,7 @@ struct PreparedDependencies[D: Movable & Deinitable](
     var slot: SharedSlot[PreparedValues[Self.D]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
 
@@ -213,6 +216,7 @@ struct PreparedDependencyValue[
     var dependencies: PreparedDependencies[Self.D]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.D]()

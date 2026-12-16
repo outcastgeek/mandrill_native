@@ -49,6 +49,7 @@ struct _Permit(Movable, UnsafeAuditedCapture):
     var value: Optional[CacheGatePermit]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[CacheGatePermit]()
 
@@ -62,6 +63,7 @@ struct _Release[ErrorType: Movable & Deinitable](
     var permit: Optional[CacheGatePermit]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[CacheGatePermit]()
 
@@ -125,6 +127,7 @@ struct _Removal[RawE: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var publisher: Optional[OutcomeStorage[NoneType, Self.RawE]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PersistedIdentity]()
         require_owned_capture[OutcomeStorage[NoneType, Self.RawE]]()
@@ -238,6 +241,7 @@ struct _Invalidation[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             PreparedGet[Self.K, Self.A, Self.E, Self.B, Self.W]

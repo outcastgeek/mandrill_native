@@ -38,6 +38,7 @@ struct _CloseBuffer[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var reservation: Optional[PreparedCleanupReservation[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -52,6 +53,7 @@ struct _ResponseRelease[
     var reservation: Optional[PreparedCleanupReservation[Self.Domain]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.B.Close]()
@@ -121,6 +123,7 @@ struct _ReserveClose[E: Movable & Deinitable, R: HasMemory & HasHttpTransport](
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -150,6 +153,7 @@ struct _StatusCallbacks[
     var mapper: Self.Mapper
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Accept]()
         require_owned_capture[Self.Mapper]()
@@ -162,6 +166,7 @@ struct _FetchMapper[
     var owner: SharedSlot[Self.Mapper]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Mapper]()
 
@@ -178,6 +183,7 @@ struct _StatusMapper[
     var owner: SharedSlot[_StatusCallbacks[Self.E, Self.Accept, Self.Mapper]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Accept]()
         require_owned_capture[Self.Mapper]()
@@ -204,6 +210,7 @@ struct _RequestPlan[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.E]()
@@ -389,6 +396,7 @@ struct _UseCallbacks[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Accept]()
         require_owned_capture[Self.Mapper]()
@@ -414,6 +422,7 @@ struct _UseMapper[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Accept]()
         require_owned_capture[Self.Mapper]()
@@ -447,6 +456,7 @@ struct _UsePlan[
     var execution: PreparedScopedExecution[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.E]()

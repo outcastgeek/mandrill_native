@@ -43,6 +43,7 @@ struct _Capture[
     var scope: SharedScope[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.A]()

@@ -44,6 +44,8 @@ pub const ViteBuildOptions = struct {
     manifest_rel: []const u8 = "public/static/manifest.json",
     /// Package manager / runner executable (`bun` by default).
     bun_exe: []const u8 = "bun",
+    /// Cached stamp output filename (override when multiple Vite builds live in one root build.zig).
+    stamp_name: []const u8 = "vite-assets.ok",
 };
 
 /// Add a Zig-cached Vite build step that skips `bun install && bun run build` (0ms)
@@ -59,7 +61,7 @@ pub fn addCachedViteBuild(b: *std.Build, options: ViteBuildOptions) *std.Build.S
         options.bun_exe,
     });
     cmd.setCwd(b.path(options.client_dir));
-    _ = cmd.addOutputFileArg("vite-assets.ok");
+    _ = cmd.addOutputFileArg(options.stamp_name);
 
     // Track root config & lockfiles inside `client_dir`.
     for ([_][]const u8{
@@ -136,6 +138,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
     const alloc = b.allocator;
     const files = b.addWriteFiles();
 
+    const obj_name = b.fmt("{s}.o", .{options.symbol_name});
     const manifest_rel = b.pathJoin(&.{ options.public_static_dir, options.manifest_filename });
     const static_dir = b.root.openDir(b.graph.io, options.public_static_dir, .{}) catch |err| {
         const fail = b.addFail(b.fmt(
@@ -146,7 +149,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
         const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
         return .{
             .c_source = stub_c,
-            .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
+            .object_file = compileEmbeddedCObject(b, stub_c, obj_name),
             .mojo_include_dir = files.getDirectory(),
             .manifest_mojo = stub_mojo,
             .fail_step = &fail.step,
@@ -163,7 +166,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
         const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
         return .{
             .c_source = stub_c,
-            .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
+            .object_file = compileEmbeddedCObject(b, stub_c, obj_name),
             .mojo_include_dir = files.getDirectory(),
             .manifest_mojo = stub_mojo,
             .fail_step = &fail.step,
@@ -180,7 +183,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
         const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
         return .{
             .c_source = stub_c,
-            .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
+            .object_file = compileEmbeddedCObject(b, stub_c, obj_name),
             .mojo_include_dir = files.getDirectory(),
             .manifest_mojo = stub_mojo,
             .fail_step = &fail.step,
@@ -193,7 +196,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
         const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
         return .{
             .c_source = stub_c,
-            .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
+            .object_file = compileEmbeddedCObject(b, stub_c, obj_name),
             .mojo_include_dir = files.getDirectory(),
             .manifest_mojo = stub_mojo,
             .fail_step = &fail.step,
@@ -232,7 +235,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
             const stub_mojo = files.add(options.manifest_module_name, stubMojoManifest());
             return .{
                 .c_source = stub_c,
-                .object_file = compileEmbeddedCObject(b, stub_c, "embedded_vite_assets.o"),
+                .object_file = compileEmbeddedCObject(b, stub_c, obj_name),
                 .mojo_include_dir = files.getDirectory(),
                 .manifest_mojo = stub_mojo,
                 .fail_step = &fail.step,
@@ -272,7 +275,7 @@ pub fn addEmbeddedViteAssets(b: *std.Build, options: Options) EmbeddedViteAssets
     const manifest_mojo = files.add(options.manifest_module_name, mojo_text);
     return .{
         .c_source = c_source,
-        .object_file = compileEmbeddedCObject(b, c_source, "embedded_vite_assets.o"),
+        .object_file = compileEmbeddedCObject(b, c_source, obj_name),
         .mojo_include_dir = files.getDirectory(),
         .manifest_mojo = manifest_mojo,
         .fail_step = null,

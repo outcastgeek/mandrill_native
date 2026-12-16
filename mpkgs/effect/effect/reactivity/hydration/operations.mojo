@@ -251,6 +251,7 @@ struct _RevisionCommit(Movable, UnsafeAuditedCapture):
     var incoming: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_Revision]]()
 

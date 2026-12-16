@@ -52,6 +52,7 @@ struct ResourceOwner[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _value: Optional[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -109,6 +110,7 @@ struct _ResourceCell[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var interrupt_requested: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -286,6 +288,7 @@ struct ResourceValue[T: Movable & Deinitable](HasMemory, UnsafeAuditedCapture):
         self._memory = unsafe_memory^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -341,6 +344,7 @@ struct EscapingResourceOwner[T: Movable & Deinitable](
     var _value: Optional[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -401,6 +405,7 @@ struct _Registration[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self.tag_index = tag_index
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -503,6 +508,7 @@ struct _Finalizer[T: Movable & Deinitable, F: Movable & Deinitable](
     var cleanup_context: Optional[RunContext]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.F]()
@@ -619,6 +625,7 @@ struct _OwnedCompletion[A: Movable & Deinitable, E: Movable & Deinitable](
     var observed: Atomic[Int64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -649,6 +656,7 @@ struct _ChildCompletion[Op: PendingOperation](Movable, UnsafeAuditedCapture):
         self._unsafe_consume = unsafe_consume
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Op.A]()
         require_owned_capture[Self.Op.E]()
@@ -712,6 +720,7 @@ struct _Child[Op: PendingOperation](Movable, UnsafeAuditedCapture):
         self.completion = None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Op]()
         require_owned_capture[Self.Op.A]()
@@ -865,6 +874,7 @@ struct OwnedFiber[Op: PendingOperation, E: Movable & Deinitable](
         self._unsafe_completion = unsafe_completion^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.Op.E == FailureReason[Self.E]
@@ -1206,6 +1216,7 @@ struct _ScopeMetadata[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self.waiters = None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -1364,6 +1375,7 @@ struct _RegistrationPromise[E: Movable & Deinitable](
         self.reserved = unsafe_reserved
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -1675,6 +1687,7 @@ struct _StandaloneSync[F: Movable & Deinitable](
         self.cleanup_context = context^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 
@@ -1713,6 +1726,7 @@ struct _StandaloneRelease[C: Movable & Deinitable, Op: PendingOperation](
         self.cleanup_context = context^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.Op]()
@@ -1800,6 +1814,7 @@ struct _PreparedOwnedChild[Op: PendingOperation, E: Movable & Deinitable](
     var scope_identity: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.Op.E == FailureReason[Self.E]
@@ -1883,6 +1898,7 @@ struct _ThinStandalone[E: Movable & Deinitable](
         self.body = body
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1911,6 +1927,7 @@ struct _ThinRelease[T: Movable & Deinitable, E: Movable & Deinitable](
         self.body = body
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # A concrete thin role stores code only, never a captured environment.
         pass
@@ -1931,6 +1948,7 @@ struct _ThinReasonRelease[T: Movable & Deinitable, E: Movable & Deinitable](
         self.body = body
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1955,6 +1973,7 @@ struct _ThinOutcomeRelease[T: Movable & Deinitable, E: Movable & Deinitable](
         self.body = body
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1988,6 +2007,7 @@ struct ScopeOwner[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _cleanup_context: Optional[RunContext]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -3015,6 +3035,7 @@ struct ScopeFinalization[E: Movable & Deinitable](
     var count: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -3157,6 +3178,7 @@ struct ScopedOperation[
     var _acquire_started: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Static thin roles retain code only. Every runtime phase/payload is
         # checked independently; dependent borrowed phases are not exempted.

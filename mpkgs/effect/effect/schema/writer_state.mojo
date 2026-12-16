@@ -131,6 +131,7 @@ struct WriterBoundary(Movable, UnsafeAuditedCapture):
     var prepared: Optional[_BoundaryLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Exact identity owner plus either an owning typed vector or an
         # exclusive pool generation. No borrowed writer/container view escapes.

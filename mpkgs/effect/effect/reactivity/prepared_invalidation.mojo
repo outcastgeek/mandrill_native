@@ -46,6 +46,7 @@ struct InvalidationKey(Movable, UnsafeAuditedCapture):
     var _unsafe_bytes: SharedSlot[BufferLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Canonical immutable identity bytes retain their admitted allocation.
         pass
@@ -95,6 +96,7 @@ struct InvalidationKeys(Movable, UnsafeAuditedCapture):
     var _unsafe_owner: SharedSlot[PreparedValues[InvalidationKey]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -345,6 +347,7 @@ struct PreparedInvalidationBatch(Movable, UnsafeAuditedCapture):
     var keys: InvalidationKeys
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -509,6 +512,7 @@ struct _Revision(Movable, UnsafeAuditedCapture):
     var next: Optional[SlotLease[Self]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The recursive edge retains precisely this fixed revision family.
         # No application payload or environment is erased by that edge.
@@ -526,6 +530,7 @@ struct _State(Movable, UnsafeAuditedCapture):
     var fixed: Optional[PreparedValues[_Revision]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         from ..core.capture import require_owned_capture
 
@@ -813,6 +818,7 @@ struct PreparedInvalidationStatePool(Movable, UnsafeAuditedCapture):
     var _pool: SlotPool[_State]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Fixed closed revision family, with owned keys.
 
@@ -917,6 +923,7 @@ struct PreparedInvalidationRegistry(Movable, UnsafeAuditedCapture):
     var _unsafe_batch_pool: Optional[SlotPool[PreparedValues[InvalidationKey]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1402,6 +1409,7 @@ struct PendingInvalidation[
     var interrupted: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The registry owns the exact _State named by the private commit pointer.
         # All recursive revision/update nodes carry only canonical owned keys.

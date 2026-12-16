@@ -40,6 +40,7 @@ struct SqlSyncObservation(
     var has_last_push: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -220,6 +221,7 @@ struct _SqlReadinessCapture(Movable, UnsafeAuditedCapture):
     var client: SqlClient
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -27,6 +27,7 @@ struct _Binding[C: Codec & HasSchemaAst](Movable, UnsafeAuditedCapture):
     var codec: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Binary metadata is a closed owner family; inspect the caller codec.
         require_owned_capture[Self.C]()
@@ -43,6 +44,7 @@ struct BinaryEffectCodec[C: Codec & HasSchemaAst](
     var _unsafe_binding: SharedSlot[_Binding[Self.C]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 

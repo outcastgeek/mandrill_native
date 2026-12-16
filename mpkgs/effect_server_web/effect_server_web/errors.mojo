@@ -49,6 +49,7 @@ struct WebError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var memory_code: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

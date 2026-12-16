@@ -86,6 +86,7 @@ struct PreparedWeakCacheStorage[
     var active: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()

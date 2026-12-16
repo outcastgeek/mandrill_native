@@ -133,6 +133,7 @@ struct PreparedEventLog[C: PreparedEventCodec](Movable, UnsafeAuditedCapture):
     var codec: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[EventShape]()

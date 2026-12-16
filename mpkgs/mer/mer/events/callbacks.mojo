@@ -53,6 +53,7 @@ struct _ResponseCallbackEntry[R: HasMemory & Deinitable](
     var pure_cb: Optional[MerPureResponseCallbackFn]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Stateless thin function addresses only; Self.R is a static role.
         pass
@@ -110,6 +111,7 @@ struct _FinishedCallbackEntry[R: HasMemory & Deinitable](
     var pure_cb: Optional[MerPureFinishedCallbackFn]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Stateless thin function addresses only; Self.R is a static role.
         pass
@@ -159,6 +161,7 @@ struct _ResponseCallbackList[R: HasMemory & Deinitable](
     var _entries: List[_ResponseCallbackEntry[Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -180,6 +183,7 @@ struct _FinishedCallbackList[R: HasMemory & Deinitable](
     var _entries: List[_FinishedCallbackEntry[Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -209,6 +213,7 @@ struct MerCallbackQueue[R: HasMemory & Deinitable](
     var _finished_callbacks: List[_FinishedCallbackEntry[Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Owns lists of stateless thin function pointers; Self.R is not retained.
         pass

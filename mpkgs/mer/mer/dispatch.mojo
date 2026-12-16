@@ -165,6 +165,7 @@ struct MerCompiledDispatch[R: HasMemory & Deinitable](
     var max_problem_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
         MerUrlDispatcher.audit_capture()
@@ -822,6 +823,7 @@ struct _PostTraversalCap[R: HasMemory & Deinitable](
     var subs: MerSubscriberRegistry[Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
         MerSubscriberRegistry[Self.R].audit_capture()
@@ -846,6 +848,7 @@ struct _RootTraverseCap[R: HasMemory & Deinitable](
     var subs: MerSubscriberRegistry[Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerRequest[Self.R].audit_capture()
         MerSubscriberRegistry[Self.R].audit_capture()
@@ -874,6 +877,7 @@ struct _PostPermCap[R: HasMemory & Deinitable](Movable, UnsafeAuditedCapture):
     var subs: MerSubscriberRegistry[Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerRequest[Self.R].audit_capture()
         MerSubscriberRegistry[Self.R].audit_capture()

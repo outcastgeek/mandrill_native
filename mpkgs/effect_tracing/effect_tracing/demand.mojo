@@ -47,6 +47,7 @@ struct TracingDemand(
     var min_controls_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -115,6 +115,7 @@ struct DatastarSignalsPatch(
     var event_id: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -284,6 +285,7 @@ struct DatastarSseRenderer[Node: HtmlNode](
     var status_code: UInt16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -351,6 +353,7 @@ struct DatastarSignalsSseRenderer(
     var status_code: UInt16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -441,6 +444,7 @@ struct MerDatastarSseStream(Movable, UnsafeAuditedCapture):
     var _stream: MerSseStream[False]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerSseStream[False].audit_capture()
 

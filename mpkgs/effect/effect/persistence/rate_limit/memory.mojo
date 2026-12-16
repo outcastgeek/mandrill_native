@@ -215,6 +215,7 @@ struct _State(Movable, UnsafeAuditedCapture):
         self.capacity = capacity
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[BufferLease]]()
 
@@ -227,6 +228,7 @@ struct MemoryRateLimitStore(RateLimitStore, UnsafeAuditedCapture):
     var _state: SharedSlot[_State]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_State]()
 
@@ -374,6 +376,7 @@ struct _LayerFactory(Movable, UnsafeAuditedCapture):
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
 

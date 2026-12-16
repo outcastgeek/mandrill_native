@@ -27,6 +27,7 @@ struct _Success[A: Movable](
 ):
     var value: Self.A
 
+    @inline(.always)
     def take(deinit self) -> Self.A:
         return self.value^
 
@@ -37,6 +38,7 @@ struct _Failure[E: Movable](
 ):
     var error: Self.E
 
+    @inline(.always)
     def take(deinit self) -> Self.E:
         return self.error^
 
@@ -56,35 +58,43 @@ struct Outcome[A: Movable, E: Movable](
     var _arm: Variant[_Success[Self.A], _Failure[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: Closed arm storage owns A or E; audit both possible application payloads.
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
 
+    @inline(.always)
     def __init__(out self, var value: _Success[Self.A]):
         self._arm = Variant[_Success[Self.A], _Failure[Self.E]](value^)
 
+    @inline(.always)
     def __init__(out self, var error: _Failure[Self.E]):
         self._arm = Variant[_Success[Self.A], _Failure[Self.E]](error^)
 
     @staticmethod
+    @inline(.always)
     def success(var value: Self.A) -> Self:
         """Transfer a successful payload into an inline active success arm."""
         return Self(_Success[Self.A](value^))
 
     @staticmethod
+    @inline(.always)
     def failure(var error: Self.E) -> Self:
         """Transfer a failed payload into an inline active failure arm."""
         return Self(_Failure[Self.E](error^))
 
+    @inline(.always)
     def is_success(self) -> Bool:
         """Whether the success arm is initialized."""
         return self._arm.isa[_Success[Self.A]]()
 
+    @inline(.always)
     def is_failure(self) -> Bool:
         """Whether the failure arm is initialized."""
         return self._arm.isa[_Failure[Self.E]]()
 
+    @inline(.always)
     def visit[
         B: Movable, FS: def(Self.A) -> B, FE: def(Self.E) -> B
     ](self, success: FS, failure: FE) -> B:
@@ -93,6 +103,7 @@ struct Outcome[A: Movable, E: Movable](
             return success(self._arm[_Success[Self.A]].value)
         return failure(self._arm[_Failure[Self.E]].error)
 
+    @inline(.always)
     def take(deinit self) raises Self.E -> Self.A:
         """Consume the active arm, returning A or raising the original E."""
         if self.is_success():
@@ -101,6 +112,7 @@ struct Outcome[A: Movable, E: Movable](
         var arm = self._arm^.unwrap[_Failure[Self.E]]()
         raise arm^.take()
 
+    @inline(.always)
     def map[
         B: Movable, F: def(var Self.A) -> B
     ](deinit self, transform: F) -> Outcome[B, Self.E]:
@@ -110,6 +122,7 @@ struct Outcome[A: Movable, E: Movable](
         except error:
             return Outcome[B, Self.E].failure(error^)
 
+    @inline(.always)
     def map_error[
         E2: Movable, F: def(var Self.E) -> E2
     ](deinit self, transform: F) -> Outcome[Self.A, E2]:
@@ -135,6 +148,7 @@ struct Refusal(Movable, UnsafeAuditedCapture):
     var _unsafe_source: Optional[SharedErasedLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Constructor-paired initialized source owners, never borrowed data.
 
@@ -266,11 +280,13 @@ struct PrimaryOutcome[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         return self._arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Other arms own audited runtime diagnostics or unchanged source custody.
         Defect.audit_capture()
         require_owned_capture[Self.E]()
 
+    @inline(.always)
     def __init__[T: Movable](out self, var arm: T):
         self._arm = Variant[
             Succeeded,
@@ -282,29 +298,36 @@ struct PrimaryOutcome[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         ](arm^)
 
     @staticmethod
+    @inline(.always)
     def succeeded() -> Self:
         return Self(Succeeded())
 
     @staticmethod
+    @inline(.always)
     def failed(var error: Self.E) -> Self:
         return Self(_Failure[Self.E](error^))
 
     @staticmethod
+    @inline(.always)
     def defected(var defect: Defect) -> Self:
         return Self(defect^)
 
     @staticmethod
+    @inline(.always)
     def interrupted() -> Self:
         return Self(Interrupted())
 
     @staticmethod
+    @inline(.always)
     def refused(var reason: Refusal) -> Self:
         return Self(reason^)
 
     @staticmethod
+    @inline(.always)
     def provider_failed(reason: ProviderFailure) -> Self:
         return Self(reason)
 
+    @inline(.always)
     def is_success(self) -> Bool:
         return self._arm.isa[Succeeded]()
 
@@ -482,36 +505,44 @@ struct CleanupFailure[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         return self._arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Other arms own audited runtime diagnostics or unchanged source custody.
         Defect.audit_capture()
         require_owned_capture[Self.E]()
 
+    @inline(.always)
     def __init__[T: Movable](out self, var arm: T):
         self._arm = Variant[
             _Failure[Self.E], Defect, Interrupted, Refusal, ProviderFailure
         ](arm^)
 
     @staticmethod
+    @inline(.always)
     def failure(var error: Self.E) -> Self:
         return Self(_Failure[Self.E](error^))
 
     @staticmethod
+    @inline(.always)
     def defect(var reason: Defect) -> Self:
         return Self(reason^)
 
     @staticmethod
+    @inline(.always)
     def interrupted() -> Self:
         return Self(Interrupted())
 
     @staticmethod
+    @inline(.always)
     def refused(var reason: Refusal) -> Self:
         return Self(reason^)
 
     @staticmethod
+    @inline(.always)
     def provider_failed(reason: ProviderFailure) -> Self:
         return Self(reason)
 
+    @inline(.always)
     def is_failure(self) -> Bool:
         return self._arm.isa[_Failure[Self.E]]()
 
@@ -651,6 +682,7 @@ struct CleanupRecord[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_next: Optional[SlotLease[Self]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: Every recursive link owns the same CleanupRecord[E]; audit E once.
         require_owned_capture[Self.E]()
@@ -666,6 +698,7 @@ struct ReadyCleanup[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_owner: SlotLease[CleanupRecord[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: Typed initialization retains exactly CleanupRecord[E] until transfer.
         require_owned_capture[Self.E]()
@@ -704,6 +737,7 @@ struct _CleanupAdmissionState[E: Movable & Deinitable](
     var has_summary: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -731,6 +765,7 @@ struct CleanupCustody[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_admission: Optional[_CleanupAdmissionState[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: All cells own E; native tails remain retained by the unique owning chain.
         require_owned_capture[Self.E]()
@@ -836,6 +871,7 @@ struct Finalization[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var cleanups: CleanupCustody[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: The primary and every admitted cleanup own the same validated E.
         require_owned_capture[Self.E]()
@@ -897,6 +933,7 @@ struct RuntimeErrorMapTarget[E: Movable & Deinitable](
     var _records: PreparedValues[Reservation[CleanupRecord[Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -936,6 +973,7 @@ struct ErrorMapAdmission[E: Movable & Deinitable, capacity: Int](
     comptime MappedError = Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: Each reserved destination is exactly CleanupRecord[E].
         require_owned_capture[Self.E]()
@@ -1014,6 +1052,7 @@ struct FailureReason[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The closed sum owns E/custody and audited runtime diagnostic owners.
         Defect.audit_capture()
@@ -1507,6 +1546,7 @@ struct ErrorMapRefusal[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var available_records: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: The unchanged source and refusal cause retain audited owners.
         require_owned_capture[Self.E]()
@@ -1647,6 +1687,7 @@ struct CleanupFailuresIntoIter[E: Movable & Deinitable](
     var _custody: CleanupCustody[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -1666,6 +1707,7 @@ struct CleanupFailures[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _custody: CleanupCustody[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

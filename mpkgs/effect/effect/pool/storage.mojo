@@ -76,6 +76,7 @@ struct _PreparedPoolRoles[E: Movable & Deinitable](
     var plan: Optional[MemoryPlan]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -209,6 +210,7 @@ struct PreparedPoolStorage[E: Movable & Deinitable](
     var on_error: def(SemaphoreError) thin -> Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

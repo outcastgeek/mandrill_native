@@ -22,6 +22,7 @@ struct AtomRefSource[A: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[AtomRefError, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[AtomRef[Self.A]]()
 

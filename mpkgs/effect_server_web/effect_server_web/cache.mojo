@@ -95,6 +95,7 @@ struct Retain(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var ttl_ms: Int64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -154,6 +155,7 @@ struct ScopedReadThrough[
     var _cache: Cache[Self.K, Self.A, Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -337,6 +339,7 @@ struct ScopedDependentReadThrough[
     var _cache: DependencyCache[Self.K, Self.D, Self.A, Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.D]()
@@ -506,6 +509,7 @@ struct ScopedPreparedDependentReadThrough[
     var _cache: PreparedDependencyCache[Self.K, Self.D, Self.A, Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.D]()
@@ -601,6 +605,7 @@ struct _RegionBytesEntry(Movable, UnsafeAuditedCapture):
     var dependencies: PreparedValues[RegionalText]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RegionalText]()
         require_owned_capture[Optional[RegionAllocation]]()
@@ -632,6 +637,7 @@ struct _InflightLoad(Movable, UnsafeAuditedCapture):
     var deferred: Deferred[String, WebError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RegionalText]()
         require_owned_capture[Deferred[String, WebError]]()
@@ -664,6 +670,7 @@ struct _ReadThroughStore(Movable, UnsafeAuditedCapture):
     var revision: CacheRevision
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[RegionAllocator]()
@@ -809,6 +816,7 @@ struct _LoadPlan(Movable, UnsafeAuditedCapture):
     var load_id: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[Deferred[String, WebError]]]()
         require_owned_capture[Optional[PreparedAdmissionPermit]]()
@@ -905,6 +913,7 @@ struct _CoalescedWaitOp(PendingOperation, UnsafeAuditedCapture):
     var settled: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[DeferredWait[String, WebError]]]()
 
@@ -1011,6 +1020,7 @@ struct _LeaderSettlement(Movable, UnsafeAuditedCapture):
     var permit: Optional[PreparedAdmissionPermit]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[Deferred[String, WebError]]]()
         require_owned_capture[Optional[PreparedAdmissionPermit]]()
@@ -1140,6 +1150,7 @@ struct ReadThrough(Movable, UnsafeAuditedCapture):
     var _store: AtomicRef[_ReadThroughStore]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Owns only an admitted `AtomicRef[_ReadThroughStore]` backed by `SharedSlot`.
         pass
@@ -1487,6 +1498,7 @@ struct _ReadThroughLoadCap(Movable, UnsafeAuditedCapture):
     var key: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1651,6 +1663,7 @@ struct DependentReadThrough(Movable, UnsafeAuditedCapture):
     var _max_deps_per_entry: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -140,6 +140,7 @@ struct MerDashboardRuntime(Movable, UnsafeAuditedCapture):
     var dashboard: ProtectedDashboard
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

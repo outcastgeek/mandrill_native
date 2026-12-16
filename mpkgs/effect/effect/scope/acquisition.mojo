@@ -53,6 +53,7 @@ struct _CapturedRelease[C: Movable & Deinitable, Op: PendingOperation](
     var operation: Optional[Self.Op]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.Op]()
@@ -145,6 +146,7 @@ struct ResourceAcquisition[
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.Acquire.A == Self.T

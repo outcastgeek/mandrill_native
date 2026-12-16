@@ -21,6 +21,7 @@ struct _PureTarget[A: Movable & Deinitable, Encoded: Movable & Deinitable](
     var published: Atomic[Int64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[BoxedPureCodec[Self.A, Self.Encoded]]()
 
@@ -35,6 +36,7 @@ struct _PureOwner[A: Movable & Deinitable, Encoded: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_PureTarget[Self.A, Self.Encoded]]()
 

@@ -51,6 +51,7 @@ struct ActivationOutcome(Movable, UnsafeAuditedCapture):
     var _arm: Variant[_Activated, _Leased[1], _Leased[2]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ActivationLease]()
 
@@ -108,6 +109,7 @@ struct ActivationStatus(Movable, UnsafeAuditedCapture):
     var phase: ActivationPhase
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ActivationLease]()
 

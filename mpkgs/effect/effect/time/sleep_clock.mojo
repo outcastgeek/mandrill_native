@@ -38,6 +38,7 @@ struct ClockError(Movable, UnsafeAuditedCapture):
     comptime Defected = 3
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -109,6 +110,7 @@ struct PreparedSleep(ComposedOperation, UnsafeAuditedCapture):
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -161,6 +163,7 @@ struct PreparedSleepClock(SleepingClock, UnsafeAuditedCapture):
     var clock: PreparedClock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -207,6 +210,7 @@ struct _ClockProviderWait[
     var _wait: Optional[Self.Provider.Sleep]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Provider.Sleep]()
         require_owned_capture[Self.Domain]()
@@ -303,6 +307,7 @@ struct _UnitClockWait[Provider: SleepingClock, Domain: Movable & Deinitable](
     var _tick: Optional[Reservation[ClockTick]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The reservation owns uninitialized ClockTick storage; the inner wait
         # audit checks every retained provider/application payload.

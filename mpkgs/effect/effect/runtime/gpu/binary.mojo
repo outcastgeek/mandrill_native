@@ -50,6 +50,7 @@ struct _BinaryWork[
     var _result: Optional[DeviceBuffer[Self.dtype]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the three stock MAX buffers retain owning upstream handles.
         # Both application inputs and the output are recursively checked owners.

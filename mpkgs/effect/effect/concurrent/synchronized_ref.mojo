@@ -57,6 +57,7 @@ struct Snapshot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -76,6 +77,7 @@ struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var writers: Semaphore
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -119,6 +121,7 @@ struct SynchronizedRefMemory[T: Movable & Deinitable](
     var _writers: SemaphoreMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -251,6 +254,7 @@ struct SynchronizedRefReservation[T: Movable & Deinitable](
     var _writers: Semaphore
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -278,6 +282,7 @@ struct SynchronizedRef[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _state: SharedSlot[_State[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -337,6 +342,7 @@ struct SynchronizedRefAcquire[T: Movable & Deinitable](
     var _acquisition: PreparedSemaphoreAcquire
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -380,6 +386,7 @@ struct SynchronizedRefWrite[T: Movable & Deinitable](
     var _permit: PreparedSemaphorePermit
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

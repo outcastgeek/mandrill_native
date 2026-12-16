@@ -20,6 +20,7 @@ struct OwnedValidation[A: Movable & Deinitable, R: HasMemory](
     ) thin -> Effect[Self.A, SchemaIssue, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.R]()
@@ -87,6 +88,7 @@ struct OwnedWriter[A: Movable & Deinitable, R: HasMemory](
     ) thin -> Effect[JsonWriter, SchemaIssue, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.R]()
@@ -132,6 +134,7 @@ struct BorrowedDefault[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     ) thin raises SchemaIssue -> None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 

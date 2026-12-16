@@ -22,6 +22,7 @@ struct AtomRegistry(Movable, UnsafeAuditedCapture):
     var _controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

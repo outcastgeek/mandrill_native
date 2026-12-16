@@ -21,6 +21,7 @@ struct _DependencyMatch[D: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var dependency: Self.D
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
 
@@ -36,6 +37,7 @@ struct _InvalidationCapture[
     var predicate: Variant[SharedSlot[_DependencyMatch[Self.D]], MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.D]()

@@ -118,6 +118,7 @@ struct _PopulationRegistry[E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -204,6 +205,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
     var finish_cleanup: Optional[PreparedCleanupReservation[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -1158,6 +1160,7 @@ struct _PoolServices[T: Movable & Deinitable, E: Movable & Deinitable](
     var driver: Optional[Self.Driver]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -1211,6 +1214,7 @@ struct _LeaseState[T: Movable & Deinitable, E: Movable & Deinitable](
     var observers: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -1512,6 +1516,7 @@ struct _ObservationIdentity[T: Movable & Deinitable, E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -1543,6 +1548,7 @@ struct _LeaseObserver[T: Movable & Deinitable, E: Movable & Deinitable](
     var token: SlotLease[_ObservationIdentity[Self.T, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -1564,6 +1570,7 @@ struct _ShutdownObserver[T: Movable & Deinitable, E: Movable & Deinitable](
     var token: SlotLease[_ObservationIdentity[Self.T, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -1589,6 +1596,7 @@ struct PoolLease[T: Movable & Deinitable, E: Movable & Deinitable](
     var _unsafe_services: Optional[SharedSlot[_PoolServices[Self.T, Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -1781,6 +1789,7 @@ struct Pool[T: Movable & Deinitable, E: Movable & Deinitable](
     var _unsafe_services: Optional[SharedSlot[_PoolServices[Self.T, Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -2199,6 +2208,7 @@ struct _ScopedClaim[T: Movable & Deinitable, E: Movable & Deinitable](
     var lease: PoolLease[Self.T, Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -2239,6 +2249,7 @@ struct _LeaseFinalizer[
     var lease: PoolLease[Self.T, Self.DomainError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.DomainError]()
@@ -2323,6 +2334,7 @@ struct _Acquisition[T: Movable & Deinitable, DomainError: Movable & Deinitable](
     var completed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.DomainError]()
@@ -2733,6 +2745,7 @@ struct ShutdownOperation[
     var observer: Optional[_ShutdownObserver[Self.T, Self.DomainError]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -2850,6 +2863,7 @@ struct ReleaseOperation[
     var observer: Optional[_LeaseObserver[Self.T, Self.DomainError]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -2962,6 +2976,7 @@ struct _PoolClaim[T: Movable & Deinitable, E: Movable & Deinitable](
         _ = self.pool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -2975,6 +2990,7 @@ struct _ShutdownFinalizer[
     var pool: Pool[Self.T, Self.DomainError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.DomainError]()
@@ -3048,6 +3064,7 @@ struct _MakeCapture[
         return result^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Inventory owns physical preparation authority; Tag is only its key.
         require_owned_capture[Self.T]()
@@ -3127,6 +3144,7 @@ struct _ReadyPoolCapture[T: Movable & Deinitable, E: Movable & Deinitable](
     var registration_memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -3227,6 +3245,7 @@ struct _CapacityCapture[T: Movable & Deinitable, E: Movable & Deinitable](
     var unbounded: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -3245,6 +3264,7 @@ struct CapacityOperation[
     var completed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.DomainError]()

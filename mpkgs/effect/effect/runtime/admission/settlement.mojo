@@ -10,6 +10,7 @@ struct _SettlementState(Movable, UnsafeAuditedCapture):
     var permit: Optional[PreparedCapacityPermit]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[BlockingSpinLock]()
         require_owned_capture[Optional[PreparedCapacityPermit]]()
@@ -26,6 +27,7 @@ struct Settlement(Movable, UnsafeAuditedCapture):
     var _state: SharedSlot[_SettlementState]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_SettlementState]]()
 

@@ -318,6 +318,7 @@ struct PersistedQueueError[B: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
 
@@ -399,6 +400,7 @@ struct _TypedQueue[P: Movable & Deinitable, D: KeyDomain](
     var policy: QueueMessagePolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # These codec/binary metadata owners contain no application borrows.
         require_owned_capture[Self.P]()
@@ -412,6 +414,7 @@ struct PersistedQueue[P: Movable & Deinitable, D: KeyDomain](
     var _inner: SharedSlot[_TypedQueue[Self.P, Self.D]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_TypedQueue[Self.P, Self.D]]()
 
@@ -708,6 +711,7 @@ struct _Offer[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.F]()
@@ -751,6 +755,7 @@ struct _Input(Movable, UnsafeAuditedCapture):
     var request: Optional[QueueRequest]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[QueueRequest]()
 
@@ -783,6 +788,7 @@ struct _Alias(Movable, UnsafeAuditedCapture):
     var operation: QueueOperation
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -801,6 +807,7 @@ struct _Mapping[B: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var uncertain: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
 

@@ -30,6 +30,7 @@ struct TxExecutionId(
     var _unsafe_bytes: SharedSlot[BufferLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Owned canonical identity bytes; mutation requires unsafe access.
 
@@ -78,6 +79,7 @@ struct _LockState(Movable, TxValue, UnsafeAuditedCapture):
     var depth: UInt
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         TxExecutionId.audit_capture()
 
@@ -137,6 +139,7 @@ struct TxReentrantLock(Movable, UnsafeAuditedCapture):
     var _unsafe_cell: TxRef[_LockState]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _LockState.audit_capture()
 

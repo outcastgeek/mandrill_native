@@ -222,6 +222,7 @@ struct HtmlError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var _memory: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[MemoryError]()
 
@@ -341,6 +342,7 @@ struct TrustedHtml[origin: ImmOrigin = ImmStaticOrigin](
     var bytes: Span[mut=False, UInt8, Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == TrustedHtml[ImmStaticOrigin]

@@ -64,6 +64,7 @@ struct OwnedInput[I: IterableOwned & Movable & Deinitable](
     var keys: Self.I
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.I]()
         comptime assert (

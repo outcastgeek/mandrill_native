@@ -18,6 +18,7 @@ struct MerFlashBucket(
     var messages: List[String]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -60,6 +61,7 @@ struct MerFlashQueue(
     var _buckets: List[MerFlashBucket]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerFlashBucket.audit_capture()
 

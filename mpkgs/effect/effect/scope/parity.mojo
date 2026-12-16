@@ -161,6 +161,7 @@ struct TargetMismatch[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var value: Self.T
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -177,6 +178,7 @@ struct Release[E: Movable & Deinitable, R: HasMemory & Deinitable](
     var _effect: Effect[NoneType, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -196,6 +198,7 @@ struct PreparedRelease[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _permit: ScopeEntryPromise[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -213,6 +216,7 @@ struct PreparedReleasePlan[E: Movable & Deinitable](
     var cleanup_records: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -250,6 +254,7 @@ struct PreparedCheckpoint[E: Movable & Deinitable](
     var _scope: SharedScope[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -292,6 +297,7 @@ struct PreparedResourcePlan[T: Movable & Deinitable, E: Movable & Deinitable](
     var release_plan: PreparedReleasePlan[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -318,6 +324,7 @@ struct PreparedFutureResourcePlan[
     var release_plan: PreparedReleasePlan[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -353,6 +360,7 @@ struct PreparedFutureResourceBinding[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.T]()
@@ -379,6 +387,7 @@ struct AdmittedScopedAcquisition[
     var _effect: Effect[ResourceValue[Self.T], Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()

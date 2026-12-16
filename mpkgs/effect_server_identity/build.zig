@@ -99,7 +99,6 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const no_default_features = b.option(bool, "no-default-features", "Build effect_server_identity_bridge without default features (store-agnostic mode)") orelse false;
     const cargo_features = b.option([]const u8, "features", "Optional Cargo features for effect_server_identity_bridge");
-    const use_dist_package = b.option(bool, "use-dist-package", "Consume precompiled ../../dist/mojo/effect_server_identity.mojoc directly instead of re-precompiling locally") orelse false;
 
     const rust = native_build.rust;
     const support_dir = b.dependency("native_build", .{}).path(".");
@@ -143,48 +142,27 @@ pub fn build(b: *std.Build) void {
         .cargo_args = &.{"--offline"},
     });
 
-    addConsumerChecks(b, optimize, bundle.archive, use_dist_package) catch |err| @panic(@errorName(err));
+    addConsumerChecks(b, optimize, bundle.archive) catch |err| @panic(@errorName(err));
 }
 
 fn addConsumerChecks(
     b: *std.Build,
     optimize: std.lang.Optimize,
     bundle_archive: std.Build.LazyPath,
-    use_dist_package: bool,
 ) !void {
-    const pkg_step = b.step("package", "Precompile portable effect_server_identity.mojoc against dist/mojo");
     const sources = b.step("check-sources", "Compile positive effect_server_identity Mojo test sources to cached objects");
     const negatives = b.step("check-negative", "Verify compile-fail negative tests are rejected by Mojo 1.3");
     const unit_bins = b.step("build-unit-tests", "Build runnable Mojo effect_server_identity runtime + ASGI test binaries");
 
     const mojo_exe = b.option([]const u8, "mojo", "Mojo compiler executable") orelse "mojo";
-    const mojo_threads = native_build.mojo.resolveMojoThreads(b, "1");
+    const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
     const dist_mojo_dir = absolutePath(b, "../../dist/mojo");
     const effect_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect.mojoc"));
     const asgi_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/asgi.mojoc"));
     const sql_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_sql.mojoc"));
+    const id_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_server_identity.mojoc"));
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
-
-    // Precompile `effect_server_identity` locally against `dist/mojo/{effect,asgi,effect_sql}.mojoc`
-    const precompile = b.addSystemCommand(&.{ mojo_exe, "precompile" });
-    precompile.addDirectoryArg(b.path("effect_server_identity"));
-    precompile.addArgs(&.{ "-I", dist_mojo_dir });
-    precompile.addFileInput(effect_mojoc);
-    precompile.addFileInput(asgi_mojoc);
-    precompile.addFileInput(sql_mojoc);
-    native_build.mojo.trackMojoDir(b, precompile, "effect_server_identity", .{ .track_root_dir = true });
-    precompile.addArg("-o");
-    const local_mojoc = precompile.addOutputFileArg("effect_server_identity.mojoc");
-    precompile.setCwd(b.path("."));
-
-    const install_pkg = b.addInstallFile(local_mojoc, "mojo/effect_server_identity.mojoc");
-    pkg_step.dependOn(&install_pkg.step);
-
-    const id_mojoc = if (use_dist_package)
-        b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_server_identity.mojoc"))
-    else
-        local_mojoc;
 
     // Check `native.mojo` as part of `check-sources`
     {
@@ -201,10 +179,6 @@ fn addConsumerChecks(
             "-I",
             dist_mojo_dir,
         });
-        if (!use_dist_package) {
-            native_cmd.addArg("-I");
-            native_cmd.addDirectoryArg(id_mojoc.dirname());
-        }
         native_cmd.setCwd(b.path("."));
         native_cmd.addFileInput(effect_mojoc);
         native_cmd.addFileInput(asgi_mojoc);
@@ -236,7 +210,7 @@ fn addConsumerChecks(
                 mojo_exe,
                 path,
                 &.{dist_mojo_dir},
-                if (use_dist_package) &.{} else &.{id_mojoc.dirname()},
+                &.{},
                 &.{ id_mojoc, effect_mojoc, asgi_mojoc, sql_mojoc },
             );
             negatives.dependOn(&neg.step);
@@ -256,10 +230,6 @@ fn addConsumerChecks(
             "-I",
             dist_mojo_dir,
         });
-        if (!use_dist_package) {
-            command.addArg("-I");
-            command.addDirectoryArg(id_mojoc.dirname());
-        }
         command.setCwd(b.path("."));
         command.addFileInput(effect_mojoc);
         command.addFileInput(asgi_mojoc);

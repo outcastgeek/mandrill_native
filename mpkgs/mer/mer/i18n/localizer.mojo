@@ -103,6 +103,7 @@ struct MerLocalizer(Movable, UnsafeAuditedCapture):
     var _locale_name: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         ResolvedLocale.audit_capture()
 

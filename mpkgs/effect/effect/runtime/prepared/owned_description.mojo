@@ -58,6 +58,7 @@ struct OwnedBlocking[
     var capture: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.A]()

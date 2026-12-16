@@ -90,6 +90,7 @@ struct StaticFiniteOutputPolicy[
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -112,6 +113,7 @@ struct OutputPartition(Copyable, Movable, UnsafeAuditedCapture):
     var dimensions: List[String]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -141,6 +143,7 @@ struct FiniteOutputPolicy(Copyable, Movable, UnsafeAuditedCapture):
     var vary_query: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -234,6 +237,7 @@ struct OutputHeader(Copyable, Equatable, Movable, UnsafeAuditedCapture):
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -697,6 +701,7 @@ struct _StoredOutputHeader(Movable, UnsafeAuditedCapture):
     var value: RegionalText
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RegionalText]()
 
@@ -722,6 +727,7 @@ struct _ImmutableOutputEntry(Movable, UnsafeAuditedCapture):
     var last_seq: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[StableKey[OutputCacheKeyDomain]]()
         require_owned_capture[RegionalText]()
@@ -771,6 +777,7 @@ struct _OutputTableSnapshot(Movable, UnsafeAuditedCapture):
     var entries: PreparedValues[_ImmutableOutputEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedValues[_ImmutableOutputEntry]]()
 
@@ -785,6 +792,7 @@ struct _OutputCacheConfig(Movable, UnsafeAuditedCapture):
     var allocator: RegionAllocator
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[KeyNamespace[OutputCacheKeyDomain]]()
@@ -813,6 +821,7 @@ struct _OutputCacheCounters(
     var bypasses: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -869,6 +878,7 @@ struct OutputCacheHit(Movable, UnsafeAuditedCapture):
     var headers: List[OutputHeader]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -895,6 +905,7 @@ struct OutputCache(Movable, UnsafeAuditedCapture):
     var _counters: AtomicRef[_OutputCacheCounters]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_OutputCacheConfig]]()
         require_owned_capture[SynchronizedRef[_OutputTableSnapshot]]()

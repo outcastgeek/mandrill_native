@@ -51,6 +51,7 @@ struct OtelDemand(
     var min_shutdown_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

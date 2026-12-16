@@ -78,6 +78,7 @@ struct DashboardPolicy(Copyable, Movable, UnsafeAuditedCapture):
     var session_drain_listeners: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -135,6 +136,7 @@ struct _DashboardPanelNode(HtmlNode, UnsafeAuditedCapture):
     var completed: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -230,6 +232,7 @@ struct ProtectedDashboard(Movable, UnsafeAuditedCapture):
     var sessions: SessionAdmission
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -404,6 +407,7 @@ struct _DashSseFrameCap(Movable, UnsafeAuditedCapture):
     var signals_frame: AsgiBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -421,6 +425,7 @@ struct _DashSseFinishCap(Movable, UnsafeAuditedCapture):
     var signals_frame: AsgiBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -538,6 +543,7 @@ struct _LiveDashSseMeta(Movable, UnsafeAuditedCapture):
     var closed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -593,6 +599,7 @@ struct _LiveDashSseState(Movable, UnsafeAuditedCapture):
     var meta: _LiveDashSseMeta
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -617,6 +624,7 @@ struct _LiveDashSendSignalsCap(Movable, UnsafeAuditedCapture):
     var meta: _LiveDashSseMeta
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -744,6 +752,7 @@ struct _WatchNextResult(Movable, UnsafeAuditedCapture):
     var snapshot: Optional[DiagnosticsSnapshot]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -777,6 +786,7 @@ struct _WatchNextSnapshotOp[Err: Movable & Deinitable](
     var interrupted: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -876,6 +886,7 @@ struct _LiveAfterWaitCap(Movable, UnsafeAuditedCapture):
     var emitted: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -195,6 +195,7 @@ struct _NotifyOperation[AType: Movable & Deinitable, R: HasMemory](
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The canonical pending frame retains the constructor-paired capture
         # and R until this operation and its child cursor have retired.
@@ -610,6 +611,7 @@ struct _AdmissionCallback[Error: Movable & Deinitable](
     var apply: def(NoneType, var SemaphoreError) thin -> Self.Error
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # This is a thin program address; captured application state is not
         # representable by its declared function type.
@@ -625,6 +627,7 @@ struct _MappedRelease[Error: Movable & Deinitable](
     var map_admission: def(NoneType, var SemaphoreError) thin -> Self.Error
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedSemaphorePermit]()
         require_owned_capture[Self.Error]()
@@ -690,6 +693,7 @@ struct _RuntimeBody[
     ) thin -> Effect[Self.B, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.B]()

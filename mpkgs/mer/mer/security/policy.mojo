@@ -77,6 +77,7 @@ struct MerPermissionResult(
     var matched_ace_index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -153,6 +154,7 @@ struct MerIdentity(
     var authenticated: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -333,6 +335,7 @@ struct AllowAllSecurityPolicy[R: HasMemory & Deinitable](
     comptime Env = Self.R
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
 
@@ -387,6 +390,7 @@ struct DenyAllSecurityPolicy[R: HasMemory & Deinitable](
     comptime Env = Self.R
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
 

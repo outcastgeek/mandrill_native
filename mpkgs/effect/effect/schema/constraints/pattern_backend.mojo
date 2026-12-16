@@ -62,6 +62,7 @@ struct CompiledPattern(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_Program]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_Program]]()
 
@@ -221,6 +222,7 @@ struct PatternWarmup(Movable, UnsafeAuditedCapture):
         return UInt(external_call["effect_pattern_warmup_align", c_size_t]())
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[BufferLease]()
         require_owned_capture[CompiledPattern]()
@@ -249,6 +251,7 @@ struct PatternCache(Movable, UnsafeAuditedCapture):
         return UInt(external_call["effect_pattern_cache_align", c_size_t]())
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[BufferLease]()
         require_owned_capture[CompiledPattern]()

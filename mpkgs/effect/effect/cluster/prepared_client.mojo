@@ -53,6 +53,7 @@ struct PreparedClusterClientError(Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ClusterClientError[ClusterError]]()
 
@@ -120,6 +121,7 @@ struct PreparedClusterClient[C: PreparedRpcPayloadCodec](
     var wire: PreparedRpcWire
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 

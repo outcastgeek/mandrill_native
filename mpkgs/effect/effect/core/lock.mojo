@@ -12,6 +12,7 @@ struct OwnedSpinLock(Movable, UnsafeAuditedCapture):
     var _owner: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -33,6 +33,7 @@ struct StreamAdmission[P: PreparedStreamPull](Movable, UnsafeAuditedCapture):
     var _shutdown: _StreamShutdown[Self.P]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe owner evidence: checked reservations/leases retain backing.
 
@@ -83,6 +84,7 @@ struct PreparedStream[P: PreparedStreamPull](Movable, UnsafeAuditedCapture):
     var _shutdown: _StreamShutdown[Self.P]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe owner evidence: checked reservations/leases retain backing.
 
@@ -188,6 +190,7 @@ struct _Buffer[A: Movable & Deinitable, capacity: Int](
     var count: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe layout evidence: inline optional cells retain exactly A."""
         require_owned_capture[Self.A]()
@@ -211,6 +214,7 @@ struct StreamBatch[A: Movable & Deinitable, capacity: Int](
     var _unsafe_owner: SlotLease[_Buffer[Self.A, Self.capacity]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe owner evidence: the typed lease owns its initialized array."""
         require_owned_capture[Self.A]()
@@ -267,6 +271,7 @@ struct CollectOperation[P: PreparedStreamPull, capacity: Int, take_only: Bool](
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Unsafe control layout: source closes before its retained output drops.
         """

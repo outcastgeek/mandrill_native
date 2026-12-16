@@ -33,6 +33,7 @@ struct _Publisher[
     var raw_loss: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.A]()
@@ -190,6 +191,7 @@ struct _PublishingLoader[
     var publisher: SharedSlot[_Publisher[Self.Q, Self.Value, Self.Domain]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             _RequestLoader[Self.Q, Self.Value, Self.Domain, Self.R]

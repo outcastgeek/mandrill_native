@@ -65,6 +65,7 @@ struct QueueRequest(Movable, UnsafeAuditedCapture):
         self.reset_attempts = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[QueueOffer]()
         require_owned_capture[QueueClaimOptions]()
@@ -166,6 +167,7 @@ struct QueueResponse(Movable, UnsafeAuditedCapture):
         self.count = 0
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[QueueClaim]()
         require_owned_capture[QueueRecord]()
@@ -205,6 +207,7 @@ struct _QueueCall[S: PersistedQueueStore](
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.S.Operation.A == QueueResponse

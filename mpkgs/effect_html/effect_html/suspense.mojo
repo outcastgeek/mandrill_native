@@ -82,6 +82,7 @@ struct SuspenseStreamPlan(
     var max_suffix_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -125,6 +126,7 @@ struct SuspenseBoundary[
     var resolve_chunk: Effect[AsgiBytes, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -146,6 +148,7 @@ struct _BoundaryOutcome[
     var timed_out: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Val]()
         require_owned_capture[Self.SlotErr]()
@@ -246,6 +249,7 @@ struct _BoundaryRenderCap[Ctx: Movable & Deinitable](
     var max_chunk_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Ctx]()
 
@@ -374,6 +378,7 @@ struct _TimeoutRaceCap[
     var deadline: Duration
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Val]()
         require_owned_capture[Self.SlotErr]()
@@ -531,6 +536,7 @@ struct _AwaitBoundaryCap[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -560,6 +566,7 @@ struct _AwaitAnyBoundaryOp[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Domain]()
         require_owned_capture[Self.R]()
@@ -662,6 +669,7 @@ struct _DrainFibersCap[
     var remaining: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -696,6 +704,7 @@ struct _SendFiberChunkCap[
     var remaining_after: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -808,6 +817,7 @@ struct _StoreFiberCap[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -866,6 +876,7 @@ struct _ScopedSuspenseCap[
     var boundaries: PreparedValues[SuspenseBoundary[Self.E, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -1005,6 +1016,7 @@ struct _AfterPrefixSuspenseCap[
     var suffix_bytes: AsgiBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -1097,6 +1109,7 @@ struct _AfterStartSuspenseCap[
     var suffix_bytes: AsgiBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()

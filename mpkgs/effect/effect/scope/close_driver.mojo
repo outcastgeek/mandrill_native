@@ -23,6 +23,7 @@ struct _ScopeCloseControl[E: Movable & Deinitable](
         self.context = None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -60,6 +61,7 @@ struct _ScopeCloseDriver[E: Movable & Deinitable](
         self.driver = driver^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

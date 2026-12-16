@@ -308,6 +308,7 @@ struct AlwaysTrueViewPredicate(
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -334,6 +335,7 @@ struct RequestMethodViewPredicate(
     var allow_head_for_get: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -367,6 +369,7 @@ struct AcceptViewPredicate(
     var language: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -419,6 +422,7 @@ struct ContentTypeViewPredicate(
     var media_type: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -470,6 +474,7 @@ struct HeaderViewPredicate(
     var expected_value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -512,6 +517,7 @@ struct ParamViewPredicate(
     var expected_value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -566,6 +572,7 @@ struct XhrViewPredicate(
     var expected: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -603,6 +610,7 @@ struct ContainmentViewPredicate(
     var label: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -669,6 +677,7 @@ struct PhysicalPathViewPredicate(
     var normalized_path: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

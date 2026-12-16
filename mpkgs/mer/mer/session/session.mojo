@@ -22,6 +22,7 @@ struct MerSessionEntry(
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -60,6 +61,7 @@ struct MerSession(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var _accessed_at_secs: Int64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerSessionEntry.audit_capture()
         MerFlashQueue.audit_capture()

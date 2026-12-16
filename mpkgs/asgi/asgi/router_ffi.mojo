@@ -209,6 +209,7 @@ struct _RouteTableOwner(Movable, UnsafeAuditedCapture):
     var handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -231,6 +232,7 @@ struct AsgiRouteTable(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_RouteTableOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -416,6 +418,7 @@ struct AsgiRouteCaptureView(
     var value: CAsgiSlice
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -443,6 +446,7 @@ struct AsgiRouteMatch(
     var _payload: CAsgiSlice
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -93,6 +93,7 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
     var use_acl: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
 

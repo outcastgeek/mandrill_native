@@ -90,6 +90,7 @@ struct AsyncResult[A: Movable & Deinitable, E: Movable & Deinitable](
         self._previous = unsafe_previous^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

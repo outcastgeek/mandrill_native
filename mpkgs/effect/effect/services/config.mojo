@@ -434,6 +434,7 @@ struct _ConfigEntry[segments: Int](Movable, UnsafeAuditedCapture):
     var value: Optional[JsonValue]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedBytes]()
         require_owned_capture[JsonValue]()
@@ -485,6 +486,7 @@ struct _ConfigState[capacity: Int, segments: Int](
     var entries: Array[Optional[_ConfigEntry[Self.segments]], Self.capacity]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Reviewed fixed lock; each optional entry owns actual prepared key
         # bytes and its immutable document owner. No source reference is stored.
@@ -842,6 +844,7 @@ struct ConfigError[SourceError: Movable & Deinitable](
     var _memory: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ConfigPath]()
         require_owned_capture[SchemaIssue]()
@@ -1190,6 +1193,7 @@ struct _MemoryState(Movable, UnsafeAuditedCapture):
     var entries: PreparedValues[_MemoryEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_MemoryEntry]()
 
@@ -1406,6 +1410,7 @@ struct _ConfigOperation[D: _ConfigDecoder, R: HasSchema & HasConfigSource](
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the parent pending frame retains R until this operation and
         # its child cursor retire. All application state behind it is owned.

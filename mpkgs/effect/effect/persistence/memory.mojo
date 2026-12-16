@@ -33,6 +33,7 @@ struct _Record(Movable, UnsafeAuditedCapture):
         return self.key^, self.entry^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
         require_owned_capture[StoreEntry]()
@@ -52,6 +53,7 @@ struct _State[capacity: Int](Movable, UnsafeAuditedCapture):
         self.revision = 0
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Record]()
 
@@ -235,6 +237,7 @@ struct LegacyMemoryStoreOperation[capacity: Int](
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[StoreRequest]()
         require_owned_capture[CompareExchangeRequest]()
@@ -288,6 +291,7 @@ struct LegacyPreparedMemoryKeyValueStore[capacity: Int](
         self._state = state^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_State[Self.capacity]]()
 

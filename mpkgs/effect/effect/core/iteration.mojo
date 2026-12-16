@@ -19,6 +19,7 @@ struct _LoopRecipe[
     var initial: Effect[Self.S, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Effect[Self.S, Self.E, Self.R]]()
 
@@ -44,6 +45,7 @@ struct _Iteration[
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the admitted pending frame retires before its parent R. Its
         # cursor borrows the active recipe, which retires after the cursor.

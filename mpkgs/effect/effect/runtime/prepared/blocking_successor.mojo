@@ -87,6 +87,7 @@ struct BlockingSuccessor[
     var value: Self.V
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
         require_owned_capture[Self.V]()

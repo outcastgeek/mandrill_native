@@ -16,6 +16,7 @@ struct IndexEntry[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var owner: SharedSlot[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -57,6 +58,7 @@ struct WeakIndexEntry[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var owner: WeakSlot[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -110,6 +112,7 @@ struct EntryKey[K: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var origin: Optional[Cell[UInt8]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 

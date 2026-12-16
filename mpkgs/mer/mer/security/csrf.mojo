@@ -74,6 +74,7 @@ struct DefaultCsrfOptions(
     var allow_no_origin: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -163,6 +164,7 @@ struct CsrfCheckOutcome(
     var reason: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

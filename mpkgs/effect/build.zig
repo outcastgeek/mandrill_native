@@ -70,7 +70,7 @@ fn addConsumerChecks(b: *std.Build) !void {
     const integration = b.step("check-integration", "Compile integration consumers to cached objects");
     const selected = b.option([]const u8, "check-source", "Compile only this Effect-relative positive source path");
     const mojo_exe = b.option([]const u8, "mojo", "Mojo compiler executable") orelse "mojo";
-    const mojo_threads = native_build.mojo.resolveMojoThreads(b, "1");
+    const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
     const package_dir = absolutePath(b, "../../dist/mojo");
     const effect_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect.mojoc"));
 

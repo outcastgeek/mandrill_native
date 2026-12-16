@@ -44,6 +44,7 @@ struct _Permit(Movable, UnsafeAuditedCapture):
     var permit: Optional[PreparedSemaphorePermit]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedSemaphorePermit]()
 
@@ -68,6 +69,7 @@ struct _Plan[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[AtomError[Self.E], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
 
@@ -79,6 +81,7 @@ struct _Start[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var tracking: AtomReadContext
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 
@@ -145,6 +148,7 @@ struct _OnceStart[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var value: Optional[_Start[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 
@@ -157,6 +161,7 @@ struct _TakeStart[
     var construction: EffectConstruction[AtomError[Self.E], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -279,6 +284,7 @@ struct _Evaluation[
     var tracking: AtomReadContext
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
 
@@ -302,6 +308,7 @@ struct _Pending[A: Movable & Deinitable, E: Movable & Deinitable](
     var previous: Optional[SharedValue[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -315,6 +322,7 @@ struct _Commit[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var pending: SharedSlot[_Pending[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
 
@@ -389,6 +397,7 @@ struct _Decision(Movable, UnsafeAuditedCapture):
     var result: Optional[Outcome[Tuple[Bool, AtomChanges], AtomRegistryError]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[AtomRegistryError]()
 
@@ -403,6 +412,7 @@ struct _Guard[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var decision: SharedSlot[_Decision]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
 
@@ -435,6 +445,7 @@ struct _Rejected[A: Movable & Deinitable, E: Movable & Deinitable](
     var target: Optional[RuntimeErrorMapTarget[AtomError[Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -501,6 +512,7 @@ struct _Publication[
     var rejected: SharedSlot[_Rejected[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
 
@@ -697,6 +709,7 @@ struct _Notify[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var changes: AtomChanges
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
 
@@ -941,6 +954,7 @@ struct _Dispose[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var mode: PubSubShutdown
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
 

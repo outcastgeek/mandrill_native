@@ -192,6 +192,7 @@ struct PreparedOccurrences[static_capacity: Int = -1](
     var _values: PreparedValues[CalendarOccurrence]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedValues[CalendarOccurrence]]()
 

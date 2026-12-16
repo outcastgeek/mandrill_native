@@ -33,6 +33,7 @@ struct AsgiTokioConfig(
     var diag_snapshots: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -96,6 +97,7 @@ struct AsgiHostCapacities(
     var enable_lifespan: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -120,6 +122,7 @@ struct AsgiRustSegmentBudget(
     var optional_process_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -144,5 +147,6 @@ struct HostPolicy(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var send_default_503_on_refusal: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass

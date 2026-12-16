@@ -10,6 +10,7 @@ struct PreparedText(Movable, Sized, UnsafeAuditedCapture, Writer):
     var _failure: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedBytes]()
         require_owned_capture[MemoryError]()

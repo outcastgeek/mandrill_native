@@ -82,6 +82,7 @@ struct FormPolicy(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var reject_raw_semicolons: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -170,6 +171,7 @@ struct FieldBounds(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var text_unit: UInt8
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -198,6 +200,7 @@ struct MultipartPolicy(
     var memory_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -236,6 +239,7 @@ struct AccountedMultipartPolicy(
     var file_memory_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -273,6 +277,7 @@ struct FormPairView(
     var value: CAsgiSlice
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -313,6 +318,7 @@ struct FormData(Movable, UnsafeAuditedCapture):
     var _storage: RegionAllocation
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -391,6 +397,7 @@ struct FieldValueList(Movable, UnsafeAuditedCapture):
     var _storage: RegionAllocation
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -730,6 +737,7 @@ struct _ReadFormOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -818,6 +826,7 @@ struct _ReadFormCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -877,6 +886,7 @@ struct _ReadAccountedMpOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -965,6 +975,7 @@ struct _ReadAccountedMpCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1033,6 +1044,7 @@ struct MultipartPartInfo(
     var file_name: CAsgiSlice
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1067,6 +1079,7 @@ struct MultipartReader(Movable, UnsafeAuditedCapture):
     var _handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1133,6 +1146,7 @@ struct _MultipartOpenOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1215,6 +1229,7 @@ struct _MultipartOpenCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1256,6 +1271,7 @@ struct _MultipartNextPartOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1313,6 +1329,7 @@ struct _MultipartHandleCapture[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1355,6 +1372,7 @@ struct _MultipartReadChunkOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -1436,6 +1454,7 @@ struct _MultipartFinishPartOp[Err: Movable & Deinitable](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 

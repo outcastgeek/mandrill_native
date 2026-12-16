@@ -66,6 +66,7 @@ struct RpcServerError[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[SchemaIssue]()
@@ -148,6 +149,7 @@ struct _Decoded[Q: Movable & Deinitable, Target: Movable & Deinitable](
     var mapper: Optional[PreparedExitMapper[Self.Target]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.Target]()
@@ -176,6 +178,7 @@ struct _Reply[
     var mapper: Optional[PreparedExitMapper[RpcServerError[Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcOperation[Self.Q, Self.A, Self.E]]()
 
@@ -212,6 +215,7 @@ struct _Run[
         self.claimed = Atomic(Int64(0))
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcHandler[Self.Q, Self.A, Self.E, Self.R]]()
 
@@ -295,6 +299,7 @@ struct RpcUnaryServer[
     var policy: RpcEnvelopePolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcHandler[Self.Q, Self.A, Self.E, Self.R]]()
 

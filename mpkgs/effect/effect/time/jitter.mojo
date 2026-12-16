@@ -18,6 +18,7 @@ struct JitteredSchedule(ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var _maximum: Float64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Fixed owned Schedule counters and finite numeric factors.
         Schedule.audit_capture()

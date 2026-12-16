@@ -81,6 +81,7 @@ struct AsgiRustPartitionUsage(
     var refusals: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -110,6 +111,7 @@ struct AsgiRustMemorySnapshot(
     var process: AsgiRustPartitionUsage
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -142,6 +144,7 @@ struct AsgiMemorySnapshot(Copyable, Movable, UnsafeAuditedCapture):
     var rust_inner: AsgiRustMemorySnapshot
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -168,6 +171,7 @@ struct AsgiProgramAllocatorUsage(
     var process_reserved_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -201,6 +205,7 @@ struct SqlAwsLcAllocatorUsage(
     var native_aws_lc_allocation_calls: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

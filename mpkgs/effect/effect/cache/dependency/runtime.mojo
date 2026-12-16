@@ -131,6 +131,7 @@ struct DependencyCache[
     var maximum_dependencies: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.D]()

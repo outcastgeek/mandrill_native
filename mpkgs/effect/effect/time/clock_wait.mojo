@@ -170,6 +170,7 @@ struct ClockTick(ContinuationAcknowledgment, UnsafeAuditedCapture):
     """Move-only continuation acknowledgement; final release permits advance."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed counted native state/slot ownership, with no app pointees.
 
@@ -211,6 +212,7 @@ struct ClockTick(ContinuationAcknowledgment, UnsafeAuditedCapture):
 
 struct ClockWait(PendingOperation, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed counted native state/slot ownership, with no app pointees.
 
@@ -349,6 +351,7 @@ struct ClockWait(PendingOperation, UnsafeAuditedCapture):
 
 struct ClockAdvance(Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Closed clock metadata: both intrusive pointers are kept live by the
         # owning state/entry slots. Drop unlinks the entry before its owners
@@ -462,6 +465,7 @@ struct PreparedClock(Clock, UnsafeAuditedCapture):
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed counted native state/slot ownership, with no app pointees.
 
@@ -603,6 +607,7 @@ struct ClockSleep[Domain: Movable & Deinitable](
     """Unclassified, cancellable wait for use in an owned graph/schedule."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Owned wait metadata plus an optional bounded application reason."""
         require_owned_capture[Self.Domain]()

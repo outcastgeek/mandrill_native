@@ -87,6 +87,7 @@ struct MerFormParams(Movable, Sized, UnsafeAuditedCapture):
     var _data: FormData
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -330,6 +331,7 @@ struct MerMultipartStream(Movable, UnsafeAuditedCapture):
     var _policy: MultipartPolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

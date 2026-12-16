@@ -99,6 +99,7 @@ struct _Envelope[R: HasMemory & Deinitable](HasMemory, UnsafeAuditedCapture):
         return self.storage
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
 
@@ -129,6 +130,7 @@ struct _CommandTask[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Constructor-paired inline/native controllers own audited command data.
         require_owned_capture[Self.E]()
@@ -255,6 +257,7 @@ struct _Command[
     var gate: BlockingSpinLock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The validation pointer comes only from the paired _Lifecycle vtable.
         # Its caller retains the physical entry through active_command and the
@@ -415,6 +418,7 @@ struct _Factories[
         return _physical_failure[Self.E](error^, self.on_error)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -466,6 +470,7 @@ struct _RunCommand[
     var creation_complete: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Private cursors establish borrows only after this owning operation
         # reaches its stable pending frame. Teardown retires cursors before R.
@@ -730,6 +735,7 @@ struct _NativeBound[
     var finished: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.F.audit_capture()
         require_owned_capture[Self.S]()

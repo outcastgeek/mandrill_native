@@ -95,6 +95,7 @@ struct Entry[
     comptime Finished = 2
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -159,6 +160,7 @@ struct Diagnostic[
     var permit: Optional[PoolLease[NoneType]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -180,6 +182,7 @@ struct RetirementReservation[E: Movable & Deinitable](
     var notification: CacheRegistration
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -263,6 +266,7 @@ struct _CacheInner[
     var active_limit: Optional[UInt]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -276,6 +280,7 @@ struct Cache[
     var _unsafe_inner: SharedSlot[_CacheInner[Self.K, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -1190,6 +1195,7 @@ struct CacheWeakOwner[
     var _unsafe_inner: WeakSlot[_CacheInner[Self.K, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()

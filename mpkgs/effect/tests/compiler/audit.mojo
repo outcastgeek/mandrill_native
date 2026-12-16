@@ -14,11 +14,11 @@ def main() raises:
         var source = (
             root + "/mpkgs/effect/tests/compiler/audit/ownership_exposure.mojo"
         )
-        var manifest = root + "/mpkgs/effect/pixi.toml"
+        var manifest = root + "/pixi.toml"
         _ = command(
             "pixi run --manifest-path "
             + quote(manifest)
-            + " mojo build --num-threads 1 -O1 --emit object -I "
+            + " mojo build --num-threads 4 -O1 --emit object -I "
             + quote(root + "/dist/mojo")
             + " "
             + quote(source)

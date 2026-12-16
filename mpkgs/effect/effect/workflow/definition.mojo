@@ -40,6 +40,7 @@ struct WorkflowDefinition[
     var _controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.I]()
         require_owned_capture[Self.A]()

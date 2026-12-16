@@ -67,6 +67,7 @@ struct WorkflowMigration[K: WorkflowStoredValue, B: WorkflowStoredValue](
     ) thin raises WorkflowError -> WorkflowSnapshot[Self.K, Self.B]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.B]()

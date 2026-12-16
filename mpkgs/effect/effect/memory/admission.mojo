@@ -23,6 +23,7 @@ struct TaskAdmissionError[E: Movable & Deinitable](
     var _arm: Variant[MemoryError, FailureReason[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

@@ -49,6 +49,7 @@ struct _Cursor[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var state: SharedSlot[_State[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -148,6 +149,7 @@ struct _Reader[T: Movable & Deinitable, R: HasMemory](
     var listeners: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[ResourceValue[_Cursor[Self.T]]]()
@@ -274,6 +276,7 @@ struct _Admission[T: Movable & Deinitable, R: HasMemory](
     var prepared: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -309,6 +312,7 @@ struct _Factory[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var cleanup: PreparedCleanupConfig[PubSubError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

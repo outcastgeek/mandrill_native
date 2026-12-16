@@ -50,6 +50,7 @@ struct _EmissionCell[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var item: Optional[Self.A]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 
@@ -71,6 +72,7 @@ struct StreamBodyMemory[A: Movable & Deinitable, E: Movable & Deinitable](
     var panics: PreparedPanicPool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -166,6 +168,7 @@ struct StreamContext[
     var _pending_append: Optional[Stream[Self.A, Self.E, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -261,6 +264,7 @@ struct _BodyMachine[P: StreamBodyProducer](Movable, UnsafeAuditedCapture):
     var finished: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.P.Item]()
@@ -291,6 +295,7 @@ struct _DropBodyMachine[P: StreamBodyProducer](
     var machine: Optional[SlotLease[_BodyMachine[Self.P]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.P.Error]()
@@ -399,6 +404,7 @@ struct _BodyReader[P: StreamBodyProducer](
     var resource: ResourceValue[SlotLease[_BodyMachine[Self.P]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.P.Item]()
@@ -439,6 +445,7 @@ struct _BodyAcquireInput[P: StreamBodyProducer, C: Movable & Deinitable](
     var construction: EffectConstruction[Self.P.Error, Self.P.Environment]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.C]()
@@ -491,6 +498,7 @@ struct _BodyStreamFactory[P: StreamBodyProducer, C: Movable & Deinitable](
     var body_memory: StreamBodyMemory[Self.P.Item, Self.P.Error]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.C]()

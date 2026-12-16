@@ -59,6 +59,7 @@ struct HttpReadAdmission(Movable, UnsafeAuditedCapture):
     var _control: PreparedProviderAdmission
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedProviderAdmission]()
 
@@ -107,6 +108,7 @@ struct HttpResponseMemory(Movable, UnsafeAuditedCapture):
     var utf8: PreparedUtf8DiagnosticPool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

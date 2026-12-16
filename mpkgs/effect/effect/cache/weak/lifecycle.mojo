@@ -100,6 +100,7 @@ struct _LifecycleCapture[
     var failure: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -114,6 +115,7 @@ struct _PartitionInvalidation[
     var key: EntryKey[Key[Self.K, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -139,6 +141,7 @@ struct _Invalidating[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.Value]()
@@ -226,6 +229,7 @@ struct _PreparedInvalidation[
     var selected: CacheList[StrongEntry[Self.K, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()

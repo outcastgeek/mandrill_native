@@ -55,6 +55,7 @@ struct IdentityEndpointConfig(Copyable, Movable, UnsafeAuditedCapture):
     var concurrent_requests: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -88,6 +89,7 @@ struct IdentityEndpointBudget(
     var alignment: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -115,6 +117,7 @@ struct IdentityEndpointDemand(
     var detached_cancellations: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -178,6 +181,7 @@ struct IdentityEndpointsMount(Movable, UnsafeAuditedCapture):
     var _handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

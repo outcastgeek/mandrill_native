@@ -32,6 +32,7 @@ struct _IdentityMap[E: Movable & Deinitable](
     Movable, UnsafeAuditedCapture, def(var SchemaIssue) -> E
 ):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -47,6 +48,7 @@ struct _IdentityClassify[E: Movable & Deinitable](
     Movable, UnsafeAuditedCapture, def(var E) -> Outcome[SchemaIssue, E]
 ):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -80,6 +82,7 @@ struct _SequenceData[
     var writer_available: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.R]()
@@ -101,6 +104,7 @@ struct _Run[
     var construction: EffectConstruction[Self.C.Error, Self.Env]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _SequenceData[Self.C, Self.R, Self.F, Self.G].audit_capture()
 
@@ -124,6 +128,7 @@ struct _Start[
     var context: Optional[ParseContext]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Run[
             Self.C, Self.R, Self.F, Self.G, Self.Env, Self.O, Self.direction
@@ -146,6 +151,7 @@ struct _Child[
     var index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _SequenceData[Self.C, Self.R, Self.F, Self.G].audit_capture()
 
@@ -158,6 +164,7 @@ struct _Invocation[C: PreparedCodec](Movable, UnsafeAuditedCapture):
     var writer: Optional[JsonWriter]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C.A]()
         require_owned_capture[Self.C.Encoded]()
@@ -682,6 +689,7 @@ struct PreparedSequenceCodec[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.C.Encoded == Self.R.Encoded

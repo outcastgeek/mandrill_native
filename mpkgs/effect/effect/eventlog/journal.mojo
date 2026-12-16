@@ -65,6 +65,7 @@ struct JournalReadOutcome(Movable, UnsafeAuditedCapture):
         return Self(_ReadBoundary[3](current))
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalEntry]()
 

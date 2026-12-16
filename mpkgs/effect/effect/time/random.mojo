@@ -52,6 +52,7 @@ struct PhiloxRandom(Random, UnsafeAuditedCapture):
     var _generator: Philox[10]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # This wrapper owns a standard-library generator constructed from scalar
         # seeds; it accepts no application borrow or captured callback.

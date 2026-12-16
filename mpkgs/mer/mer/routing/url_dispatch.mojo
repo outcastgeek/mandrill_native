@@ -67,6 +67,7 @@ struct MerUrlDispatcher(Movable, UnsafeAuditedCapture):
     var _asgi_table: Optional[AsgiRouteTable]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerCompiledRoute.audit_capture()
         AsgiRouteTable.audit_capture()

@@ -41,6 +41,7 @@ struct PreparedProviderAdmission(Movable, UnsafeAuditedCapture):
     var _state: SharedSlot[_AdmissionState]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_AdmissionState]]()
 

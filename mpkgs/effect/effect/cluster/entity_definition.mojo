@@ -56,6 +56,7 @@ struct EntityDefinitionError[E: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -154,6 +155,7 @@ struct EntityActivationError[
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.S]()
@@ -243,6 +245,7 @@ struct _Register[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -466,6 +469,7 @@ struct _Activation[E: Movable & Deinitable, R: HasMemory & Deinitable](
     ) thin -> Effect[EntityDispatcher[Self.R], _BuildError[Self.E], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -1135,6 +1139,7 @@ struct EntityActivationExecutor[
     var construction: EffectConstruction[Self.Error, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ActivatedEntity[Self.R]]()
         require_owned_capture[EffectConstruction[Self.Error, Self.R]]()

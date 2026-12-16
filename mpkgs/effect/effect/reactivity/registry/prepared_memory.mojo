@@ -131,6 +131,7 @@ struct PreparedRegistryStorage(Movable, UnsafeAuditedCapture):
     var snapshots: SlotPool[PreparedValues[AtomId]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

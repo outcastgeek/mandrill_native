@@ -209,6 +209,7 @@ struct TraversalResult[Res: Movable & Deinitable](
     var virtual_root_path: List[String]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Res]()
         MerAclAce.audit_capture()
@@ -426,6 +427,7 @@ struct _EffectTraverseState[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerRequest[Self.Res.Env].audit_capture()
         require_owned_capture[Self.Res]()

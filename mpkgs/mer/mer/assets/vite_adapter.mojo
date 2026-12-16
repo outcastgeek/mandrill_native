@@ -219,6 +219,7 @@ struct ViteManifestEntry(
     var url_path: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -250,6 +251,7 @@ struct ViteAssetManifest[N: Int, entries: Array[ViteManifestEntry, N]](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

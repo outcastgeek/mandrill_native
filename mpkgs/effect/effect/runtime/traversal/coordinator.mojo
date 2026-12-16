@@ -43,6 +43,7 @@ struct _Capture[S: TraversalSource](Movable, UnsafeAuditedCapture):
     var width: PositiveWidth
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.S.A]()
@@ -64,6 +65,7 @@ struct _Slot[
     var framework_failed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.S.A]()
@@ -100,6 +102,7 @@ struct _Traversal[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The graph retains the exact R behind environment through retirement.
         require_owned_capture[Self.S]()

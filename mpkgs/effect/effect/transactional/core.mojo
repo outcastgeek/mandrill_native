@@ -303,6 +303,7 @@ struct TransactionDomain(Movable, UnsafeAuditedCapture):
         self._unsafe_retry_memory = retry^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Counted domain metadata and selected memories own all record links.
         pass
@@ -504,6 +505,7 @@ struct PreparedTxValue[T: Movable & Deinitable](
     var _unsafe_owner: SharedSlot[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -525,6 +527,7 @@ struct PreparedTxValuePool[T: Movable & Deinitable](
     var memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -653,6 +656,7 @@ struct TxRef[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_values: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -1422,6 +1426,7 @@ struct ReleaseJournal(Movable, UnsafeAuditedCapture):
     var _control: SharedSlot[_ReleaseControl]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Reserved Journal owns its domain and backing. Its context is empty
         # here and is borrowed only while the existing atomic cursor evaluates.

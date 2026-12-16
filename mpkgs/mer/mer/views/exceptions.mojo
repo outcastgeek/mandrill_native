@@ -69,6 +69,7 @@ struct MerExceptionMatch(
     var append_slash_redirect: Optional[String]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -157,6 +158,7 @@ struct MerExceptionViewEntry(
     var renderer: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -452,6 +454,7 @@ struct MerExceptionDispatcher(Movable, UnsafeAuditedCapture):
     var entries: List[MerExceptionViewEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerExceptionViewEntry.audit_capture()
 

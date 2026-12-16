@@ -45,6 +45,7 @@ struct _OwnedCallbackJob[
     var sender: Optional[PreparedSender[Exit[Self.A, Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.A]()
@@ -145,6 +146,7 @@ struct OwnedBlockingOperation[
         self.done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Job.audit_capture()
         Self.Base.Operation.audit_capture()

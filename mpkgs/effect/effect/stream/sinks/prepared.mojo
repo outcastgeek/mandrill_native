@@ -31,6 +31,7 @@ struct PreparedFoldPool[S: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _slots: SlotPool[Optional[Self.S]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[SlotPool[Optional[Self.S]]]()
@@ -97,6 +98,7 @@ struct PreparedFoldValue[S: Movable & Deinitable](
     var _state: Optional[PoolLease[Optional[Self.S]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[PoolLease[Optional[Self.S]]]()

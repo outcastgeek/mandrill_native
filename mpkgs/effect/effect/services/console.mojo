@@ -55,6 +55,7 @@ struct _ConsoleState(Movable, UnsafeAuditedCapture):
     var line: Mutex[Int]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Stock Mutex owns an inline native mutex and fixed Int, no application borrow.
         pass
@@ -223,6 +224,7 @@ struct PreparedConsoleError(Movable, UnsafeAuditedCapture):
     comptime Output = 3
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[MemoryError]()
         require_owned_capture[ConsoleFormatError]()

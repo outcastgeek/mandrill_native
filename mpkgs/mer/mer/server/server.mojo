@@ -293,6 +293,7 @@ struct MerServer[
     var _fast_sync_addr: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.Cfg.AppStateType]()

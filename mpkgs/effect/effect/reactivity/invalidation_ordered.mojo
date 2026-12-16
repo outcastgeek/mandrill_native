@@ -63,6 +63,7 @@ struct Request[I: InvalidationInput](Movable, UnsafeAuditedCapture):
     var input: Optional[Self.I]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.I]()
         require_owned_capture[PreparedInvalidationRegistry]()
@@ -83,6 +84,7 @@ struct OrderedInvalidation(PendingOperation, UnsafeAuditedCapture):
     var initial: Optional[BoundedExit[Self.A, InvalidationError, 0]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedInvalidationRegistry]()
         require_owned_capture[InvalidationOperations]()

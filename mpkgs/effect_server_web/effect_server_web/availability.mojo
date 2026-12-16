@@ -111,6 +111,7 @@ struct ProbeDeadlines(
     var overall_ms: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -139,6 +140,7 @@ struct ProbeResult(Copyable, Movable, UnsafeAuditedCapture):
     var state: UInt8
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -171,6 +173,7 @@ struct AvailabilityReport(Copyable, Movable, UnsafeAuditedCapture):
     var signals: List[ProbeResult]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -348,6 +351,7 @@ struct LiveProbe[
     var sample: Effect[Bool, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -449,6 +453,7 @@ struct _LiveProbeFinishCap(Movable, UnsafeAuditedCapture):
     var deadline_ms: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -484,6 +489,7 @@ struct _LiveProbeStartCap[
     var deadline_ms: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.R]()
@@ -615,6 +621,7 @@ struct _TimedProbeErr(
     var mem_code: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -720,6 +727,7 @@ struct _ProbeMetaCap(Movable, UnsafeAuditedCapture):
     var required: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -933,6 +941,7 @@ struct _ConcurrentReportCap(Movable, UnsafeAuditedCapture):
     var started_at: Duration
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1030,6 +1039,7 @@ struct _ConcurrentStartCap[
     var probe_effects: PreparedValues[Effect[ProbeResult, Self.OutE, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.OutE]()
         require_owned_capture[Self.R]()
@@ -1175,6 +1185,7 @@ struct ProbeRegistration(Copyable, Movable, UnsafeAuditedCapture):
     var simulated_elapsed_ms: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1216,6 +1227,7 @@ struct _MergeLiveProbeCap(Movable, UnsafeAuditedCapture):
     var traffic_ready: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1275,6 +1287,7 @@ struct _SendAvailabilityCap(
     var max_output_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1339,6 +1352,7 @@ struct PreparedAvailability(Copyable, Movable, UnsafeAuditedCapture):
     var probes: List[ProbeRegistration]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

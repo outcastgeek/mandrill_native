@@ -118,6 +118,7 @@ struct WebSocketRelease[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.S.Dispose]()
@@ -272,6 +273,7 @@ struct _CloseCapture[S: WebSocket](Movable, UnsafeAuditedCapture):
     var owner: SharedSlot[_Inner[Self.S]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -301,6 +303,7 @@ struct WebSocketClose[S: WebSocket, C: SleepingClock](
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.S.Close]()

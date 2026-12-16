@@ -34,6 +34,7 @@ struct CPUCallbackCompletion(Movable, UnsafeAuditedCapture):
     var _sealed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Owns exactly one initialized native chain; moves transfer its sole
         # destruction obligation. No borrowed application pointer is stored.

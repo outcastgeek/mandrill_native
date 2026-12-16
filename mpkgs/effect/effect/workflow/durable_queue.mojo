@@ -98,6 +98,7 @@ struct DurableQueueError[Q: Movable & Deinitable, E: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.E]()
@@ -193,6 +194,7 @@ struct DurableQueue[P: Movable & Deinitable, D: KeyDomain](
     var _queue: PersistedQueue[Self.P, Self.D]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PersistedQueue[Self.P, Self.D]]()
 
@@ -639,6 +641,7 @@ struct DurableQueueWorkerError[
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.E]()

@@ -34,6 +34,7 @@ struct PreparedChunkPool[A: Movable & Deinitable](
     var _slots: SlotPool[PreparedValues[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[SlotPool[PreparedValues[Self.A]]]()
@@ -152,6 +153,7 @@ struct PreparedChunkValues[A: Movable & Deinitable](
     var _values: PoolLease[PreparedValues[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[PoolLease[PreparedValues[Self.A]]]()
@@ -224,6 +226,7 @@ struct PreparedChunkIntoIter[A: Movable & Deinitable](
     var values: PreparedChunkValues[Self.A]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedChunkValues[Self.A]]()
 

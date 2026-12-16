@@ -78,6 +78,7 @@ struct RetryAfter(
     var seconds: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -107,6 +108,7 @@ struct MaintenanceRejection(
     var retry_after: RetryAfter
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -133,6 +135,7 @@ struct Maintenance(Movable, UnsafeAuditedCapture):
     var _retry_after: RetryAfter
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Owns only an admitted `AtomicRef[UInt8]` (backed by `SharedSlot`) and trivial `RetryAfter`.
         pass
@@ -197,6 +200,7 @@ struct _MaintSetCap(Movable, UnsafeAuditedCapture):
     var next_mode: UInt8
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -244,6 +248,7 @@ struct _MaintAdmitCap[
     var admitted: Effect[Self.A, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -339,6 +344,7 @@ struct SessionPermit(Movable, UnsafeAuditedCapture):
     var _permit: Optional[PreparedAdmissionPermit]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[PreparedAdmissionPermit]]()
 
@@ -361,6 +367,7 @@ struct SessionAdmission(Movable, UnsafeAuditedCapture):
     var _maximum: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProviderAdmission]()
 
@@ -515,6 +522,7 @@ struct RateLimitDecision(
     var retry_after_ms: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -565,6 +573,7 @@ struct RateLimiter(Movable, UnsafeAuditedCapture):
     var _memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[MemoryRateLimitStore]()
         require_owned_capture[KeyNamespace[_WebRateLimitDomain]]()
@@ -787,6 +796,7 @@ struct _EnforceRateCap[
     var allowed_eff: Effect[Self.A, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

@@ -237,6 +237,7 @@ struct OrdinaryJsonRepresentation(
     var parser: JsonParser
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Only checked selected-memory and immutable parser service owners.
         pass

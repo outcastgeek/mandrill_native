@@ -37,6 +37,7 @@ struct PartitionedSemaphore[
     var _engine: PreparedPartitionedSemaphore[Self.K, Self.less]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PreparedPartitionedSemaphore[Self.K, Self.less].audit_capture()
 
@@ -195,6 +196,7 @@ struct _OnceRequest[K: Movable & Deinitable, less: def(K, K) thin -> Bool](
     var cell: SharedSlot[_KeyCell[Self.K]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PartitionedSemaphore[Self.K, Self.less].audit_capture()
         require_owned_capture[Self.K]()

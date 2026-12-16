@@ -159,6 +159,7 @@ struct ProjectionSnapshot[S: Movable & Deinitable](
     var state: SharedSlot[Self.S]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProjectionKey]()
         require_owned_capture[Self.S]()
@@ -206,6 +207,7 @@ struct ProjectionWrite[S: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProjectionSnapshot[Self.S]]()
 
@@ -282,6 +284,7 @@ struct ProjectionRequest[S: Movable & Deinitable](
         self.next = next^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProjectionSnapshot[Self.S]]()
 
@@ -304,6 +307,7 @@ struct ProjectionResponse[S: Movable & Deinitable](
         self.written = written^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProjectionSnapshot[Self.S]]()
 
@@ -350,6 +354,7 @@ struct _ProjectionState[S: Movable & Deinitable, capacity: Int](
         ](memory, limit)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProjectionSnapshot[Self.S]]()
 
@@ -413,6 +418,7 @@ struct MemoryProjectionStore[S: Movable & Deinitable, capacity: Int = -1](
         self._state = state^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProjectionSnapshot[Self.S]]()
 
@@ -621,6 +627,7 @@ struct MemoryProjectionOperation[S: Movable & Deinitable, capacity: Int](
         self.request = request^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProjectionSnapshot[Self.S]]()
 
@@ -688,6 +695,7 @@ struct _ProjectionCall[P: AtomicProjectionStore](
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.P.Operation.A == Self.A
@@ -816,6 +824,7 @@ struct _OwnedProjectionRequest[S: Movable & Deinitable](
         self.request = request^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProjectionRequest[Self.S]]()
 

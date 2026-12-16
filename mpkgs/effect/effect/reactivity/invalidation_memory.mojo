@@ -71,6 +71,7 @@ struct InvalidationOperations(Movable, UnsafeAuditedCapture):
     var cleanup: Optional[PreparedCleanupConfig[InvalidationError]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[InvalidationKey]()
@@ -269,6 +270,7 @@ struct InvalidationMemory(Movable, UnsafeAuditedCapture):
     var _owner: Variant[_Legacy, _Prepared]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[InvalidationKey]()

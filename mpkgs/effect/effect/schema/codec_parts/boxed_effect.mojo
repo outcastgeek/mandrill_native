@@ -118,6 +118,7 @@ struct BoxedCodec[
         self._methods = unsafe_methods^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The only checked constructor installs all typed callbacks together
         # with C's matching audited owner. Payloads and R are never erased.

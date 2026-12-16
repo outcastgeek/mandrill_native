@@ -41,6 +41,7 @@ from .native import _QueueAwait
 @fieldwise_init
 struct QueueError(Copyable, Movable, UnsafeAuditedCapture, Writable):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -125,6 +126,7 @@ struct QueueShutdown(ImplicitlyCopyable):
 @fieldwise_init
 struct _Cell[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -156,6 +158,7 @@ struct PreparedQueueItem[T: Movable & Deinitable](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -202,6 +205,7 @@ struct _Notice(Movable, UnsafeAuditedCapture):
     var next: Optional[SharedSlot[Self]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Closed cancellation/readiness metadata. No application payload or
         # arbitrary callback is erased in this record.
@@ -262,6 +266,7 @@ def _notify_notices(var chain: Optional[SharedSlot[_Notice]]):
 
 struct _Waiting[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -324,6 +329,7 @@ struct _Waiting[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
 struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -627,6 +633,7 @@ def _diagnostic_demand(
 
 struct PreparedQueue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -1218,6 +1225,7 @@ struct PreparedQueueOffer[T: Movable & Deinitable](
         )
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -1455,6 +1463,7 @@ struct PreparedQueueTake[T: Movable & Deinitable](
         )
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -1693,6 +1702,7 @@ struct QueueReasonOperation[Op: PendingOperation](
     """Translate one queue operation to the unclassified runtime boundary."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -1773,6 +1783,7 @@ trait HasQueue(HasMemory):
 @fieldwise_init
 struct _OfferFactory[R: HasQueue](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -1801,6 +1812,7 @@ struct _OfferFactory[R: HasQueue](Movable, UnsafeAuditedCapture):
 
 struct _TakeFactory[R: HasQueue](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -1875,6 +1887,7 @@ struct PreparedQueueOfferReservation[T: Movable & Deinitable](
     """One physically admitted, unstarted offer. Dropping returns both cells."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -1911,6 +1924,7 @@ struct PreparedQueueCapturedOffer[T: Movable & Deinitable, F: def() -> T](
         )
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -2009,6 +2023,7 @@ struct PreparedQueueTryCapturedOffer[
         )
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.F]()
@@ -2089,6 +2104,7 @@ from std.atomic import Atomic
 
 struct _FactoryClaim[F: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.
@@ -2115,6 +2131,7 @@ struct _DeferredClaimOffer[T: Movable & Deinitable, F: def() -> T](
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.F]()
@@ -2197,6 +2214,7 @@ struct _CapturedOfferFactory[R: HasQueue, F: def() -> R.Item](
     Movable, UnsafeAuditedCapture
 ):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Unsafe audit: selected owners retain internal links/control; check
         # application payloads before those owned records cross erasure.

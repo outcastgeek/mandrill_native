@@ -167,6 +167,7 @@ struct DriverJob[Op: PendingOperation](ParallelJob, UnsafeAuditedCapture):
     var driver: RunDriver[Self.Op]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: RunDriver owns pending/context/completion leases. Only the
         # recursively checked operation and payloads are application supplied.
@@ -268,6 +269,7 @@ struct ScheduledJob[Job: ParallelJob](Movable, UnsafeAuditedCapture):
     var _job: Self.Job
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Job]()
 
@@ -282,6 +284,7 @@ struct ScheduledTask[Op: PendingOperation](Movable, UnsafeAuditedCapture):
     var _driver: RunDriver[Self.Op]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Op.A]()
         require_owned_capture[Self.Op.E]()

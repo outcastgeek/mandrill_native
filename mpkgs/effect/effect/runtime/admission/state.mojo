@@ -17,6 +17,7 @@ struct _AdmissionState(Movable, UnsafeAuditedCapture):
     var drained: PreparedLatch
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[BlockingSpinLock]()
         require_owned_capture[Bool]()

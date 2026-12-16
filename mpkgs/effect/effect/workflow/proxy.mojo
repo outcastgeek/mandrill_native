@@ -795,6 +795,7 @@ struct _CommandInput(Movable, UnsafeAuditedCapture):
     var command: Optional[WorkflowCommand]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WorkflowCommand]()
 
@@ -1394,6 +1395,7 @@ struct WorkflowProxyError[Backend: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Backend]()
 

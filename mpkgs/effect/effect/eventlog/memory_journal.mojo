@@ -58,6 +58,7 @@ struct _Stream[entry_capacity: Int, tombstones: Int](
         self.tombstone_count = 0
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
         require_owned_capture[JournalEntry]()
@@ -85,6 +86,7 @@ struct _JournalState[stream_capacity: Int, entries: Int, tombstones: Int](
         ]()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
         require_owned_capture[JournalEntry]()
@@ -196,6 +198,7 @@ struct FixedPreparedMemoryEventJournal[
         self._retention = retention^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
         require_owned_capture[JournalEntry]()
@@ -495,6 +498,7 @@ struct FixedMemoryJournalOperation[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalRequest]()
         require_owned_capture[JournalEntry]()
@@ -587,6 +591,7 @@ struct FixedMemoryCompactionOperation[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalEntry]()
         require_owned_capture[JournalStream]()

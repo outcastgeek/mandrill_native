@@ -12,6 +12,7 @@ struct CacheSelectionError[E: Movable & Deinitable](
     var _arm: Variant[Defect, SharedValue[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -68,6 +69,7 @@ struct _ErrorAdapter[E: Movable & Deinitable, Mapper: def(MemoryError) -> E](
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Mapper]()
         require_owned_capture[Self.E]()
@@ -94,6 +96,7 @@ struct CacheMemoryMapper[E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -283,6 +286,7 @@ struct PreparedCacheRefusals[E: Movable & Deinitable](
     var _arm: Variant[_RefusalFunctions[Self.E], _RefusalCapture[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -380,6 +384,7 @@ struct CacheRefusal[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var mapper: CacheMemoryMapper[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

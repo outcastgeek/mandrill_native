@@ -58,6 +58,7 @@ struct _Capture[
     var duration: Duration
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -83,6 +84,7 @@ struct _Timeout[
     var _interrupted: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.ErrorType]()

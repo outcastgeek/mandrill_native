@@ -45,6 +45,7 @@ struct _Policy[consumer_capacity: Int](Movable, UnsafeAuditedCapture):
         self.snapshot = JournalCursor(0)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
         require_owned_capture[RetentionConsumerId]()
@@ -64,6 +65,7 @@ struct _AuthorityState[streams: Int, consumers: Int](
         self.policies = Array[Optional[_Policy[Self.consumers]], Self.streams]()
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
         require_owned_capture[RetentionConsumerId]()
@@ -148,6 +150,7 @@ struct FixedCompactionPermit[streams: Int, consumers: Int](
     var through: JournalCursor
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
         require_owned_capture[RetentionConsumerId]()
@@ -165,6 +168,7 @@ struct FixedMemoryRetentionAuthority[streams: Int, consumers: Int](
         self._state = state^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalStream]()
         require_owned_capture[RetentionConsumerId]()

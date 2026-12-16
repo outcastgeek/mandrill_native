@@ -88,6 +88,7 @@ struct CacheKey[K: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var origin: Cell[UInt8]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -187,6 +188,7 @@ struct Payloads[
     var origin: Cell[UInt8]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -271,6 +273,7 @@ struct PreparedCacheStorage[
         return Self(self.index.try_clone(), self.payloads.try_clone())
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()

@@ -63,6 +63,7 @@ struct AppendReceipt(Movable, UnsafeAuditedCapture):
         return Self(_DecidedReceipt(decision^))
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EventId]()
         require_owned_capture[AppendDecision]()
@@ -93,6 +94,7 @@ struct JournalRequest(Movable, UnsafeAuditedCapture):
         self.output = None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EventEnvelope]()
         require_owned_capture[JournalStream]()
@@ -149,6 +151,7 @@ struct JournalResponse(Movable, UnsafeAuditedCapture):
         self.cursor_value = None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[AppendReceipt]()
         require_owned_capture[EventInspection]()
@@ -190,6 +193,7 @@ struct _JournalCall[J: EventJournal](PendingOperation, UnsafeAuditedCapture):
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.J.Operation.A == JournalResponse
@@ -298,6 +302,7 @@ struct _OwnedJournalRequest(Movable, UnsafeAuditedCapture):
         self.request = request^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[JournalRequest]()
 

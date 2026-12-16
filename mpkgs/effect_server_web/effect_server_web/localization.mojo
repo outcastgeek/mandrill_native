@@ -249,6 +249,7 @@ struct StaticCultureId[Tag: StaticString](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -275,6 +276,7 @@ struct CultureId(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -315,6 +317,7 @@ struct CultureParentEdge(Copyable, Movable, UnsafeAuditedCapture):
     var parent: CultureId
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -349,6 +352,7 @@ struct CultureSet(Copyable, Movable, UnsafeAuditedCapture):
     var _fallback: CultureId
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -509,6 +513,7 @@ struct CatalogLimits(
     var max_rendered_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -534,6 +539,7 @@ struct MessageContract(Copyable, Movable, UnsafeAuditedCapture):
     var argument_names: List[String]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -565,6 +571,7 @@ struct TemplateArg(Copyable, Movable, UnsafeAuditedCapture):
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -623,6 +630,7 @@ struct Template(Copyable, Movable, UnsafeAuditedCapture):
     var raw: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -857,6 +865,7 @@ struct CatalogEntry(Copyable, Movable, UnsafeAuditedCapture):
     var template: Template
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -885,6 +894,7 @@ struct CatalogGeneration(Copyable, Movable, UnsafeAuditedCapture):
     var entries: List[CatalogEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -939,6 +949,7 @@ struct _CatalogMetadata(Movable, UnsafeAuditedCapture):
     var contracts: List[MessageContract]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -959,6 +970,7 @@ struct RawCatalogMessage(Copyable, Movable, UnsafeAuditedCapture):
     var text: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1058,6 +1070,7 @@ struct _CatalogReloadEnv(HasSynchronizedRef, UnsafeAuditedCapture):
     var _raw_messages: List[RawCatalogMessage]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[SynchronizedRef[CatalogGeneration]]()
@@ -1090,6 +1103,7 @@ struct _CatalogReloadCap(Movable, UnsafeAuditedCapture):
     var raw_messages: List[RawCatalogMessage]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SynchronizedRef[CatalogGeneration]]()
         require_owned_capture[SharedSlot[_CatalogMetadata]]()
@@ -1155,6 +1169,7 @@ struct PinnedCatalog(Movable, UnsafeAuditedCapture):
     var culture: CultureId
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SynchronizedSnapshot[CatalogGeneration]]()
 
@@ -1324,6 +1339,7 @@ struct CatalogRuntime(Movable, UnsafeAuditedCapture):
     var _meta: SharedSlot[_CatalogMetadata]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SynchronizedRef[CatalogGeneration]]()
         require_owned_capture[SharedSlot[_CatalogMetadata]]()

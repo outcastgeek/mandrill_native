@@ -328,6 +328,7 @@ struct TracingPartitionUsage(
     var refusals: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -383,6 +384,7 @@ struct TracingMemoryReport(
     var active_control_frames: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -444,6 +446,7 @@ struct TracingRecordingStats(
     var parent_links_observed: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -499,6 +502,7 @@ struct _TracingBackendOwner(Movable, UnsafeAuditedCapture):
     var control_memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -526,6 +530,7 @@ struct RustTracingAdapter(Tracing, UnsafeAuditedCapture):
     var _owner: SharedSlot[_TracingBackendOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -687,6 +692,7 @@ struct PreparedRustTracingAdapter(Tracing, UnsafeAuditedCapture):
     var _owner: SharedSlot[_TracingBackendOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -791,6 +797,7 @@ struct RustLoggingAdapter(Logging, UnsafeAuditedCapture):
     var _owner: SharedSlot[_TracingBackendOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -862,6 +869,7 @@ struct PreparedRustLoggingAdapter(Logging, UnsafeAuditedCapture):
     var _owner: SharedSlot[_TracingBackendOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -943,6 +951,7 @@ struct RustTracingBackend(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_TracingBackendOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1165,6 +1174,7 @@ struct RustTracingBackend(Movable, UnsafeAuditedCapture):
 # ---------------------------------------------------------------------------
 
 
+@inline(.always)
 def with_tracing_span[
     A: Movable & Deinitable,
     E: Movable & Deinitable,
@@ -1180,6 +1190,7 @@ def with_tracing_span[
     return with_span[A, E, R, on_memory](body^, TelemetryText(name), storage)
 
 
+@inline(.always)
 def with_tracing_span_with_storage[
     A: Movable & Deinitable,
     E: Movable & Deinitable,

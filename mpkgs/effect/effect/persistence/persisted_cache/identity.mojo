@@ -10,6 +10,7 @@ struct PersistedIdentity(EncodedValue, UnsafeAuditedCapture):
     var _bytes: SharedSlot[BufferLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

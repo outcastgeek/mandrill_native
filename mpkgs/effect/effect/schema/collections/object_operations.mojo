@@ -30,6 +30,7 @@ struct ObjectRunState[
     var name: Optional[PreparedJsonString]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.Encoded]()

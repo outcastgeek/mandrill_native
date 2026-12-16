@@ -18,6 +18,7 @@ struct PreparedProviderDrain(PendingOperation, UnsafeAuditedCapture):
     var _waiter: PreparedLatchWait
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_AdmissionState]]()
         require_owned_capture[PreparedLatchWait]()

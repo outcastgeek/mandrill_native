@@ -43,6 +43,7 @@ struct _RequestServices[width: Int](
     var cancellation_storage: Optional[PoolLease[PreparedCancellationBank]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[MAXCPUProvider[Self.width]]()
@@ -132,6 +133,7 @@ struct _PreparedRequestFork[E: Movable & Deinitable, width: Int](
     var token: Self.Token
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Op]()
 

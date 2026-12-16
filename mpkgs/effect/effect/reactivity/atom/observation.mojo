@@ -39,6 +39,7 @@ struct _Subscription(Movable, UnsafeAuditedCapture):
     var subscription: PreparedSubscription[InvalidationBatch]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedSubscription[InvalidationBatch]]()
 
@@ -97,6 +98,7 @@ struct _Drive[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[AtomError[Self.E], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
         require_owned_capture[ResourceValue[_Subscription]]()
@@ -269,6 +271,7 @@ struct _Acquire[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var construction: Optional[EffectConstruction[AtomError[Self.E], Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
 
@@ -348,6 +351,7 @@ struct _Plan[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[AtomError[Self.E], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Atom[Self.A, Self.E, Self.R]]()
         require_owned_capture[SharedScope[AtomError[Self.E]]]()
@@ -424,6 +428,7 @@ struct _ForkPlan[
     var construction: EffectConstruction[AtomError[Self.E], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedScope[AtomError[Self.E]]]()
 

@@ -21,6 +21,7 @@ struct RequestScope(Movable, UnsafeAuditedCapture):
     var _token: SharedSlot[_ScopeToken]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -78,6 +79,7 @@ struct RequestResolverError[E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

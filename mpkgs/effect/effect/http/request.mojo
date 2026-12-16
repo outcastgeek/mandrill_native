@@ -58,6 +58,7 @@ struct HttpRequestText(
         self._bytes = unsafe_utf8^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -143,6 +144,7 @@ struct HttpMethod(Equatable, Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -56,6 +56,7 @@ struct GateError(Movable, UnsafeAuditedCapture):
     var _arm: Variant[MemoryError, _GateClosed, _GateInterrupted]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -146,6 +147,7 @@ struct SocketGate(Movable, UnsafeAuditedCapture):
     var semaphore: PreparedSemaphore
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -259,6 +261,7 @@ struct SocketGateEnter(PendingOperation, UnsafeAuditedCapture):
     var interrupted: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -334,6 +337,7 @@ struct SocketControls(Movable, UnsafeAuditedCapture):
     var operations: HttpReadAdmission
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -374,6 +378,7 @@ struct WebSocketMemory[S: WebSocket](Movable, UnsafeAuditedCapture):
     var message_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -518,6 +523,7 @@ struct SocketReservation[S: WebSocket](Movable, UnsafeAuditedCapture):
     var messages: SlotPool[PreparedValues[UInt8]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 

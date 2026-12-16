@@ -50,6 +50,7 @@ struct PubSubConstruction[T: Movable & Deinitable](
     var _limits: PubSubMemoryCapacity
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

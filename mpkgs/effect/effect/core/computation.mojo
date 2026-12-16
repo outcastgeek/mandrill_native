@@ -76,6 +76,7 @@ struct _OptionCapture[A: Movable & Deinitable, C: Movable & Deinitable](
         return (self.value^, self.missing^)
 
 
+@inline(.always)
 def _lift[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](var value: Outcome[A, E]) -> Exit[A, E]:
@@ -85,6 +86,7 @@ def _lift[
         return Exit[A, E].failure(FailureReason[E].expected(error^))
 
 
+@inline(.always)
 def _cancel_success[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](var exit: Exit[A, E], context: RunContext) -> Exit[A, E]:
@@ -97,6 +99,7 @@ def _cancel_success[
         return Exit[A, E].failure(reason^)
 
 
+@inline(.always)
 def _refused[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](error: MemoryError) -> Exit[A, E]:
@@ -107,12 +110,14 @@ def _refused[
     )
 
 
+@inline(.always)
 def _capacity_exit[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](map_error: def(MemoryError) thin -> E, error: MemoryError) -> Exit[A, E]:
     return Exit[A, E].failure(FailureReason[E].expected(map_error(error)))
 
 
+@inline(.always)
 def _capacity_exit[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](map_error: Optional[def(MemoryError) thin -> E], error: MemoryError) -> Exit[
@@ -121,6 +126,7 @@ def _capacity_exit[
     return Exit[A, E].failure(_capacity_reason[E](map_error, error))
 
 
+@inline(.always)
 def _capacity_reason[
     E: Movable & Deinitable
 ](
@@ -133,6 +139,7 @@ def _capacity_reason[
     )
 
 
+@inline(.always)
 def _classify_capacity[
     E: Movable & Deinitable, P: FailurePolicy
 ](
@@ -171,6 +178,7 @@ struct _PreparedGraphRecipe[D: Description](Movable, UnsafeAuditedCapture):
         self.on_consumed = on_consumed
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
 
@@ -191,6 +199,7 @@ struct _PreparedGraphOperation[D: Description](
         _ = self.owner^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
         require_owned_capture[Self.D.Admission]()
@@ -303,6 +312,7 @@ struct StoredPreparedGraphDescription[D: Description](Description):
         self._owner = unsafe_owner^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
 
@@ -369,6 +379,7 @@ struct PreparedSyncDescription[
         self._invoke = unsafe_invoke
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -432,6 +443,7 @@ struct _ReservedSyncBind[
     var factory_capture: Self.F
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.B]()
@@ -473,6 +485,7 @@ struct _RefusedRecipe[E: Movable & Deinitable]:
     var error: MemoryError
 
 
+@inline(.always)
 def _reserve_step[
     T: Movable & Deinitable, R: HasMemory
 ](
@@ -484,6 +497,7 @@ def _reserve_step[
     return env.memory().reserve[T]()
 
 
+@inline(.always)
 def _reserve_step[
     T: Movable & Deinitable, R: HasMemory
 ](
@@ -498,6 +512,7 @@ def _reserve_step[
     return _reserve_step[T](fallback, env)
 
 
+@inline(.always)
 def _forward_failure[
     A: Movable & Deinitable, B: Movable & Deinitable, E: Movable & Deinitable
 ](var source: Exit[A, E]) -> Exit[B, E]:
@@ -508,6 +523,7 @@ def _forward_failure[
     return _refused[B, E](MemoryError(MemoryError.InvalidLayout))
 
 
+@inline(.always)
 def _replace_exit[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](var owner: ErasedLease, var exit: Exit[A, E]) -> ErasedLease:
@@ -519,6 +535,7 @@ def _replace_exit[
     return owner^
 
 
+@inline(.always)
 def _root_refusal_exit[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](var exit: Exit[A, E],) -> Exit[A, E]:
@@ -533,11 +550,13 @@ struct _Once[C: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var claim: Atomic[Int64]
     var value: Optional[Self.C]
 
+    @inline(.always)
     def __init__(out self, var value: Self.C):
         self.claim = Atomic[Int64](0)
         self.value = value^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: graph constructors validate application payloads before
         # erasure. Native pointers refer only to retained owned slots or to a
@@ -557,6 +576,7 @@ struct _Pending(Movable, UnsafeAuditedCapture):
     var interrupt: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: graph constructors validate application payloads before
         # erasure. Native pointers refer only to retained owned slots or to a
@@ -574,6 +594,7 @@ struct _PendingFrame[Op: PendingOperation, E: Movable & Deinitable](
     var preserve_terminal_loss: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The operation and its reserved terminal payload remain owned across
         # suspension; auditing Op alone does not cover its associated A or E.
@@ -591,6 +612,7 @@ struct _PendingFrame[Op: PendingOperation, E: Movable & Deinitable](
             return result^
         return _poll_operation(self.operation, context)
 
+    @inline(.always)
     def exit(
         self, var value: Exit[Self.Op.A, Self.E], context: RunContext
     ) -> Exit[Self.Op.A, Self.E]:
@@ -621,6 +643,7 @@ struct _Transition(Movable, UnsafeAuditedCapture):
         self.root_reject = root_reject
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: graph constructors validate application payloads before
         # erasure. Native pointers refer only to retained owned slots or to a
@@ -641,6 +664,7 @@ def _reject_storage_root[
     )
 
 
+@inline(.always)
 def _typed_transition[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](
@@ -668,6 +692,7 @@ struct _RunFrame[R: HasMemory](Movable, UnsafeAuditedCapture):
     var needs_prepare: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: graph constructors validate application payloads before
         # erasure. Native pointers refer only to retained owned slots or to a
@@ -695,6 +720,7 @@ struct _ErrorMapState[
     var cleanup: Optional[PreparedMemory]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: graph constructors validate application payloads before
         # erasure. Native pointers refer only to retained owned slots or to a
@@ -709,6 +735,7 @@ struct _ErrorMapCapture[C: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var value: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 
@@ -723,6 +750,7 @@ struct _ZipState[
     var output: Optional[ErasedLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the invocation owns its left value and admitted pair output.
         require_owned_capture[Self.A]()
@@ -737,6 +765,7 @@ struct _Admission(Movable, UnsafeAuditedCapture):
     var next: Optional[ErasedLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: graph constructors validate application payloads before
         # erasure. Native pointers refer only to retained owned slots or to a
@@ -784,6 +813,7 @@ struct _Node[R: HasMemory](Movable, UnsafeAuditedCapture):
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: graph constructors validate application payloads before
         # erasure. Native pointers refer only to retained owned slots or to a
@@ -813,6 +843,7 @@ struct _RecipeRoot[R: HasMemory](Movable, UnsafeAuditedCapture):
         _unsafe_retire_nodes[Self.R](self._unsafe_head^)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: graph constructors validate application payloads before
         # erasure. Native pointers refer only to retained owned slots or to a
@@ -856,6 +887,7 @@ struct _ProvidedRecipe[
     var environment: Self.R
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Effect[Self.A, Self.E, Self.R]]()
         require_owned_capture[Self.R]()
@@ -893,6 +925,7 @@ struct _ProvidedOperation[
         self._loss_context = loss_context^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the pending node retains its recipe capture until this cursor
         # retires; every invocation owns its separately cloned environment.
@@ -988,6 +1021,7 @@ struct _StoredPendingCapture[
     ) thin raises MemoryError -> Self.Op
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.E]()
@@ -1008,6 +1042,7 @@ struct _StoredPendingOnceCapture[
     ) thin raises MemoryError -> Self.Op
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.E]()
@@ -1032,6 +1067,7 @@ struct _DirectPendingCapture[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.E]()
@@ -1047,6 +1083,7 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
     var _storage: PreparedMemory
     var _on_memory: def(MemoryError) thin -> Self.E
 
+    @inline(.always)
     def __init__(
         out self,
         var storage: PreparedMemory,
@@ -1056,12 +1093,14 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
         self._on_memory = on_memory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the capability owns its memory handle and a thin mapper;
         # R is a static role and no environment value is retained here.
         require_owned_capture[Self.E]()
 
     @staticmethod
+    @inline(.always)
     def from_environment(
         environment: Self.R,
         on_memory: def(MemoryError) thin -> Self.E,
@@ -1070,6 +1109,7 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
         return Self(environment.memory().try_clone(), on_memory)
 
     @staticmethod
+    @inline(.always)
     def from_selected_environment[
         select: def(Self.R) thin raises MemoryError -> PreparedMemory,
     ](
@@ -1080,11 +1120,13 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
         """
         return Self(select(environment), on_memory)
 
+    @inline(.always)
     def memory(ref self) -> ref[self] PreparedMemory:
         """Borrow the selected region for ordinary Effect constructors."""
         return self._storage
 
     @staticmethod
+    @inline(.always)
     def from_pool(
         pool: PreparedMemory, on_memory: def(MemoryError) thin -> Self.E
     ) raises MemoryError -> Self:
@@ -1125,9 +1167,11 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
         except error:
             return Outcome[Self, Self.E].failure(value.capacity_error(error))
 
+    @inline(.always)
     def capacity_error(self, error: MemoryError) -> Self.E:
         return self._on_memory(error)
 
+    @inline(.always)
     def capture[
         T: Movable & Deinitable
     ](self, var value: T) raises MemoryError -> SharedSlot[T]:
@@ -1136,9 +1180,11 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
         require_owned_capture[T]()
         return self._storage.reserve[T]().initialize(value^).share()
 
+    @inline(.always)
     def try_clone(self) raises MemoryError -> Self:
         return Self(self._storage.try_clone(), self._on_memory)
 
+    @inline(.always)
     def with_capacity[
         E2: Movable & Deinitable
     ](
@@ -1181,6 +1227,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     ]
     var _needs_prepare: Bool
 
+    @inline(.always)
     def __init__(
         out self, on_memory: Optional[def(MemoryError) thin -> Self.E] = None
     ):
@@ -1196,10 +1243,12 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         self._unsafe_reserved_invoke = None
         self._needs_prepare = False
 
+    @inline(.always)
     def __init__(out self, on_memory: def(MemoryError) thin -> Self.E):
         self = Self(Optional[def(MemoryError) thin -> Self.E](on_memory))
 
     @staticmethod
+    @inline(.always)
     def refused(
         var error: MemoryError,
         on_memory: Optional[def(MemoryError) thin -> Self.E] = None,
@@ -1210,6 +1259,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return result^
 
     @staticmethod
+    @inline(.always)
     def refused(
         var error: MemoryError, on_memory: def(MemoryError) thin -> Self.E
     ) -> Self:
@@ -1217,6 +1267,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             error^, Optional[def(MemoryError) thin -> Self.E](on_memory)
         )
 
+    @inline(.always)
     def _set_refusal(mut self, var error: MemoryError):
         """Retire unreachable construction storage and retain its refusal."""
         _unsafe_retire_nodes[Self.R](self._unsafe_head^)
@@ -1234,11 +1285,13 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     def __deinit__(deinit self):
         _unsafe_retire_nodes[Self.R](self._unsafe_head^)
 
+    @inline(.always)
     def construction_error(self) -> Optional[MemoryError]:
         """Read the original construction refusal without consuming the recipe.
         """
         return self._refusal.copy()
 
+    @inline(.always)
     def _take_recipe_head(deinit self) -> Optional[ErasedLease]:
         """Internal: materialized private wrapper transfers its owned chain."""
         return self._unsafe_head^
@@ -1488,6 +1541,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return _Transition(None, frame^, None, None)
 
     @staticmethod
+    @inline(.always)
     def leaf[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Outcome[Self.A, Self.E],
@@ -1503,6 +1557,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self.unsafe_leaf[C, apply, on_memory](capture^, storage)
 
     @staticmethod
+    @inline(.always)
     def leaf_once[
         C: Movable & Deinitable,
         apply: def(var C, mut Self.R) thin -> Outcome[Self.A, Self.E],
@@ -1518,6 +1573,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self.unsafe_leaf_once[C, apply, on_memory](capture^, storage)
 
     @staticmethod
+    @inline(.always)
     def leaf_once_bounded[
         C: Movable & Deinitable,
         cleanup_bound: Int,
@@ -1553,6 +1609,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             return Exit[Self.A, Self.E].failure(reason^.into_reason())
 
     @staticmethod
+    @inline(.always)
     def leaf_reason[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -1568,6 +1625,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self.unsafe_leaf_reason[C, apply, on_memory](capture^, storage)
 
     @staticmethod
+    @inline(.always)
     def leaf_reason_unclassified[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -1579,6 +1637,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self._unsafe_reason_selected[C, apply](capture^, storage, None)
 
     @staticmethod
+    @inline(.always)
     def leaf_reason_with_storage[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -3422,6 +3481,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return exit^
 
     @staticmethod
+    @inline(.always)
     def sync_with_storage[
         C: Movable & Deinitable, apply: def(C) thin -> Self.A
     ](construction: EffectConstruction[Self.E, Self.R], var capture: C) -> Self:
@@ -3436,6 +3496,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return result^
 
     @staticmethod
+    @inline(.always)
     def _leaf_with_storage[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Outcome[Self.A, Self.E],
@@ -3452,6 +3513,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         )
 
     @staticmethod
+    @inline(.always)
     def _once_with_storage[
         C: Movable & Deinitable,
         apply: def(var C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -3468,6 +3530,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         )
 
     @staticmethod
+    @inline(.always)
     def leaf_once_reason_with_storage[
         C: Movable & Deinitable,
         apply: def(var C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -3479,6 +3542,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return result^
 
     @staticmethod
+    @inline(.always)
     def leaf_once_bounded_with_storage[
         C: Movable & Deinitable,
         cleanup_bound: Int,
@@ -3495,6 +3559,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return result^
 
     @staticmethod
+    @inline(.always)
     def sync_once_with_storage[
         C: Movable & Deinitable, apply: def(var C) thin -> Self.A
     ](construction: EffectConstruction[Self.E, Self.R], var capture: C) -> Self:
@@ -3503,6 +3568,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         ](construction, capture^)
 
     @staticmethod
+    @inline(.always)
     def try_sync_with_storage[
         C: Movable & Deinitable,
         X: Movable & Deinitable,
@@ -3514,6 +3580,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         ](construction, capture^)
 
     @staticmethod
+    @inline(.always)
     def try_sync_once_with_storage[
         C: Movable & Deinitable,
         X: Movable & Deinitable,
@@ -3525,6 +3592,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         ](construction, capture^)
 
     @staticmethod
+    @inline(.always)
     def fail_with_storage[
         C: Movable & Deinitable, apply: def(C) thin -> Self.E
     ](construction: EffectConstruction[Self.E, Self.R], var capture: C) -> Self:
@@ -3688,6 +3756,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return value.cleanup_count()
 
     @staticmethod
+    @inline(.always)
     def construction_refused(
         construction: EffectConstruction[Self.E, Self.R], var error: MemoryError
     ) -> Self:
@@ -3714,6 +3783,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return rebind_var[Self](program^)
 
     @staticmethod
+    @inline(.always)
     def construction_refused_from_pool(
         pool: PreparedMemory,
         var error: MemoryError,
@@ -3722,6 +3792,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self.refused(error^, on_memory)
 
     @staticmethod
+    @inline(.always)
     def succeed[
         T: Copyable & Deinitable,
         //,
@@ -3739,6 +3810,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Outcome[Self.A, Self.E].success(exact^)
 
     @staticmethod
+    @inline(.always)
     def succeed_once[
         on_memory: def(MemoryError) thin -> Self.E
     ](var value: Self.A, mut storage: PreparedMemory) -> Self:
@@ -3754,6 +3826,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Outcome[Self.A, Self.E].success(value^)
 
     @staticmethod
+    @inline(.always)
     def fail[
         T: Copyable & Deinitable,
         //,
@@ -3771,6 +3844,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Outcome[Self.A, Self.E].failure(exact^)
 
     @staticmethod
+    @inline(.always)
     def fail_once[
         on_memory: def(MemoryError) thin -> Self.E
     ](var error: Self.E, mut storage: PreparedMemory) -> Self:
@@ -5431,6 +5505,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             exit = _root_refusal_exit(exit^)
         return slot^.initialize(exit^)._unsafe_erase()
 
+    @inline(.always)
     def map[
         B: Movable & Deinitable,
         transform: def(var Self.A) thin -> B,
@@ -5625,6 +5700,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         )
 
     @staticmethod
+    @inline(.always)
     def _invoke_bind_policy[
         B: Movable & Deinitable,
         child_cleanup_bound: Int,
@@ -7137,6 +7213,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             next_step,
         )
 
+    @inline(.always)
     def flat_map[
         B: Movable & Deinitable,
         next: def(var Self.A, mut Self.R) thin -> Effect[B, Self.E, Self.R],
@@ -7148,6 +7225,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             B, next, on_memory, child_cleanup_bound=child_cleanup_bound
         ](storage)
 
+    @inline(.always)
     def catch_all[
         handler: def(var Self.E, mut Self.R) thin -> Self,
         on_memory: def(MemoryError) thin -> Self.E,
@@ -7162,6 +7240,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     ](capture: NoneType, var error: Self.E, mut env: Self.R) -> Self:
         return handler(error^, env)
 
+    @inline(.always)
     def catch_all_with[
         C: Movable & Deinitable,
         handler: def(C, var Self.E, mut Self.R) thin -> Self,
@@ -7735,6 +7814,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         result._unsafe_cleanup_bound = bound
         return result^
 
+    @inline(.always)
     def flat_map_with_storage[
         C: Movable & Deinitable,
         B: Movable & Deinitable,
@@ -7757,6 +7837,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             capture^, storage, construction._on_memory
         )
 
+    @inline(.always)
     def flat_map_once_with_storage[
         C: Movable & Deinitable,
         B: Movable & Deinitable,
@@ -8086,6 +8167,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
                     )
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: constructor-paired erased nodes retain owned payloads.
         # Terminal types and R must also remain valid across deferred use.

@@ -91,6 +91,7 @@ struct PreparedCleanupPool[E: Movable & Deinitable](
     var _unsafe_alignment: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -358,6 +359,7 @@ struct _PreparedCleanupAdmissionData[E: Movable & Deinitable](
     var retained: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -505,6 +507,7 @@ struct PreparedCleanupReservation[E: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -652,6 +655,7 @@ struct PreparedCleanupConfig[E: Movable & Deinitable](
     var frames: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -734,6 +738,7 @@ struct CleanupReturnWaiter[E: Movable & Deinitable](
     var frame_pool: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -832,6 +837,7 @@ struct PreparedCleanupAccumulator[
     var _unsafe_previous_admission: Optional[_CleanupAdmissionState[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -1133,6 +1139,7 @@ struct PreparedExitMapper[E: Movable & Deinitable](
     var _unsafe_retained: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 

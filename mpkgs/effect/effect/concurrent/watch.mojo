@@ -26,6 +26,7 @@ struct WatchView[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     """Immutable ownership of the exact physical version, without copying T."""
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Owned records retain physical backing; validate the application T."""
         require_owned_capture[Self.T]()
@@ -103,6 +104,7 @@ struct _Listener(Movable, UnsafeAuditedCapture):
     var linked: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Intrusive waiter links are mutated and unlinked strictly under _State.gate
         # before the owning SharedSlot[_Listener] releases this storage.
@@ -119,6 +121,7 @@ struct _Listener(Movable, UnsafeAuditedCapture):
 
 struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Owned records retain physical backing; validate the application T."""
         require_owned_capture[Self.T]()
@@ -248,6 +251,7 @@ struct WatchSender[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Owned records retain physical backing; validate the application T."""
         require_owned_capture[Self.T]()
@@ -339,6 +343,7 @@ struct WatchSender[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
 struct WatchPublication[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Owned records retain physical backing; validate the application T."""
         require_owned_capture[Self.T]()
@@ -377,6 +382,7 @@ struct WatchReceiver[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Owned records retain physical backing; validate the application T."""
         require_owned_capture[Self.T]()
@@ -504,6 +510,7 @@ struct WatchChanged[T: Movable & Deinitable, origin: MutOrigin](
     PendingOperation
 ):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert False, (
             "borrowed WatchChanged cannot enter a retained Effect; keep its"
@@ -639,6 +646,7 @@ struct _Changed[T: Movable & Deinitable](
     var failure: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -796,6 +804,7 @@ struct PreparedWatchPool[T: Movable & Deinitable](
     var _versions: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

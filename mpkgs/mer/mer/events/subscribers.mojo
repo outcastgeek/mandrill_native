@@ -86,6 +86,7 @@ struct _AppCreatedEntry(Copyable, Movable, UnsafeAuditedCapture):
     var predicate: Optional[SubscriberPredicateFn]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -109,6 +110,7 @@ struct _NewRequestEntry[R: HasMemory & Deinitable](
     var predicate: Optional[SubscriberPredicateFn]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Thin function addresses only; Self.R is a static role and not stored.
         pass
@@ -133,6 +135,7 @@ struct _BeforeTraversalEntry[R: HasMemory & Deinitable](
     var predicate: Optional[SubscriberPredicateFn]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -156,6 +159,7 @@ struct _ContextFoundEntry[R: HasMemory & Deinitable](
     var predicate: Optional[SubscriberPredicateFn]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -177,6 +181,7 @@ struct _BeforeRenderEntry(Copyable, Movable, UnsafeAuditedCapture):
     var predicate: Optional[SubscriberPredicateFn]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -198,6 +203,7 @@ struct _NewResponseEntry(Copyable, Movable, UnsafeAuditedCapture):
     var predicate: Optional[SubscriberPredicateFn]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -235,6 +241,7 @@ struct MerSubscriberRegistry[R: HasMemory & Deinitable](
     var _new_response: List[_NewResponseEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Holds only owned lists of stateless thin function pointers.
         pass

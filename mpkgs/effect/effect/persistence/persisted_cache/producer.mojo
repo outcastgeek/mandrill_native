@@ -46,6 +46,7 @@ struct _Load[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -390,6 +391,7 @@ struct _Saved[
     var complete: Optional[Outcome[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Load[Self.K, Self.A, Self.E, Self.D, Self.R].audit_capture()
 

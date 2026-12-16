@@ -18,6 +18,7 @@ struct PreparedAtomRegistryError(Movable, UnsafeAuditedCapture, Writable):
     var _arm: Variant[AtomRegistryError, MemoryError, PreparedInvalidationError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -89,6 +90,7 @@ struct PreparedNode(Movable, UnsafeAuditedCapture):
     var invalidated: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -99,6 +101,7 @@ struct Edge(Movable, UnsafeAuditedCapture):
     var dependent: AtomId
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -109,6 +112,7 @@ struct Observation(Movable, UnsafeAuditedCapture):
     var version: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -127,6 +131,7 @@ struct Work(Movable, UnsafeAuditedCapture):
     var keys: PreparedValues[InvalidationKey]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -181,6 +186,7 @@ struct PreparedGraph(Movable, UnsafeAuditedCapture):
     var edges: PreparedValues[Edge]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

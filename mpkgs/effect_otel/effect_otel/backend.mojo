@@ -223,6 +223,7 @@ struct OtelSpanOptions(Movable, UnsafeAuditedCapture):
     var links: List[OtelLink]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -539,6 +540,7 @@ struct OtelTracingAdapter(Tracing, UnsafeAuditedCapture):
     var _owner: SharedSlot[_OtelBridgeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -710,6 +712,7 @@ struct PreparedOtelTracingAdapter(Tracing, UnsafeAuditedCapture):
     var _owner: SharedSlot[_OtelBridgeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -819,6 +822,7 @@ struct OtelLoggingAdapter(Logging, UnsafeAuditedCapture):
     var _owner: SharedSlot[_OtelBridgeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -890,6 +894,7 @@ struct PreparedOtelLoggingAdapter(Logging, UnsafeAuditedCapture):
     var _owner: SharedSlot[_OtelBridgeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1194,6 +1199,7 @@ struct OtelBackend(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_OtelBridgeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1836,6 +1842,7 @@ struct _OtelSpanCapture[
     var options: OtelSpanOptions
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Effect[Self.A, Self.E, Self.R]]()
 
@@ -1871,6 +1878,7 @@ struct _OtelSpanOperation[
     var span_handle: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Effect[Self.A, Self.ErrorType, Self.R]]()
         require_owned_capture[TraceContext]()
@@ -2078,6 +2086,7 @@ struct _OtelEnvelopeCapture[
     var clear_local_span: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Effect[Self.A, Self.E, Self.R]]()
 
@@ -2110,6 +2119,7 @@ struct _OtelEnvelopeOperation[
     var envelope: Optional[OtelContext]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Effect[Self.A, Self.ErrorType, Self.R]]()
         require_owned_capture[TraceContext]()
@@ -2269,6 +2279,7 @@ struct _OtelBaggageCapture[
     var entries: List[BaggageEntry]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Effect[Self.A, Self.E, Self.R]]()
 
@@ -2301,6 +2312,7 @@ struct _OtelBaggageOperation[
     var merged: Optional[OtelContext]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Effect[Self.A, Self.ErrorType, Self.R]]()
         require_owned_capture[TraceContext]()
@@ -2605,6 +2617,7 @@ struct _OtelMetricSampleLeaf(Movable, UnsafeAuditedCapture):
     var sample: MetricSample
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -14,6 +14,7 @@ struct _Values[T: Movable & Deinitable](
     var _storage: PreparedValues[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 

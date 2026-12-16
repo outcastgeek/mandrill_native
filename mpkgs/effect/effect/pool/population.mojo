@@ -52,6 +52,7 @@ struct _Job[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var gate: BlockingSpinLock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Intrusive links own this same audited node; recursion adds no borrow.
         require_owned_capture[Self.E]()
@@ -297,6 +298,7 @@ struct EnsureSizeOperation[
     var completed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.DomainError]()

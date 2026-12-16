@@ -99,6 +99,7 @@ struct PreparedWorkflowStorage[K: EncodedValue, B: EncodedValue](
     var descendants: SlotPool[PreparedValues[Self.K]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.B]()

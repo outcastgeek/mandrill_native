@@ -322,6 +322,7 @@ struct _ThinItemFactory[T: Movable & Deinitable](
     var produce: def() thin -> Self.T
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -335,6 +336,7 @@ struct _SelectedPublish[R: HasPubSub](Movable, UnsafeAuditedCapture):
     var factory: def() thin -> Self.R.Item
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R.Item]()
 

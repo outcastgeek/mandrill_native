@@ -33,6 +33,7 @@ struct HttpBodyReadError(Movable, UnsafeAuditedCapture):
         self._arm = unsafe_arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -56,6 +57,7 @@ struct _BodyOwner(Movable, UnsafeAuditedCapture):
     var cell: SharedSlot[ByteBuffer]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -83,6 +85,7 @@ struct HttpBodyBytes(Movable, Sized, UnsafeAuditedCapture):
     var _owner: _BodyOwner
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -114,6 +117,7 @@ struct HttpBodyText(Movable, Sized, UnsafeAuditedCapture):
         self._owner = unsafe_owner^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -153,6 +157,7 @@ struct HttpBodyStorage(Movable, Sized, UnsafeAuditedCapture):
     var _cell: Optional[PoolLease[ByteBuffer]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -228,6 +233,7 @@ struct ReadAuthority(Movable, UnsafeAuditedCapture):
     var _generation: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -257,6 +263,7 @@ struct HttpBodyMemory(Movable, UnsafeAuditedCapture):
     var _controls: Optional[PreparedMemory]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

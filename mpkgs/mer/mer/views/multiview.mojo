@@ -68,6 +68,7 @@ struct MerViewCandidate(
     var permission: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -181,6 +182,7 @@ struct MerMultiViewSelection(
     var allow_mask: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -274,6 +276,7 @@ struct MerMultiView(Movable, UnsafeAuditedCapture):
     var _next_registration_order: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerViewCandidate.audit_capture()
 

@@ -35,6 +35,7 @@ struct SqlTokioConfig(
     var diag_snapshots: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -85,6 +86,7 @@ struct SqlCapacities(
     var recipe_frames: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -136,6 +138,7 @@ struct SqlSegmentBudget(
     var cleanup_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -173,5 +176,6 @@ struct SqlConnectOptions(Copyable, Movable, UnsafeAuditedCapture):
     var sync_auth_token: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass

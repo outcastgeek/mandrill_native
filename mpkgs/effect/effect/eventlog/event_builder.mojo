@@ -49,6 +49,7 @@ struct EventCodecError(Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[BinaryError]()
 
@@ -207,6 +208,7 @@ struct EventDefinition[
     var _memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[Self.A]()

@@ -72,6 +72,7 @@ struct Subscription[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[PreparedSubscription[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[SharedSlot[PreparedSubscription[Self.T]]]()

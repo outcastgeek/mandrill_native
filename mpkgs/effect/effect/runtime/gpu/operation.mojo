@@ -55,6 +55,7 @@ struct _GPUCustody[W: GPUWork](Movable, UnsafeAuditedCapture):
     var work: Self.W
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: context is an owning stock MAX handle; claim owns the admitted
         # state. Validate all application storage before this carrier is erased.
@@ -83,6 +84,7 @@ struct _GPUOperation[W: GPUWork](PendingOperation, UnsafeAuditedCapture):
     var _completion_failed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.W]()
         require_owned_capture[Self.W.A]()

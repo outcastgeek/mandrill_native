@@ -14,6 +14,7 @@ struct AtomChanges(Movable, Sized, UnsafeAuditedCapture):
     var _graph: Optional[GraphOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -72,6 +73,7 @@ struct AtomDependencies(Movable, Sized, UnsafeAuditedCapture):
     var _graph: GraphOwner
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -62,6 +62,7 @@ struct SubscriptionSnapshot[T: Movable & Deinitable](
     var subscription: PreparedSubscription[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -87,6 +88,7 @@ struct PreparedSubscriptionSnapshot[T: Movable & Deinitable](
     var changes: PreparedSubscription[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -193,6 +195,7 @@ struct SubscriptionRefMemory[T: Movable & Deinitable](
     var cleanup: PreparedCleanupConfig[PubSubError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedMemory]()
 
@@ -335,6 +338,7 @@ struct PreparedSubscriptionSet[
     var _capture: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.C]()
@@ -385,6 +389,7 @@ struct _SetWithFactoryCapture[
     var capture: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.C]()
@@ -423,6 +428,7 @@ struct _Request[T: Movable & Deinitable, C: Movable & Deinitable](
     var operations: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.C]()
@@ -440,6 +446,7 @@ struct _Set[
     var refusal: Optional[PubSubError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.C]()
@@ -514,6 +521,7 @@ struct SubscriptionRef[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _cleanup: Optional[PreparedCleanupConfig[PubSubError]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 
@@ -906,6 +914,7 @@ struct _MakeSubRefCapture[T: Movable & Deinitable, C: Movable & Deinitable](
     var capture: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.C]()
@@ -933,6 +942,7 @@ struct OrdinarySubscriptionRef[T: Movable & Deinitable](
     var _inner: SubscriptionRef[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
 

@@ -109,6 +109,7 @@ struct _LayerBuild[E: Movable & Deinitable, O: Movable & Deinitable](
         self._unsafe_interrupt = unsafe_interrupt
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.O]()
@@ -159,6 +160,7 @@ struct Layer[
     var _on_memory: def(MemoryError) thin -> Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.I]()
         require_owned_capture[Self.E]()

@@ -73,6 +73,7 @@ struct _QueuedRaceChild[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.Domain]()
@@ -205,6 +206,7 @@ struct _RaceCapture[
     var on_memory: Optional[def(MemoryError) thin -> Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -237,6 +239,7 @@ struct _EffectRace[
     var environment: Pointer[Self.R, MutUntrackedOrigin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Child]()
         require_owned_capture[Self.Fiber]()

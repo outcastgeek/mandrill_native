@@ -36,6 +36,7 @@ struct GraphLeaseOwner(Movable, UnsafeAuditedCapture):
     var _lease: Variant[SlotLease[Graph], PoolLease[Graph]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -105,6 +106,7 @@ struct GraphOwner(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[GraphLeaseOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -153,6 +155,7 @@ struct AtomRegistryMemory(Movable, UnsafeAuditedCapture):
     var recipes: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

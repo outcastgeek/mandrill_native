@@ -51,6 +51,7 @@ struct WebAuthAdmissionConfig(
     var auth_queue_limit: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -96,6 +97,7 @@ struct WebCapacities(
     var auth_queue_limit: UInt32
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -210,6 +212,7 @@ struct WebDemand(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     var auth_admission_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -292,6 +295,7 @@ struct WebSegmentBudget(
     var prometheus_out_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -314,6 +318,7 @@ struct WebRegionUsage(
     var refusals: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -338,6 +343,7 @@ struct WebMemoryReport(
     var prometheus_out: WebRegionUsage
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

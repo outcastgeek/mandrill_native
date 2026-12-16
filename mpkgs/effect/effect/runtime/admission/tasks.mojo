@@ -29,6 +29,7 @@ struct _CapacityTask[Op: PendingOperation](
         self.settlement = settlement^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Op]()
         require_owned_capture[Self.A]()
@@ -89,6 +90,7 @@ struct AdmittedTask[Op: PendingOperation](ParallelJob, UnsafeAuditedCapture):
         self._status = .success
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[DriverJob[_CapacityTask[Self.Op]]]()
         require_owned_capture[PreparedDriverPermit]()
@@ -223,6 +225,7 @@ struct AdmittedJob[J: ParallelJob](ParallelJob, UnsafeAuditedCapture):
         self._status = .success
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.J]()
         require_owned_capture[PreparedCapacityPermit]()

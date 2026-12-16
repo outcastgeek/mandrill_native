@@ -50,6 +50,7 @@ struct ProcessDiagnostics(
     var rss_available: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -95,6 +96,7 @@ struct OperationStats(
     var max_latency_micros: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -119,6 +121,7 @@ struct _OperationStatsCell(
     var latency_max_us: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -180,6 +183,7 @@ struct OperationGuard(Movable, UnsafeAuditedCapture):
     var _finished: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[PreparedAdmissionPermit]]()
 
@@ -237,6 +241,7 @@ struct OperationTracker(Movable, UnsafeAuditedCapture):
     var _cell: AtomicRef[_OperationStatsCell]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProviderAdmission]()
 
@@ -313,6 +318,7 @@ struct DiagnosticsSnapshot(
     var degraded: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -357,6 +363,7 @@ struct RuntimeSampler(Movable, UnsafeAuditedCapture):
     var _interval_ms: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WebRuntimeHandle]()
         require_owned_capture[WatchSender[DiagnosticsSnapshot]]()

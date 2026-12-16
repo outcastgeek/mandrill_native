@@ -29,6 +29,7 @@ struct EffectBatchTransform[
     var _closed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.B]()

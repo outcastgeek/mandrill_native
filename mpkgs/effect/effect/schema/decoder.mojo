@@ -24,6 +24,7 @@ struct Schema[A: Movable & Deinitable, E: Movable & Deinitable](
     ) thin -> Outcome[Self.A, Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The erased owner is admitted with the exact audited callback type below.
         require_owned_capture[Self.A]()

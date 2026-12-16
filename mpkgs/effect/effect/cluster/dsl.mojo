@@ -61,6 +61,7 @@ struct _Entry[S: Movable & Deinitable, R: HasMemory & Deinitable](
     ) thin raises MemoryError -> Outcome[NoneType, EntityRegistrationError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -79,6 +80,7 @@ struct _Handler[
     var construction: EffectConstruction[Self.D, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.F]()
@@ -118,6 +120,7 @@ struct _Addressed[
     var accepts: SharedSlot[Self.Accept]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Handler[Self.S, Self.Q, Self.A, Self.D, Self.R, Self.F].audit_capture()
         require_owned_capture[Self.Accept]()

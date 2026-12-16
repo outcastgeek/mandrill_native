@@ -36,6 +36,7 @@ struct _CallbackOperation[
         self.interrupted = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.G]()
         require_owned_capture[Self.B]()
@@ -97,6 +98,7 @@ struct PreparedCallback[
     var callback: Self.G
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Operation.audit_capture()
 

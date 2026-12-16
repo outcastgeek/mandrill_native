@@ -626,6 +626,7 @@ struct SignedCookieSessionConfig(
     var timeout_secs: Optional[Int64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         SameSite.audit_capture()
 
@@ -868,6 +869,7 @@ struct SignedCookieSessionCodec(Copyable, Movable, UnsafeAuditedCapture):
     var config: SignedCookieSessionConfig
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         SignedCookieSessionConfig.audit_capture()
 

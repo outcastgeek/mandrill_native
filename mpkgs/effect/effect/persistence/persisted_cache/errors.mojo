@@ -85,6 +85,7 @@ struct PersistedCacheError[
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.Backend]()

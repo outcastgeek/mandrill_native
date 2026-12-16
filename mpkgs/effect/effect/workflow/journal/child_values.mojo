@@ -28,6 +28,7 @@ struct ChildWait[Status: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _arm: Variant[_Waiting, Self.Status]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Status]()
 
@@ -55,6 +56,7 @@ struct ChildTerminal[B: EncodedValue](Movable, UnsafeAuditedCapture):
     var _arm: Variant[EncodedWorkflowOutcome[Self.B], _Cancelled, _Abandoned]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
 

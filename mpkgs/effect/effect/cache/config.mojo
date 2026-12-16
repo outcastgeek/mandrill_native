@@ -23,6 +23,7 @@ struct CacheLookup[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var observation: CacheObservation
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 
@@ -37,6 +38,7 @@ struct CacheConfig[K: Movable & Deinitable, E: Movable & Deinitable](
     var ttl: Optional[Duration]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.E]()
@@ -68,6 +70,7 @@ struct CacheOptions[A: Movable & Deinitable, E: Movable & Deinitable](
     var admission: CacheAdmission[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

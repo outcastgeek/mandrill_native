@@ -35,6 +35,7 @@ struct _ExchangeSlot(Movable, UnsafeAuditedCapture):
     var response: ByteBuffer
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         from ...memory.storage import BufferLease
 
@@ -64,6 +65,7 @@ struct PreparedRpcMemory(Movable, UnsafeAuditedCapture):
     var _slots: SlotPool[_ExchangeSlot]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ExchangeSlot]()
 
@@ -142,6 +144,7 @@ struct PreparedRpcExchange(Movable, UnsafeAuditedCapture):
     var _slot: PoolLease[_ExchangeSlot]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcCallId]()
         require_owned_capture[_ExchangeSlot]()

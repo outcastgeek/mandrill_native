@@ -84,6 +84,7 @@ struct _FutureRecipe[
         self.require_frames = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.M]()
@@ -116,6 +117,7 @@ struct _NativeState[V: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self.context = context^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: result owns exact V; erased callback_owner is a counted alias
         # of this exact initialized state, removed before completion publication.
@@ -197,6 +199,7 @@ struct _NativeOperation[
         self._graph_loss = None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.M]()

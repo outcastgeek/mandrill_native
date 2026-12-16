@@ -27,6 +27,7 @@ struct EventInvocation[P: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var payload: SharedSlot[Self.P]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
 
@@ -112,6 +113,7 @@ struct EventRunOutcome[A: Movable & Deinitable, D: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.D]()
@@ -224,6 +226,7 @@ struct EventRunError[J: Movable & Deinitable, H: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.J]()
         require_owned_capture[Self.H]()
@@ -351,6 +354,7 @@ struct EventLog[
     var _commit: EventCommitPolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EventDefinition[Self.P, Self.A, Self.D]]()
 

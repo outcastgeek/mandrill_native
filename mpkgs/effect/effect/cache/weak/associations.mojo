@@ -26,6 +26,7 @@ struct Association[
     var generation: UInt128
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -59,6 +60,7 @@ struct AssociationSelection[
     var _arm: Variant[StrongEntry[Self.K, Self.A, Self.E], NewAssociation]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -110,6 +112,7 @@ struct Associations[
     var generation: UInt128
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -263,6 +266,7 @@ struct AssociationClaim[
     var release: def(Pointer[UInt8, MutUntrackedOrigin], UInt128) thin -> None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()

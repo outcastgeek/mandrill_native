@@ -25,6 +25,7 @@ struct _Make(Movable, UnsafeAuditedCapture):
     var mapper: def(MemoryError) thin -> QueueError
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The exact thin mapper stores code only, without an environment or
         # captured payload. Capacity is the sole retained application value.

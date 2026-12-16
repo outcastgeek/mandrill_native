@@ -11,6 +11,7 @@ struct PreparedCapacityPermit(Movable, UnsafeAuditedCapture):
     var _state: Optional[SharedSlot[_AdmissionState]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[SharedSlot[_AdmissionState]]]()
 
@@ -47,6 +48,7 @@ struct PreparedDriverPermit(Movable, UnsafeAuditedCapture):
     var _state: Optional[SharedSlot[_AdmissionState]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[SharedSlot[_AdmissionState]]]()
 
@@ -87,6 +89,7 @@ struct PreparedAdmissionPermit(Movable, UnsafeAuditedCapture):
     var driver: PreparedDriverPermit
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedCapacityPermit]()
         require_owned_capture[PreparedDriverPermit]()

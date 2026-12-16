@@ -14,6 +14,7 @@ struct LegacyBatchReadItem(Movable, UnsafeAuditedCapture):
     var result: StoreRead
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
         require_owned_capture[StoreRead]()
@@ -28,6 +29,7 @@ struct _Batch[capacity: Int](Movable, UnsafeAuditedCapture):
         self.count = 0
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[LegacyBatchReadItem]()
 
@@ -37,6 +39,7 @@ struct StoreBatch[capacity: Int](Movable, Sized, UnsafeAuditedCapture):
     var _slot: SlotLease[_Batch[Self.capacity]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[LegacyBatchReadItem]()
 

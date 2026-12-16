@@ -46,6 +46,7 @@ struct _TokioRuntimeOwner(Movable, UnsafeAuditedCapture):
     var handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -67,6 +68,7 @@ struct AsgiTokioRuntime(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_TokioRuntimeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

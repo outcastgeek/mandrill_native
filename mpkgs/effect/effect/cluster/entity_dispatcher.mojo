@@ -101,6 +101,7 @@ struct EntityDispatchError(Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcWireError]()
         require_owned_capture[SchemaIssue]()
@@ -158,6 +159,7 @@ struct _Entry[R: HasMemory](Movable, UnsafeAuditedCapture):
     ) thin -> Effect[SavedReply[EncodedBytes], EntityDispatchError, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Identity]()
 
@@ -179,6 +181,7 @@ struct _Addressed[
     var accepts: Self.F
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcHandler[Self.Q, Self.A, Self.E, Self.R]]()
         require_owned_capture[Self.F]()
@@ -290,6 +293,7 @@ struct _Reply[
     var on_memory: def(MemoryError) thin -> EntityDispatchError
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcHandler[Self.Q, Self.A, Self.E, Self.R]]()
         require_owned_capture[RpcEnvelope]()
@@ -415,6 +419,7 @@ struct EntityDispatcher[R: HasMemory](ClusterExecutor, UnsafeAuditedCapture):
     comptime Bytes = EncodedBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_Entry[Self.R]]()
 
@@ -577,6 +582,7 @@ struct _Input[R: HasMemory](Movable, UnsafeAuditedCapture):
     var on_memory: def(MemoryError) thin -> EntityDispatchError
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EncodedBytes]()
 

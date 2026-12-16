@@ -37,6 +37,7 @@ struct _Child[
     var terminal: SlotLease[Optional[Exit[NoneType, Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.F]()
@@ -77,6 +78,7 @@ struct _Close[
         self.child = child^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Child[Self.EType, Self.FType, Self.M].audit_capture()
 
@@ -173,6 +175,7 @@ struct _Acquire[
     var map: SharedSlot[Self.M]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.M]()
         require_owned_capture[Self.E]()
@@ -329,6 +332,7 @@ struct AdmittedProgram[
     var loss: RunContext
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

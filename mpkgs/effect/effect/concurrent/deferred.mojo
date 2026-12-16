@@ -152,6 +152,7 @@ struct SharedExit[A: Movable & Deinitable, E: Movable & Deinitable](
     var _unsafe_state: SharedSlot[_State[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -303,6 +304,7 @@ struct Deferred[A: Movable & Deinitable, E: Movable & Deinitable](
     var _unsafe_state: SharedSlot[_State[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The counted state owns the exit and each linked waiter until detach.
         # Its opaque pointer fields never refer to an application's borrowed A/E.
@@ -528,6 +530,7 @@ struct DeferredWait[A: Movable & Deinitable, E: Movable & Deinitable](
     var _unsafe_record: SharedSlot[_WaitRecord]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # These leases retain both the linked record and its publication gate.
         require_owned_capture[Self.A]()
@@ -890,6 +893,7 @@ struct _DeferredOneShotCell[A: Movable & Deinitable, E: Movable & Deinitable](
     var outcome: Optional[Exit[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -913,6 +917,7 @@ struct _DeferredCompleteWithCapture[
     var capture: Self.C
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -934,6 +939,7 @@ struct _DeferredAwaitValueOp[
     var failure: Optional[FailureReason[Self.Failure]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Value]()
         require_owned_capture[Self.Failure]()
@@ -1017,6 +1023,7 @@ struct _DeferredWaitSource[A: Movable & Deinitable, E: Movable & Deinitable](
     var listeners: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

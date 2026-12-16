@@ -31,6 +31,7 @@ struct TxQueue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_limit: Optional[Int]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -256,6 +257,7 @@ struct TxChunk[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var queue: TxQueue[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -347,6 +349,7 @@ struct _QueueSnapshot[T: Movable & Deinitable](
     var row: PoolLease[PreparedValues[PreparedTxValue[Self.T]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -396,6 +399,7 @@ struct PreparedTxQueueStorage[T: Movable & Deinitable](
     var snapshots: SlotPool[PreparedValues[PreparedTxValue[Self.T]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -482,6 +486,7 @@ struct PreparedTxQueue[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _snapshots: SlotPool[PreparedValues[PreparedTxValue[Self.T]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 

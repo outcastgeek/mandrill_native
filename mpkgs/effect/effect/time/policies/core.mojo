@@ -49,6 +49,7 @@ struct TypedSchedule[
     var _refusal: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Typed construction validates C before erasure and installs its exact
         # shim. Cloning can only retain an already checked owner/shim pair.

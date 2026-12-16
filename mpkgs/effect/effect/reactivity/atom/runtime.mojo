@@ -59,6 +59,7 @@ struct _Evaluator[
         self.invoke = invoke
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -137,6 +138,7 @@ struct Atom[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         self._controls = unsafe_controls^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

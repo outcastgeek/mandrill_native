@@ -164,6 +164,7 @@ struct KeyNamespace[D: KeyDomain](Movable, UnsafeAuditedCapture):
     var _name: SharedSlot[BufferLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Only checked immutable bytes are retained; D is compile-time metadata.
         pass
@@ -221,6 +222,7 @@ struct StableKey[D: KeyDomain](
     var _bytes: SharedSlot[BufferLease]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Only checked immutable bytes are retained; D is compile-time metadata.
         pass
@@ -622,6 +624,7 @@ struct PreparedStableKey[D: KeyDomain](
     var _bytes: SharedPreparedBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
 
@@ -863,6 +866,7 @@ struct KeySegment(KeyParts, Movable, UnsafeAuditedCapture):
     var value: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The only retained data is immutable prepared bytes.
         pass
@@ -961,6 +965,7 @@ struct OwnedKeySegments[count: Int](KeyParts, Movable, UnsafeAuditedCapture):
     var values: Array[KeySegment, Self.count]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[KeySegment]()
 
@@ -984,6 +989,7 @@ struct PreparedKeySegments(KeyParts, Movable, UnsafeAuditedCapture):
     var _values: PreparedValues[KeySegment]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[KeySegment]()
         require_owned_capture[PreparedValues[KeySegment]]()

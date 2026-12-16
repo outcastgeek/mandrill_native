@@ -287,6 +287,7 @@ struct PreparedSemaphore(Movable, UnsafeAuditedCapture):
     var _waiters: Optional[PreparedMemory]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The state slot is owned. Its intrusive links refer only to queued
         # operations, which unlink their records before retiring them.
@@ -535,6 +536,7 @@ struct PreparedSemaphorePermit(Movable, UnsafeAuditedCapture):
     var _unsafe_weight: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PreparedSemaphore.audit_capture()
 
@@ -587,6 +589,7 @@ struct PreparedSemaphoreAcquire(PendingOperation, UnsafeAuditedCapture):
     var _unsafe_granted: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PreparedSemaphore.audit_capture()
         # This operation owns its queue record through unlink and release.
@@ -782,6 +785,7 @@ struct _AcquireEffect(PendingOperation, UnsafeAuditedCapture):
     var _failure: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PreparedSemaphoreAcquire.audit_capture()
         # Initial failure is limited to scalar SemaphoreError metadata.
@@ -858,6 +862,7 @@ struct Semaphore(Movable, UnsafeAuditedCapture):
     var _engine: PreparedSemaphore
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PreparedSemaphore.audit_capture()
 
@@ -1133,6 +1138,7 @@ struct SemaphoreMemory(Movable, UnsafeAuditedCapture):
         )
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Each initialized instance owns its queue region; physical state
         # checkout remains held by every semaphore, acquisition and permit.
@@ -1253,6 +1259,7 @@ struct _ReleasePermit(PendingOperation, UnsafeAuditedCapture):
     var _permit: Optional[PreparedSemaphorePermit]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         PreparedSemaphorePermit.audit_capture()
 

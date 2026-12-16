@@ -45,6 +45,7 @@ struct PersistedAtom[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _key: SharedPreparedBytes
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[AtomRef[Self.A]]()
         require_owned_capture[HydrationSchema[Self.A]]()
@@ -168,6 +169,7 @@ struct _Load[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var policy: HydrationConflictPolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PersistedAtom[Self.A]]()
 
@@ -178,6 +180,7 @@ struct _Import[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var policy: HydrationConflictPolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PersistedAtom[Self.A]]()
 
@@ -189,6 +192,7 @@ struct _Save[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var expires_at: Optional[UtcMillis]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PersistedAtom[Self.A]]()
 
@@ -292,6 +296,7 @@ struct _CAS(Movable, UnsafeAuditedCapture):
     var input: SharedSlot[_Input]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedPreparedBytes]()
         require_owned_capture[SharedSlot[_Input]]()
@@ -306,6 +311,7 @@ struct _ConditionalCall[S: KeyValueStore](
     var operation: Optional[_StoreCall[Self.S]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_StoreCall[Self.S]]()
 

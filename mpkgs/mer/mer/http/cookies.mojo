@@ -31,6 +31,7 @@ struct MerCookie(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     var _spec: CookieSpec
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         CookieSpec.audit_capture()
 

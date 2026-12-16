@@ -86,6 +86,7 @@ struct PreparedBinaryUnionPool(Movable, UnsafeAuditedCapture):
     var _frames: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Closed bank records retain only owned, recursively audited errors.
         require_owned_capture[BinaryError]()
@@ -167,6 +168,7 @@ struct Bank(Movable, UnsafeAuditedCapture):
     var _unsafe_owner: SharedSlot[_Owner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[BinaryError]()
 

@@ -24,6 +24,7 @@ struct PreparedBatchIterator[
     var _ended: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Iterator]()
         require_owned_capture[Self.Item]()

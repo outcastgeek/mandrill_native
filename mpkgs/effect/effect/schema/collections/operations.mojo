@@ -28,6 +28,7 @@ struct SequenceRunState[
     A: Movable & Deinitable, I: Movable & Deinitable, W: Movable & Deinitable
 ](Movable, UnsafeAuditedCapture):
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.I]()

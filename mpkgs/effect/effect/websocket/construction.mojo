@@ -43,6 +43,7 @@ struct WebSocketResources[
     var execution: PreparedScopedExecution[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.S]()
@@ -65,6 +66,7 @@ struct _ConnectCapture[
     var frames: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.Mapper]()
@@ -86,6 +88,7 @@ struct _ConnectOperation[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.Connect.A == Self.A
@@ -248,6 +251,7 @@ struct _Mapper[E: Movable & Deinitable, Mapper: def(var WebSocketError) -> E](
     var owner: SharedSlot[Self.Mapper]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Mapper]()
 
@@ -268,6 +272,7 @@ struct _OwnPlan[S: WebSocket](Movable, UnsafeAuditedCapture):
     var limits: WebSocketLimits
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -278,6 +283,7 @@ struct _Adoption[S: WebSocket](Movable, UnsafeAuditedCapture):
     var limits: WebSocketLimits
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -336,6 +342,7 @@ struct _CloseBuffer[
     var mapper: Optional[SharedSlot[Self.Mapper]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.Mapper]()
@@ -373,6 +380,7 @@ struct _ReserveClose[E: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -406,6 +414,7 @@ struct _Callbacks[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.E]()
@@ -430,6 +439,7 @@ struct _UsePlan[
     var execution: PreparedScopedExecution[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.A]()

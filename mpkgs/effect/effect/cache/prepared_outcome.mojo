@@ -162,6 +162,7 @@ struct PreparedOutcomePool[A: Movable & Deinitable, E: Movable & Deinitable](
     var retained: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -326,6 +327,7 @@ struct _OutcomeErrorRow[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var direct: Optional[PreparedValues[PreparedSharedValueReservation[Self.E]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -359,6 +361,7 @@ struct PreparedOutcome[A: Movable & Deinitable, E: Movable & Deinitable](
     var ordinary: Optional[PreparedMemory]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -625,6 +628,7 @@ struct OutcomeStorage[A: Movable & Deinitable, E: Movable & Deinitable](
         self._arm = unsafe_arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

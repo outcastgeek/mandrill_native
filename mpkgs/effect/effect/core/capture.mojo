@@ -47,6 +47,7 @@ __extension Variant(_VariantShape):
         return Self.Ts.values
 
 
+@inline(.always)
 def _stdlib_container_capture[T: AnyType]() -> Bool:
     # Metadata locates the element types. Exact identity is the ownership
     # proof: user-defined conformances can omit stored fields.

@@ -72,6 +72,7 @@ struct SqlError(
     var migration_version: Optional[Int64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

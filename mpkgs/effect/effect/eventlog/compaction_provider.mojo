@@ -25,6 +25,7 @@ struct _Permit[J: JournalCompaction](Movable, UnsafeAuditedCapture):
         self.permit = permit^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.J.Permit]()
 
@@ -37,6 +38,7 @@ struct _Call[J: JournalCompaction](PendingOperation, UnsafeAuditedCapture):
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.J.CompactionOperation.A == CompactionOutcome

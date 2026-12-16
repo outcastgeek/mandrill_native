@@ -104,6 +104,7 @@ struct EventObservationError[J: Movable & Deinitable](
     var _arm: Self.Arms
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.J]()
 
@@ -340,6 +341,7 @@ struct EventObservation[
     var _keys: SharedSlot[Self.F]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 

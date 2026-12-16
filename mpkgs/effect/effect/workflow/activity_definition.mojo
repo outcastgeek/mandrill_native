@@ -26,6 +26,7 @@ struct WorkflowActivity[
     var _controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

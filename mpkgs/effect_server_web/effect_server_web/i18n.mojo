@@ -15,7 +15,9 @@ and locale negotiation.
   default resolution chain and pins an immutable `PinnedCatalog` generation for the request.
 """
 
+from std.builtin.globals import global_constant
 from std.builtin.variadics import _MLIR
+from std.collections import Array
 from std.collections.string import StringSpan
 from std.ffi import c_size_t, external_call
 from effect import (
@@ -198,9 +200,170 @@ struct ConcatLocaleDecls[A: LocaleDeclList, B: LocaleDeclList](
         return Self.Items.values
 
 
+@fieldwise_init
+struct _StaticLocaleDeclRow(Copyable, ImplicitlyCopyable, Movable):
+    """Flat `.rodata` BCP-47 locale declaration row materialized once at `comptime`."""
+
+    var tag: StaticString
+    var parent: StaticString
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(StaticString(""), StaticString(""))
+
+
+@fieldwise_init
+struct _StaticMsgRow(Copyable, ImplicitlyCopyable, Movable):
+    """Flat `.rodata` message contract row materialized once at `comptime`."""
+
+    var key: StaticString
+    var arg_count: Int
+    var a0: StaticString
+    var a1: StaticString
+    var a2: StaticString
+    var a3: StaticString
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(
+            StaticString(""),
+            0,
+            StaticString(""),
+            StaticString(""),
+            StaticString(""),
+            StaticString(""),
+        )
+
+
+@fieldwise_init
+struct _StaticLocaleRow(Copyable, ImplicitlyCopyable, Movable):
+    """Flat `.rodata` translation row materialized once at `comptime`."""
+
+    var locale: StaticString
+    var key: StaticString
+    var template: StaticString
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(StaticString(""), StaticString(""), StaticString(""))
+
+
+def _contracts_from_rows(
+    rows: Span[mut=False, _StaticMsgRow, ImmStaticOrigin],
+) raises WebError -> List[MessageContract]:
+    var out = List[MessageContract](capacity=len(rows))
+    for i in range(len(rows)):
+        ref row = rows[i]
+        var args = List[String](capacity=row.arg_count)
+        if len(row.a0.as_bytes()) > 0:
+            args.append(String(row.a0))
+        if len(row.a1.as_bytes()) > 0:
+            args.append(String(row.a1))
+        if len(row.a2.as_bytes()) > 0:
+            args.append(String(row.a2))
+        if len(row.a3.as_bytes()) > 0:
+            args.append(String(row.a3))
+        out.append(MessageContract(String(row.key), args^))
+    return out^
+
+
+def _culture_set_from_rows(
+    rows: Span[mut=False, _StaticLocaleDeclRow, ImmStaticOrigin],
+) raises WebError -> CultureSet:
+    var supported = List[CultureId](capacity=len(rows))
+    var edges = List[CultureParentEdge]()
+    for i in range(len(rows)):
+        var cid = CultureId.parse(StringSpan(rows[i].tag))
+        supported.append(cid.copy())
+        if len(rows[i].parent.as_bytes()) > 0:
+            var pid = CultureId.parse(StringSpan(rows[i].parent))
+            edges.append(CultureParentEdge(cid^, pid^))
+    var fallback = CultureId.parse(StringSpan(rows[0].tag))
+    return CultureSet(supported^, edges^, fallback^)
+
+
+def _locale_tags_from_rows(
+    rows: Span[mut=False, _StaticLocaleDeclRow, ImmStaticOrigin],
+) -> List[StaticString]:
+    var out = List[StaticString](capacity=len(rows))
+    for i in range(len(rows)):
+        out.append(rows[i].tag)
+    return out^
+
+
+def _raw_messages_from_rows(
+    rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin],
+) raises WebError -> List[RawCatalogMessage]:
+    var out = List[RawCatalogMessage](capacity=len(rows))
+    for i in range(len(rows)):
+        ref row = rows[i]
+        var cid = CultureId.parse(StringSpan(row.locale))
+        out.append(
+            RawCatalogMessage(cid^, String(row.key), String(row.template))
+        )
+    return out^
+
+
+def _has_locale_in_rows(
+    rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin],
+    lang: StringSpan,
+) -> Bool:
+    var lb = lang.as_bytes()
+    if len(lb) == 0:
+        return False
+    for i in range(len(rows)):
+        var eb = rows[i].locale.as_bytes()
+        if len(eb) == len(lb):
+            var same = True
+            for j in range(len(lb)):
+                if ascii_lower_byte(eb[j]) != ascii_lower_byte(lb[j]):
+                    same = False
+                    break
+            if same:
+                return True
+    return False
+
+
+def _encode_locale_json_rows(
+    rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin],
+    lang: StringSpan,
+    control_memory: PreparedMemory,
+    max_bytes: Int,
+) raises WebError -> EncodingBytes:
+    var lb = lang.as_bytes()
+    try:
+        var writer = JsonWriter.new(
+            JsonWriterPolicy(max_bytes, _LOCALE_JSON_OBJECT_DEPTH),
+            control_memory,
+        )
+        writer.begin_object()
+        for i in range(len(rows)):
+            ref row = rows[i]
+            var eb = row.locale.as_bytes()
+            if len(eb) == len(lb):
+                var same = True
+                for j in range(len(lb)):
+                    if ascii_lower_byte(eb[j]) != ascii_lower_byte(lb[j]):
+                        same = False
+                        break
+                if same:
+                    writer.property(StringSpan(row.key))
+                    writer.string(StringSpan(row.template))
+        writer.end_object()
+        return writer^.finish()
+    except issue:
+        if case .some(mem_err) = issue.memory:
+            raise WebError.memory(mem_err)
+        raise WebError.metadata(String("StaticLocaleBundle JSON encode failed"))
+
+
 trait MsgDeclSpec:
     comptime Key: StaticString
     comptime ArgCount: Int
+    comptime Arg0: StaticString
+    comptime Arg1: StaticString
+    comptime Arg2: StaticString
+    comptime Arg3: StaticString
 
     @staticmethod
     def has_arg(arg: StaticString) -> Bool:
@@ -226,6 +389,10 @@ struct MsgDecl[
     comptime ArgCount: Int = _nonempty_arg_count(
         Self.A0, Self.A1, Self.A2, Self.A3
     )
+    comptime Arg0: StaticString = Self.A0
+    comptime Arg1: StaticString = Self.A1
+    comptime Arg2: StaticString = Self.A2
+    comptime Arg3: StaticString = Self.A3
 
     @staticmethod
     def has_arg(arg: StaticString) -> Bool:
@@ -519,48 +686,78 @@ struct I18nCatalog[
         return Key
 
     @staticmethod
+    def _msg_table() -> Array[_StaticMsgRow, Self.MSG_COUNT]:
+        comptime items = TypeList[Trait=MsgDeclSpec, Self.Msgs.msg_types()]()
+        var out = Array[_StaticMsgRow, Self.MSG_COUNT](
+            fill=_StaticMsgRow.empty()
+        )
+        comptime for i in range(len(items)):
+            out[i] = _StaticMsgRow(
+                items[i].Key,
+                items[i].ArgCount,
+                items[i].Arg0,
+                items[i].Arg1,
+                items[i].Arg2,
+                items[i].Arg3,
+            )
+        return out^
+
+    @staticmethod
+    def _locale_table() -> Array[_StaticLocaleDeclRow, Self.LOCALE_COUNT]:
+        comptime items = TypeList[
+            Trait=LocaleDeclSpec, Self.Locales.locale_types()
+        ]()
+        var out = Array[_StaticLocaleDeclRow, Self.LOCALE_COUNT](
+            fill=_StaticLocaleDeclRow.empty()
+        )
+        comptime for i in range(len(items)):
+            out[i] = _StaticLocaleDeclRow(items[i].Tag, items[i].Parent)
+        return out^
+
+    @staticmethod
+    @inline(.always)
+    def _locale_rows() -> Span[mut=False, _StaticLocaleDeclRow, ImmStaticOrigin]:
+        comptime if Self.LOCALE_COUNT == 0:
+            return Span[mut=False, _StaticLocaleDeclRow, ImmStaticOrigin]()
+        comptime table = Self._locale_table()
+        ref rows = global_constant[table]()
+        return Span[mut=False, _StaticLocaleDeclRow, ImmStaticOrigin](
+            unsafe_ptr=rows.unsafe_ptr(), length=Self.LOCALE_COUNT
+        )
+
+    @staticmethod
+    @inline(.always)
+    def _msg_rows() -> Span[mut=False, _StaticMsgRow, ImmStaticOrigin]:
+        comptime if Self.MSG_COUNT == 0:
+            return Span[mut=False, _StaticMsgRow, ImmStaticOrigin]()
+        comptime table = Self._msg_table()
+        ref rows = global_constant[table]()
+        return Span[mut=False, _StaticMsgRow, ImmStaticOrigin](
+            unsafe_ptr=rows.unsafe_ptr(), length=Self.MSG_COUNT
+        )
+
+    @staticmethod
+    @inline(.always)
     def contracts() raises WebError -> List[MessageContract]:
         """Build the exact `List[MessageContract]` directly from declared catalog keys.
         """
-        comptime items = TypeList[Trait=MsgDeclSpec, Self.Msgs.msg_types()]()
-        var out = List[MessageContract](capacity=len(items))
-        comptime for i in range(len(items)):
-            var args = List[String](capacity=items[i].ArgCount)
-            items[i].append_args(args)
-            out.append(MessageContract(String(items[i].Key), args^))
-        return out^
+        return _contracts_from_rows(Self._msg_rows())
 
     @staticmethod
+    @inline(.always)
     def culture_set() raises WebError -> CultureSet:
         """Build the validated BCP-47 `CultureSet` DAG directly from declared locales.
         """
-        comptime items = TypeList[
-            Trait=LocaleDeclSpec, Self.Locales.locale_types()
-        ]()
         comptime assert (
-            len(items) > 0
+            Self.LOCALE_COUNT > 0
         ), "I18nCatalog.culture_set requires at least one declared locale"
-        var supported = List[CultureId](capacity=len(items))
-        var edges = List[CultureParentEdge]()
-        comptime for i in range(len(items)):
-            var cid = CultureId.parse(StringSpan(items[i].Tag))
-            supported.append(cid.copy())
-            comptime if len(items[i].Parent.as_bytes()) > 0:
-                var pid = CultureId.parse(StringSpan(items[i].Parent))
-                edges.append(CultureParentEdge(cid^, pid^))
-        var fallback = CultureId.parse(StringSpan(items[0].Tag))
-        return CultureSet(supported^, edges^, fallback^)
+        return _culture_set_from_rows(Self._locale_rows())
 
     @staticmethod
+    @inline(.always)
     def locale_tags() -> List[StaticString]:
         """Return all declared BCP-47 locale tags in declaration order."""
-        comptime items = TypeList[
-            Trait=LocaleDeclSpec, Self.Locales.locale_types()
-        ]()
-        var out = List[StaticString](capacity=len(items))
-        comptime for i in range(len(items)):
-            out.append(items[i].Tag)
-        return out^
+        return _locale_tags_from_rows(Self._locale_rows())
 
 
 trait HasLocaleCatalog(HasMemory):
@@ -647,45 +844,63 @@ comptime _LOCALE_JSON_OBJECT_DEPTH = 2
 struct _LoadCatalogCap(
     Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
 ):
+    var locale_rows: Span[mut=False, _StaticLocaleDeclRow, ImmStaticOrigin]
+    var msg_rows: Span[mut=False, _StaticMsgRow, ImmStaticOrigin]
+    var entry_rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin]
     var limits: CatalogLimits
     var retained_versions: Int
     var reload_waiters: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
 
 struct _EncodeLocaleJsonCap(Movable, UnsafeAuditedCapture):
+    var rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin]
     var lang: String
     var max_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
-    def __init__(out self, var lang: String, max_bytes: Int):
+    @inline(.always)
+    def __init__(
+        out self,
+        rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin],
+        var lang: String,
+        max_bytes: Int,
+    ):
+        self.rows = rows
         self.lang = lang^
         self.max_bytes = max_bytes
 
 
 struct _ServeStaticJsonCap(Movable, UnsafeAuditedCapture):
+    var rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin]
     var lang: String
     var is_head: Bool
     var policy: I18nJsonPolicy
     var max_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
+    @inline(.always)
     def __init__(
         out self,
+        rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin],
         var lang: String,
         is_head: Bool,
         policy: I18nJsonPolicy,
         max_bytes: Int,
     ):
+        self.rows = rows
         self.lang = lang^
         self.is_head = is_head
         self.policy = policy
@@ -699,6 +914,7 @@ struct _ServeStaticJsonReplyCap(
     var cache_control: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -711,8 +927,180 @@ struct _ResolveLocaleCap(
     var cookie_key: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
+
+
+def _load_static_catalog_step[
+    E: Movable & Deinitable,
+    R: HasMemory & Deinitable,
+    map_web_err: def(var WebError) thin -> E,
+](var cap: _LoadCatalogCap, mut env: R) -> Exit[CatalogRuntime, E]:
+    try:
+        var cs = _culture_set_from_rows(cap.locale_rows)
+        var contracts = _contracts_from_rows(cap.msg_rows)
+        var raw = _raw_messages_from_rows(cap.entry_rows)
+        var rt = CatalogRuntime.create(
+            env.memory(),
+            cs^,
+            cap.limits,
+            contracts^,
+            raw,
+            cap.retained_versions,
+            cap.reload_waiters,
+        )
+        return Exit[CatalogRuntime, E].success(rt^)
+    except web_err:
+        return Exit[CatalogRuntime, E].failure(
+            FailureReason[E].expected(map_web_err(web_err^))
+        )
+
+
+def _encode_static_json_step[
+    E: Movable & Deinitable,
+    R: HasMemory & Deinitable,
+    map_web_err: def(var WebError) thin -> E,
+](var cap: _EncodeLocaleJsonCap, mut env: R) -> Exit[EncodingBytes, E]:
+    try:
+        var encoded = _encode_locale_json_rows(
+            cap.rows, StringSpan(cap.lang), env.memory(), cap.max_bytes
+        )
+        return Exit[EncodingBytes, E].success(encoded^)
+    except web_err:
+        return Exit[EncodingBytes, E].failure(
+            FailureReason[E].expected(map_web_err(web_err^))
+        )
+
+
+def _build_static_json_bytes_step[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
+    map_web_err: def(var WebError) thin -> E,
+](var cap: _ServeStaticJsonCap, mut env: R) -> Exit[AsgiBytes, E]:
+    if cap.is_head:
+        return Exit[AsgiBytes, E].success(AsgiBytes.empty())
+    var encoded: EncodingBytes
+    try:
+        encoded = _encode_locale_json_rows(
+            cap.rows, StringSpan(cap.lang), env.memory(), cap.max_bytes
+        )
+    except web_err:
+        return Exit[AsgiBytes, E].failure(
+            FailureReason[E].expected(map_web_err(web_err^))
+        )
+    try:
+        var body = AsgiBytes.copy_from_bytes(
+            env.asgi_payload_allocator(), encoded.as_slice()
+        )
+        return Exit[AsgiBytes, E].success(body^)
+    except mem_err:
+        return Exit[AsgiBytes, E].failure(
+            FailureReason[E].expected(map_web_err(WebError.memory(mem_err)))
+        )
+
+
+def _send_static_json_bytes_step[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
+    map_asgi_err: def(AsgiError) thin -> E,
+    on_mem: def(MemoryError) thin -> E,
+](
+    var cap: _ServeStaticJsonReplyCap, var body: AsgiBytes, mut env: R
+) -> Effect[NoneType, E, R]:
+    var c: EffectConstruction[E, R]
+    try:
+        c = EffectConstruction[E, R](env.memory().try_clone(), on_mem)
+    except mem_err:
+        _ = body^
+        return Effect[NoneType, E, R].refused(mem_err^, on_mem)
+    var ok_hdrs = HeaderBuf[2]()
+    _ = ok_hdrs.push_static["content-type", "application/json; charset=utf-8"]()
+    _ = ok_hdrs.push_raw(
+        CAsgiSlice.from_static("cache-control"),
+        CAsgiSlice.from_static(cap.cache_control),
+    )
+    return asgi_send_http_complete[E, R, 2](
+        c, map_asgi_err, UInt16(200), ok_hdrs, body^
+    )
+
+
+def _static_json_not_found[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    map_err: def(AsgiError) thin -> E,
+](c: EffectConstruction[E, R]) -> Effect[NoneType, E, R]:
+    var miss = HeaderBuf[2]()
+    _ = miss.push_static["content-type", "text/plain; charset=utf-8"]()
+    _ = miss.push_static["cache-control", "no-store"]()
+    return asgi_send_http_complete[E, R, 2](
+        c,
+        map_err,
+        UInt16(404),
+        miss,
+        AsgiBytes.from_static("not found"),
+    )
+
+
+def _serve_static_json_effect[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
+    map_asgi_err: def(AsgiError) thin -> E,
+    map_web_err: def(var WebError) thin -> E,
+    on_mem: def(MemoryError) thin -> E,
+](
+    c: EffectConstruction[E, R],
+    scope: AsgiScope,
+    policy: I18nJsonPolicy,
+    max_bytes: Int,
+    rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin],
+) -> Effect[NoneType, E, R]:
+    var is_get = scope.method_equals("GET")
+    var is_head = scope.method_equals("HEAD")
+    if not (is_get or is_head):
+        var allow_hdrs = HeaderBuf[2]()
+        _ = allow_hdrs.push_static["allow", "GET, HEAD"]()
+        _ = allow_hdrs.push_static[
+            "content-type", "text/plain; charset=utf-8"
+        ]()
+        return asgi_send_http_complete[E, R, 2](
+            c,
+            map_asgi_err,
+            UInt16(405),
+            allow_hdrs,
+            AsgiBytes.from_static("method not allowed"),
+        )
+
+    var pb = scope.path_bytes()
+    var prefix_len = len(policy.url_prefix.as_bytes())
+    var suffix_len = 5  # ".json"
+    if len(pb) <= prefix_len + suffix_len:
+        return _static_json_not_found[E, R, map_asgi_err](c)
+    var tail = StringSpan(
+        unsafe_from_utf8=pb[len(pb) - suffix_len : len(pb)]
+    )
+    if not span_eq_str(tail, StringSpan(".json")):
+        return _static_json_not_found[E, R, map_asgi_err](c)
+    var lang_span = StringSpan(
+        unsafe_from_utf8=pb[prefix_len : len(pb) - suffix_len]
+    )
+    if not _has_locale_in_rows(rows, lang_span):
+        return _static_json_not_found[E, R, map_asgi_err](c)
+
+    var build_eff = Effect[AsgiBytes, E, R].leaf_once_reason_with_storage[
+        _ServeStaticJsonCap,
+        _build_static_json_bytes_step[E, R, map_web_err],
+    ](
+        c,
+        _ServeStaticJsonCap(
+            rows, String(lang_span), is_head, policy, max_bytes
+        ),
+    )
+    return build_eff^.flat_map_once_with_storage[
+        _ServeStaticJsonReplyCap,
+        NoneType,
+        _send_static_json_bytes_step[E, R, map_asgi_err, on_mem],
+    ](c, _ServeStaticJsonReplyCap(policy.cache_control))
 
 
 struct StaticLocaleBundle[
@@ -733,9 +1121,11 @@ struct StaticLocaleBundle[
     comptime ENTRY_COUNT: Int = Self.Entries.Count
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
+    @inline(.always)
     def __init__(out self):
         pass
 
@@ -806,45 +1196,46 @@ struct StaticLocaleBundle[
         ]()
 
     @staticmethod
-    def to_raw_messages() raises WebError -> List[RawCatalogMessage]:
-        """Materialize all pure-Mojo `.rodata` entries as `List[RawCatalogMessage]` for `CatalogRuntime`.
-        """
+    def _entry_table() -> Array[_StaticLocaleRow, Self.ENTRY_COUNT]:
         comptime items = TypeList[
             Trait=LocaleEntrySpec, Self.Entries.entry_types()
         ]()
-        var out = List[RawCatalogMessage](capacity=len(items))
+        var out = Array[_StaticLocaleRow, Self.ENTRY_COUNT](
+            fill=_StaticLocaleRow.empty()
+        )
         comptime for i in range(len(items)):
-            var cid = CultureId.parse(StringSpan(items[i].Locale))
-            out.append(
-                RawCatalogMessage(
-                    cid^, String(items[i].Key), String(items[i].Template)
-                )
+            out[i] = _StaticLocaleRow(
+                items[i].Locale, items[i].Key, items[i].Template
             )
         return out^
 
     @staticmethod
+    @inline(.always)
+    def _entry_rows() -> Span[mut=False, _StaticLocaleRow, ImmStaticOrigin]:
+        comptime if Self.ENTRY_COUNT == 0:
+            return Span[mut=False, _StaticLocaleRow, ImmStaticOrigin]()
+        comptime table = Self._entry_table()
+        ref rows = global_constant[table]()
+        return Span[mut=False, _StaticLocaleRow, ImmStaticOrigin](
+            unsafe_ptr=rows.unsafe_ptr(), length=Self.ENTRY_COUNT
+        )
+
+    @staticmethod
+    @inline(.always)
+    def to_raw_messages() raises WebError -> List[RawCatalogMessage]:
+        """Materialize all pure-Mojo `.rodata` entries as `List[RawCatalogMessage]` for `CatalogRuntime`.
+        """
+        return _raw_messages_from_rows(Self._entry_rows())
+
+    @staticmethod
+    @inline(.always)
     def has_locale_entries(lang: StringSpan) -> Bool:
         """Return `True` if at least one `.rodata` entry matches `lang` (case-insensitive BCP-47).
         """
-        var lb = lang.as_bytes()
-        if len(lb) == 0:
-            return False
-        comptime items = TypeList[
-            Trait=LocaleEntrySpec, Self.Entries.entry_types()
-        ]()
-        comptime for i in range(len(items)):
-            var eb = items[i].Locale.as_bytes()
-            if len(eb) == len(lb):
-                var same = True
-                for j in range(len(lb)):
-                    if ascii_lower_byte(eb[j]) != ascii_lower_byte(lb[j]):
-                        same = False
-                        break
-                if same:
-                    return True
-        return False
+        return _has_locale_in_rows(Self._entry_rows(), lang)
 
     @staticmethod
+    @inline(.always)
     def encode_locale_json(
         lang: StringSpan,
         control_memory: PreparedMemory,
@@ -852,61 +1243,11 @@ struct StaticLocaleBundle[
     ) raises WebError -> EncodingBytes:
         """Encode all `.rodata` entries for `lang` as RFC 8259 JSON via `effect.schema.JsonWriter`.
         """
-        var lb = lang.as_bytes()
-        comptime items = TypeList[
-            Trait=LocaleEntrySpec, Self.Entries.entry_types()
-        ]()
-        try:
-            var writer = JsonWriter.new(
-                JsonWriterPolicy(max_bytes, _LOCALE_JSON_OBJECT_DEPTH),
-                control_memory,
-            )
-            writer.begin_object()
-            comptime for i in range(len(items)):
-                var eb = items[i].Locale.as_bytes()
-                if len(eb) == len(lb):
-                    var same = True
-                    for j in range(len(lb)):
-                        if ascii_lower_byte(eb[j]) != ascii_lower_byte(lb[j]):
-                            same = False
-                            break
-                    if same:
-                        writer.property(StringSpan(items[i].Key))
-                        writer.string(StringSpan(items[i].Template))
-            writer.end_object()
-            return writer^.finish()
-        except issue:
-            if case .some(mem_err) = issue.memory:
-                raise WebError.memory(mem_err)
-            raise WebError.metadata(
-                String("StaticLocaleBundle JSON encode failed")
-            )
+        return _encode_locale_json_rows(
+            Self._entry_rows(), lang, control_memory, max_bytes
+        )
 
-    @staticmethod
-    def _load_catalog_step[
-        E: Movable & Deinitable,
-        R: HasMemory & Deinitable,
-        map_web_err: def(var WebError) thin -> E,
-    ](var cap: _LoadCatalogCap, mut env: R) -> Exit[CatalogRuntime, E]:
-        try:
-            var cs = Self.Catalog.culture_set()
-            var contracts = Self.Catalog.contracts()
-            var raw = Self.to_raw_messages()
-            var rt = CatalogRuntime.create(
-                env.memory(),
-                cs^,
-                cap.limits,
-                contracts^,
-                raw,
-                cap.retained_versions,
-                cap.reload_waiters,
-            )
-            return Exit[CatalogRuntime, E].success(rt^)
-        except web_err:
-            return Exit[CatalogRuntime, E].failure(
-                FailureReason[E].expected(map_web_err(web_err^))
-            )
-
+    @inline(.always)
     def load_catalog_effect[
         E: Movable & Deinitable,
         R: HasMemory & Deinitable,
@@ -920,27 +1261,25 @@ struct StaticLocaleBundle[
     ) -> Effect[CatalogRuntime, E, R]:
         """Effectfully construct `CatalogRuntime` drawing all memory from `env.memory()` in `R`.
         """
+        comptime assert (
+            Self.Catalog.LOCALE_COUNT > 0
+        ), "StaticLocaleBundle.load_catalog_effect requires at least one declared locale"
         return Effect[CatalogRuntime, E, R].leaf_once_reason_with_storage[
             _LoadCatalogCap,
-            Self._load_catalog_step[E, R, map_web_err],
-        ](c, _LoadCatalogCap(limits, retained_versions, reload_waiters))
+            _load_static_catalog_step[E, R, map_web_err],
+        ](
+            c,
+            _LoadCatalogCap(
+                Self.Catalog._locale_rows(),
+                Self.Catalog._msg_rows(),
+                Self._entry_rows(),
+                limits,
+                retained_versions,
+                reload_waiters,
+            ),
+        )
 
-    @staticmethod
-    def _encode_json_step[
-        E: Movable & Deinitable,
-        R: HasMemory & Deinitable,
-        map_web_err: def(var WebError) thin -> E,
-    ](var cap: _EncodeLocaleJsonCap, mut env: R) -> Exit[EncodingBytes, E]:
-        try:
-            var encoded = Self.encode_locale_json(
-                StringSpan(cap.lang), env.memory(), cap.max_bytes
-            )
-            return Exit[EncodingBytes, E].success(encoded^)
-        except web_err:
-            return Exit[EncodingBytes, E].failure(
-                FailureReason[E].expected(map_web_err(web_err^))
-            )
-
+    @inline(.always)
     def encode_locale_json_effect[
         E: Movable & Deinitable,
         R: HasMemory & Deinitable,
@@ -955,64 +1294,11 @@ struct StaticLocaleBundle[
         """
         return Effect[EncodingBytes, E, R].leaf_once_reason_with_storage[
             _EncodeLocaleJsonCap,
-            Self._encode_json_step[E, R, map_web_err],
-        ](c, _EncodeLocaleJsonCap(String(lang), max_bytes))
+            _encode_static_json_step[E, R, map_web_err],
+        ](c, _EncodeLocaleJsonCap(Self._entry_rows(), String(lang), max_bytes))
 
     @staticmethod
-    def _build_json_bytes_step[
-        E: Movable & Deinitable,
-        R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
-        map_web_err: def(var WebError) thin -> E,
-    ](var cap: _ServeStaticJsonCap, mut env: R) -> Exit[AsgiBytes, E]:
-        if cap.is_head:
-            return Exit[AsgiBytes, E].success(AsgiBytes.empty())
-        var encoded: EncodingBytes
-        try:
-            encoded = Self.encode_locale_json(
-                StringSpan(cap.lang), env.memory(), cap.max_bytes
-            )
-        except web_err:
-            return Exit[AsgiBytes, E].failure(
-                FailureReason[E].expected(map_web_err(web_err^))
-            )
-        try:
-            var body = AsgiBytes.copy_from_bytes(
-                env.asgi_payload_allocator(), encoded.as_slice()
-            )
-            return Exit[AsgiBytes, E].success(body^)
-        except mem_err:
-            return Exit[AsgiBytes, E].failure(
-                FailureReason[E].expected(map_web_err(WebError.memory(mem_err)))
-            )
-
-    @staticmethod
-    def _send_json_bytes_step[
-        E: Movable & Deinitable,
-        R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
-        map_asgi_err: def(AsgiError) thin -> E,
-        on_mem: def(MemoryError) thin -> E,
-    ](
-        var cap: _ServeStaticJsonReplyCap, var body: AsgiBytes, mut env: R
-    ) -> Effect[NoneType, E, R]:
-        var c: EffectConstruction[E, R]
-        try:
-            c = EffectConstruction[E, R](env.memory().try_clone(), on_mem)
-        except mem_err:
-            _ = body^
-            return Effect[NoneType, E, R].refused(mem_err^, on_mem)
-        var ok_hdrs = HeaderBuf[2]()
-        _ = ok_hdrs.push_static[
-            "content-type", "application/json; charset=utf-8"
-        ]()
-        _ = ok_hdrs.push_raw(
-            CAsgiSlice.from_static("cache-control"),
-            CAsgiSlice.from_static(cap.cache_control),
-        )
-        return asgi_send_http_complete[E, R, 2](
-            c, map_asgi_err, UInt16(200), ok_hdrs, body^
-        )
-
-    @staticmethod
+    @inline(.always)
     def matches_scope(scope: AsgiScope, policy: I18nJsonPolicy) -> Bool:
         """Return `True` when the incoming HTTP request targets `<policy.url_prefix>...`.
         """
@@ -1020,6 +1306,7 @@ struct StaticLocaleBundle[
             return False
         return scope.path_starts_with(policy.url_prefix)
 
+    @inline(.always)
     def serve_json_effect[
         E: Movable & Deinitable,
         R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
@@ -1038,64 +1325,9 @@ struct StaticLocaleBundle[
         Draws `JsonWriter` scratch memory from `env.memory()` (`HasMemory`) and outbound HTTP body
         bytes from `env.asgi_payload_allocator()` (`HasAsgiPayloadMemory`) — zero Zig, zero outside-`R` budgets.
         """
-        var is_get = scope.method_equals("GET")
-        var is_head = scope.method_equals("HEAD")
-        if not (is_get or is_head):
-            var allow_hdrs = HeaderBuf[2]()
-            _ = allow_hdrs.push_static["allow", "GET, HEAD"]()
-            _ = allow_hdrs.push_static[
-                "content-type", "text/plain; charset=utf-8"
-            ]()
-            return asgi_send_http_complete[E, R, 2](
-                c,
-                map_asgi_err,
-                UInt16(405),
-                allow_hdrs,
-                AsgiBytes.from_static("method not allowed"),
-            )
-
-        var pb = scope.path_bytes()
-        var prefix_len = len(policy.url_prefix.as_bytes())
-        var suffix_len = 5  # ".json"
-        if len(pb) <= prefix_len + suffix_len:
-            return Self._not_found[E, R, map_asgi_err](c)
-        var tail = StringSpan(
-            unsafe_from_utf8=pb[len(pb) - suffix_len : len(pb)]
-        )
-        if not span_eq_str(tail, StringSpan(".json")):
-            return Self._not_found[E, R, map_asgi_err](c)
-        var lang_span = StringSpan(
-            unsafe_from_utf8=pb[prefix_len : len(pb) - suffix_len]
-        )
-        if not Self.has_locale_entries(lang_span):
-            return Self._not_found[E, R, map_asgi_err](c)
-
-        var build_eff = Effect[AsgiBytes, E, R].leaf_once_reason_with_storage[
-            _ServeStaticJsonCap,
-            Self._build_json_bytes_step[E, R, map_web_err],
-        ](c, _ServeStaticJsonCap(String(lang_span), is_head, policy, max_bytes))
-        return build_eff^.flat_map_once_with_storage[
-            _ServeStaticJsonReplyCap,
-            NoneType,
-            Self._send_json_bytes_step[E, R, map_asgi_err, on_mem],
-        ](c, _ServeStaticJsonReplyCap(policy.cache_control))
-
-    @staticmethod
-    def _not_found[
-        E: Movable & Deinitable,
-        R: HasAsgiRequest & Deinitable,
-        map_err: def(AsgiError) thin -> E,
-    ](c: EffectConstruction[E, R]) -> Effect[NoneType, E, R]:
-        var miss = HeaderBuf[2]()
-        _ = miss.push_static["content-type", "text/plain; charset=utf-8"]()
-        _ = miss.push_static["cache-control", "no-store"]()
-        return asgi_send_http_complete[E, R, 2](
-            c,
-            map_err,
-            UInt16(404),
-            miss,
-            AsgiBytes.from_static("not found"),
-        )
+        return _serve_static_json_effect[
+            E, R, map_asgi_err, map_web_err, on_mem
+        ](c, scope, policy, max_bytes, Self._entry_rows())
 
 
 def static_locale_bundle[
@@ -1141,6 +1373,7 @@ def _resolve_request_locale_step[
         )
 
 
+@inline(.always)
 def resolve_request_locale_effect[
     E: Movable & Deinitable,
     R: HasAsgiRequest & HasLocaleCatalog & Deinitable,
@@ -1169,6 +1402,7 @@ struct I18nJsonPolicy(
     var cache_control: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1186,6 +1420,7 @@ struct EmbeddedLocaleJson(
     var etag_len: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1212,6 +1447,7 @@ struct ResolvedLocale(Movable, UnsafeAuditedCapture):
     var from_query: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1258,6 +1494,7 @@ struct ResolvedLocale(Movable, UnsafeAuditedCapture):
         args.append(TemplateArg(String(arg_name), arg_val.copy()))
         return self.translate_with(key, args)
 
+    @inline(.always)
     def format_static_into[
         W: Writer
     ](self, key: StringSpan, mut out: W) raises WebError:
@@ -1274,6 +1511,7 @@ struct ResolvedLocale(Movable, UnsafeAuditedCapture):
                 return
             raise err^
 
+    @inline(.always)
     def format_into[
         W: Writer
     ](
@@ -1292,6 +1530,7 @@ struct ResolvedLocale(Movable, UnsafeAuditedCapture):
                 return
             raise err^
 
+    @inline(.always)
     def format_into_lookup[
         W: Writer, L: TemplateArgLookup
     ](self, key: StringSpan, lookup: L, mut out: W) raises WebError:
@@ -1348,6 +1587,7 @@ struct EmbeddedLocaleBundle[
     var policy: I18nJsonPolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

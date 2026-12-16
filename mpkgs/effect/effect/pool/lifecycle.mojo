@@ -32,6 +32,7 @@ struct _PopulationTarget[T: Movable & Deinitable, E: Movable & Deinitable](
     ) thin -> Optional[Exit[NoneType, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -57,6 +58,7 @@ struct _AdmittedDisposal[T: Movable & Deinitable, E: Movable & Deinitable](
     var clock: def(_Address) thin -> Duration
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Constructor-paired owning frame, independently audited before erasure.
         require_owned_capture[Self.T]()
@@ -220,6 +222,7 @@ struct _Lifecycle[T: Movable & Deinitable, E: Movable & Deinitable](
         return Exit[NoneType, Self.E].success(None)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The constructor retains one BoundLifecycle audited before erasure.
         require_owned_capture[Self.T]()
@@ -404,6 +407,7 @@ struct _CooperativeDisposal[T: Movable & Deinitable, E: Movable & Deinitable](
     var context: RunContext
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Constructed only from the paired policy and _cleanup_context's owned
         # trace/readiness handles. No application R or borrow is erased here.
@@ -451,6 +455,7 @@ struct _BoundLifecycle[
     var disposal: Optional[Effect[NoneType, Self.E, Self.R]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()
@@ -742,6 +747,7 @@ struct _Entry[T: Movable & Deinitable, E: Movable & Deinitable](
     var recovery_cleanup: Optional[PreparedCleanupReservation[Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.E]()

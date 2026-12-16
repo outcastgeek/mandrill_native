@@ -60,6 +60,7 @@ struct _StoreCall[S: KeyValueStore](PendingOperation, UnsafeAuditedCapture):
     var initial: Optional[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.S.Operation.A == StoreResponse[Self.S.Error]
@@ -180,6 +181,7 @@ struct _OwnedRequest[Q: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self.repeatable = repeatable
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
 

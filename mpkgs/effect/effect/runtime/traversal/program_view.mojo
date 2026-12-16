@@ -48,6 +48,7 @@ struct _ProgramView[
         self.done = False
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The enclosing pending cursor retains stable R through child teardown.
         # The shared array owns the immutable recipe through every cursor poll.

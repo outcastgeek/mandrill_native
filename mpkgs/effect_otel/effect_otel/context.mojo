@@ -60,6 +60,7 @@ struct TraceId(
     var bytes: Array[UInt8, OTEL_TRACE_ID_BYTES]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -117,6 +118,7 @@ struct OtelSpanId(
     var bytes: Array[UInt8, OTEL_SPAN_ID_BYTES]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -179,6 +181,7 @@ struct OtelSpanContext(
     var baggage_count: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -450,6 +453,7 @@ struct _OtelBridgeOwner(Movable, UnsafeAuditedCapture):
     var control_memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -488,6 +492,7 @@ struct OtelContext(Movable, UnsafeAuditedCapture):
     var _ptr: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

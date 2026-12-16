@@ -76,6 +76,7 @@ struct PreparedTestClock(Clock, UnsafeAuditedCapture):
     var _advances: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Closed clock metadata and counted region owners, no app pointees.
         pass

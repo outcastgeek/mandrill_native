@@ -36,6 +36,7 @@ struct RateLimitError[B: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
 
@@ -73,6 +74,7 @@ struct _Acquire(Movable, UnsafeAuditedCapture):
     var cost: PositiveRate
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[BufferLease]]()
         require_owned_capture[RateLimitPolicy]()
@@ -85,6 +87,7 @@ struct _FeedbackInput(Movable, UnsafeAuditedCapture):
     var report: AdaptiveFeedback
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[BufferLease]]()
         require_owned_capture[AdaptiveFeedback]()

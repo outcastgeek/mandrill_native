@@ -28,6 +28,7 @@ struct _NotificationListener(Movable, UnsafeAuditedCapture):
     var previous: Optional[Pointer[_NotificationListener, MutUntrackedOrigin]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -49,6 +50,7 @@ struct _NotificationState(Movable, UnsafeAuditedCapture):
     var first: Optional[Pointer[_NotificationListener, MutUntrackedOrigin]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Registrations retain this state and their listener cells. Dynamic
         # links are nonowning, traversed and removed only under this gate.
@@ -73,6 +75,7 @@ struct Notification(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_NotificationState]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -276,6 +279,7 @@ struct NotificationRegistration(Movable, UnsafeAuditedCapture):
     var _ordinary_listener: Optional[SlotLease[_NotificationListener]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

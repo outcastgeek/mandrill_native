@@ -44,6 +44,7 @@ struct _Runner[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.A]()
@@ -181,6 +182,7 @@ struct _RequestLoader[
     var _count: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Runner]()
         require_owned_capture[RequestGroup]()

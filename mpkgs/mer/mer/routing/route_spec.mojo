@@ -699,6 +699,7 @@ struct MerRouteSegment(
     var default_val: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -843,6 +844,7 @@ struct MerRouteMatchResult(Copyable, Movable, UnsafeAuditedCapture):
     var traverse_template: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerMatchEntry.audit_capture()
 
@@ -946,6 +948,7 @@ struct MerCompiledRoute(Copyable, Movable, UnsafeAuditedCapture):
     var trailing_slash: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerRouteSegment.audit_capture()
 

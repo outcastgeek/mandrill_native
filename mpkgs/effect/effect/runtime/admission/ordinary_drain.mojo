@@ -16,6 +16,7 @@ struct ProviderDrainWait(PendingOperation, UnsafeAuditedCapture):
     var _waiter: Optional[PreparedProviderDrain]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Optional[PreparedProviderDrain]]()
 
@@ -64,6 +65,7 @@ struct ProviderDrain(Movable, UnsafeAuditedCapture):
     var _state: SharedSlot[_AdmissionState]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_AdmissionState]]()
 

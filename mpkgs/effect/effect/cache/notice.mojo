@@ -28,6 +28,7 @@ struct _NoticeRecord(Movable, UnsafeAuditedCapture):
     var next: Optional[SharedSlot[Self]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -47,6 +48,7 @@ struct _NoticeState(Movable, UnsafeAuditedCapture):
     var settled: Atomic[Int64]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Queue links own admitted records. The native drainer borrows this
         # stable cell until its separate external task owner joins it.
@@ -67,6 +69,7 @@ struct NoticeQueue(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_NoticeState]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -103,6 +106,7 @@ struct NoticeTicket(Movable, UnsafeAuditedCapture):
     var record: Optional[SharedSlot[_NoticeRecord]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -157,6 +161,7 @@ struct NoticeDrainer(Movable, UnsafeAuditedCapture):
     var task: Optional[Self.Task]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The native frame contains a nonowning pointer into queue. This owner
         # always stops/joins before releasing that queue; producers never own

@@ -39,6 +39,7 @@ struct StableIdentity[Role: AnyType](
         self._bytes = unsafe_bytes^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the checked owner retains its immutable encoded key buffer.
         pass
@@ -108,6 +109,7 @@ struct TextIdentity[Role: AnyType](
         self._bytes = unsafe_validated^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the immutable prepared byte owner outlives every borrowed view.
         EncodedBytes.audit_capture()
@@ -178,6 +180,7 @@ struct _ErasedIdentity(EncodedValue, UnsafeAuditedCapture):
         self._arm = unsafe_arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: the closed sum retains either exact immutable prepared owner.
         EncodedBytes.audit_capture()

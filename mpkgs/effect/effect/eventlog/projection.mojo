@@ -103,6 +103,7 @@ struct ProjectionAdvanceError[
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.J]()
         require_owned_capture[Self.P]()
@@ -191,6 +192,7 @@ struct ProjectionAdvance[S: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
 
@@ -263,6 +265,7 @@ struct Projection[S: Movable & Deinitable, F: Movable & Deinitable](
     ) thin -> Outcome[Self.S, Self.F]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.F]()

@@ -220,6 +220,7 @@ struct _State[
     var public_boundary: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.Encoded]()
@@ -333,6 +334,7 @@ struct _Data[C: CollectionElement, R: OrdinaryRepresentation, F: _Family](
     var ast: SchemaAst
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.R]()
@@ -351,6 +353,7 @@ struct _Run[
     var construction: EffectConstruction[Self.C.Error, Self.Env]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Data[Self.C, Self.R, Self.F].audit_capture()
 
@@ -371,6 +374,7 @@ struct _Start[
     var context: Optional[ParseContext]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Data[Self.C, Self.R, Self.F].audit_capture()
         require_owned_capture[Self.C.A]()
@@ -389,6 +393,7 @@ struct _Child[C: CollectionElement, R: OrdinaryRepresentation, F: _Family](
     var index: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Data[Self.C, Self.R, Self.F].audit_capture()
 
@@ -856,6 +861,7 @@ struct NativeCollectionCodec[
     var owner: SharedSlot[_Data[SchemaElement[Self.C], Self.R, Self.F]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Data[SchemaElement[Self.C], Self.R, Self.F].audit_capture()
 

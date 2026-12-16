@@ -25,6 +25,7 @@ struct ReactiveQuery[
     var operations: SharedSlot[QueryOperations[Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()

@@ -515,6 +515,7 @@ trait PendingOperation(Deinitable, Movable):
     def cancelled(self) -> Self.E:
         ...
 
+    @inline(.always)
     def request_interrupt(mut self):
         """Signal independently running work before its next settlement poll."""
         pass
@@ -522,6 +523,7 @@ trait PendingOperation(Deinitable, Movable):
     def driver_lost(self) -> Self.E:
         ...
 
+    @inline(.always)
     def settle_driver_loss(mut self) -> Self.E:
         """Synchronously settle accepted ownership before returning loss E.
 
@@ -531,6 +533,7 @@ trait PendingOperation(Deinitable, Movable):
         """
         return self.driver_lost()
 
+    @inline(.always)
     def settle_driver_loss_outcome(mut self) -> Outcome[Self.A, Self.E]:
         """Preserve a joined terminal acquisition when a provider overrides it.
         """
@@ -601,6 +604,7 @@ struct PreparedPollInstrumentation[Hook: PreparedPollHook](
     var _hook: Self.Hook
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Hook]()
 

@@ -61,6 +61,7 @@ struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var listener: Optional[_ListenerPointer]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -104,6 +105,7 @@ struct _Inventory[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var listeners: SlotPool[_ReceiverListener]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -133,6 +135,7 @@ struct PreparedOneshotPool[T: Movable & Deinitable](
     var _unsafe_inventory: SharedSlot[_Inventory[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -302,6 +305,7 @@ struct PreparedSender[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_state: SharedSlot[_State[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -383,6 +387,7 @@ struct PreparedReceiver[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _unsafe_listener: PoolLease[_ReceiverListener]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """
@@ -547,6 +552,7 @@ struct ReceiveOperation[T: Movable & Deinitable](
     var receiver: Optional[PreparedReceiver[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         """Reviewed owning controls; recursively audit the retained payload T.
         """

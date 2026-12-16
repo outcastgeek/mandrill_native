@@ -51,6 +51,7 @@ struct MerSseEvent(
     var _record: SseRecord
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -266,6 +267,7 @@ struct MerSseStream[has_trailers: Bool = False](Movable, UnsafeAuditedCapture):
     var _policy: SsePolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -44,6 +44,7 @@ struct _WeakInner[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -131,6 +132,7 @@ struct _GetCapture[
     var load: SharedSlot[Self.Load]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
         require_owned_capture[Self.R]()
@@ -176,6 +178,7 @@ struct _Get[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.Value]()
@@ -399,6 +402,7 @@ struct WeakCache[
     var _inner: SharedSlot[_WeakInner[Self.K, Self.A, Self.E]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()

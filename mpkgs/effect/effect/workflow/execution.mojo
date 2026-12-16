@@ -86,6 +86,7 @@ struct WorkflowRunResult[A: Movable & Deinitable, E: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -128,6 +129,7 @@ struct WorkflowStep[A: Movable & Deinitable, E: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -249,6 +251,7 @@ struct WorkflowRunError[EE: Movable & Deinitable, BE: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.EE]()
         require_owned_capture[Self.BE]()
@@ -316,6 +319,7 @@ struct _ExecutionFailure[EE: Movable & Deinitable, BE: Movable & Deinitable](
         self._arm = storage^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Run]()
 
@@ -405,6 +409,7 @@ struct _Invocation(Movable, UnsafeAuditedCapture):
         self.recovery_key = key^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -420,6 +425,7 @@ struct _RunState[
     var gate: BlockingSpinLock
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[WorkflowDefinition[Self.I, Self.A, Self.E]]()
 
@@ -458,6 +464,7 @@ struct _WorkflowExecution[
     var capture: SharedSlot[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.BodyResult]()

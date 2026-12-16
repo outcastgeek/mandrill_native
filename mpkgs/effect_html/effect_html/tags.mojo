@@ -2,28 +2,46 @@
 
 Zero hardcoded HTML strings, zero tuples at call sites, zero global-heap allocations:
 - Every string keyword attribute borrows as zero-copy `StringSpan[o]` (accepting `String`,
-  `StaticString`, and `StringSpan` implicitly).
+  `StaticString`, and `StringSpan` implicitly), unified into a single borrow-checked `ImmOrigin`
+  union (`Array[StringSpan[o], N]`) per attribute struct to prevent nested MLIR type bloat.
 - Variadic `*extra` `HtmlAttr` arguments merge `class`, `style`, and Datastar `data-on:*`
-  automatically with keyword `cls=` / `style=` via `emit_attrs_tuple`.
-- Bracket children `[...]` accept any mix of `HtmlNode` and `Writable` (auto-escaped
-  directly into `HtmlSink` with zero intermediate `String` allocation).
+  automatically with keyword `cls=` / `style=` via `emit_html_attr` / `AttrMerge`.
+- Bracket children `[...]` use zero-Tuple fixed-arity `_Children1`..`_Children12` containers
+  (plus variadic `*Cs` fallback for 13+ children), auto-escaping `Writable` values directly
+  into `HtmlSink` with zero intermediate `String` allocation.
 - Void tags (`input`, `meta`, `link`, `img`, `br`, `hr`) omit `__getitem__` so children
   on void elements are a hard compile error.
 - `textarea` requires a single controlled `StringSpan` value and forbids children/`TrustedHtml`.
 """
 
-from std.builtin.tuple import __TupleLike
+from std.collections import Array
 from std.collections.string import StringSpan
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from .attrs import (
+    AttrMerge,
     HtmlAttr,
     OptionalAttr,
     _EventNameSet,
+    _NoAttrs,
     _emit_class_fragment,
     _emit_style_fragment,
     _tuple_max_event_slots,
-    emit_attrs_tuple,
+    emit_html_attr,
     validate_attr_tuple,
+)
+from .children import (
+    _Children1,
+    _Children2,
+    _Children3,
+    _Children4,
+    _Children5,
+    _Children6,
+    _Children7,
+    _Children8,
+    _Children9,
+    _Children10,
+    _Children11,
+    _Children12,
 )
 from .compose import (
     OpenableTag,
@@ -37,8 +55,6 @@ from .elements import (
     SHADOW_ROOT_OPEN,
     ScriptJsonNode,
     StreamOutletNode,
-    TextAreaElement,
-    VoidElement,
 )
 from .sink import (
     HtmlError,
@@ -55,7 +71,6 @@ from .sink import (
 # ---------------------------------------------------------------------------
 
 
-@inline(.always)
 def _emit_nonempty_attr[
     Name: StaticString, o: MutOrigin
 ](val: StringSpan, mut sink: HtmlSink[o]):
@@ -67,7 +82,6 @@ def _emit_nonempty_attr[
         sink.write_byte(UInt8(ord('"')))
 
 
-@inline(.always)
 def _emit_nonempty_url[
     Name: StaticString, o: MutOrigin
 ](val: StringSpan, mut sink: HtmlSink[o]):
@@ -79,7 +93,6 @@ def _emit_nonempty_url[
         sink.write_byte(UInt8(ord('"')))
 
 
-@inline(.always)
 def _emit_bool_flag[
     Name: StaticString, o: MutOrigin
 ](enabled: Bool, mut sink: HtmlSink[o]):
@@ -91,7 +104,7 @@ def _emit_bool_flag[
 struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
     As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
 ):
-    """Monomorphic adapter letting variadic `*extra: *As` participate cleanly in `emit_attrs_tuple`.
+    """Monomorphic adapter letting 3+ variadic `*extra: *As` participate cleanly in `emit_html_attr`.
     """
 
     comptime MAX_EVENT_SLOTS = _tuple_max_event_slots[Tuple[*Self.As]]()
@@ -99,13 +112,16 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
     var attrs: Tuple[*Self.As]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Tuple[*Self.As]]()
 
+    @inline(.always)
     def __init__(out self, var attrs: Tuple[*Self.As]):
         validate_attr_tuple[Tuple[*Self.As]]()
         self.attrs = attrs^
 
+    @inline(.always)
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
         comptime n = len(Self.As)
         comptime if n == 0:
@@ -116,6 +132,7 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
                 if sink.has_error():
                     return
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
@@ -128,6 +145,7 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
                 if sink.has_error():
                     return
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -145,6 +163,7 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
                 if sink.has_error():
                     return
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
@@ -155,6 +174,7 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
             comptime if conforms_to(Self.As[i], HtmlAttr):
                 self.attrs[i].collect_event_suffixes(names)
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -177,113 +197,96 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
 
 
 # ---------------------------------------------------------------------------
-# 2. Compact zero-copy global and tag-specific HtmlAttr structs
+# 2. Compact single-origin Array-backed global and tag-specific HtmlAttr structs
 # ---------------------------------------------------------------------------
 
+comptime _GA_ID = 0
+comptime _GA_CLS = 1
+comptime _GA_STYLE = 2
+comptime _GA_ROLE = 3
+comptime _GA_TITLE = 4
+comptime _GA_SLOT = 5
+comptime _GA_TABINDEX = 6
+comptime _GA_LANG = 7
+comptime _GA_DIR = 8
+comptime _GA_NAME = 9
+comptime _GA_VALUE = 10
+comptime _GA_ARIA_LABEL = 11
+comptime _GA_ARIA_HIDDEN = 12
+comptime _GA_ARIA_CURRENT = 13
+comptime _GA_ARIA_CONTROLS = 14
+comptime _GA_ARIA_EXPANDED = 15
+comptime _GA_ARIA_DESCRIBEDBY = 16
+comptime _GA_ARIA_LABELLEDBY = 17
+comptime _GA_ARIA_LIVE = 18
+comptime _GA_FIELD_COUNT = 19
 
-@fieldwise_init
-struct _GlobalAttrs[
-    id_o: ImmOrigin,
-    cls_o: ImmOrigin,
-    style_o: ImmOrigin,
-    role_o: ImmOrigin,
-    title_o: ImmOrigin,
-    slot_o: ImmOrigin,
-    tabindex_o: ImmOrigin,
-    lang_o: ImmOrigin,
-    dir_o: ImmOrigin,
-    name_o: ImmOrigin,
-    value_o: ImmOrigin,
-    aria_label_o: ImmOrigin,
-    aria_hidden_o: ImmOrigin,
-    aria_current_o: ImmOrigin,
-    aria_controls_o: ImmOrigin,
-    aria_expanded_o: ImmOrigin,
-    aria_describedby_o: ImmOrigin,
-    aria_labelledby_o: ImmOrigin,
-    aria_live_o: ImmOrigin,
-](Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+
+struct _GlobalAttrs[attr_o: ImmOrigin](
+    Copyable, HtmlAttr, Movable, UnsafeAuditedCapture
+):
     comptime MAX_EVENT_SLOTS = 0
 
-    var id: StringSpan[Self.id_o]
-    var cls: StringSpan[Self.cls_o]
-    var style: StringSpan[Self.style_o]
-    var role: StringSpan[Self.role_o]
-    var title: StringSpan[Self.title_o]
-    var slot: StringSpan[Self.slot_o]
-    var tabindex: StringSpan[Self.tabindex_o]
-    var lang: StringSpan[Self.lang_o]
-    var dir: StringSpan[Self.dir_o]
-    var name: StringSpan[Self.name_o]
-    var value: StringSpan[Self.value_o]
-    var aria_label: StringSpan[Self.aria_label_o]
-    var aria_hidden: StringSpan[Self.aria_hidden_o]
-    var aria_current: StringSpan[Self.aria_current_o]
-    var aria_controls: StringSpan[Self.aria_controls_o]
-    var aria_expanded: StringSpan[Self.aria_expanded_o]
-    var aria_describedby: StringSpan[Self.aria_describedby_o]
-    var aria_labelledby: StringSpan[Self.aria_labelledby_o]
-    var aria_live: StringSpan[Self.aria_live_o]
+    var fields: Array[StringSpan[Self.attr_o], _GA_FIELD_COUNT]
     var hidden: Bool
     var open_: Bool
 
+    @inline(.always)
+    def __init__(
+        out self,
+        var fields: Array[StringSpan[Self.attr_o], _GA_FIELD_COUNT],
+        hidden: Bool,
+        open_: Bool,
+    ):
+        self.fields = fields^
+        self.hidden = hidden
+        self.open_ = open_
+
     @staticmethod
+    @inline(.always)
     def audit_capture():
-        comptime assert (
-            Self
-            == _GlobalAttrs[
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-            ]
-        ), (
+        comptime assert Self == _GlobalAttrs[ImmStaticOrigin], (
             "Tag attributes stored in an Effect capture must have"
             " ImmStaticOrigin"
         )
 
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        _emit_nonempty_attr["id"](self.id, sink)
-        _emit_nonempty_attr["role"](self.role, sink)
-        _emit_nonempty_attr["title"](self.title, sink)
-        _emit_nonempty_attr["slot"](self.slot, sink)
-        _emit_nonempty_attr["tabindex"](self.tabindex, sink)
-        _emit_nonempty_attr["lang"](self.lang, sink)
-        _emit_nonempty_attr["dir"](self.dir, sink)
-        _emit_nonempty_attr["name"](self.name, sink)
-        _emit_nonempty_attr["value"](self.value, sink)
-        _emit_nonempty_attr["aria-label"](self.aria_label, sink)
-        _emit_nonempty_attr["aria-hidden"](self.aria_hidden, sink)
-        _emit_nonempty_attr["aria-current"](self.aria_current, sink)
-        _emit_nonempty_attr["aria-controls"](self.aria_controls, sink)
-        _emit_nonempty_attr["aria-expanded"](self.aria_expanded, sink)
-        _emit_nonempty_attr["aria-describedby"](self.aria_describedby, sink)
-        _emit_nonempty_attr["aria-labelledby"](self.aria_labelledby, sink)
-        _emit_nonempty_attr["aria-live"](self.aria_live, sink)
+        _emit_nonempty_attr["id"](self.fields[_GA_ID], sink)
+        _emit_nonempty_attr["role"](self.fields[_GA_ROLE], sink)
+        _emit_nonempty_attr["title"](self.fields[_GA_TITLE], sink)
+        _emit_nonempty_attr["slot"](self.fields[_GA_SLOT], sink)
+        _emit_nonempty_attr["tabindex"](self.fields[_GA_TABINDEX], sink)
+        _emit_nonempty_attr["lang"](self.fields[_GA_LANG], sink)
+        _emit_nonempty_attr["dir"](self.fields[_GA_DIR], sink)
+        _emit_nonempty_attr["name"](self.fields[_GA_NAME], sink)
+        _emit_nonempty_attr["value"](self.fields[_GA_VALUE], sink)
+        _emit_nonempty_attr["aria-label"](self.fields[_GA_ARIA_LABEL], sink)
+        _emit_nonempty_attr["aria-hidden"](self.fields[_GA_ARIA_HIDDEN], sink)
+        _emit_nonempty_attr["aria-current"](self.fields[_GA_ARIA_CURRENT], sink)
+        _emit_nonempty_attr["aria-controls"](
+            self.fields[_GA_ARIA_CONTROLS], sink
+        )
+        _emit_nonempty_attr["aria-expanded"](
+            self.fields[_GA_ARIA_EXPANDED], sink
+        )
+        _emit_nonempty_attr["aria-describedby"](
+            self.fields[_GA_ARIA_DESCRIBEDBY], sink
+        )
+        _emit_nonempty_attr["aria-labelledby"](
+            self.fields[_GA_ARIA_LABELLEDBY], sink
+        )
+        _emit_nonempty_attr["aria-live"](self.fields[_GA_ARIA_LIVE], sink)
         _emit_bool_flag["hidden"](self.hidden, sink)
         _emit_bool_flag["open"](self.open_, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
-        if len(self.cls.as_bytes()) > 0:
-            _emit_class_fragment(self.cls.as_bytes(), sink, has_any)
+        if len(self.fields[_GA_CLS].as_bytes()) > 0:
+            _emit_class_fragment(self.fields[_GA_CLS].as_bytes(), sink, has_any)
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -292,16 +295,18 @@ struct _GlobalAttrs[
         mut has_any: Bool,
         mut last_semicolon: Bool,
     ):
-        if len(self.style.as_bytes()) > 0:
+        if len(self.fields[_GA_STYLE].as_bytes()) > 0:
             _emit_style_fragment(
-                self.style.as_bytes(), sink, has_any, last_semicolon
+                self.fields[_GA_STYLE].as_bytes(), sink, has_any, last_semicolon
             )
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -314,43 +319,180 @@ struct _GlobalAttrs[
         pass
 
 
-@fieldwise_init
-struct _AnchorAttrs[
-    href_o: ImmOrigin,
-    target_o: ImmOrigin,
-    rel_o: ImmOrigin,
-    download_o: ImmOrigin,
-](Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+def _make_global_attrs[
+    id_o: ImmOrigin = ImmStaticOrigin,
+    cls_o: ImmOrigin = ImmStaticOrigin,
+    style_o: ImmOrigin = ImmStaticOrigin,
+    role_o: ImmOrigin = ImmStaticOrigin,
+    title_o: ImmOrigin = ImmStaticOrigin,
+    slot_o: ImmOrigin = ImmStaticOrigin,
+    tabindex_o: ImmOrigin = ImmStaticOrigin,
+    lang_o: ImmOrigin = ImmStaticOrigin,
+    dir_o: ImmOrigin = ImmStaticOrigin,
+    name_o: ImmOrigin = ImmStaticOrigin,
+    value_o: ImmOrigin = ImmStaticOrigin,
+    aria_label_o: ImmOrigin = ImmStaticOrigin,
+    aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+    aria_current_o: ImmOrigin = ImmStaticOrigin,
+    aria_controls_o: ImmOrigin = ImmStaticOrigin,
+    aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+    aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+    aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+    aria_live_o: ImmOrigin = ImmStaticOrigin,
+    //,
+](
+    *,
+    id: StringSpan[id_o] = StaticString(""),
+    cls: StringSpan[cls_o] = StaticString(""),
+    style: StringSpan[style_o] = StaticString(""),
+    role: StringSpan[role_o] = StaticString(""),
+    title: StringSpan[title_o] = StaticString(""),
+    slot: StringSpan[slot_o] = StaticString(""),
+    tabindex: StringSpan[tabindex_o] = StaticString(""),
+    lang: StringSpan[lang_o] = StaticString(""),
+    dir: StringSpan[dir_o] = StaticString(""),
+    name: StringSpan[name_o] = StaticString(""),
+    value: StringSpan[value_o] = StaticString(""),
+    aria_label: StringSpan[aria_label_o] = StaticString(""),
+    aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+    aria_current: StringSpan[aria_current_o] = StaticString(""),
+    aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+    aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+    aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+    aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+    aria_live: StringSpan[aria_live_o] = StaticString(""),
+    hidden: Bool = False,
+    open_: Bool = False,
+) -> _GlobalAttrs[
+    origin_of(
+        id_o._mlir_origin,
+        cls_o._mlir_origin,
+        style_o._mlir_origin,
+        role_o._mlir_origin,
+        title_o._mlir_origin,
+        slot_o._mlir_origin,
+        tabindex_o._mlir_origin,
+        lang_o._mlir_origin,
+        dir_o._mlir_origin,
+        name_o._mlir_origin,
+        value_o._mlir_origin,
+        aria_label_o._mlir_origin,
+        aria_hidden_o._mlir_origin,
+        aria_current_o._mlir_origin,
+        aria_controls_o._mlir_origin,
+        aria_expanded_o._mlir_origin,
+        aria_describedby_o._mlir_origin,
+        aria_labelledby_o._mlir_origin,
+        aria_live_o._mlir_origin,
+    )
+]:
+    comptime U = origin_of(
+        id_o._mlir_origin,
+        cls_o._mlir_origin,
+        style_o._mlir_origin,
+        role_o._mlir_origin,
+        title_o._mlir_origin,
+        slot_o._mlir_origin,
+        tabindex_o._mlir_origin,
+        lang_o._mlir_origin,
+        dir_o._mlir_origin,
+        name_o._mlir_origin,
+        value_o._mlir_origin,
+        aria_label_o._mlir_origin,
+        aria_hidden_o._mlir_origin,
+        aria_current_o._mlir_origin,
+        aria_controls_o._mlir_origin,
+        aria_expanded_o._mlir_origin,
+        aria_describedby_o._mlir_origin,
+        aria_labelledby_o._mlir_origin,
+        aria_live_o._mlir_origin,
+    )
+    var arr = Array[StringSpan[U], _GA_FIELD_COUNT](fill=id)
+    arr[_GA_CLS] = cls
+    arr[_GA_STYLE] = style
+    arr[_GA_ROLE] = role
+    arr[_GA_TITLE] = title
+    arr[_GA_SLOT] = slot
+    arr[_GA_TABINDEX] = tabindex
+    arr[_GA_LANG] = lang
+    arr[_GA_DIR] = dir
+    arr[_GA_NAME] = name
+    arr[_GA_VALUE] = value
+    arr[_GA_ARIA_LABEL] = aria_label
+    arr[_GA_ARIA_HIDDEN] = aria_hidden
+    arr[_GA_ARIA_CURRENT] = aria_current
+    arr[_GA_ARIA_CONTROLS] = aria_controls
+    arr[_GA_ARIA_EXPANDED] = aria_expanded
+    arr[_GA_ARIA_DESCRIBEDBY] = aria_describedby
+    arr[_GA_ARIA_LABELLEDBY] = aria_labelledby
+    arr[_GA_ARIA_LIVE] = aria_live
+    return _GlobalAttrs[U](arr^, hidden, open_)
+
+
+struct _AnchorAttrs[attr_o: ImmOrigin](
+    Copyable, HtmlAttr, Movable, UnsafeAuditedCapture
+):
     comptime MAX_EVENT_SLOTS = 0
 
-    var href: StringSpan[Self.href_o]
-    var target: StringSpan[Self.target_o]
-    var rel: StringSpan[Self.rel_o]
-    var download: StringSpan[Self.download_o]
+    var fields: Array[StringSpan[Self.attr_o], 4]
+
+    @inline(.always)
+    def __init__(out self, var fields: Array[StringSpan[Self.attr_o], 4]):
+        self.fields = fields^
 
     @staticmethod
+    @inline(.always)
+    def make[
+        href_o: ImmOrigin,
+        target_o: ImmOrigin,
+        rel_o: ImmOrigin,
+        download_o: ImmOrigin,
+        //,
+    ](
+        href: StringSpan[href_o],
+        target: StringSpan[target_o],
+        rel: StringSpan[rel_o],
+        download: StringSpan[download_o],
+    ) -> _AnchorAttrs[
+        origin_of(
+            href_o._mlir_origin,
+            target_o._mlir_origin,
+            rel_o._mlir_origin,
+            download_o._mlir_origin,
+        )
+    ]:
+        comptime U = origin_of(
+            href_o._mlir_origin,
+            target_o._mlir_origin,
+            rel_o._mlir_origin,
+            download_o._mlir_origin,
+        )
+        var arr = Array[StringSpan[U], 4](fill=href)
+        arr[1] = target
+        arr[2] = rel
+        arr[3] = download
+        return _AnchorAttrs[U](arr^)
+
+    @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
-            Self
-            == _AnchorAttrs[
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-            ]
+            Self == _AnchorAttrs[ImmStaticOrigin]
         ), "AnchorTag attributes in Effect capture must have ImmStaticOrigin"
 
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        _emit_nonempty_url["href"](self.href, sink)
-        _emit_nonempty_attr["target"](self.target, sink)
-        _emit_nonempty_attr["rel"](self.rel, sink)
-        _emit_nonempty_attr["download"](self.download, sink)
+        _emit_nonempty_url["href"](self.fields[0], sink)
+        _emit_nonempty_attr["target"](self.fields[1], sink)
+        _emit_nonempty_attr["rel"](self.fields[2], sink)
+        _emit_nonempty_attr["download"](self.fields[3], sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -361,11 +503,13 @@ struct _AnchorAttrs[
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -378,37 +522,65 @@ struct _AnchorAttrs[
         pass
 
 
-@fieldwise_init
-struct _FormAttrs[
-    action_o: ImmOrigin,
-    method_o: ImmOrigin,
-    enctype_o: ImmOrigin,
-](Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+struct _FormAttrs[attr_o: ImmOrigin](
+    Copyable, HtmlAttr, Movable, UnsafeAuditedCapture
+):
     comptime MAX_EVENT_SLOTS = 0
 
-    var action: StringSpan[Self.action_o]
-    var method: StringSpan[Self.method_o]
-    var enctype: StringSpan[Self.enctype_o]
+    var fields: Array[StringSpan[Self.attr_o], 3]
     var novalidate: Bool
 
+    @inline(.always)
+    def __init__(
+        out self,
+        var fields: Array[StringSpan[Self.attr_o], 3],
+        novalidate: Bool,
+    ):
+        self.fields = fields^
+        self.novalidate = novalidate
+
     @staticmethod
+    @inline(.always)
+    def make[
+        action_o: ImmOrigin, method_o: ImmOrigin, enctype_o: ImmOrigin, //
+    ](
+        action: StringSpan[action_o],
+        method: StringSpan[method_o],
+        enctype: StringSpan[enctype_o],
+        novalidate: Bool,
+    ) -> _FormAttrs[
+        origin_of(
+            action_o._mlir_origin, method_o._mlir_origin, enctype_o._mlir_origin
+        )
+    ]:
+        comptime U = origin_of(
+            action_o._mlir_origin, method_o._mlir_origin, enctype_o._mlir_origin
+        )
+        var arr = Array[StringSpan[U], 3](fill=action)
+        arr[1] = method
+        arr[2] = enctype
+        return _FormAttrs[U](arr^, novalidate)
+
+    @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
-            Self
-            == _FormAttrs[ImmStaticOrigin, ImmStaticOrigin, ImmStaticOrigin]
+            Self == _FormAttrs[ImmStaticOrigin]
         ), "FormTag attributes in Effect capture must have ImmStaticOrigin"
 
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        _emit_nonempty_url["action"](self.action, sink)
-        _emit_nonempty_attr["method"](self.method, sink)
-        _emit_nonempty_attr["enctype"](self.enctype, sink)
+        _emit_nonempty_url["action"](self.fields[0], sink)
+        _emit_nonempty_attr["method"](self.fields[1], sink)
+        _emit_nonempty_attr["enctype"](self.fields[2], sink)
         _emit_bool_flag["novalidate"](self.novalidate, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -419,11 +591,13 @@ struct _FormAttrs[
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -436,33 +610,56 @@ struct _FormAttrs[
         pass
 
 
-@fieldwise_init
-struct _ButtonAttrs[
-    type_o: ImmOrigin,
-    formaction_o: ImmOrigin,
-](Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+struct _ButtonAttrs[attr_o: ImmOrigin](
+    Copyable, HtmlAttr, Movable, UnsafeAuditedCapture
+):
     comptime MAX_EVENT_SLOTS = 0
 
-    var type: StringSpan[Self.type_o]
-    var formaction: StringSpan[Self.formaction_o]
+    var fields: Array[StringSpan[Self.attr_o], 2]
     var disabled: Bool
 
+    @inline(.always)
+    def __init__(
+        out self, var fields: Array[StringSpan[Self.attr_o], 2], disabled: Bool
+    ):
+        self.fields = fields^
+        self.disabled = disabled
+
     @staticmethod
+    @inline(.always)
+    def make[
+        type_o: ImmOrigin, formaction_o: ImmOrigin, //
+    ](
+        type: StringSpan[type_o],
+        formaction: StringSpan[formaction_o],
+        disabled: Bool,
+    ) -> _ButtonAttrs[
+        origin_of(type_o._mlir_origin, formaction_o._mlir_origin)
+    ]:
+        comptime U = origin_of(type_o._mlir_origin, formaction_o._mlir_origin)
+        var arr = Array[StringSpan[U], 2](fill=type)
+        arr[1] = formaction
+        return _ButtonAttrs[U](arr^, disabled)
+
+    @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
-            Self == _ButtonAttrs[ImmStaticOrigin, ImmStaticOrigin]
+            Self == _ButtonAttrs[ImmStaticOrigin]
         ), "ButtonTag attributes in Effect capture must have ImmStaticOrigin"
 
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        _emit_nonempty_attr["type"](self.type, sink)
-        _emit_nonempty_url["formaction"](self.formaction, sink)
+        _emit_nonempty_attr["type"](self.fields[0], sink)
+        _emit_nonempty_url["formaction"](self.fields[1], sink)
         _emit_bool_flag["disabled"](self.disabled, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -473,11 +670,13 @@ struct _ButtonAttrs[
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -490,59 +689,105 @@ struct _ButtonAttrs[
         pass
 
 
-@fieldwise_init
-struct _InputAttrs[
-    type_o: ImmOrigin,
-    placeholder_o: ImmOrigin,
-    autocomplete_o: ImmOrigin,
-    min_o: ImmOrigin,
-    max_o: ImmOrigin,
-    step_o: ImmOrigin,
-](Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+struct _InputAttrs[attr_o: ImmOrigin](
+    Copyable, HtmlAttr, Movable, UnsafeAuditedCapture
+):
     comptime MAX_EVENT_SLOTS = 0
 
-    var type: StringSpan[Self.type_o]
-    var placeholder: StringSpan[Self.placeholder_o]
-    var autocomplete: StringSpan[Self.autocomplete_o]
-    var min: StringSpan[Self.min_o]
-    var max: StringSpan[Self.max_o]
-    var step: StringSpan[Self.step_o]
+    var fields: Array[StringSpan[Self.attr_o], 6]
     var required: Bool
     var disabled: Bool
     var checked: Bool
     var readonly: Bool
 
+    @inline(.always)
+    def __init__(
+        out self,
+        var fields: Array[StringSpan[Self.attr_o], 6],
+        required: Bool,
+        disabled: Bool,
+        checked: Bool,
+        readonly: Bool,
+    ):
+        self.fields = fields^
+        self.required = required
+        self.disabled = disabled
+        self.checked = checked
+        self.readonly = readonly
+
     @staticmethod
+    @inline(.always)
+    def make[
+        type_o: ImmOrigin,
+        placeholder_o: ImmOrigin,
+        autocomplete_o: ImmOrigin,
+        min_o: ImmOrigin,
+        max_o: ImmOrigin,
+        step_o: ImmOrigin,
+        //,
+    ](
+        type: StringSpan[type_o],
+        placeholder: StringSpan[placeholder_o],
+        autocomplete: StringSpan[autocomplete_o],
+        min: StringSpan[min_o],
+        max: StringSpan[max_o],
+        step: StringSpan[step_o],
+        required: Bool,
+        disabled: Bool,
+        checked: Bool,
+        readonly: Bool,
+    ) -> _InputAttrs[
+        origin_of(
+            type_o._mlir_origin,
+            placeholder_o._mlir_origin,
+            autocomplete_o._mlir_origin,
+            min_o._mlir_origin,
+            max_o._mlir_origin,
+            step_o._mlir_origin,
+        )
+    ]:
+        comptime U = origin_of(
+            type_o._mlir_origin,
+            placeholder_o._mlir_origin,
+            autocomplete_o._mlir_origin,
+            min_o._mlir_origin,
+            max_o._mlir_origin,
+            step_o._mlir_origin,
+        )
+        var arr = Array[StringSpan[U], 6](fill=type)
+        arr[1] = placeholder
+        arr[2] = autocomplete
+        arr[3] = min
+        arr[4] = max
+        arr[5] = step
+        return _InputAttrs[U](arr^, required, disabled, checked, readonly)
+
+    @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
-            Self
-            == _InputAttrs[
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-            ]
+            Self == _InputAttrs[ImmStaticOrigin]
         ), "InputTag attributes in Effect capture must have ImmStaticOrigin"
 
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        _emit_nonempty_attr["type"](self.type, sink)
-        _emit_nonempty_attr["placeholder"](self.placeholder, sink)
-        _emit_nonempty_attr["autocomplete"](self.autocomplete, sink)
-        _emit_nonempty_attr["min"](self.min, sink)
-        _emit_nonempty_attr["max"](self.max, sink)
-        _emit_nonempty_attr["step"](self.step, sink)
+        _emit_nonempty_attr["type"](self.fields[0], sink)
+        _emit_nonempty_attr["placeholder"](self.fields[1], sink)
+        _emit_nonempty_attr["autocomplete"](self.fields[2], sink)
+        _emit_nonempty_attr["min"](self.fields[3], sink)
+        _emit_nonempty_attr["max"](self.fields[4], sink)
+        _emit_nonempty_attr["step"](self.fields[5], sink)
         _emit_bool_flag["required"](self.required, sink)
         _emit_bool_flag["disabled"](self.disabled, sink)
         _emit_bool_flag["checked"](self.checked, sink)
         _emit_bool_flag["readonly"](self.readonly, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -553,11 +798,13 @@ struct _InputAttrs[
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -570,41 +817,75 @@ struct _InputAttrs[
         pass
 
 
-@fieldwise_init
-struct _TextAreaAttrs[
-    rows_o: ImmOrigin,
-    cols_o: ImmOrigin,
-    placeholder_o: ImmOrigin,
-](Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+struct _TextAreaAttrs[attr_o: ImmOrigin](
+    Copyable, HtmlAttr, Movable, UnsafeAuditedCapture
+):
     comptime MAX_EVENT_SLOTS = 0
 
-    var rows: StringSpan[Self.rows_o]
-    var cols: StringSpan[Self.cols_o]
-    var placeholder: StringSpan[Self.placeholder_o]
+    var fields: Array[StringSpan[Self.attr_o], 3]
     var required: Bool
     var disabled: Bool
     var readonly: Bool
 
+    @inline(.always)
+    def __init__(
+        out self,
+        var fields: Array[StringSpan[Self.attr_o], 3],
+        required: Bool,
+        disabled: Bool,
+        readonly: Bool,
+    ):
+        self.fields = fields^
+        self.required = required
+        self.disabled = disabled
+        self.readonly = readonly
+
     @staticmethod
+    @inline(.always)
+    def make[
+        rows_o: ImmOrigin, cols_o: ImmOrigin, placeholder_o: ImmOrigin, //
+    ](
+        rows: StringSpan[rows_o],
+        cols: StringSpan[cols_o],
+        placeholder: StringSpan[placeholder_o],
+        required: Bool,
+        disabled: Bool,
+        readonly: Bool,
+    ) -> _TextAreaAttrs[
+        origin_of(
+            rows_o._mlir_origin, cols_o._mlir_origin, placeholder_o._mlir_origin
+        )
+    ]:
+        comptime U = origin_of(
+            rows_o._mlir_origin, cols_o._mlir_origin, placeholder_o._mlir_origin
+        )
+        var arr = Array[StringSpan[U], 3](fill=rows)
+        arr[1] = cols
+        arr[2] = placeholder
+        return _TextAreaAttrs[U](arr^, required, disabled, readonly)
+
+    @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
-            Self
-            == _TextAreaAttrs[ImmStaticOrigin, ImmStaticOrigin, ImmStaticOrigin]
+            Self == _TextAreaAttrs[ImmStaticOrigin]
         ), "TextAreaTag attributes in Effect capture must have ImmStaticOrigin"
 
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        _emit_nonempty_attr["rows"](self.rows, sink)
-        _emit_nonempty_attr["cols"](self.cols, sink)
-        _emit_nonempty_attr["placeholder"](self.placeholder, sink)
+        _emit_nonempty_attr["rows"](self.fields[0], sink)
+        _emit_nonempty_attr["cols"](self.fields[1], sink)
+        _emit_nonempty_attr["placeholder"](self.fields[2], sink)
         _emit_bool_flag["required"](self.required, sink)
         _emit_bool_flag["disabled"](self.disabled, sink)
         _emit_bool_flag["readonly"](self.readonly, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -615,11 +896,13 @@ struct _TextAreaAttrs[
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -641,6 +924,7 @@ struct _LabelAttrs[for_o: ImmOrigin](
     var for_: StringSpan[Self.for_o]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == _LabelAttrs[ImmStaticOrigin]
@@ -649,11 +933,13 @@ struct _LabelAttrs[for_o: ImmOrigin](
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
         _emit_nonempty_attr["for"](self.for_, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -664,11 +950,13 @@ struct _LabelAttrs[for_o: ImmOrigin](
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -692,6 +980,7 @@ struct _SelectAttrs(
     var multiple: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -700,11 +989,13 @@ struct _SelectAttrs(
         _emit_bool_flag["required"](self.required, sink)
         _emit_bool_flag["multiple"](self.multiple, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -715,11 +1006,13 @@ struct _SelectAttrs(
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -742,6 +1035,7 @@ struct _OptionAttrs(
     var disabled: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -749,11 +1043,13 @@ struct _OptionAttrs(
         _emit_bool_flag["selected"](self.selected, sink)
         _emit_bool_flag["disabled"](self.disabled, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -764,11 +1060,13 @@ struct _OptionAttrs(
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -781,47 +1079,76 @@ struct _OptionAttrs(
         pass
 
 
-@fieldwise_init
-struct _LinkAttrs[
-    rel_o: ImmOrigin,
-    href_o: ImmOrigin,
-    as_o: ImmOrigin,
-    type_o: ImmOrigin,
-    crossorigin_o: ImmOrigin,
-](Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+struct _LinkAttrs[attr_o: ImmOrigin](
+    Copyable, HtmlAttr, Movable, UnsafeAuditedCapture
+):
     comptime MAX_EVENT_SLOTS = 0
 
-    var rel: StringSpan[Self.rel_o]
-    var href: StringSpan[Self.href_o]
-    var as_: StringSpan[Self.as_o]
-    var type: StringSpan[Self.type_o]
-    var crossorigin: StringSpan[Self.crossorigin_o]
+    var fields: Array[StringSpan[Self.attr_o], 5]
+
+    @inline(.always)
+    def __init__(out self, var fields: Array[StringSpan[Self.attr_o], 5]):
+        self.fields = fields^
 
     @staticmethod
+    @inline(.always)
+    def make[
+        rel_o: ImmOrigin,
+        href_o: ImmOrigin,
+        as__o: ImmOrigin,
+        type_o: ImmOrigin,
+        crossorigin_o: ImmOrigin,
+        //,
+    ](
+        rel: StringSpan[rel_o],
+        href: StringSpan[href_o],
+        as_: StringSpan[as__o],
+        type: StringSpan[type_o],
+        crossorigin: StringSpan[crossorigin_o],
+    ) -> _LinkAttrs[
+        origin_of(
+            rel_o._mlir_origin,
+            href_o._mlir_origin,
+            as__o._mlir_origin,
+            type_o._mlir_origin,
+            crossorigin_o._mlir_origin,
+        )
+    ]:
+        comptime U = origin_of(
+            rel_o._mlir_origin,
+            href_o._mlir_origin,
+            as__o._mlir_origin,
+            type_o._mlir_origin,
+            crossorigin_o._mlir_origin,
+        )
+        var arr = Array[StringSpan[U], 5](fill=rel)
+        arr[1] = href
+        arr[2] = as_
+        arr[3] = type
+        arr[4] = crossorigin
+        return _LinkAttrs[U](arr^)
+
+    @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
-            Self
-            == _LinkAttrs[
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-            ]
+            Self == _LinkAttrs[ImmStaticOrigin]
         ), "LinkTag attributes in Effect capture must have ImmStaticOrigin"
 
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        _emit_nonempty_attr["rel"](self.rel, sink)
-        _emit_nonempty_url["href"](self.href, sink)
-        _emit_nonempty_attr["as"](self.as_, sink)
-        _emit_nonempty_attr["type"](self.type, sink)
-        _emit_nonempty_attr["crossorigin"](self.crossorigin, sink)
+        _emit_nonempty_attr["rel"](self.fields[0], sink)
+        _emit_nonempty_url["href"](self.fields[1], sink)
+        _emit_nonempty_attr["as"](self.fields[2], sink)
+        _emit_nonempty_attr["type"](self.fields[3], sink)
+        _emit_nonempty_attr["crossorigin"](self.fields[4], sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -832,11 +1159,13 @@ struct _LinkAttrs[
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -849,35 +1178,61 @@ struct _LinkAttrs[
         pass
 
 
-@fieldwise_init
-struct _MetaAttrs[
-    charset_o: ImmOrigin,
-    content_o: ImmOrigin,
-    property_o: ImmOrigin,
-](Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+struct _MetaAttrs[attr_o: ImmOrigin](
+    Copyable, HtmlAttr, Movable, UnsafeAuditedCapture
+):
     comptime MAX_EVENT_SLOTS = 0
 
-    var charset: StringSpan[Self.charset_o]
-    var content: StringSpan[Self.content_o]
-    var property: StringSpan[Self.property_o]
+    var fields: Array[StringSpan[Self.attr_o], 3]
+
+    @inline(.always)
+    def __init__(out self, var fields: Array[StringSpan[Self.attr_o], 3]):
+        self.fields = fields^
 
     @staticmethod
+    @inline(.always)
+    def make[
+        charset_o: ImmOrigin, content_o: ImmOrigin, property_o: ImmOrigin, //
+    ](
+        charset: StringSpan[charset_o],
+        content: StringSpan[content_o],
+        property: StringSpan[property_o],
+    ) -> _MetaAttrs[
+        origin_of(
+            charset_o._mlir_origin,
+            content_o._mlir_origin,
+            property_o._mlir_origin,
+        )
+    ]:
+        comptime U = origin_of(
+            charset_o._mlir_origin,
+            content_o._mlir_origin,
+            property_o._mlir_origin,
+        )
+        var arr = Array[StringSpan[U], 3](fill=charset)
+        arr[1] = content
+        arr[2] = property
+        return _MetaAttrs[U](arr^)
+
+    @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
-            Self
-            == _MetaAttrs[ImmStaticOrigin, ImmStaticOrigin, ImmStaticOrigin]
+            Self == _MetaAttrs[ImmStaticOrigin]
         ), "MetaTag attributes in Effect capture must have ImmStaticOrigin"
 
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        _emit_nonempty_attr["charset"](self.charset, sink)
-        _emit_nonempty_attr["content"](self.content, sink)
-        _emit_nonempty_attr["property"](self.property, sink)
+        _emit_nonempty_attr["charset"](self.fields[0], sink)
+        _emit_nonempty_attr["content"](self.fields[1], sink)
+        _emit_nonempty_attr["property"](self.fields[2], sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -888,11 +1243,13 @@ struct _MetaAttrs[
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -905,47 +1262,76 @@ struct _MetaAttrs[
         pass
 
 
-@fieldwise_init
-struct _ImgAttrs[
-    src_o: ImmOrigin,
-    alt_o: ImmOrigin,
-    width_o: ImmOrigin,
-    height_o: ImmOrigin,
-    loading_o: ImmOrigin,
-](Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+struct _ImgAttrs[attr_o: ImmOrigin](
+    Copyable, HtmlAttr, Movable, UnsafeAuditedCapture
+):
     comptime MAX_EVENT_SLOTS = 0
 
-    var src: StringSpan[Self.src_o]
-    var alt: StringSpan[Self.alt_o]
-    var width: StringSpan[Self.width_o]
-    var height: StringSpan[Self.height_o]
-    var loading: StringSpan[Self.loading_o]
+    var fields: Array[StringSpan[Self.attr_o], 5]
+
+    @inline(.always)
+    def __init__(out self, var fields: Array[StringSpan[Self.attr_o], 5]):
+        self.fields = fields^
 
     @staticmethod
+    @inline(.always)
+    def make[
+        src_o: ImmOrigin,
+        alt_o: ImmOrigin,
+        width_o: ImmOrigin,
+        height_o: ImmOrigin,
+        loading_o: ImmOrigin,
+        //,
+    ](
+        src: StringSpan[src_o],
+        alt: StringSpan[alt_o],
+        width: StringSpan[width_o],
+        height: StringSpan[height_o],
+        loading: StringSpan[loading_o],
+    ) -> _ImgAttrs[
+        origin_of(
+            src_o._mlir_origin,
+            alt_o._mlir_origin,
+            width_o._mlir_origin,
+            height_o._mlir_origin,
+            loading_o._mlir_origin,
+        )
+    ]:
+        comptime U = origin_of(
+            src_o._mlir_origin,
+            alt_o._mlir_origin,
+            width_o._mlir_origin,
+            height_o._mlir_origin,
+            loading_o._mlir_origin,
+        )
+        var arr = Array[StringSpan[U], 5](fill=src)
+        arr[1] = alt
+        arr[2] = width
+        arr[3] = height
+        arr[4] = loading
+        return _ImgAttrs[U](arr^)
+
+    @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
-            Self
-            == _ImgAttrs[
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-            ]
+            Self == _ImgAttrs[ImmStaticOrigin]
         ), "ImgTag attributes in Effect capture must have ImmStaticOrigin"
 
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        _emit_nonempty_url["src"](self.src, sink)
-        _emit_nonempty_attr["alt"](self.alt, sink)
-        _emit_nonempty_attr["width"](self.width, sink)
-        _emit_nonempty_attr["height"](self.height, sink)
-        _emit_nonempty_attr["loading"](self.loading, sink)
+        _emit_nonempty_url["src"](self.fields[0], sink)
+        _emit_nonempty_attr["alt"](self.fields[1], sink)
+        _emit_nonempty_attr["width"](self.fields[2], sink)
+        _emit_nonempty_attr["height"](self.fields[3], sink)
+        _emit_nonempty_attr["loading"](self.fields[4], sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -956,11 +1342,13 @@ struct _ImgAttrs[
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -982,6 +1370,7 @@ struct _TimeAttrs[datetime_o: ImmOrigin](
     var datetime: StringSpan[Self.datetime_o]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == _TimeAttrs[ImmStaticOrigin]
@@ -990,11 +1379,13 @@ struct _TimeAttrs[datetime_o: ImmOrigin](
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
         _emit_nonempty_attr["datetime"](self.datetime, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1005,11 +1396,13 @@ struct _TimeAttrs[datetime_o: ImmOrigin](
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1033,6 +1426,7 @@ struct _ShadowRootFlags(
     var serializable: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1041,11 +1435,13 @@ struct _ShadowRootFlags(
         _emit_bool_flag["shadowrootclonable"](self.clonable, sink)
         _emit_bool_flag["shadowrootserializable"](self.serializable, sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1056,11 +1452,13 @@ struct _ShadowRootFlags(
     ):
         pass
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1074,28 +1472,79 @@ struct _ShadowRootFlags(
 
 
 # ---------------------------------------------------------------------------
-# 3. Core BoundElem, OpenTag, Tag, VoidTag
+# 3. Core BoundElemNode, BoundElem, BoundVoidElem, BoundTextArea, OpenTag, Tag, VoidTag
 # ---------------------------------------------------------------------------
+
+
+struct BoundElemNode[
+    TagName: StaticString,
+    Attrs: HtmlAttr,
+    Children: HtmlNode,
+](HtmlNode, UnsafeAuditedCapture):
+    """Zero-Tuple monomorphic HTML/SVG/Web-Component element with `HtmlAttr` and `HtmlNode` children.
+    """
+
+    var attrs: Self.Attrs
+    var children: Self.Children
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.Attrs]()
+        require_owned_capture[Self.Children]()
+
+    @inline(.always)
+    def __init__(out self, var attrs: Self.Attrs, var children: Self.Children):
+        comptime assert is_valid_html_tag(
+            Self.TagName
+        ), "Invalid HTML element tag name"
+        comptime assert not is_void_tag(Self.TagName), (
+            "Void elements cannot have children; use VoidTag / input / img /"
+            " meta / link / br / hr"
+        )
+        comptime assert not _eq_ascii_ci(Self.TagName, "textarea"), (
+            "Use textarea(value, ...) which enforces a single controlled value"
+            " and forbids children/TrustedHtml"
+        )
+        self.attrs = attrs^
+        self.children = children^
+
+    @inline(.always)
+    def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
+        sink.write_byte(UInt8(ord("<")))
+        sink.write_static[Self.TagName]()
+        emit_html_attr(self.attrs, sink)
+        if sink.has_error():
+            return
+        sink.write_byte(UInt8(ord(">")))
+        self.children.emit_node(sink)
+        if sink.has_error():
+            return
+        sink.write_static["</"]()
+        sink.write_static[Self.TagName]()
+        sink.write_byte(UInt8(ord(">")))
 
 
 struct BoundElem[
     TagName: StaticString,
-    Attrs: __TupleLike & Movable & Deinitable,
+    Attrs: HtmlAttr,
     *Cs: AnyType,
 ](HtmlNode, UnsafeAuditedCapture) where (
     Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
 ):
-    """Pure-Mojo monomorphic HTML/SVG/Web-Component element with `HtmlNode | Writable` children.
+    """Variadic-child fallback HTML/SVG/Web-Component element for 13+ children.
     """
 
     var attrs: Self.Attrs
     var children: Tuple[*Self.Cs]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         audit_child_tuple[Tuple[*Self.Cs]]()
 
+    @inline(.always)
     def __init__(
         out self,
         var attrs: Self.Attrs,
@@ -1112,15 +1561,15 @@ struct BoundElem[
             "Use textarea(value, ...) which enforces a single controlled value"
             " and forbids children/TrustedHtml"
         )
-        validate_attr_tuple[Self.Attrs]()
         validate_child_pack[*Self.Cs]()
         self.attrs = attrs^
         self.children = children^
 
+    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_byte(UInt8(ord("<")))
         sink.write_static[Self.TagName]()
-        emit_attrs_tuple(self.attrs, sink)
+        emit_html_attr(self.attrs, sink)
         if sink.has_error():
             return
         sink.write_byte(UInt8(ord(">")))
@@ -1132,9 +1581,83 @@ struct BoundElem[
         sink.write_byte(UInt8(ord(">")))
 
 
+struct BoundVoidElem[
+    TagName: StaticString,
+    Attrs: HtmlAttr,
+](HtmlNode, UnsafeAuditedCapture):
+    """Zero-Tuple HTML5 void element (`input`, `img`, `br`, `hr`, `meta`, `link`); children unrepresentable.
+    """
+
+    var attrs: Self.Attrs
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.Attrs]()
+
+    @inline(.always)
+    def __init__(out self, var attrs: Self.Attrs):
+        comptime assert is_valid_html_tag(
+            Self.TagName
+        ), "Invalid HTML void tag name"
+        comptime assert is_void_tag(
+            Self.TagName
+        ), "BoundVoidElem requires an HTML5 void tag"
+        self.attrs = attrs^
+
+    @inline(.always)
+    def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
+        sink.write_byte(UInt8(ord("<")))
+        sink.write_static[Self.TagName]()
+        emit_html_attr(self.attrs, sink)
+        if sink.has_error():
+            return
+        sink.write_byte(UInt8(ord(">")))
+
+
+struct BoundTextArea[
+    Attrs: HtmlAttr,
+    value_origin: ImmOrigin = ImmStaticOrigin,
+](HtmlNode, UnsafeAuditedCapture):
+    """Zero-Tuple controlled `<textarea>` element: forbids child elements and `TrustedHtml`.
+    """
+
+    var attrs: Self.Attrs
+    var value: StringSpan[Self.value_origin]
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.Attrs]()
+        comptime assert (
+            Self == BoundTextArea[Self.Attrs, ImmStaticOrigin]
+        ), "BoundTextArea stored in an Effect capture must have ImmStaticOrigin"
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var attrs: Self.Attrs,
+        value: StringSpan[Self.value_origin],
+    ):
+        self.attrs = attrs^
+        self.value = value
+
+    @inline(.always)
+    def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
+        sink.write_static["<textarea"]()
+        emit_html_attr(self.attrs, sink)
+        if sink.has_error():
+            return
+        sink.write_byte(UInt8(ord(">")))
+        sink.write_escaped_text(self.value)
+        if sink.has_error():
+            return
+        sink.write_static["</textarea>"]()
+
+
 struct OpenTag[
     TagName: StaticString,
-    Attrs: __TupleLike & Movable & Deinitable,
+    Attrs: HtmlAttr,
 ](HtmlNode, OpenableTag, UnsafeAuditedCapture):
     """Attributed opening tag that acts as a childless `HtmlNode`, `OpenableTag`, or `[...]` builder.
     """
@@ -1142,9 +1665,11 @@ struct OpenTag[
     var attrs: Self.Attrs
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
 
+    @inline(.always)
     def __init__(out self, var attrs: Self.Attrs):
         comptime assert is_valid_html_tag(
             Self.TagName
@@ -1157,30 +1682,344 @@ struct OpenTag[
             "Use textarea(value, ...) which enforces a single controlled value"
             " and forbids children/TrustedHtml"
         )
-        validate_attr_tuple[Self.Attrs]()
         self.attrs = attrs^
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_byte(UInt8(ord("<")))
         sink.write_static[Self.TagName]()
-        emit_attrs_tuple(self.attrs, sink)
+        emit_html_attr(self.attrs, sink)
         if sink.has_error():
             return
         sink.write_byte(UInt8(ord(">")))
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</"]()
         sink.write_static[Self.TagName]()
         sink.write_byte(UInt8(ord(">")))
 
+    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         self.emit_open(sink)
         if sink.has_error():
             return
         self.emit_close(sink)
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
+        C0: Movable & Deinitable
+    ](deinit self, var c0: C0) -> BoundElemNode[
+        Self.TagName, Self.Attrs, _Children1[C0]
+    ]:
+        return BoundElemNode[Self.TagName, Self.Attrs, _Children1[C0]](
+            self.attrs^, _Children1[C0](c0^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](deinit self, var c0: C0, var c1: C1) -> BoundElemNode[
+        Self.TagName, Self.Attrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode[Self.TagName, Self.Attrs, _Children2[C0, C1]](
+            self.attrs^, _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](deinit self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        Self.TagName, Self.Attrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode[Self.TagName, Self.Attrs, _Children3[C0, C1, C2]](
+            self.attrs^, _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](
+        deinit self, var c0: C0, var c1: C1, var c2: C2, var c3: C3
+    ) -> BoundElemNode[Self.TagName, Self.Attrs, _Children4[C0, C1, C2, C3]]:
+        return BoundElemNode[
+            Self.TagName, Self.Attrs, _Children4[C0, C1, C2, C3]
+        ](self.attrs^, _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        deinit self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode[
+        Self.TagName, Self.Attrs, _Children5[C0, C1, C2, C3, C4]
+    ]:
+        return BoundElemNode[
+            Self.TagName, Self.Attrs, _Children5[C0, C1, C2, C3, C4]
+        ](self.attrs^, _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode[
+        Self.TagName, Self.Attrs, _Children6[C0, C1, C2, C3, C4, C5]
+    ]:
+        return BoundElemNode[
+            Self.TagName, Self.Attrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            self.attrs^,
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode[
+        Self.TagName, Self.Attrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundElemNode[
+            Self.TagName, Self.Attrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            self.attrs^,
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        Self.TagName, Self.Attrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            Self.TagName, Self.Attrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            self.attrs^,
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        Self.TagName, Self.Attrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            Self.TagName,
+            Self.Attrs,
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8],
+        ](
+            self.attrs^,
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        Self.TagName,
+        Self.Attrs,
+        _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+    ]:
+        return BoundElemNode[
+            Self.TagName,
+            Self.Attrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            self.attrs^,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        Self.TagName,
+        Self.Attrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundElemNode[
+            Self.TagName,
+            Self.Attrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            self.attrs^,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        Self.TagName,
+        Self.Attrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            Self.TagName,
+            Self.Attrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            self.attrs^,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
     ](deinit self, var *children: *Cs) -> BoundElem[
         Self.TagName, Self.Attrs, *Cs
     ] where (
@@ -1209,26 +2048,718 @@ struct Tag[TagName: StaticString](
             Self.TagName, "textarea"
         ), "Use TextAreaTag / textarea(value, ...) instead of Tag['textarea']"
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_byte(UInt8(ord("<")))
         sink.write_static[Self.TagName]()
         sink.write_byte(UInt8(ord(">")))
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</"]()
         sink.write_static[Self.TagName]()
         sink.write_byte(UInt8(ord(">")))
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundElem[Self.TagName, Tuple[], *Cs] where (
-        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
-    ):
-        return BoundElem[Self.TagName, Tuple[], *Cs](
-            Tuple[](), Tuple[*Cs](*children^)
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundElemNode[
+        Self.TagName, _NoAttrs, _Children1[C0]
+    ]:
+        return BoundElemNode[Self.TagName, _NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
         )
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundElemNode[
+        Self.TagName, _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode[Self.TagName, _NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        Self.TagName, _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode[Self.TagName, _NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundElemNode[
+        Self.TagName, _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundElemNode[
+            Self.TagName, _NoAttrs, _Children4[C0, C1, C2, C3]
+        ](_NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode[Self.TagName, _NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundElemNode[
+            Self.TagName, _NoAttrs, _Children5[C0, C1, C2, C3, C4]
+        ](_NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode[
+        Self.TagName, _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+    ]:
+        return BoundElemNode[
+            Self.TagName, _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode[
+        Self.TagName, _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundElemNode[
+            Self.TagName, _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        Self.TagName, _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            Self.TagName, _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        Self.TagName, _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            Self.TagName,
+            _NoAttrs,
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8],
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        Self.TagName,
+        _NoAttrs,
+        _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+    ]:
+        return BoundElemNode[
+            Self.TagName,
+            _NoAttrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        Self.TagName,
+        _NoAttrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundElemNode[
+            Self.TagName,
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        Self.TagName,
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            Self.TagName,
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundElem[
+        Self.TagName, _NoAttrs, *Cs
+    ] where (
+        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
+    ):
+        return BoundElem[Self.TagName, _NoAttrs, *Cs](
+            _NoAttrs(), Tuple[*Cs](*children^)
+        )
+
+    @inline(.always)
     def __call__[
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+        open_: Bool = False,
+    ) -> OpenTag[
+        Self.TagName,
+        _GlobalAttrs[
+            origin_of(
+                id_o._mlir_origin,
+                cls_o._mlir_origin,
+                style_o._mlir_origin,
+                role_o._mlir_origin,
+                title_o._mlir_origin,
+                slot_o._mlir_origin,
+                tabindex_o._mlir_origin,
+                lang_o._mlir_origin,
+                dir_o._mlir_origin,
+                name_o._mlir_origin,
+                value_o._mlir_origin,
+                aria_label_o._mlir_origin,
+                aria_hidden_o._mlir_origin,
+                aria_current_o._mlir_origin,
+                aria_controls_o._mlir_origin,
+                aria_expanded_o._mlir_origin,
+                aria_describedby_o._mlir_origin,
+                aria_labelledby_o._mlir_origin,
+                aria_live_o._mlir_origin,
+            )
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+            open_=open_,
+        )
+        return OpenTag[Self.TagName, _GlobalAttrs[UG]](g^)
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+        open_: Bool = False,
+    ) -> OpenTag[
+        Self.TagName,
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+            open_=open_,
+        )
+        return OpenTag[Self.TagName, AttrMerge[_GlobalAttrs[UG], A0]](
+            AttrMerge[_GlobalAttrs[UG], A0](g^, a0^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+        open_: Bool = False,
+    ) -> OpenTag[
+        Self.TagName,
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+            open_=open_,
+        )
+        return OpenTag[
+            Self.TagName, AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]]
+        ](
+            AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]](
+                g^, AttrMerge[A0, A1](a0^, a1^)
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
         style_o: ImmOrigin = ImmStaticOrigin,
@@ -1252,6 +2783,9 @@ struct Tag[TagName: StaticString](
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
@@ -1276,79 +2810,100 @@ struct Tag[TagName: StaticString](
         open_: Bool = False,
     ) -> OpenTag[
         Self.TagName,
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                AttrMerge[A0, A1],
             ],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            open_,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        return OpenTag[Self.TagName, Tuple[G, _AttrPack[*As]]](
-            (g, _AttrPack[*As](Tuple[*As](*extra^)))
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+            open_=open_,
+        )
+        return OpenTag[
+            Self.TagName,
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]](
+                    g^, AttrMerge[A0, A1](a0^, a1^)
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
@@ -1359,6 +2914,7 @@ struct VoidTag[TagName: StaticString](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1370,12 +2926,391 @@ struct VoidTag[TagName: StaticString](
             Self.TagName
         ), "VoidTag requires an HTML5 void tag"
 
+    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_byte(UInt8(ord("<")))
         sink.write_static[Self.TagName]()
         sink.write_byte(UInt8(ord(">")))
 
+    @inline(.always)
     def __call__[
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+        open_: Bool = False,
+    ) -> BoundVoidElem[
+        Self.TagName,
+        _GlobalAttrs[
+            origin_of(
+                id_o._mlir_origin,
+                cls_o._mlir_origin,
+                style_o._mlir_origin,
+                role_o._mlir_origin,
+                title_o._mlir_origin,
+                slot_o._mlir_origin,
+                tabindex_o._mlir_origin,
+                lang_o._mlir_origin,
+                dir_o._mlir_origin,
+                name_o._mlir_origin,
+                value_o._mlir_origin,
+                aria_label_o._mlir_origin,
+                aria_hidden_o._mlir_origin,
+                aria_current_o._mlir_origin,
+                aria_controls_o._mlir_origin,
+                aria_expanded_o._mlir_origin,
+                aria_describedby_o._mlir_origin,
+                aria_labelledby_o._mlir_origin,
+                aria_live_o._mlir_origin,
+            )
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+            open_=open_,
+        )
+        return BoundVoidElem[Self.TagName, _GlobalAttrs[UG]](g^)
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+        open_: Bool = False,
+    ) -> BoundVoidElem[
+        Self.TagName,
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+            open_=open_,
+        )
+        return BoundVoidElem[Self.TagName, AttrMerge[_GlobalAttrs[UG], A0]](
+            AttrMerge[_GlobalAttrs[UG], A0](g^, a0^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+        open_: Bool = False,
+    ) -> BoundVoidElem[
+        Self.TagName,
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+            open_=open_,
+        )
+        return BoundVoidElem[
+            Self.TagName, AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]]
+        ](
+            AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]](
+                g^, AttrMerge[A0, A1](a0^, a1^)
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
         style_o: ImmOrigin = ImmStaticOrigin,
@@ -1399,6 +3334,9 @@ struct VoidTag[TagName: StaticString](
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
@@ -1421,81 +3359,102 @@ struct VoidTag[TagName: StaticString](
         aria_live: StringSpan[aria_live_o] = StaticString(""),
         hidden: Bool = False,
         open_: Bool = False,
-    ) -> VoidElement[
+    ) -> BoundVoidElem[
         Self.TagName,
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                AttrMerge[A0, A1],
             ],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            open_,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        return VoidElement[Self.TagName, Tuple[G, _AttrPack[*As]]](
-            (g, _AttrPack[*As](Tuple[*As](*extra^)))
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+            open_=open_,
+        )
+        return BoundVoidElem[
+            Self.TagName,
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]](
+                    g^, AttrMerge[A0, A1](a0^, a1^)
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
@@ -1511,20 +3470,775 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<a>"]()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</a>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundElem["a", Tuple[], *Cs] where (
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundElemNode["a", _NoAttrs, _Children1[C0]]:
+        return BoundElemNode["a", _NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundElemNode[
+        "a", _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode["a", _NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        "a", _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode["a", _NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundElemNode[
+        "a", _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundElemNode["a", _NoAttrs, _Children4[C0, C1, C2, C3]](
+            _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode["a", _NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundElemNode["a", _NoAttrs, _Children5[C0, C1, C2, C3, C4]](
+            _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode["a", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundElemNode["a", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode["a", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]]:
+        return BoundElemNode[
+            "a", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        "a", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            "a", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        "a", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            "a", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        "a", _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundElemNode[
+            "a", _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        "a", _NoAttrs, _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10]
+    ]:
+        return BoundElemNode[
+            "a",
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        "a",
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            "a",
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundElem["a", _NoAttrs, *Cs] where (
         Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
     ):
-        return BoundElem["a", Tuple[], *Cs](Tuple[](), Tuple[*Cs](*children^))
+        return BoundElem["a", _NoAttrs, *Cs](_NoAttrs(), Tuple[*Cs](*children^))
 
+    @inline(.always)
     def __call__[
+        href_o: ImmOrigin = ImmStaticOrigin,
+        target_o: ImmOrigin = ImmStaticOrigin,
+        rel_o: ImmOrigin = ImmStaticOrigin,
+        download_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        href: StringSpan[href_o] = StaticString(""),
+        target: StringSpan[target_o] = StaticString(""),
+        rel: StringSpan[rel_o] = StaticString(""),
+        download: StringSpan[download_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "a",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            _AnchorAttrs[
+                origin_of(
+                    href_o._mlir_origin,
+                    target_o._mlir_origin,
+                    rel_o._mlir_origin,
+                    download_o._mlir_origin,
+                )
+            ],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            href_o._mlir_origin,
+            target_o._mlir_origin,
+            rel_o._mlir_origin,
+            download_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _AnchorAttrs[US].make(href, target, rel, download)
+        return OpenTag["a", AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]]](
+            AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]](g^, sp^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        href_o: ImmOrigin = ImmStaticOrigin,
+        target_o: ImmOrigin = ImmStaticOrigin,
+        rel_o: ImmOrigin = ImmStaticOrigin,
+        download_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        href: StringSpan[href_o] = StaticString(""),
+        target: StringSpan[target_o] = StaticString(""),
+        rel: StringSpan[rel_o] = StaticString(""),
+        download: StringSpan[download_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "a",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _AnchorAttrs[
+                    origin_of(
+                        href_o._mlir_origin,
+                        target_o._mlir_origin,
+                        rel_o._mlir_origin,
+                        download_o._mlir_origin,
+                    )
+                ],
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            href_o._mlir_origin,
+            target_o._mlir_origin,
+            rel_o._mlir_origin,
+            download_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _AnchorAttrs[US].make(href, target, rel, download)
+        return OpenTag[
+            "a", AttrMerge[AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        href_o: ImmOrigin = ImmStaticOrigin,
+        target_o: ImmOrigin = ImmStaticOrigin,
+        rel_o: ImmOrigin = ImmStaticOrigin,
+        download_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        href: StringSpan[href_o] = StaticString(""),
+        target: StringSpan[target_o] = StaticString(""),
+        rel: StringSpan[rel_o] = StaticString(""),
+        download: StringSpan[download_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "a",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _AnchorAttrs[
+                    origin_of(
+                        href_o._mlir_origin,
+                        target_o._mlir_origin,
+                        rel_o._mlir_origin,
+                        download_o._mlir_origin,
+                    )
+                ],
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            href_o._mlir_origin,
+            target_o._mlir_origin,
+            rel_o._mlir_origin,
+            download_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _AnchorAttrs[US].make(href, target, rel, download)
+        return OpenTag[
+            "a",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         href_o: ImmOrigin = ImmStaticOrigin,
         target_o: ImmOrigin = ImmStaticOrigin,
         rel_o: ImmOrigin = ImmStaticOrigin,
@@ -1552,6 +4266,9 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         href: StringSpan[href_o] = StaticString(""),
         target: StringSpan[target_o] = StaticString(""),
@@ -1579,82 +4296,126 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         hidden: Bool = False,
     ) -> OpenTag[
         "a",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _AnchorAttrs[
+                        origin_of(
+                            href_o._mlir_origin,
+                            target_o._mlir_origin,
+                            rel_o._mlir_origin,
+                            download_o._mlir_origin,
+                        )
+                    ],
+                ],
+                AttrMerge[A0, A1],
             ],
-            _AnchorAttrs[href_o, target_o, rel_o, download_o],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _AnchorAttrs[href_o, target_o, rel_o, download_o]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = S(href, target, rel, download)
-        return OpenTag["a", Tuple[G, S, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        comptime US = origin_of(
+            href_o._mlir_origin,
+            target_o._mlir_origin,
+            rel_o._mlir_origin,
+            download_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _AnchorAttrs[US].make(href, target, rel, download)
+        return OpenTag[
+            "a",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
@@ -1665,22 +4426,770 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<form>"]()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</form>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundElem["form", Tuple[], *Cs] where (
-        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
-    ):
-        return BoundElem["form", Tuple[], *Cs](
-            Tuple[](), Tuple[*Cs](*children^)
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundElemNode["form", _NoAttrs, _Children1[C0]]:
+        return BoundElemNode["form", _NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
         )
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundElemNode[
+        "form", _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode["form", _NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        "form", _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode["form", _NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundElemNode[
+        "form", _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundElemNode["form", _NoAttrs, _Children4[C0, C1, C2, C3]](
+            _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode["form", _NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundElemNode["form", _NoAttrs, _Children5[C0, C1, C2, C3, C4]](
+            _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode["form", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundElemNode[
+            "form", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode[
+        "form", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundElemNode[
+            "form", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        "form", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            "form", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        "form", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            "form", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        "form", _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundElemNode[
+            "form",
+            _NoAttrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        "form",
+        _NoAttrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundElemNode[
+            "form",
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        "form",
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            "form",
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundElem["form", _NoAttrs, *Cs] where (
+        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
+    ):
+        return BoundElem["form", _NoAttrs, *Cs](
+            _NoAttrs(), Tuple[*Cs](*children^)
+        )
+
+    @inline(.always)
     def __call__[
+        action_o: ImmOrigin = ImmStaticOrigin,
+        method_o: ImmOrigin = ImmStaticOrigin,
+        enctype_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        action: StringSpan[action_o] = StaticString(""),
+        method: StringSpan[method_o] = StaticString(""),
+        enctype: StringSpan[enctype_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        novalidate: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "form",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            _FormAttrs[
+                origin_of(
+                    action_o._mlir_origin,
+                    method_o._mlir_origin,
+                    enctype_o._mlir_origin,
+                )
+            ],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            action_o._mlir_origin, method_o._mlir_origin, enctype_o._mlir_origin
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _FormAttrs[US].make(action, method, enctype, novalidate)
+        return OpenTag["form", AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]]](
+            AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]](g^, sp^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        action_o: ImmOrigin = ImmStaticOrigin,
+        method_o: ImmOrigin = ImmStaticOrigin,
+        enctype_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        action: StringSpan[action_o] = StaticString(""),
+        method: StringSpan[method_o] = StaticString(""),
+        enctype: StringSpan[enctype_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        novalidate: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "form",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _FormAttrs[
+                    origin_of(
+                        action_o._mlir_origin,
+                        method_o._mlir_origin,
+                        enctype_o._mlir_origin,
+                    )
+                ],
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            action_o._mlir_origin, method_o._mlir_origin, enctype_o._mlir_origin
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _FormAttrs[US].make(action, method, enctype, novalidate)
+        return OpenTag[
+            "form", AttrMerge[AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        action_o: ImmOrigin = ImmStaticOrigin,
+        method_o: ImmOrigin = ImmStaticOrigin,
+        enctype_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        action: StringSpan[action_o] = StaticString(""),
+        method: StringSpan[method_o] = StaticString(""),
+        enctype: StringSpan[enctype_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        novalidate: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "form",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _FormAttrs[
+                    origin_of(
+                        action_o._mlir_origin,
+                        method_o._mlir_origin,
+                        enctype_o._mlir_origin,
+                    )
+                ],
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            action_o._mlir_origin, method_o._mlir_origin, enctype_o._mlir_origin
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _FormAttrs[US].make(action, method, enctype, novalidate)
+        return OpenTag[
+            "form",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         action_o: ImmOrigin = ImmStaticOrigin,
         method_o: ImmOrigin = ImmStaticOrigin,
         enctype_o: ImmOrigin = ImmStaticOrigin,
@@ -1707,11 +5216,13 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         action: StringSpan[action_o] = StaticString(""),
         method: StringSpan[method_o] = StaticString(""),
         enctype: StringSpan[enctype_o] = StaticString(""),
-        novalidate: Bool = False,
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
         style: StringSpan[style_o] = StaticString(""),
@@ -1731,111 +5242,877 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
         aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
         aria_live: StringSpan[aria_live_o] = StaticString(""),
+        novalidate: Bool = False,
         hidden: Bool = False,
     ) -> OpenTag[
         "form",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _FormAttrs[
+                        origin_of(
+                            action_o._mlir_origin,
+                            method_o._mlir_origin,
+                            enctype_o._mlir_origin,
+                        )
+                    ],
+                ],
+                AttrMerge[A0, A1],
             ],
-            _FormAttrs[action_o, method_o, enctype_o],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _FormAttrs[action_o, method_o, enctype_o]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = S(action, method, enctype, novalidate)
-        return OpenTag["form", Tuple[G, S, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        comptime US = origin_of(
+            action_o._mlir_origin, method_o._mlir_origin, enctype_o._mlir_origin
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _FormAttrs[US].make(action, method, enctype, novalidate)
+        return OpenTag[
+            "form",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
 struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
-    """Typed `<button>` tag with `type=`, `name=`, `value=`, `disabled=`, URL-sanitized `formaction=`.
+    """Typed `<button>` tag with `type=`, `disabled=`, URL-sanitized `formaction=`.
     """
 
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<button>"]()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</button>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundElem["button", Tuple[], *Cs] where (
-        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
-    ):
-        return BoundElem["button", Tuple[], *Cs](
-            Tuple[](), Tuple[*Cs](*children^)
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundElemNode["button", _NoAttrs, _Children1[C0]]:
+        return BoundElemNode["button", _NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
         )
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundElemNode[
+        "button", _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode["button", _NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        "button", _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode["button", _NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundElemNode[
+        "button", _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundElemNode["button", _NoAttrs, _Children4[C0, C1, C2, C3]](
+            _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode["button", _NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundElemNode[
+            "button", _NoAttrs, _Children5[C0, C1, C2, C3, C4]
+        ](_NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode["button", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundElemNode[
+            "button", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode[
+        "button", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundElemNode[
+            "button", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        "button", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            "button", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        "button", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            "button", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        "button", _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundElemNode[
+            "button",
+            _NoAttrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        "button",
+        _NoAttrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundElemNode[
+            "button",
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        "button",
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            "button",
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundElem["button", _NoAttrs, *Cs] where (
+        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
+    ):
+        return BoundElem["button", _NoAttrs, *Cs](
+            _NoAttrs(), Tuple[*Cs](*children^)
+        )
+
+    @inline(.always)
     def __call__[
+        type_o: ImmOrigin = ImmStaticOrigin,
+        formaction_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        type: StringSpan[type_o] = StaticString(""),
+        formaction: StringSpan[formaction_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        disabled: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "button",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            _ButtonAttrs[
+                origin_of(type_o._mlir_origin, formaction_o._mlir_origin)
+            ],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(type_o._mlir_origin, formaction_o._mlir_origin)
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _ButtonAttrs[US].make(type, formaction, disabled)
+        return OpenTag["button", AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]]](
+            AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]](g^, sp^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        type_o: ImmOrigin = ImmStaticOrigin,
+        formaction_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        type: StringSpan[type_o] = StaticString(""),
+        formaction: StringSpan[formaction_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        disabled: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "button",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _ButtonAttrs[
+                    origin_of(type_o._mlir_origin, formaction_o._mlir_origin)
+                ],
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(type_o._mlir_origin, formaction_o._mlir_origin)
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _ButtonAttrs[US].make(type, formaction, disabled)
+        return OpenTag[
+            "button",
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]], A0],
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        type_o: ImmOrigin = ImmStaticOrigin,
+        formaction_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        type: StringSpan[type_o] = StaticString(""),
+        formaction: StringSpan[formaction_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        disabled: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "button",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _ButtonAttrs[
+                    origin_of(type_o._mlir_origin, formaction_o._mlir_origin)
+                ],
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(type_o._mlir_origin, formaction_o._mlir_origin)
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _ButtonAttrs[US].make(type, formaction, disabled)
+        return OpenTag[
+            "button",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         type_o: ImmOrigin = ImmStaticOrigin,
         formaction_o: ImmOrigin = ImmStaticOrigin,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -1861,11 +6138,11 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         type: StringSpan[type_o] = StaticString(""),
-        name: StringSpan[name_o] = StaticString(""),
-        value: StringSpan[value_o] = StaticString(""),
-        disabled: Bool = False,
         formaction: StringSpan[formaction_o] = StaticString(""),
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
@@ -1876,6 +6153,8 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         tabindex: StringSpan[tabindex_o] = StaticString(""),
         lang: StringSpan[lang_o] = StaticString(""),
         dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
         aria_label: StringSpan[aria_label_o] = StaticString(""),
         aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
         aria_current: StringSpan[aria_current_o] = StaticString(""),
@@ -1884,96 +6163,661 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
         aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
         aria_live: StringSpan[aria_live_o] = StaticString(""),
+        disabled: Bool = False,
         hidden: Bool = False,
     ) -> OpenTag[
         "button",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _ButtonAttrs[
+                        origin_of(
+                            type_o._mlir_origin, formaction_o._mlir_origin
+                        )
+                    ],
+                ],
+                AttrMerge[A0, A1],
             ],
-            _ButtonAttrs[type_o, formaction_o],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _ButtonAttrs[type_o, formaction_o]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = S(type, formaction, disabled)
-        return OpenTag["button", Tuple[G, S, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        comptime US = origin_of(type_o._mlir_origin, formaction_o._mlir_origin)
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _ButtonAttrs[US].make(type, formaction, disabled)
+        return OpenTag[
+            "button",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
 struct InputTag(Copyable, ImplicitlyCopyable, Movable):
-    """Typed void `<input>` tag; intentionally omits `__getitem__` (children are a compile error).
+    """Typed HTML5 void `<input>` tag; children are unrepresentable at compile time.
     """
 
     def __init__(out self):
         pass
 
+    @inline(.always)
     def __call__[
+        type_o: ImmOrigin = ImmStaticOrigin,
+        placeholder_o: ImmOrigin = ImmStaticOrigin,
+        autocomplete_o: ImmOrigin = ImmStaticOrigin,
+        min_o: ImmOrigin = ImmStaticOrigin,
+        max_o: ImmOrigin = ImmStaticOrigin,
+        step_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        type: StringSpan[type_o] = StaticString(""),
+        placeholder: StringSpan[placeholder_o] = StaticString(""),
+        autocomplete: StringSpan[autocomplete_o] = StaticString(""),
+        min: StringSpan[min_o] = StaticString(""),
+        max: StringSpan[max_o] = StaticString(""),
+        step: StringSpan[step_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        required: Bool = False,
+        disabled: Bool = False,
+        checked: Bool = False,
+        readonly: Bool = False,
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "input",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            _InputAttrs[
+                origin_of(
+                    type_o._mlir_origin,
+                    placeholder_o._mlir_origin,
+                    autocomplete_o._mlir_origin,
+                    min_o._mlir_origin,
+                    max_o._mlir_origin,
+                    step_o._mlir_origin,
+                )
+            ],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            type_o._mlir_origin,
+            placeholder_o._mlir_origin,
+            autocomplete_o._mlir_origin,
+            min_o._mlir_origin,
+            max_o._mlir_origin,
+            step_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _InputAttrs[US].make(
+            type,
+            placeholder,
+            autocomplete,
+            min,
+            max,
+            step,
+            required,
+            disabled,
+            checked,
+            readonly,
+        )
+        return BoundVoidElem[
+            "input", AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]]
+        ](AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]](g^, sp^))
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        type_o: ImmOrigin = ImmStaticOrigin,
+        placeholder_o: ImmOrigin = ImmStaticOrigin,
+        autocomplete_o: ImmOrigin = ImmStaticOrigin,
+        min_o: ImmOrigin = ImmStaticOrigin,
+        max_o: ImmOrigin = ImmStaticOrigin,
+        step_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        type: StringSpan[type_o] = StaticString(""),
+        placeholder: StringSpan[placeholder_o] = StaticString(""),
+        autocomplete: StringSpan[autocomplete_o] = StaticString(""),
+        min: StringSpan[min_o] = StaticString(""),
+        max: StringSpan[max_o] = StaticString(""),
+        step: StringSpan[step_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        required: Bool = False,
+        disabled: Bool = False,
+        checked: Bool = False,
+        readonly: Bool = False,
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "input",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _InputAttrs[
+                    origin_of(
+                        type_o._mlir_origin,
+                        placeholder_o._mlir_origin,
+                        autocomplete_o._mlir_origin,
+                        min_o._mlir_origin,
+                        max_o._mlir_origin,
+                        step_o._mlir_origin,
+                    )
+                ],
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            type_o._mlir_origin,
+            placeholder_o._mlir_origin,
+            autocomplete_o._mlir_origin,
+            min_o._mlir_origin,
+            max_o._mlir_origin,
+            step_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _InputAttrs[US].make(
+            type,
+            placeholder,
+            autocomplete,
+            min,
+            max,
+            step,
+            required,
+            disabled,
+            checked,
+            readonly,
+        )
+        return BoundVoidElem[
+            "input", AttrMerge[AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        type_o: ImmOrigin = ImmStaticOrigin,
+        placeholder_o: ImmOrigin = ImmStaticOrigin,
+        autocomplete_o: ImmOrigin = ImmStaticOrigin,
+        min_o: ImmOrigin = ImmStaticOrigin,
+        max_o: ImmOrigin = ImmStaticOrigin,
+        step_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        type: StringSpan[type_o] = StaticString(""),
+        placeholder: StringSpan[placeholder_o] = StaticString(""),
+        autocomplete: StringSpan[autocomplete_o] = StaticString(""),
+        min: StringSpan[min_o] = StaticString(""),
+        max: StringSpan[max_o] = StaticString(""),
+        step: StringSpan[step_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        required: Bool = False,
+        disabled: Bool = False,
+        checked: Bool = False,
+        readonly: Bool = False,
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "input",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _InputAttrs[
+                    origin_of(
+                        type_o._mlir_origin,
+                        placeholder_o._mlir_origin,
+                        autocomplete_o._mlir_origin,
+                        min_o._mlir_origin,
+                        max_o._mlir_origin,
+                        step_o._mlir_origin,
+                    )
+                ],
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            type_o._mlir_origin,
+            placeholder_o._mlir_origin,
+            autocomplete_o._mlir_origin,
+            min_o._mlir_origin,
+            max_o._mlir_origin,
+            step_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _InputAttrs[US].make(
+            type,
+            placeholder,
+            autocomplete,
+            min,
+            max,
+            step,
+            required,
+            disabled,
+            checked,
+            readonly,
+        )
+        return BoundVoidElem[
+            "input",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         type_o: ImmOrigin = ImmStaticOrigin,
         placeholder_o: ImmOrigin = ImmStaticOrigin,
         autocomplete_o: ImmOrigin = ImmStaticOrigin,
@@ -2003,19 +6847,16 @@ struct InputTag(Copyable, ImplicitlyCopyable, Movable):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         type: StringSpan[type_o] = StaticString(""),
-        name: StringSpan[name_o] = StaticString(""),
-        value: StringSpan[value_o] = StaticString(""),
         placeholder: StringSpan[placeholder_o] = StaticString(""),
         autocomplete: StringSpan[autocomplete_o] = StaticString(""),
         min: StringSpan[min_o] = StaticString(""),
         max: StringSpan[max_o] = StaticString(""),
         step: StringSpan[step_o] = StaticString(""),
-        required: Bool = False,
-        disabled: Bool = False,
-        checked: Bool = False,
-        readonly: Bool = False,
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
         style: StringSpan[style_o] = StaticString(""),
@@ -2025,6 +6866,8 @@ struct InputTag(Copyable, ImplicitlyCopyable, Movable):
         tabindex: StringSpan[tabindex_o] = StaticString(""),
         lang: StringSpan[lang_o] = StaticString(""),
         dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
         aria_label: StringSpan[aria_label_o] = StaticString(""),
         aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
         aria_current: StringSpan[aria_current_o] = StaticString(""),
@@ -2033,97 +6876,109 @@ struct InputTag(Copyable, ImplicitlyCopyable, Movable):
         aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
         aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
         aria_live: StringSpan[aria_live_o] = StaticString(""),
+        required: Bool = False,
+        disabled: Bool = False,
+        checked: Bool = False,
+        readonly: Bool = False,
         hidden: Bool = False,
-    ) -> VoidElement[
+    ) -> BoundVoidElem[
         "input",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _InputAttrs[
+                        origin_of(
+                            type_o._mlir_origin,
+                            placeholder_o._mlir_origin,
+                            autocomplete_o._mlir_origin,
+                            min_o._mlir_origin,
+                            max_o._mlir_origin,
+                            step_o._mlir_origin,
+                        )
+                    ],
+                ],
+                AttrMerge[A0, A1],
             ],
-            _InputAttrs[
-                type_o,
-                placeholder_o,
-                autocomplete_o,
-                min_o,
-                max_o,
-                step_o,
-            ],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _InputAttrs[
-            type_o,
-            placeholder_o,
-            autocomplete_o,
-            min_o,
-            max_o,
-            step_o,
-        ]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = S(
+        comptime US = origin_of(
+            type_o._mlir_origin,
+            placeholder_o._mlir_origin,
+            autocomplete_o._mlir_origin,
+            min_o._mlir_origin,
+            max_o._mlir_origin,
+            step_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _InputAttrs[US].make(
             type,
             placeholder,
             autocomplete,
@@ -2135,8 +6990,34 @@ struct InputTag(Copyable, ImplicitlyCopyable, Movable):
             checked,
             readonly,
         )
-        return VoidElement["input", Tuple[G, S, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        return BoundVoidElem[
+            "input",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
@@ -2147,7 +7028,465 @@ struct TextAreaTag(Copyable, ImplicitlyCopyable, Movable):
     def __init__(out self):
         pass
 
+    @inline(.always)
     def __call__[
+        val_o: ImmOrigin = ImmStaticOrigin,
+        rows_o: ImmOrigin = ImmStaticOrigin,
+        cols_o: ImmOrigin = ImmStaticOrigin,
+        placeholder_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        value: StringSpan[val_o],
+        *,
+        rows: StringSpan[rows_o] = StaticString(""),
+        cols: StringSpan[cols_o] = StaticString(""),
+        placeholder: StringSpan[placeholder_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        required: Bool = False,
+        disabled: Bool = False,
+        readonly: Bool = False,
+        hidden: Bool = False,
+    ) -> BoundTextArea[
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                    ImmStaticOrigin._mlir_origin,
+                )
+            ],
+            _TextAreaAttrs[
+                origin_of(
+                    rows_o._mlir_origin,
+                    cols_o._mlir_origin,
+                    placeholder_o._mlir_origin,
+                )
+            ],
+        ],
+        val_o,
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+            ImmStaticOrigin._mlir_origin,
+        )
+        comptime US = origin_of(
+            rows_o._mlir_origin, cols_o._mlir_origin, placeholder_o._mlir_origin
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _TextAreaAttrs[US].make(
+            rows, cols, placeholder, required, disabled, readonly
+        )
+        return BoundTextArea[
+            AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]], val_o
+        ](AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]](g^, sp^), value)
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        val_o: ImmOrigin = ImmStaticOrigin,
+        rows_o: ImmOrigin = ImmStaticOrigin,
+        cols_o: ImmOrigin = ImmStaticOrigin,
+        placeholder_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        value: StringSpan[val_o],
+        var a0: A0,
+        *,
+        rows: StringSpan[rows_o] = StaticString(""),
+        cols: StringSpan[cols_o] = StaticString(""),
+        placeholder: StringSpan[placeholder_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        required: Bool = False,
+        disabled: Bool = False,
+        readonly: Bool = False,
+        hidden: Bool = False,
+    ) -> BoundTextArea[
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                        ImmStaticOrigin._mlir_origin,
+                    )
+                ],
+                _TextAreaAttrs[
+                    origin_of(
+                        rows_o._mlir_origin,
+                        cols_o._mlir_origin,
+                        placeholder_o._mlir_origin,
+                    )
+                ],
+            ],
+            A0,
+        ],
+        val_o,
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+            ImmStaticOrigin._mlir_origin,
+        )
+        comptime US = origin_of(
+            rows_o._mlir_origin, cols_o._mlir_origin, placeholder_o._mlir_origin
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _TextAreaAttrs[US].make(
+            rows, cols, placeholder, required, disabled, readonly
+        )
+        return BoundTextArea[
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]], A0],
+            val_o,
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]](g^, sp^), a0^
+            ),
+            value,
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        val_o: ImmOrigin = ImmStaticOrigin,
+        rows_o: ImmOrigin = ImmStaticOrigin,
+        cols_o: ImmOrigin = ImmStaticOrigin,
+        placeholder_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        value: StringSpan[val_o],
+        var a0: A0,
+        var a1: A1,
+        *,
+        rows: StringSpan[rows_o] = StaticString(""),
+        cols: StringSpan[cols_o] = StaticString(""),
+        placeholder: StringSpan[placeholder_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        required: Bool = False,
+        disabled: Bool = False,
+        readonly: Bool = False,
+        hidden: Bool = False,
+    ) -> BoundTextArea[
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                        ImmStaticOrigin._mlir_origin,
+                    )
+                ],
+                _TextAreaAttrs[
+                    origin_of(
+                        rows_o._mlir_origin,
+                        cols_o._mlir_origin,
+                        placeholder_o._mlir_origin,
+                    )
+                ],
+            ],
+            AttrMerge[A0, A1],
+        ],
+        val_o,
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+            ImmStaticOrigin._mlir_origin,
+        )
+        comptime US = origin_of(
+            rows_o._mlir_origin, cols_o._mlir_origin, placeholder_o._mlir_origin
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _TextAreaAttrs[US].make(
+            rows, cols, placeholder, required, disabled, readonly
+        )
+        return BoundTextArea[
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]],
+                AttrMerge[A0, A1],
+            ],
+            val_o,
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]],
+                AttrMerge[A0, A1],
+            ](
+                AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            ),
+            value,
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         val_o: ImmOrigin = ImmStaticOrigin,
         rows_o: ImmOrigin = ImmStaticOrigin,
         cols_o: ImmOrigin = ImmStaticOrigin,
@@ -2175,7 +7514,13 @@ struct TextAreaTag(Copyable, ImplicitlyCopyable, Movable):
     ](
         self,
         value: StringSpan[val_o],
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
+        rows: StringSpan[rows_o] = StaticString(""),
+        cols: StringSpan[cols_o] = StaticString(""),
+        placeholder: StringSpan[placeholder_o] = StaticString(""),
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
         style: StringSpan[style_o] = StaticString(""),
@@ -2186,9 +7531,6 @@ struct TextAreaTag(Copyable, ImplicitlyCopyable, Movable):
         lang: StringSpan[lang_o] = StaticString(""),
         dir: StringSpan[dir_o] = StaticString(""),
         name: StringSpan[name_o] = StaticString(""),
-        rows: StringSpan[rows_o] = StaticString(""),
-        cols: StringSpan[cols_o] = StaticString(""),
-        placeholder: StringSpan[placeholder_o] = StaticString(""),
         aria_label: StringSpan[aria_label_o] = StaticString(""),
         aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
         aria_current: StringSpan[aria_current_o] = StaticString(""),
@@ -2201,84 +7543,126 @@ struct TextAreaTag(Copyable, ImplicitlyCopyable, Movable):
         disabled: Bool = False,
         readonly: Bool = False,
         hidden: Bool = False,
-    ) -> TextAreaElement[
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                ImmStaticOrigin,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+    ) -> BoundTextArea[
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                            ImmStaticOrigin._mlir_origin,
+                        )
+                    ],
+                    _TextAreaAttrs[
+                        origin_of(
+                            rows_o._mlir_origin,
+                            cols_o._mlir_origin,
+                            placeholder_o._mlir_origin,
+                        )
+                    ],
+                ],
+                AttrMerge[A0, A1],
             ],
-            _TextAreaAttrs[rows_o, cols_o, placeholder_o],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
         val_o,
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            ImmStaticOrigin,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _TextAreaAttrs[rows_o, cols_o, placeholder_o]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            StaticString(""),
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+            ImmStaticOrigin._mlir_origin,
         )
-        var sp = S(rows, cols, placeholder, required, disabled, readonly)
-        return TextAreaElement[Tuple[G, S, _AttrPack[*As]], val_o](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^))), value
+        comptime US = origin_of(
+            rows_o._mlir_origin, cols_o._mlir_origin, placeholder_o._mlir_origin
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _TextAreaAttrs[US].make(
+            rows, cols, placeholder, required, disabled, readonly
+        )
+        return BoundTextArea[
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+            val_o,
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            ),
+            value,
         )
 
 
@@ -2288,23 +7672,328 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<label>"]()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</label>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundElem["label", Tuple[], *Cs] where (
-        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
-    ):
-        return BoundElem["label", Tuple[], *Cs](
-            Tuple[](), Tuple[*Cs](*children^)
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundElemNode["label", _NoAttrs, _Children1[C0]]:
+        return BoundElemNode["label", _NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
         )
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundElemNode[
+        "label", _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode["label", _NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        "label", _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode["label", _NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundElemNode[
+        "label", _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundElemNode["label", _NoAttrs, _Children4[C0, C1, C2, C3]](
+            _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode["label", _NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundElemNode["label", _NoAttrs, _Children5[C0, C1, C2, C3, C4]](
+            _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode["label", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundElemNode[
+            "label", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode[
+        "label", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundElemNode[
+            "label", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        "label", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            "label", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        "label", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            "label", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        "label", _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundElemNode[
+            "label",
+            _NoAttrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        "label",
+        _NoAttrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundElemNode[
+            "label",
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        "label",
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            "label",
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundElem["label", _NoAttrs, *Cs] where (
+        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
+    ):
+        return BoundElem["label", _NoAttrs, *Cs](
+            _NoAttrs(), Tuple[*Cs](*children^)
+        )
+
+    @inline(.always)
     def __call__[
-        for_o: ImmOrigin = ImmStaticOrigin,
+        for__o: ImmOrigin = ImmStaticOrigin,
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
         style_o: ImmOrigin = ImmStaticOrigin,
@@ -2325,11 +8014,10 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
         aria_live_o: ImmOrigin = ImmStaticOrigin,
         //,
-        *As: AnyType,
     ](
         self,
-        var *extra: *As,
-        for_: StringSpan[for_o] = StaticString(""),
+        *,
+        for_: StringSpan[for__o] = StaticString(""),
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
         style: StringSpan[style_o] = StaticString(""),
@@ -2352,108 +8040,1256 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         hidden: Bool = False,
     ) -> OpenTag[
         "label",
-        Tuple[
+        AttrMerge[
             _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
             ],
-            _LabelAttrs[for_o],
-            _AttrPack[*As],
+            _LabelAttrs[for__o],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = for__o
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _LabelAttrs[US](for_)
+        return OpenTag["label", AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]]](
+            AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]](g^, sp^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        for__o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        for_: StringSpan[for__o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "label",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _LabelAttrs[for__o],
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = for__o
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _LabelAttrs[US](for_)
+        return OpenTag[
+            "label", AttrMerge[AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        for__o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        for_: StringSpan[for__o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "label",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _LabelAttrs[for__o],
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = for__o
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _LabelAttrs[US](for_)
+        return OpenTag[
+            "label",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
+        for__o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+        *As: AnyType,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
+        var *extra: *As,
+        for_: StringSpan[for__o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "label",
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _LabelAttrs[for__o],
+                ],
+                AttrMerge[A0, A1],
+            ],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _LabelAttrs[for_o]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = S(for_)
-        return OpenTag["label", Tuple[G, S, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        comptime US = for__o
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _LabelAttrs[US](for_)
+        return OpenTag[
+            "label",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
 struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
-    """Typed `<select>` tag with `name=`, `disabled=`, `required=`, `multiple=`.
-    """
+    """Typed `<select>` tag with `disabled=`, `required=`, `multiple=`."""
 
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<select>"]()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</select>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundElem["select", Tuple[], *Cs] where (
-        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
-    ):
-        return BoundElem["select", Tuple[], *Cs](
-            Tuple[](), Tuple[*Cs](*children^)
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundElemNode["select", _NoAttrs, _Children1[C0]]:
+        return BoundElemNode["select", _NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
         )
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundElemNode[
+        "select", _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode["select", _NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        "select", _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode["select", _NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundElemNode[
+        "select", _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundElemNode["select", _NoAttrs, _Children4[C0, C1, C2, C3]](
+            _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode["select", _NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundElemNode[
+            "select", _NoAttrs, _Children5[C0, C1, C2, C3, C4]
+        ](_NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode["select", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundElemNode[
+            "select", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode[
+        "select", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundElemNode[
+            "select", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        "select", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            "select", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        "select", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            "select", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        "select", _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundElemNode[
+            "select",
+            _NoAttrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        "select",
+        _NoAttrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundElemNode[
+            "select",
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        "select",
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            "select",
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundElem["select", _NoAttrs, *Cs] where (
+        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
+    ):
+        return BoundElem["select", _NoAttrs, *Cs](
+            _NoAttrs(), Tuple[*Cs](*children^)
+        )
+
+    @inline(.always)
     def __call__[
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        disabled: Bool = False,
+        required: Bool = False,
+        multiple: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "select",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            _SelectAttrs,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _SelectAttrs(disabled, required, multiple)
+        return OpenTag["select", AttrMerge[_GlobalAttrs[UG], _SelectAttrs]](
+            AttrMerge[_GlobalAttrs[UG], _SelectAttrs](g^, sp^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        disabled: Bool = False,
+        required: Bool = False,
+        multiple: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "select",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _SelectAttrs,
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _SelectAttrs(disabled, required, multiple)
+        return OpenTag[
+            "select", AttrMerge[AttrMerge[_GlobalAttrs[UG], _SelectAttrs], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _SelectAttrs], A0](
+                AttrMerge[_GlobalAttrs[UG], _SelectAttrs](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        disabled: Bool = False,
+        required: Bool = False,
+        multiple: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "select",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _SelectAttrs,
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _SelectAttrs(disabled, required, multiple)
+        return OpenTag[
+            "select",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _SelectAttrs], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _SelectAttrs], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _SelectAttrs](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
         style_o: ImmOrigin = ImmStaticOrigin,
@@ -2477,11 +9313,10 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
-        name: StringSpan[name_o] = StaticString(""),
-        disabled: Bool = False,
-        required: Bool = False,
-        multiple: Bool = False,
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
         style: StringSpan[style_o] = StaticString(""),
@@ -2491,6 +9326,7 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         tabindex: StringSpan[tabindex_o] = StaticString(""),
         lang: StringSpan[lang_o] = StaticString(""),
         dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
         value: StringSpan[value_o] = StaticString(""),
         aria_label: StringSpan[aria_label_o] = StaticString(""),
         aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
@@ -2500,109 +9336,847 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
         aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
         aria_live: StringSpan[aria_live_o] = StaticString(""),
+        disabled: Bool = False,
+        required: Bool = False,
+        multiple: Bool = False,
         hidden: Bool = False,
     ) -> OpenTag[
         "select",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _SelectAttrs,
+                ],
+                AttrMerge[A0, A1],
             ],
-            _SelectAttrs,
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
         )
         var sp = _SelectAttrs(disabled, required, multiple)
-        return OpenTag["select", Tuple[G, _SelectAttrs, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        return OpenTag[
+            "select",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _SelectAttrs], AttrMerge[A0, A1]
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _SelectAttrs], AttrMerge[A0, A1]
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _SelectAttrs], AttrMerge[A0, A1]
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _SelectAttrs](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
 struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
-    """Typed `<option>` tag with `value=`, `selected=`, `disabled=`."""
+    """Typed `<option>` tag with `selected=`, `disabled=`."""
 
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<option>"]()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</option>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundElem["option", Tuple[], *Cs] where (
-        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
-    ):
-        return BoundElem["option", Tuple[], *Cs](
-            Tuple[](), Tuple[*Cs](*children^)
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundElemNode["option", _NoAttrs, _Children1[C0]]:
+        return BoundElemNode["option", _NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
         )
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundElemNode[
+        "option", _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode["option", _NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        "option", _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode["option", _NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundElemNode[
+        "option", _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundElemNode["option", _NoAttrs, _Children4[C0, C1, C2, C3]](
+            _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode["option", _NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundElemNode[
+            "option", _NoAttrs, _Children5[C0, C1, C2, C3, C4]
+        ](_NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode["option", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundElemNode[
+            "option", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode[
+        "option", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundElemNode[
+            "option", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        "option", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            "option", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        "option", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            "option", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        "option", _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundElemNode[
+            "option",
+            _NoAttrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        "option",
+        _NoAttrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundElemNode[
+            "option",
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        "option",
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            "option",
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundElem["option", _NoAttrs, *Cs] where (
+        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
+    ):
+        return BoundElem["option", _NoAttrs, *Cs](
+            _NoAttrs(), Tuple[*Cs](*children^)
+        )
+
+    @inline(.always)
     def __call__[
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        selected: Bool = False,
+        disabled: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "option",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            _OptionAttrs,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _OptionAttrs(selected, disabled)
+        return OpenTag["option", AttrMerge[_GlobalAttrs[UG], _OptionAttrs]](
+            AttrMerge[_GlobalAttrs[UG], _OptionAttrs](g^, sp^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        selected: Bool = False,
+        disabled: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "option",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _OptionAttrs,
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _OptionAttrs(selected, disabled)
+        return OpenTag[
+            "option", AttrMerge[AttrMerge[_GlobalAttrs[UG], _OptionAttrs], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _OptionAttrs], A0](
+                AttrMerge[_GlobalAttrs[UG], _OptionAttrs](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        selected: Bool = False,
+        disabled: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "option",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _OptionAttrs,
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _OptionAttrs(selected, disabled)
+        return OpenTag[
+            "option",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _OptionAttrs], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _OptionAttrs], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _OptionAttrs](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
         style_o: ImmOrigin = ImmStaticOrigin,
@@ -2626,10 +10200,10 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
-        value: StringSpan[value_o] = StaticString(""),
-        selected: Bool = False,
-        disabled: Bool = False,
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
         style: StringSpan[style_o] = StaticString(""),
@@ -2640,6 +10214,179 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         lang: StringSpan[lang_o] = StaticString(""),
         dir: StringSpan[dir_o] = StaticString(""),
         name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        selected: Bool = False,
+        disabled: Bool = False,
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "option",
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _OptionAttrs,
+                ],
+                AttrMerge[A0, A1],
+            ],
+            AttrMerge[A2, _AttrPack[*As]],
+        ],
+    ] where (
+        As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
+    ):
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _OptionAttrs(selected, disabled)
+        return OpenTag[
+            "option",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _OptionAttrs], AttrMerge[A0, A1]
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _OptionAttrs], AttrMerge[A0, A1]
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _OptionAttrs], AttrMerge[A0, A1]
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _OptionAttrs](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
+        )
+
+
+struct LinkTag(Copyable, ImplicitlyCopyable, Movable):
+    """Typed HTML5 void `<link>` tag with URL-sanitized `href=`."""
+
+    def __init__(out self):
+        pass
+
+    @inline(.always)
+    def __call__[
+        rel_o: ImmOrigin = ImmStaticOrigin,
+        href_o: ImmOrigin = ImmStaticOrigin,
+        as__o: ImmOrigin = ImmStaticOrigin,
+        type_o: ImmOrigin = ImmStaticOrigin,
+        crossorigin_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        rel: StringSpan[rel_o] = StaticString(""),
+        href: StringSpan[href_o] = StaticString(""),
+        as_: StringSpan[as__o] = StaticString(""),
+        type: StringSpan[type_o] = StaticString(""),
+        crossorigin: StringSpan[crossorigin_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
         aria_label: StringSpan[aria_label_o] = StaticString(""),
         aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
         aria_current: StringSpan[aria_current_o] = StaticString(""),
@@ -2649,97 +10396,426 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
         aria_live: StringSpan[aria_live_o] = StaticString(""),
         hidden: Bool = False,
-    ) -> OpenTag[
-        "option",
-        Tuple[
+    ) -> BoundVoidElem[
+        "link",
+        AttrMerge[
             _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
             ],
-            _OptionAttrs,
-            _AttrPack[*As],
+            _LinkAttrs[
+                origin_of(
+                    rel_o._mlir_origin,
+                    href_o._mlir_origin,
+                    as__o._mlir_origin,
+                    type_o._mlir_origin,
+                    crossorigin_o._mlir_origin,
+                )
+            ],
         ],
-    ] where (
-        As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
-    ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = _OptionAttrs(selected, disabled)
-        return OpenTag["option", Tuple[G, _OptionAttrs, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        comptime US = origin_of(
+            rel_o._mlir_origin,
+            href_o._mlir_origin,
+            as__o._mlir_origin,
+            type_o._mlir_origin,
+            crossorigin_o._mlir_origin,
         )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _LinkAttrs[US].make(rel, href, as_, type, crossorigin)
+        return BoundVoidElem[
+            "link", AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]]
+        ](AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]](g^, sp^))
 
-
-struct LinkTag(Copyable, ImplicitlyCopyable, Movable):
-    """Typed void `<link>` tag with URL-sanitized `href=`; omits `__getitem__`.
-    """
-
-    def __init__(out self):
-        pass
-
+    @inline(.always)
     def __call__[
+        A0: HtmlAttr,
         rel_o: ImmOrigin = ImmStaticOrigin,
         href_o: ImmOrigin = ImmStaticOrigin,
-        as_o: ImmOrigin = ImmStaticOrigin,
+        as__o: ImmOrigin = ImmStaticOrigin,
+        type_o: ImmOrigin = ImmStaticOrigin,
+        crossorigin_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        rel: StringSpan[rel_o] = StaticString(""),
+        href: StringSpan[href_o] = StaticString(""),
+        as_: StringSpan[as__o] = StaticString(""),
+        type: StringSpan[type_o] = StaticString(""),
+        crossorigin: StringSpan[crossorigin_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "link",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _LinkAttrs[
+                    origin_of(
+                        rel_o._mlir_origin,
+                        href_o._mlir_origin,
+                        as__o._mlir_origin,
+                        type_o._mlir_origin,
+                        crossorigin_o._mlir_origin,
+                    )
+                ],
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            rel_o._mlir_origin,
+            href_o._mlir_origin,
+            as__o._mlir_origin,
+            type_o._mlir_origin,
+            crossorigin_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _LinkAttrs[US].make(rel, href, as_, type, crossorigin)
+        return BoundVoidElem[
+            "link", AttrMerge[AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        rel_o: ImmOrigin = ImmStaticOrigin,
+        href_o: ImmOrigin = ImmStaticOrigin,
+        as__o: ImmOrigin = ImmStaticOrigin,
+        type_o: ImmOrigin = ImmStaticOrigin,
+        crossorigin_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        rel: StringSpan[rel_o] = StaticString(""),
+        href: StringSpan[href_o] = StaticString(""),
+        as_: StringSpan[as__o] = StaticString(""),
+        type: StringSpan[type_o] = StaticString(""),
+        crossorigin: StringSpan[crossorigin_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "link",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _LinkAttrs[
+                    origin_of(
+                        rel_o._mlir_origin,
+                        href_o._mlir_origin,
+                        as__o._mlir_origin,
+                        type_o._mlir_origin,
+                        crossorigin_o._mlir_origin,
+                    )
+                ],
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            rel_o._mlir_origin,
+            href_o._mlir_origin,
+            as__o._mlir_origin,
+            type_o._mlir_origin,
+            crossorigin_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _LinkAttrs[US].make(rel, href, as_, type, crossorigin)
+        return BoundVoidElem[
+            "link",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
+        rel_o: ImmOrigin = ImmStaticOrigin,
+        href_o: ImmOrigin = ImmStaticOrigin,
+        as__o: ImmOrigin = ImmStaticOrigin,
         type_o: ImmOrigin = ImmStaticOrigin,
         crossorigin_o: ImmOrigin = ImmStaticOrigin,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -2765,10 +10841,13 @@ struct LinkTag(Copyable, ImplicitlyCopyable, Movable):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         rel: StringSpan[rel_o] = StaticString(""),
         href: StringSpan[href_o] = StaticString(""),
-        as_: StringSpan[as_o] = StaticString(""),
+        as_: StringSpan[as__o] = StaticString(""),
         type: StringSpan[type_o] = StaticString(""),
         crossorigin: StringSpan[crossorigin_o] = StaticString(""),
         id: StringSpan[id_o] = StaticString(""),
@@ -2791,95 +10870,588 @@ struct LinkTag(Copyable, ImplicitlyCopyable, Movable):
         aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
         aria_live: StringSpan[aria_live_o] = StaticString(""),
         hidden: Bool = False,
-    ) -> VoidElement[
+    ) -> BoundVoidElem[
         "link",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _LinkAttrs[
+                        origin_of(
+                            rel_o._mlir_origin,
+                            href_o._mlir_origin,
+                            as__o._mlir_origin,
+                            type_o._mlir_origin,
+                            crossorigin_o._mlir_origin,
+                        )
+                    ],
+                ],
+                AttrMerge[A0, A1],
             ],
-            _LinkAttrs[rel_o, href_o, as_o, type_o, crossorigin_o],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _LinkAttrs[rel_o, href_o, as_o, type_o, crossorigin_o]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = S(rel, href, as_, type, crossorigin)
-        return VoidElement["link", Tuple[G, S, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        comptime US = origin_of(
+            rel_o._mlir_origin,
+            href_o._mlir_origin,
+            as__o._mlir_origin,
+            type_o._mlir_origin,
+            crossorigin_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _LinkAttrs[US].make(rel, href, as_, type, crossorigin)
+        return BoundVoidElem[
+            "link",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
 struct MetaTag(Copyable, ImplicitlyCopyable, Movable):
-    """Typed void `<meta>` tag (`charset=`, `name=`, `content=`, `property=`); omits `__getitem__`.
+    """Typed HTML5 void `<meta>` tag with `charset=`, `content=`, `property=`.
     """
 
     def __init__(out self):
         pass
 
+    @inline(.always)
     def __call__[
+        charset_o: ImmOrigin = ImmStaticOrigin,
+        content_o: ImmOrigin = ImmStaticOrigin,
+        property_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        charset: StringSpan[charset_o] = StaticString(""),
+        content: StringSpan[content_o] = StaticString(""),
+        property: StringSpan[property_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "meta",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            _MetaAttrs[
+                origin_of(
+                    charset_o._mlir_origin,
+                    content_o._mlir_origin,
+                    property_o._mlir_origin,
+                )
+            ],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            charset_o._mlir_origin,
+            content_o._mlir_origin,
+            property_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _MetaAttrs[US].make(charset, content, property)
+        return BoundVoidElem[
+            "meta", AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]]
+        ](AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]](g^, sp^))
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        charset_o: ImmOrigin = ImmStaticOrigin,
+        content_o: ImmOrigin = ImmStaticOrigin,
+        property_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        charset: StringSpan[charset_o] = StaticString(""),
+        content: StringSpan[content_o] = StaticString(""),
+        property: StringSpan[property_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "meta",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _MetaAttrs[
+                    origin_of(
+                        charset_o._mlir_origin,
+                        content_o._mlir_origin,
+                        property_o._mlir_origin,
+                    )
+                ],
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            charset_o._mlir_origin,
+            content_o._mlir_origin,
+            property_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _MetaAttrs[US].make(charset, content, property)
+        return BoundVoidElem[
+            "meta", AttrMerge[AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        charset_o: ImmOrigin = ImmStaticOrigin,
+        content_o: ImmOrigin = ImmStaticOrigin,
+        property_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        charset: StringSpan[charset_o] = StaticString(""),
+        content: StringSpan[content_o] = StaticString(""),
+        property: StringSpan[property_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "meta",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _MetaAttrs[
+                    origin_of(
+                        charset_o._mlir_origin,
+                        content_o._mlir_origin,
+                        property_o._mlir_origin,
+                    )
+                ],
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            charset_o._mlir_origin,
+            content_o._mlir_origin,
+            property_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _MetaAttrs[US].make(charset, content, property)
+        return BoundVoidElem[
+            "meta",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         charset_o: ImmOrigin = ImmStaticOrigin,
         content_o: ImmOrigin = ImmStaticOrigin,
         property_o: ImmOrigin = ImmStaticOrigin,
@@ -2906,9 +11478,11 @@ struct MetaTag(Copyable, ImplicitlyCopyable, Movable):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         charset: StringSpan[charset_o] = StaticString(""),
-        name: StringSpan[name_o] = StaticString(""),
         content: StringSpan[content_o] = StaticString(""),
         property: StringSpan[property_o] = StaticString(""),
         id: StringSpan[id_o] = StaticString(""),
@@ -2920,6 +11494,7 @@ struct MetaTag(Copyable, ImplicitlyCopyable, Movable):
         tabindex: StringSpan[tabindex_o] = StaticString(""),
         lang: StringSpan[lang_o] = StaticString(""),
         dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
         value: StringSpan[value_o] = StaticString(""),
         aria_label: StringSpan[aria_label_o] = StaticString(""),
         aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
@@ -2930,95 +11505,607 @@ struct MetaTag(Copyable, ImplicitlyCopyable, Movable):
         aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
         aria_live: StringSpan[aria_live_o] = StaticString(""),
         hidden: Bool = False,
-    ) -> VoidElement[
+    ) -> BoundVoidElem[
         "meta",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _MetaAttrs[
+                        origin_of(
+                            charset_o._mlir_origin,
+                            content_o._mlir_origin,
+                            property_o._mlir_origin,
+                        )
+                    ],
+                ],
+                AttrMerge[A0, A1],
             ],
-            _MetaAttrs[charset_o, content_o, property_o],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _MetaAttrs[charset_o, content_o, property_o]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = S(charset, content, property)
-        return VoidElement["meta", Tuple[G, S, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        comptime US = origin_of(
+            charset_o._mlir_origin,
+            content_o._mlir_origin,
+            property_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _MetaAttrs[US].make(charset, content, property)
+        return BoundVoidElem[
+            "meta",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
 struct ImgTag(Copyable, ImplicitlyCopyable, Movable):
-    """Typed void `<img>` tag with URL-sanitized `src=`, `alt=`, `width=`, `height=`, `loading=`; omits `__getitem__`.
-    """
+    """Typed HTML5 void `<img>` tag with URL-sanitized `src=`."""
 
     def __init__(out self):
         pass
 
+    @inline(.always)
     def __call__[
+        src_o: ImmOrigin = ImmStaticOrigin,
+        alt_o: ImmOrigin = ImmStaticOrigin,
+        width_o: ImmOrigin = ImmStaticOrigin,
+        height_o: ImmOrigin = ImmStaticOrigin,
+        loading_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        src: StringSpan[src_o] = StaticString(""),
+        alt: StringSpan[alt_o] = StaticString(""),
+        width: StringSpan[width_o] = StaticString(""),
+        height: StringSpan[height_o] = StaticString(""),
+        loading: StringSpan[loading_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "img",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            _ImgAttrs[
+                origin_of(
+                    src_o._mlir_origin,
+                    alt_o._mlir_origin,
+                    width_o._mlir_origin,
+                    height_o._mlir_origin,
+                    loading_o._mlir_origin,
+                )
+            ],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            src_o._mlir_origin,
+            alt_o._mlir_origin,
+            width_o._mlir_origin,
+            height_o._mlir_origin,
+            loading_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _ImgAttrs[US].make(src, alt, width, height, loading)
+        return BoundVoidElem["img", AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]]](
+            AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]](g^, sp^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        src_o: ImmOrigin = ImmStaticOrigin,
+        alt_o: ImmOrigin = ImmStaticOrigin,
+        width_o: ImmOrigin = ImmStaticOrigin,
+        height_o: ImmOrigin = ImmStaticOrigin,
+        loading_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        src: StringSpan[src_o] = StaticString(""),
+        alt: StringSpan[alt_o] = StaticString(""),
+        width: StringSpan[width_o] = StaticString(""),
+        height: StringSpan[height_o] = StaticString(""),
+        loading: StringSpan[loading_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "img",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _ImgAttrs[
+                    origin_of(
+                        src_o._mlir_origin,
+                        alt_o._mlir_origin,
+                        width_o._mlir_origin,
+                        height_o._mlir_origin,
+                        loading_o._mlir_origin,
+                    )
+                ],
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            src_o._mlir_origin,
+            alt_o._mlir_origin,
+            width_o._mlir_origin,
+            height_o._mlir_origin,
+            loading_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _ImgAttrs[US].make(src, alt, width, height, loading)
+        return BoundVoidElem[
+            "img", AttrMerge[AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        src_o: ImmOrigin = ImmStaticOrigin,
+        alt_o: ImmOrigin = ImmStaticOrigin,
+        width_o: ImmOrigin = ImmStaticOrigin,
+        height_o: ImmOrigin = ImmStaticOrigin,
+        loading_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        src: StringSpan[src_o] = StaticString(""),
+        alt: StringSpan[alt_o] = StaticString(""),
+        width: StringSpan[width_o] = StaticString(""),
+        height: StringSpan[height_o] = StaticString(""),
+        loading: StringSpan[loading_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> BoundVoidElem[
+        "img",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _ImgAttrs[
+                    origin_of(
+                        src_o._mlir_origin,
+                        alt_o._mlir_origin,
+                        width_o._mlir_origin,
+                        height_o._mlir_origin,
+                        loading_o._mlir_origin,
+                    )
+                ],
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = origin_of(
+            src_o._mlir_origin,
+            alt_o._mlir_origin,
+            width_o._mlir_origin,
+            height_o._mlir_origin,
+            loading_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _ImgAttrs[US].make(src, alt, width, height, loading)
+        return BoundVoidElem[
+            "img",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         src_o: ImmOrigin = ImmStaticOrigin,
         alt_o: ImmOrigin = ImmStaticOrigin,
         width_o: ImmOrigin = ImmStaticOrigin,
@@ -3047,6 +12134,9 @@ struct ImgTag(Copyable, ImplicitlyCopyable, Movable):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         src: StringSpan[src_o] = StaticString(""),
         alt: StringSpan[alt_o] = StaticString(""),
@@ -3073,84 +12163,130 @@ struct ImgTag(Copyable, ImplicitlyCopyable, Movable):
         aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
         aria_live: StringSpan[aria_live_o] = StaticString(""),
         hidden: Bool = False,
-    ) -> VoidElement[
+    ) -> BoundVoidElem[
         "img",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _ImgAttrs[
+                        origin_of(
+                            src_o._mlir_origin,
+                            alt_o._mlir_origin,
+                            width_o._mlir_origin,
+                            height_o._mlir_origin,
+                            loading_o._mlir_origin,
+                        )
+                    ],
+                ],
+                AttrMerge[A0, A1],
             ],
-            _ImgAttrs[src_o, alt_o, width_o, height_o, loading_o],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _ImgAttrs[src_o, alt_o, width_o, height_o, loading_o]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = S(src, alt, width, height, loading)
-        return VoidElement["img", Tuple[G, S, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        comptime US = origin_of(
+            src_o._mlir_origin,
+            alt_o._mlir_origin,
+            width_o._mlir_origin,
+            height_o._mlir_origin,
+            loading_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _ImgAttrs[US].make(src, alt, width, height, loading)
+        return BoundVoidElem[
+            "img",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
@@ -3160,22 +12296,731 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<time>"]()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</time>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundElem["time", Tuple[], *Cs] where (
-        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
-    ):
-        return BoundElem["time", Tuple[], *Cs](
-            Tuple[](), Tuple[*Cs](*children^)
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundElemNode["time", _NoAttrs, _Children1[C0]]:
+        return BoundElemNode["time", _NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
         )
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundElemNode[
+        "time", _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode["time", _NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        "time", _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode["time", _NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundElemNode[
+        "time", _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundElemNode["time", _NoAttrs, _Children4[C0, C1, C2, C3]](
+            _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode["time", _NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundElemNode["time", _NoAttrs, _Children5[C0, C1, C2, C3, C4]](
+            _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode["time", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundElemNode[
+            "time", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode[
+        "time", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundElemNode[
+            "time", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        "time", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            "time", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        "time", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            "time", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        "time", _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundElemNode[
+            "time",
+            _NoAttrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        "time",
+        _NoAttrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundElemNode[
+            "time",
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        "time",
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            "time",
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundElem["time", _NoAttrs, *Cs] where (
+        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
+    ):
+        return BoundElem["time", _NoAttrs, *Cs](
+            _NoAttrs(), Tuple[*Cs](*children^)
+        )
+
+    @inline(.always)
     def __call__[
+        datetime_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        datetime: StringSpan[datetime_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "time",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    name_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            _TimeAttrs[datetime_o],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = datetime_o
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _TimeAttrs[US](datetime)
+        return OpenTag["time", AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]]](
+            AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]](g^, sp^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        datetime_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        datetime: StringSpan[datetime_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "time",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _TimeAttrs[datetime_o],
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = datetime_o
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _TimeAttrs[US](datetime)
+        return OpenTag[
+            "time", AttrMerge[AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]], A0]
+        ](
+            AttrMerge[AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]], A0](
+                AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]](g^, sp^), a0^
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        datetime_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        datetime: StringSpan[datetime_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        name: StringSpan[name_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "time",
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        name_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                _TimeAttrs[datetime_o],
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        comptime US = datetime_o
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _TimeAttrs[US](datetime)
+        return OpenTag[
+            "time",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]], AttrMerge[A0, A1]
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]], AttrMerge[A0, A1]
+            ](
+                AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]](g^, sp^),
+                AttrMerge[A0, A1](a0^, a1^),
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         datetime_o: ImmOrigin = ImmStaticOrigin,
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
@@ -3200,6 +13045,9 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         datetime: StringSpan[datetime_o] = StaticString(""),
         id: StringSpan[id_o] = StaticString(""),
@@ -3224,82 +13072,114 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         hidden: Bool = False,
     ) -> OpenTag[
         "time",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                AttrMerge[
+                    _GlobalAttrs[
+                        origin_of(
+                            id_o._mlir_origin,
+                            cls_o._mlir_origin,
+                            style_o._mlir_origin,
+                            role_o._mlir_origin,
+                            title_o._mlir_origin,
+                            slot_o._mlir_origin,
+                            tabindex_o._mlir_origin,
+                            lang_o._mlir_origin,
+                            dir_o._mlir_origin,
+                            name_o._mlir_origin,
+                            value_o._mlir_origin,
+                            aria_label_o._mlir_origin,
+                            aria_hidden_o._mlir_origin,
+                            aria_current_o._mlir_origin,
+                            aria_controls_o._mlir_origin,
+                            aria_expanded_o._mlir_origin,
+                            aria_describedby_o._mlir_origin,
+                            aria_labelledby_o._mlir_origin,
+                            aria_live_o._mlir_origin,
+                        )
+                    ],
+                    _TimeAttrs[datetime_o],
+                ],
+                AttrMerge[A0, A1],
             ],
-            _TimeAttrs[datetime_o],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        comptime S = _TimeAttrs[datetime_o]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            name_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        var sp = S(datetime)
-        return OpenTag["time", Tuple[G, S, _AttrPack[*As]]](
-            (g, sp, _AttrPack[*As](Tuple[*As](*extra^)))
+        comptime US = datetime_o
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        var sp = _TimeAttrs[US](datetime)
+        return OpenTag[
+            "time",
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]],
+                    AttrMerge[A0, A1],
+                ],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[
+                    AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]],
+                    AttrMerge[A0, A1],
+                ](
+                    AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]](g^, sp^),
+                    AttrMerge[A0, A1](a0^, a1^),
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
@@ -3309,22 +13189,696 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<slot>"]()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</slot>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundElem["slot", Tuple[], *Cs] where (
-        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
-    ):
-        return BoundElem["slot", Tuple[], *Cs](
-            Tuple[](), Tuple[*Cs](*children^)
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundElemNode["slot", _NoAttrs, _Children1[C0]]:
+        return BoundElemNode["slot", _NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
         )
 
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundElemNode[
+        "slot", _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundElemNode["slot", _NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundElemNode[
+        "slot", _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundElemNode["slot", _NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2, var c3: C3) -> BoundElemNode[
+        "slot", _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundElemNode["slot", _NoAttrs, _Children4[C0, C1, C2, C3]](
+            _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundElemNode["slot", _NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundElemNode["slot", _NoAttrs, _Children5[C0, C1, C2, C3, C4]](
+            _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundElemNode["slot", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundElemNode[
+            "slot", _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundElemNode[
+        "slot", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundElemNode[
+            "slot", _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundElemNode[
+        "slot", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundElemNode[
+            "slot", _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundElemNode[
+        "slot", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundElemNode[
+            "slot", _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundElemNode[
+        "slot", _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundElemNode[
+            "slot",
+            _NoAttrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundElemNode[
+        "slot",
+        _NoAttrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundElemNode[
+            "slot",
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundElemNode[
+        "slot",
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundElemNode[
+            "slot",
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundElem["slot", _NoAttrs, *Cs] where (
+        Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
+    ):
+        return BoundElem["slot", _NoAttrs, *Cs](
+            _NoAttrs(), Tuple[*Cs](*children^)
+        )
+
+    @inline(.always)
     def __call__[
+        name_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        name: StringSpan[name_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "slot",
+        _GlobalAttrs[
+            origin_of(
+                name_o._mlir_origin,
+                id_o._mlir_origin,
+                cls_o._mlir_origin,
+                style_o._mlir_origin,
+                role_o._mlir_origin,
+                title_o._mlir_origin,
+                slot_o._mlir_origin,
+                tabindex_o._mlir_origin,
+                lang_o._mlir_origin,
+                dir_o._mlir_origin,
+                value_o._mlir_origin,
+                aria_label_o._mlir_origin,
+                aria_hidden_o._mlir_origin,
+                aria_current_o._mlir_origin,
+                aria_controls_o._mlir_origin,
+                aria_expanded_o._mlir_origin,
+                aria_describedby_o._mlir_origin,
+                aria_labelledby_o._mlir_origin,
+                aria_live_o._mlir_origin,
+            )
+        ],
+    ]:
+        comptime UG = origin_of(
+            name_o._mlir_origin,
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        return OpenTag["slot", _GlobalAttrs[UG]](g^)
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        name: StringSpan[name_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "slot",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    name_o._mlir_origin,
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            A0,
+        ],
+    ]:
+        comptime UG = origin_of(
+            name_o._mlir_origin,
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        return OpenTag["slot", AttrMerge[_GlobalAttrs[UG], A0]](
+            AttrMerge[_GlobalAttrs[UG], A0](g^, a0^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        name_o: ImmOrigin = ImmStaticOrigin,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        role_o: ImmOrigin = ImmStaticOrigin,
+        title_o: ImmOrigin = ImmStaticOrigin,
+        slot_o: ImmOrigin = ImmStaticOrigin,
+        tabindex_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        value_o: ImmOrigin = ImmStaticOrigin,
+        aria_label_o: ImmOrigin = ImmStaticOrigin,
+        aria_hidden_o: ImmOrigin = ImmStaticOrigin,
+        aria_current_o: ImmOrigin = ImmStaticOrigin,
+        aria_controls_o: ImmOrigin = ImmStaticOrigin,
+        aria_expanded_o: ImmOrigin = ImmStaticOrigin,
+        aria_describedby_o: ImmOrigin = ImmStaticOrigin,
+        aria_labelledby_o: ImmOrigin = ImmStaticOrigin,
+        aria_live_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        name: StringSpan[name_o] = StaticString(""),
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        role: StringSpan[role_o] = StaticString(""),
+        title: StringSpan[title_o] = StaticString(""),
+        slot: StringSpan[slot_o] = StaticString(""),
+        tabindex: StringSpan[tabindex_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+        value: StringSpan[value_o] = StaticString(""),
+        aria_label: StringSpan[aria_label_o] = StaticString(""),
+        aria_hidden: StringSpan[aria_hidden_o] = StaticString(""),
+        aria_current: StringSpan[aria_current_o] = StaticString(""),
+        aria_controls: StringSpan[aria_controls_o] = StaticString(""),
+        aria_expanded: StringSpan[aria_expanded_o] = StaticString(""),
+        aria_describedby: StringSpan[aria_describedby_o] = StaticString(""),
+        aria_labelledby: StringSpan[aria_labelledby_o] = StaticString(""),
+        aria_live: StringSpan[aria_live_o] = StaticString(""),
+        hidden: Bool = False,
+    ) -> OpenTag[
+        "slot",
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    name_o._mlir_origin,
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    role_o._mlir_origin,
+                    title_o._mlir_origin,
+                    slot_o._mlir_origin,
+                    tabindex_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    value_o._mlir_origin,
+                    aria_label_o._mlir_origin,
+                    aria_hidden_o._mlir_origin,
+                    aria_current_o._mlir_origin,
+                    aria_controls_o._mlir_origin,
+                    aria_expanded_o._mlir_origin,
+                    aria_describedby_o._mlir_origin,
+                    aria_labelledby_o._mlir_origin,
+                    aria_live_o._mlir_origin,
+                )
+            ],
+            AttrMerge[A0, A1],
+        ],
+    ]:
+        comptime UG = origin_of(
+            name_o._mlir_origin,
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        return OpenTag["slot", AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]]](
+            AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]](
+                g^, AttrMerge[A0, A1](a0^, a1^)
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
         name_o: ImmOrigin = ImmStaticOrigin,
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
@@ -3348,6 +13902,9 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
         name: StringSpan[name_o] = StaticString(""),
         id: StringSpan[id_o] = StaticString(""),
@@ -3371,79 +13928,99 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         hidden: Bool = False,
     ) -> OpenTag[
         "slot",
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                role_o,
-                title_o,
-                slot_o,
-                tabindex_o,
-                lang_o,
-                dir_o,
-                name_o,
-                value_o,
-                aria_label_o,
-                aria_hidden_o,
-                aria_current_o,
-                aria_controls_o,
-                aria_expanded_o,
-                aria_describedby_o,
-                aria_labelledby_o,
-                aria_live_o,
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        name_o._mlir_origin,
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        role_o._mlir_origin,
+                        title_o._mlir_origin,
+                        slot_o._mlir_origin,
+                        tabindex_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        value_o._mlir_origin,
+                        aria_label_o._mlir_origin,
+                        aria_hidden_o._mlir_origin,
+                        aria_current_o._mlir_origin,
+                        aria_controls_o._mlir_origin,
+                        aria_expanded_o._mlir_origin,
+                        aria_describedby_o._mlir_origin,
+                        aria_labelledby_o._mlir_origin,
+                        aria_live_o._mlir_origin,
+                    )
+                ],
+                AttrMerge[A0, A1],
             ],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ],
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            role_o,
-            title_o,
-            slot_o,
-            tabindex_o,
-            lang_o,
-            dir_o,
-            name_o,
-            value_o,
-            aria_label_o,
-            aria_hidden_o,
-            aria_current_o,
-            aria_controls_o,
-            aria_expanded_o,
-            aria_describedby_o,
-            aria_labelledby_o,
-            aria_live_o,
-        ]
-        var g = G(
-            id,
-            cls,
-            style,
-            role,
-            title,
-            slot,
-            tabindex,
-            lang,
-            dir,
-            name,
-            value,
-            aria_label,
-            aria_hidden,
-            aria_current,
-            aria_controls,
-            aria_expanded,
-            aria_describedby,
-            aria_labelledby,
-            aria_live,
-            hidden,
-            False,
+        comptime UG = origin_of(
+            name_o._mlir_origin,
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            role_o._mlir_origin,
+            title_o._mlir_origin,
+            slot_o._mlir_origin,
+            tabindex_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            value_o._mlir_origin,
+            aria_label_o._mlir_origin,
+            aria_hidden_o._mlir_origin,
+            aria_current_o._mlir_origin,
+            aria_controls_o._mlir_origin,
+            aria_expanded_o._mlir_origin,
+            aria_describedby_o._mlir_origin,
+            aria_labelledby_o._mlir_origin,
+            aria_live_o._mlir_origin,
         )
-        return OpenTag["slot", Tuple[G, _AttrPack[*As]]](
-            (g, _AttrPack[*As](Tuple[*As](*extra^)))
+        var g = _make_global_attrs(
+            id=id,
+            cls=cls,
+            style=style,
+            role=role,
+            title=title,
+            slot=slot,
+            tabindex=tabindex,
+            lang=lang,
+            dir=dir,
+            name=name,
+            value=value,
+            aria_label=aria_label,
+            aria_hidden=aria_hidden,
+            aria_current=aria_current,
+            aria_controls=aria_controls,
+            aria_expanded=aria_expanded,
+            aria_describedby=aria_describedby,
+            aria_labelledby=aria_labelledby,
+            aria_live=aria_live,
+            hidden=hidden,
+        )
+        return OpenTag[
+            "slot",
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]],
+                AttrMerge[A2, _AttrPack[*As]],
+            ],
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]](
+                    g^, AttrMerge[A0, A1](a0^, a1^)
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
@@ -3452,40 +14029,43 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
 # ---------------------------------------------------------------------------
 
 
-struct BoundShadowRoot[
+struct BoundShadowRootNode[
     mode_o: ImmOrigin,
-    Attrs: __TupleLike & Movable & Deinitable,
-    *Cs: AnyType,
-](HtmlNode, UnsafeAuditedCapture) where (
-    Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
-):
-    """WHATWG Declarative Shadow DOM `<template shadowrootmode="open|closed">...</template>`.
+    Attrs: HtmlAttr,
+    Children: HtmlNode,
+](HtmlNode, UnsafeAuditedCapture):
+    """Zero-Tuple WHATWG Declarative Shadow DOM `<template shadowrootmode="open|closed">...</template>`.
     """
 
     var mode: StringSpan[Self.mode_o]
     var attrs: Self.Attrs
-    var children: Tuple[*Self.Cs]
+    var children: Self.Children
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
-            Self == BoundShadowRoot[ImmStaticOrigin, Self.Attrs, *Self.Cs]
-        ), "BoundShadowRoot mode in Effect capture must have ImmStaticOrigin"
+            Self
+            == BoundShadowRootNode[ImmStaticOrigin, Self.Attrs, Self.Children]
+        ), (
+            "BoundShadowRootNode mode in Effect capture must have"
+            " ImmStaticOrigin"
+        )
         require_owned_capture[Self.Attrs]()
-        audit_child_tuple[Tuple[*Self.Cs]]()
+        require_owned_capture[Self.Children]()
 
+    @inline(.always)
     def __init__(
         out self,
         mode: StringSpan[Self.mode_o],
         var attrs: Self.Attrs,
-        var children: Tuple[*Self.Cs],
+        var children: Self.Children,
     ):
-        validate_attr_tuple[Self.Attrs]()
-        validate_child_pack[*Self.Cs]()
         self.mode = mode
         self.attrs = attrs^
         self.children = children^
 
+    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         var mb = self.mode.as_bytes()
         if not (
@@ -3497,7 +14077,64 @@ struct BoundShadowRoot[
         sink.write_static['<template shadowrootmode="']()
         sink.write_bytes(mb)
         sink.write_byte(UInt8(ord('"')))
-        emit_attrs_tuple(self.attrs, sink)
+        emit_html_attr(self.attrs, sink)
+        if sink.has_error():
+            return
+        sink.write_byte(UInt8(ord(">")))
+        self.children.emit_node(sink)
+        if sink.has_error():
+            return
+        sink.write_static["</template>"]()
+
+
+struct BoundShadowRoot[
+    mode_o: ImmOrigin,
+    Attrs: HtmlAttr,
+    *Cs: AnyType,
+](HtmlNode, UnsafeAuditedCapture) where (
+    Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
+):
+    """Variadic-child fallback Declarative Shadow DOM `<template shadowrootmode="open|closed">...</template>`.
+    """
+
+    var mode: StringSpan[Self.mode_o]
+    var attrs: Self.Attrs
+    var children: Tuple[*Self.Cs]
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        comptime assert (
+            Self == BoundShadowRoot[ImmStaticOrigin, Self.Attrs, *Self.Cs]
+        ), "BoundShadowRoot mode in Effect capture must have ImmStaticOrigin"
+        require_owned_capture[Self.Attrs]()
+        audit_child_tuple[Tuple[*Self.Cs]]()
+
+    @inline(.always)
+    def __init__(
+        out self,
+        mode: StringSpan[Self.mode_o],
+        var attrs: Self.Attrs,
+        var children: Tuple[*Self.Cs],
+    ):
+        validate_child_pack[*Self.Cs]()
+        self.mode = mode
+        self.attrs = attrs^
+        self.children = children^
+
+    @inline(.always)
+    def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
+        var mb = self.mode.as_bytes()
+        if not (
+            _eq_ascii_ci_bytes(mb, SHADOW_ROOT_OPEN)
+            or _eq_ascii_ci_bytes(mb, SHADOW_ROOT_CLOSED)
+        ):
+            sink.set_error(HtmlError.invalid_attribute_name())
+            return
+        sink.write_static['<template shadowrootmode="']()
+        sink.write_bytes(mb)
+        sink.write_byte(UInt8(ord('"')))
+        emit_html_attr(self.attrs, sink)
         if sink.has_error():
             return
         sink.write_byte(UInt8(ord(">")))
@@ -3509,7 +14146,7 @@ struct BoundShadowRoot[
 
 struct OpenShadowRoot[
     mode_o: ImmOrigin,
-    Attrs: __TupleLike & Movable & Deinitable,
+    Attrs: HtmlAttr,
 ](HtmlNode, OpenableTag, UnsafeAuditedCapture):
     """Attributed Declarative Shadow DOM `<template shadowrootmode="...">` builder.
     """
@@ -3518,19 +14155,21 @@ struct OpenShadowRoot[
     var attrs: Self.Attrs
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == OpenShadowRoot[ImmStaticOrigin, Self.Attrs]
         ), "OpenShadowRoot mode in Effect capture must have ImmStaticOrigin"
         require_owned_capture[Self.Attrs]()
 
+    @inline(.always)
     def __init__(
         out self, mode: StringSpan[Self.mode_o], var attrs: Self.Attrs
     ):
-        validate_attr_tuple[Self.Attrs]()
         self.mode = mode
         self.attrs = attrs^
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         var mb = self.mode.as_bytes()
         if not (
@@ -3542,22 +14181,353 @@ struct OpenShadowRoot[
         sink.write_static['<template shadowrootmode="']()
         sink.write_bytes(mb)
         sink.write_byte(UInt8(ord('"')))
-        emit_attrs_tuple(self.attrs, sink)
+        emit_html_attr(self.attrs, sink)
         if sink.has_error():
             return
         sink.write_byte(UInt8(ord(">")))
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</template>"]()
 
+    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         self.emit_open(sink)
         if sink.has_error():
             return
         self.emit_close(sink)
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
+        C0: Movable & Deinitable
+    ](deinit self, var c0: C0) -> BoundShadowRootNode[
+        Self.mode_o, Self.Attrs, _Children1[C0]
+    ]:
+        return BoundShadowRootNode[Self.mode_o, Self.Attrs, _Children1[C0]](
+            self.mode, self.attrs^, _Children1[C0](c0^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](deinit self, var c0: C0, var c1: C1) -> BoundShadowRootNode[
+        Self.mode_o, Self.Attrs, _Children2[C0, C1]
+    ]:
+        return BoundShadowRootNode[Self.mode_o, Self.Attrs, _Children2[C0, C1]](
+            self.mode, self.attrs^, _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](deinit self, var c0: C0, var c1: C1, var c2: C2) -> BoundShadowRootNode[
+        Self.mode_o, Self.Attrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o, Self.Attrs, _Children3[C0, C1, C2]
+        ](self.mode, self.attrs^, _Children3[C0, C1, C2](c0^, c1^, c2^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](
+        deinit self, var c0: C0, var c1: C1, var c2: C2, var c3: C3
+    ) -> BoundShadowRootNode[
+        Self.mode_o, Self.Attrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o, Self.Attrs, _Children4[C0, C1, C2, C3]
+        ](
+            self.mode,
+            self.attrs^,
+            _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        deinit self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundShadowRootNode[
+        Self.mode_o, Self.Attrs, _Children5[C0, C1, C2, C3, C4]
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o, Self.Attrs, _Children5[C0, C1, C2, C3, C4]
+        ](
+            self.mode,
+            self.attrs^,
+            _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundShadowRootNode[
+        Self.mode_o, Self.Attrs, _Children6[C0, C1, C2, C3, C4, C5]
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o, Self.Attrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            self.mode,
+            self.attrs^,
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundShadowRootNode[
+        Self.mode_o, Self.Attrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o, Self.Attrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            self.mode,
+            self.attrs^,
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundShadowRootNode[
+        Self.mode_o, Self.Attrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o, Self.Attrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            self.mode,
+            self.attrs^,
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundShadowRootNode[
+        Self.mode_o, Self.Attrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o,
+            Self.Attrs,
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8],
+        ](
+            self.mode,
+            self.attrs^,
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundShadowRootNode[
+        Self.mode_o,
+        Self.Attrs,
+        _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o,
+            Self.Attrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            self.mode,
+            self.attrs^,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundShadowRootNode[
+        Self.mode_o,
+        Self.Attrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o,
+            Self.Attrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            self.mode,
+            self.attrs^,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundShadowRootNode[
+        Self.mode_o,
+        Self.Attrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundShadowRootNode[
+            Self.mode_o,
+            Self.Attrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            self.mode,
+            self.attrs^,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
     ](deinit self, var *children: *Cs) -> BoundShadowRoot[
         Self.mode_o, Self.Attrs, *Cs
     ] where (
@@ -3575,79 +14545,509 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static['<template shadowrootmode="open">']()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</template>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundShadowRootNode[
+        ImmStaticOrigin, _NoAttrs, _Children1[C0]
+    ]:
+        return BoundShadowRootNode[ImmStaticOrigin, _NoAttrs, _Children1[C0]](
+            SHADOW_ROOT_OPEN, _NoAttrs(), _Children1[C0](c0^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundShadowRootNode[
+        ImmStaticOrigin, _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin, _NoAttrs, _Children2[C0, C1]
+        ](SHADOW_ROOT_OPEN, _NoAttrs(), _Children2[C0, C1](c0^, c1^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundShadowRootNode[
+        ImmStaticOrigin, _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin, _NoAttrs, _Children3[C0, C1, C2]
+        ](SHADOW_ROOT_OPEN, _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^))
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3
+    ) -> BoundShadowRootNode[
+        ImmStaticOrigin, _NoAttrs, _Children4[C0, C1, C2, C3]
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin, _NoAttrs, _Children4[C0, C1, C2, C3]
+        ](
+            SHADOW_ROOT_OPEN,
+            _NoAttrs(),
+            _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundShadowRootNode[
+        ImmStaticOrigin, _NoAttrs, _Children5[C0, C1, C2, C3, C4]
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin, _NoAttrs, _Children5[C0, C1, C2, C3, C4]
+        ](
+            SHADOW_ROOT_OPEN,
+            _NoAttrs(),
+            _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundShadowRootNode[
+        ImmStaticOrigin, _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin, _NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            SHADOW_ROOT_OPEN,
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundShadowRootNode[
+        ImmStaticOrigin, _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin, _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            SHADOW_ROOT_OPEN,
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundShadowRootNode[
+        ImmStaticOrigin, _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin,
+            _NoAttrs,
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7],
+        ](
+            SHADOW_ROOT_OPEN,
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundShadowRootNode[
+        ImmStaticOrigin,
+        _NoAttrs,
+        _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8],
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin,
+            _NoAttrs,
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8],
+        ](
+            SHADOW_ROOT_OPEN,
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundShadowRootNode[
+        ImmStaticOrigin,
+        _NoAttrs,
+        _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin,
+            _NoAttrs,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9],
+        ](
+            SHADOW_ROOT_OPEN,
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundShadowRootNode[
+        ImmStaticOrigin,
+        _NoAttrs,
+        _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin,
+            _NoAttrs,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10],
+        ](
+            SHADOW_ROOT_OPEN,
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundShadowRootNode[
+        ImmStaticOrigin,
+        _NoAttrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundShadowRootNode[
+            ImmStaticOrigin,
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            SHADOW_ROOT_OPEN,
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
     ](self, var *children: *Cs) -> BoundShadowRoot[
-        ImmStaticOrigin, Tuple[], *Cs
+        ImmStaticOrigin, _NoAttrs, *Cs
     ] where (
         Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
     ):
-        return BoundShadowRoot[ImmStaticOrigin, Tuple[], *Cs](
-            SHADOW_ROOT_OPEN, Tuple[](), Tuple[*Cs](*children^)
+        return BoundShadowRoot[ImmStaticOrigin, _NoAttrs, *Cs](
+            SHADOW_ROOT_OPEN, _NoAttrs(), Tuple[*Cs](*children^)
         )
 
+    @inline(.always)
     def __getitem__[
         mode_o: ImmOrigin,
         //,
-    ](self, *, mode: StringSpan[mode_o]) -> OpenShadowRoot[mode_o, Tuple[]]:
-        return OpenShadowRoot[mode_o, Tuple[]](mode, Tuple[]())
+    ](self, *, mode: StringSpan[mode_o]) -> OpenShadowRoot[mode_o, _NoAttrs]:
+        return OpenShadowRoot[mode_o, _NoAttrs](mode, _NoAttrs())
 
+    @inline(.always)
     def __call__[
+        mode_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        mode: StringSpan[mode_o] = SHADOW_ROOT_OPEN,
+        delegates_focus: Bool = False,
+        clonable: Bool = False,
+        serializable: Bool = False,
+    ) -> OpenShadowRoot[mode_o, _ShadowRootFlags]:
+        return OpenShadowRoot[mode_o, _ShadowRootFlags](
+            mode, _ShadowRootFlags(delegates_focus, clonable, serializable)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        mode_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        mode: StringSpan[mode_o] = SHADOW_ROOT_OPEN,
+        delegates_focus: Bool = False,
+        clonable: Bool = False,
+        serializable: Bool = False,
+    ) -> OpenShadowRoot[mode_o, AttrMerge[_ShadowRootFlags, A0]]:
+        var flags = _ShadowRootFlags(delegates_focus, clonable, serializable)
+        return OpenShadowRoot[mode_o, AttrMerge[_ShadowRootFlags, A0]](
+            mode, AttrMerge[_ShadowRootFlags, A0](flags, a0^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
         mode_o: ImmOrigin = ImmStaticOrigin,
         //,
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
         var *extra: *As,
         mode: StringSpan[mode_o] = SHADOW_ROOT_OPEN,
         delegates_focus: Bool = False,
         clonable: Bool = False,
         serializable: Bool = False,
-    ) -> OpenShadowRoot[mode_o, Tuple[_ShadowRootFlags, _AttrPack[*As]]] where (
+    ) -> OpenShadowRoot[
+        mode_o,
+        AttrMerge[
+            AttrMerge[_ShadowRootFlags, A0], AttrMerge[A1, _AttrPack[*As]]
+        ],
+    ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
         var flags = _ShadowRootFlags(delegates_focus, clonable, serializable)
-        return OpenShadowRoot[mode_o, Tuple[_ShadowRootFlags, _AttrPack[*As]]](
-            mode, (flags, _AttrPack[*As](Tuple[*As](*extra^)))
+        return OpenShadowRoot[
+            mode_o,
+            AttrMerge[
+                AttrMerge[_ShadowRootFlags, A0], AttrMerge[A1, _AttrPack[*As]]
+            ],
+        ](
+            mode,
+            AttrMerge[
+                AttrMerge[_ShadowRootFlags, A0], AttrMerge[A1, _AttrPack[*As]]
+            ](
+                AttrMerge[_ShadowRootFlags, A0](flags, a0^),
+                AttrMerge[A1, _AttrPack[*As]](
+                    a1^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            ),
         )
 
 
+struct BoundDocumentNode[
+    Attrs: HtmlAttr,
+    Children: HtmlNode,
+](HtmlNode, UnsafeAuditedCapture):
+    """Zero-Tuple complete HTML5 document emitting `<!DOCTYPE html><html ...>...</html>`.
+    """
+
+    var attrs: Self.Attrs
+    var children: Self.Children
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.Attrs]()
+        require_owned_capture[Self.Children]()
+
+    @inline(.always)
+    def __init__(out self, var attrs: Self.Attrs, var children: Self.Children):
+        self.attrs = attrs^
+        self.children = children^
+
+    @inline(.always)
+    def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
+        sink.write_static["<!DOCTYPE html><html"]()
+        emit_html_attr(self.attrs, sink)
+        if sink.has_error():
+            return
+        sink.write_byte(UInt8(ord(">")))
+        self.children.emit_node(sink)
+        if sink.has_error():
+            return
+        sink.write_static["</html>"]()
+
+
 struct BoundDocument[
-    Attrs: __TupleLike & Movable & Deinitable,
+    Attrs: HtmlAttr,
     *Cs: AnyType,
 ](HtmlNode, UnsafeAuditedCapture) where (
     Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
 ):
-    """Complete HTML5 document emitting `<!DOCTYPE html><html ...>...</html>`.
+    """Variadic-child fallback HTML5 document emitting `<!DOCTYPE html><html ...>...</html>`.
     """
 
     var attrs: Self.Attrs
     var children: Tuple[*Self.Cs]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         audit_child_tuple[Tuple[*Self.Cs]]()
 
+    @inline(.always)
     def __init__(
         out self,
         var attrs: Self.Attrs,
         var children: Tuple[*Self.Cs],
     ):
-        validate_attr_tuple[Self.Attrs]()
         validate_child_pack[*Self.Cs]()
         self.attrs = attrs^
         self.children = children^
 
+    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<!DOCTYPE html><html"]()
-        emit_attrs_tuple(self.attrs, sink)
+        emit_html_attr(self.attrs, sink)
         if sink.has_error():
             return
         sink.write_byte(UInt8(ord(">")))
@@ -3658,38 +15058,334 @@ struct BoundDocument[
 
 
 struct OpenDocument[
-    Attrs: __TupleLike & Movable & Deinitable,
+    Attrs: HtmlAttr,
 ](HtmlNode, OpenableTag, UnsafeAuditedCapture):
     """Attributed HTML5 document builder returned by `document(...)`."""
 
     var attrs: Self.Attrs
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
 
+    @inline(.always)
     def __init__(out self, var attrs: Self.Attrs):
-        validate_attr_tuple[Self.Attrs]()
         self.attrs = attrs^
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<!DOCTYPE html><html"]()
-        emit_attrs_tuple(self.attrs, sink)
+        emit_html_attr(self.attrs, sink)
         if sink.has_error():
             return
         sink.write_byte(UInt8(ord(">")))
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</html>"]()
 
+    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         self.emit_open(sink)
         if sink.has_error():
             return
         self.emit_close(sink)
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
+        C0: Movable & Deinitable
+    ](deinit self, var c0: C0) -> BoundDocumentNode[Self.Attrs, _Children1[C0]]:
+        return BoundDocumentNode[Self.Attrs, _Children1[C0]](
+            self.attrs^, _Children1[C0](c0^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](deinit self, var c0: C0, var c1: C1) -> BoundDocumentNode[
+        Self.Attrs, _Children2[C0, C1]
+    ]:
+        return BoundDocumentNode[Self.Attrs, _Children2[C0, C1]](
+            self.attrs^, _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](deinit self, var c0: C0, var c1: C1, var c2: C2) -> BoundDocumentNode[
+        Self.Attrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundDocumentNode[Self.Attrs, _Children3[C0, C1, C2]](
+            self.attrs^, _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](
+        deinit self, var c0: C0, var c1: C1, var c2: C2, var c3: C3
+    ) -> BoundDocumentNode[Self.Attrs, _Children4[C0, C1, C2, C3]]:
+        return BoundDocumentNode[Self.Attrs, _Children4[C0, C1, C2, C3]](
+            self.attrs^, _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        deinit self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundDocumentNode[Self.Attrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundDocumentNode[Self.Attrs, _Children5[C0, C1, C2, C3, C4]](
+            self.attrs^, _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundDocumentNode[Self.Attrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundDocumentNode[
+            Self.Attrs, _Children6[C0, C1, C2, C3, C4, C5]
+        ](
+            self.attrs^,
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundDocumentNode[Self.Attrs, _Children7[C0, C1, C2, C3, C4, C5, C6]]:
+        return BoundDocumentNode[
+            Self.Attrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            self.attrs^,
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundDocumentNode[
+        Self.Attrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundDocumentNode[
+            Self.Attrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            self.attrs^,
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundDocumentNode[
+        Self.Attrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundDocumentNode[
+            Self.Attrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            self.attrs^,
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundDocumentNode[
+        Self.Attrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundDocumentNode[
+            Self.Attrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+        ](
+            self.attrs^,
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundDocumentNode[
+        Self.Attrs, _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10]
+    ]:
+        return BoundDocumentNode[
+            Self.Attrs, _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10]
+        ](
+            self.attrs^,
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        deinit self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundDocumentNode[
+        Self.Attrs,
+        _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+    ]:
+        return BoundDocumentNode[
+            Self.Attrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            self.attrs^,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
     ](deinit self, var *children: *Cs) -> BoundDocument[Self.Attrs, *Cs] where (
         Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
     ):
@@ -3705,119 +15401,603 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def __init__(out self):
         pass
 
+    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<!DOCTYPE html><html>"]()
 
+    @inline(.always)
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</html>"]()
 
+    @inline(.always)
     def __getitem__[
-        *Cs: AnyType,
-    ](self, var *children: *Cs) -> BoundDocument[Tuple[], *Cs] where (
+        C0: Movable & Deinitable
+    ](self, var c0: C0) -> BoundDocumentNode[_NoAttrs, _Children1[C0]]:
+        return BoundDocumentNode[_NoAttrs, _Children1[C0]](
+            _NoAttrs(), _Children1[C0](c0^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable, C1: Movable & Deinitable
+    ](self, var c0: C0, var c1: C1) -> BoundDocumentNode[
+        _NoAttrs, _Children2[C0, C1]
+    ]:
+        return BoundDocumentNode[_NoAttrs, _Children2[C0, C1]](
+            _NoAttrs(), _Children2[C0, C1](c0^, c1^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+    ](self, var c0: C0, var c1: C1, var c2: C2) -> BoundDocumentNode[
+        _NoAttrs, _Children3[C0, C1, C2]
+    ]:
+        return BoundDocumentNode[_NoAttrs, _Children3[C0, C1, C2]](
+            _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3
+    ) -> BoundDocumentNode[_NoAttrs, _Children4[C0, C1, C2, C3]]:
+        return BoundDocumentNode[_NoAttrs, _Children4[C0, C1, C2, C3]](
+            _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+    ](
+        self, var c0: C0, var c1: C1, var c2: C2, var c3: C3, var c4: C4
+    ) -> BoundDocumentNode[_NoAttrs, _Children5[C0, C1, C2, C3, C4]]:
+        return BoundDocumentNode[_NoAttrs, _Children5[C0, C1, C2, C3, C4]](
+            _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+    ) -> BoundDocumentNode[_NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]]:
+        return BoundDocumentNode[_NoAttrs, _Children6[C0, C1, C2, C3, C4, C5]](
+            _NoAttrs(),
+            _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+    ) -> BoundDocumentNode[_NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]]:
+        return BoundDocumentNode[
+            _NoAttrs, _Children7[C0, C1, C2, C3, C4, C5, C6]
+        ](
+            _NoAttrs(),
+            _Children7[C0, C1, C2, C3, C4, C5, C6](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+    ) -> BoundDocumentNode[
+        _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+    ]:
+        return BoundDocumentNode[
+            _NoAttrs, _Children8[C0, C1, C2, C3, C4, C5, C6, C7]
+        ](
+            _NoAttrs(),
+            _Children8[C0, C1, C2, C3, C4, C5, C6, C7](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+    ) -> BoundDocumentNode[
+        _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+    ]:
+        return BoundDocumentNode[
+            _NoAttrs, _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8]
+        ](
+            _NoAttrs(),
+            _Children9[C0, C1, C2, C3, C4, C5, C6, C7, C8](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+    ) -> BoundDocumentNode[
+        _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+    ]:
+        return BoundDocumentNode[
+            _NoAttrs, _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9]
+        ](
+            _NoAttrs(),
+            _Children10[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+    ) -> BoundDocumentNode[
+        _NoAttrs, _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10]
+    ]:
+        return BoundDocumentNode[
+            _NoAttrs, _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10]
+        ](
+            _NoAttrs(),
+            _Children11[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        C0: Movable & Deinitable,
+        C1: Movable & Deinitable,
+        C2: Movable & Deinitable,
+        C3: Movable & Deinitable,
+        C4: Movable & Deinitable,
+        C5: Movable & Deinitable,
+        C6: Movable & Deinitable,
+        C7: Movable & Deinitable,
+        C8: Movable & Deinitable,
+        C9: Movable & Deinitable,
+        C10: Movable & Deinitable,
+        C11: Movable & Deinitable,
+    ](
+        self,
+        var c0: C0,
+        var c1: C1,
+        var c2: C2,
+        var c3: C3,
+        var c4: C4,
+        var c5: C5,
+        var c6: C6,
+        var c7: C7,
+        var c8: C8,
+        var c9: C9,
+        var c10: C10,
+        var c11: C11,
+    ) -> BoundDocumentNode[
+        _NoAttrs, _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11]
+    ]:
+        return BoundDocumentNode[
+            _NoAttrs,
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11],
+        ](
+            _NoAttrs(),
+            _Children12[C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11](
+                c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
+            ),
+        )
+
+    @inline(.always)
+    def __getitem__[
+        *Cs: AnyType
+    ](self, var *children: *Cs) -> BoundDocument[_NoAttrs, *Cs] where (
         Cs.all_conforms_to[Movable]() and Cs.all_conforms_to[Deinitable]()
     ):
-        return BoundDocument[Tuple[], *Cs](Tuple[](), Tuple[*Cs](*children^))
+        return BoundDocument[_NoAttrs, *Cs](_NoAttrs(), Tuple[*Cs](*children^))
 
+    @inline(.always)
     def __call__[
-        lang_o: ImmOrigin = ImmStaticOrigin,
-        dir_o: ImmOrigin = ImmStaticOrigin,
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
         style_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+    ) -> OpenDocument[
+        _GlobalAttrs[
+            origin_of(
+                id_o._mlir_origin,
+                cls_o._mlir_origin,
+                style_o._mlir_origin,
+                lang_o._mlir_origin,
+                dir_o._mlir_origin,
+                ImmStaticOrigin._mlir_origin,
+            )
+        ]
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            ImmStaticOrigin._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id, cls=cls, style=style, lang=lang, dir=dir
+        )
+        return OpenDocument[_GlobalAttrs[UG]](g^)
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+    ) -> OpenDocument[
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    ImmStaticOrigin._mlir_origin,
+                )
+            ],
+            A0,
+        ]
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            ImmStaticOrigin._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id, cls=cls, style=style, lang=lang, dir=dir
+        )
+        return OpenDocument[AttrMerge[_GlobalAttrs[UG], A0]](
+            AttrMerge[_GlobalAttrs[UG], A0](g^, a0^)
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
+        //,
+    ](
+        self,
+        var a0: A0,
+        var a1: A1,
+        *,
+        id: StringSpan[id_o] = StaticString(""),
+        cls: StringSpan[cls_o] = StaticString(""),
+        style: StringSpan[style_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
+    ) -> OpenDocument[
+        AttrMerge[
+            _GlobalAttrs[
+                origin_of(
+                    id_o._mlir_origin,
+                    cls_o._mlir_origin,
+                    style_o._mlir_origin,
+                    lang_o._mlir_origin,
+                    dir_o._mlir_origin,
+                    ImmStaticOrigin._mlir_origin,
+                )
+            ],
+            AttrMerge[A0, A1],
+        ]
+    ]:
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            ImmStaticOrigin._mlir_origin,
+        )
+        var g = _make_global_attrs(
+            id=id, cls=cls, style=style, lang=lang, dir=dir
+        )
+        return OpenDocument[AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]]](
+            AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]](
+                g^, AttrMerge[A0, A1](a0^, a1^)
+            )
+        )
+
+    @inline(.always)
+    def __call__[
+        A0: HtmlAttr,
+        A1: HtmlAttr,
+        A2: HtmlAttr,
+        id_o: ImmOrigin = ImmStaticOrigin,
+        cls_o: ImmOrigin = ImmStaticOrigin,
+        style_o: ImmOrigin = ImmStaticOrigin,
+        lang_o: ImmOrigin = ImmStaticOrigin,
+        dir_o: ImmOrigin = ImmStaticOrigin,
         //,
         *As: AnyType,
     ](
         self,
+        var a0: A0,
+        var a1: A1,
+        var a2: A2,
         var *extra: *As,
-        lang: StringSpan[lang_o] = StaticString(""),
-        dir: StringSpan[dir_o] = StaticString(""),
         id: StringSpan[id_o] = StaticString(""),
         cls: StringSpan[cls_o] = StaticString(""),
         style: StringSpan[style_o] = StaticString(""),
+        lang: StringSpan[lang_o] = StaticString(""),
+        dir: StringSpan[dir_o] = StaticString(""),
     ) -> OpenDocument[
-        Tuple[
-            _GlobalAttrs[
-                id_o,
-                cls_o,
-                style_o,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                lang_o,
-                dir_o,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
-                ImmStaticOrigin,
+        AttrMerge[
+            AttrMerge[
+                _GlobalAttrs[
+                    origin_of(
+                        id_o._mlir_origin,
+                        cls_o._mlir_origin,
+                        style_o._mlir_origin,
+                        lang_o._mlir_origin,
+                        dir_o._mlir_origin,
+                        ImmStaticOrigin._mlir_origin,
+                    )
+                ],
+                AttrMerge[A0, A1],
             ],
-            _AttrPack[*As],
+            AttrMerge[A2, _AttrPack[*As]],
         ]
     ] where (
         As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
     ):
-        comptime G = _GlobalAttrs[
-            id_o,
-            cls_o,
-            style_o,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            lang_o,
-            dir_o,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-            ImmStaticOrigin,
-        ]
-        var g = G(
-            id,
-            cls,
-            style,
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            lang,
-            dir,
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            StaticString(""),
-            False,
-            False,
+        comptime UG = origin_of(
+            id_o._mlir_origin,
+            cls_o._mlir_origin,
+            style_o._mlir_origin,
+            lang_o._mlir_origin,
+            dir_o._mlir_origin,
+            ImmStaticOrigin._mlir_origin,
         )
-        return OpenDocument[Tuple[G, _AttrPack[*As]]](
-            (g, _AttrPack[*As](Tuple[*As](*extra^)))
+        var g = _make_global_attrs(
+            id=id, cls=cls, style=style, lang=lang, dir=dir
+        )
+        return OpenDocument[
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]],
+                AttrMerge[A2, _AttrPack[*As]],
+            ]
+        ](
+            AttrMerge[
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]],
+                AttrMerge[A2, _AttrPack[*As]],
+            ](
+                AttrMerge[_GlobalAttrs[UG], AttrMerge[A0, A1]](
+                    g^, AttrMerge[A0, A1](a0^, a1^)
+                ),
+                AttrMerge[A2, _AttrPack[*As]](
+                    a2^, _AttrPack[*As](Tuple[*As](*extra^))
+                ),
+            )
         )
 
 
+@inline(.always)
 def stream_outlet() -> StreamOutletNode:
     """Zero-size streaming split marker inside ONE complete HTML document or element tree.
     """
     return StreamOutletNode()
 
 
+@inline(.always)
 def script_json[
+    json_o: ImmOrigin,
+    id_o: ImmOrigin = ImmStaticOrigin,
+    nonce_o: ImmOrigin = ImmStaticOrigin,
+    //,
+](
+    payload_json: StringSpan[json_o],
+    *,
+    id: StringSpan[id_o] = StaticString(""),
+    nonce: StringSpan[nonce_o] = StaticString(""),
+) -> ScriptJsonNode[
+    Tuple[OptionalAttr["id", id_o]],
+    nonce_o,
+    json_o,
+]:
+    """Typed `<script type="application/json" [id="..."] [nonce="..."]>...</script>` data block.
+
+    Always escapes `<`, `>`, and `&` (`\u003c`, `\u003e`, `\u0026`) via `write_script_json_escaped`.
+    Omits `nonce` cleanly when empty (non-executable JSON data blocks on cached pages).
+    """
+    var opt_id: Optional[StringSpan[id_o]] = (
+        Optional(id) if len(id.as_bytes()) > 0 else None
+    )
+    return ScriptJsonNode[
+        Tuple[OptionalAttr["id", id_o]],
+        nonce_o,
+        json_o,
+    ](
+        nonce,
+        (OptionalAttr["id", id_o](opt_id),),
+        payload_json,
+    )
+
+
+@inline(.always)
+def script_json[
+    A0: HtmlAttr,
+    json_o: ImmOrigin,
+    id_o: ImmOrigin = ImmStaticOrigin,
+    nonce_o: ImmOrigin = ImmStaticOrigin,
+    //,
+](
+    payload_json: StringSpan[json_o],
+    var a0: A0,
+    *,
+    id: StringSpan[id_o] = StaticString(""),
+    nonce: StringSpan[nonce_o] = StaticString(""),
+) -> ScriptJsonNode[
+    Tuple[OptionalAttr["id", id_o], A0],
+    nonce_o,
+    json_o,
+]:
+    var opt_id: Optional[StringSpan[id_o]] = (
+        Optional(id) if len(id.as_bytes()) > 0 else None
+    )
+    return ScriptJsonNode[
+        Tuple[OptionalAttr["id", id_o], A0],
+        nonce_o,
+        json_o,
+    ](
+        nonce,
+        (OptionalAttr["id", id_o](opt_id), a0^),
+        payload_json,
+    )
+
+
+@inline(.always)
+def script_json[
+    A0: HtmlAttr,
+    A1: HtmlAttr,
     json_o: ImmOrigin,
     id_o: ImmOrigin = ImmStaticOrigin,
     nonce_o: ImmOrigin = ImmStaticOrigin,
@@ -3825,31 +16005,33 @@ def script_json[
     *As: AnyType,
 ](
     payload_json: StringSpan[json_o],
+    var a0: A0,
+    var a1: A1,
     var *extra: *As,
     id: StringSpan[id_o] = StaticString(""),
     nonce: StringSpan[nonce_o] = StaticString(""),
 ) -> ScriptJsonNode[
-    Tuple[OptionalAttr["id", id_o], _AttrPack[*As]],
+    Tuple[OptionalAttr["id", id_o], A0, A1, _AttrPack[*As]],
     nonce_o,
     json_o,
 ] where (
     As.all_conforms_to[Movable]() and As.all_conforms_to[Deinitable]()
 ):
-    """Typed `<script type=\"application/json\" [id=\"...\"] [nonce=\"...\"]>...</script>` data block.
-
-    Always escapes `<`, `>`, and `&` (`\\u003c`, `\\u003e`, `\\u0026`) via `write_script_json_escaped`.
-    Omits `nonce` cleanly when empty (non-executable JSON data blocks on cached pages).
-    """
     var opt_id: Optional[StringSpan[id_o]] = (
         Optional(id) if len(id.as_bytes()) > 0 else None
     )
     return ScriptJsonNode[
-        Tuple[OptionalAttr["id", id_o], _AttrPack[*As]],
+        Tuple[OptionalAttr["id", id_o], A0, A1, _AttrPack[*As]],
         nonce_o,
         json_o,
     ](
         nonce,
-        (OptionalAttr["id", id_o](opt_id), _AttrPack[*As](Tuple[*As](*extra^))),
+        (
+            OptionalAttr["id", id_o](opt_id),
+            a0^,
+            a1^,
+            _AttrPack[*As](Tuple[*As](*extra^)),
+        ),
         payload_json,
     )
 

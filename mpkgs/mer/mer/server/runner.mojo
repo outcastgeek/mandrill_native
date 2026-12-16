@@ -178,6 +178,7 @@ struct MerLocaleCatalogConfig(Copyable, Movable, UnsafeAuditedCapture):
     var reload_waiters: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -215,6 +216,7 @@ struct MerRateLimitConfig(Copyable, Movable, UnsafeAuditedCapture):
     var namespace: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -265,6 +267,7 @@ struct MerServerExtensionOptions(Movable, UnsafeAuditedCapture):
     var dashboard_sample_interval_ms: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

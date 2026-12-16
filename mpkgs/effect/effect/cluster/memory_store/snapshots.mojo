@@ -101,6 +101,7 @@ struct PreparedClusterMessageState[K: EncodedValue](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -164,6 +165,7 @@ struct PreparedClusterSnapshot[K: EncodedValue](Movable, UnsafeAuditedCapture):
     var _observers: CacheList[ObserverCursor[Self.K]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -195,6 +197,7 @@ struct PreparedClusterSnapshots[K: EncodedValue](
     var messages: CacheList[PreparedClusterSnapshot[Self.K]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -501,6 +504,7 @@ struct MessageInspection[K: EncodedValue](Movable, Sized, UnsafeAuditedCapture):
     var messages: CacheList[SavedMessage[Self.K]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -528,6 +532,7 @@ struct _Inspect[K: EncodedValue, n: Int, a: Int, c: Int, o: Int](
     var request: Self.K
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -540,6 +545,7 @@ struct _Scan[K: EncodedValue, n: Int, a: Int, c: Int, o: Int](
     var scan: MessageScan[Self.K]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -647,6 +653,7 @@ struct SavedMessage[K: EncodedValue](Movable, UnsafeAuditedCapture):
     var observers: CacheList[ObserverCursor[Self.K]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 

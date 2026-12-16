@@ -24,6 +24,7 @@ struct _CompletionState(Movable, UnsafeAuditedCapture):
     var recorded: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # These exact MAX handles own upstream refcounted contexts/events. The
         # remaining fields are inline synchronization metadata, with no R borrow.
@@ -67,6 +68,7 @@ struct _GPUCompletion(Movable, UnsafeAuditedCapture):
     var _joined: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_CompletionState]]()
         require_owned_capture[Self.Driver]()

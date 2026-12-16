@@ -23,6 +23,7 @@ struct AtomId(RegistryKey, UnsafeAuditedCapture):
         self._key = unsafe_key^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

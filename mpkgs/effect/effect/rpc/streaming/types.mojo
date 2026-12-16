@@ -25,6 +25,7 @@ struct RpcStreamEnvironment(HasMemory, Movable, UnsafeAuditedCapture):
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -90,6 +91,7 @@ struct RpcStreamOperation[
     var _limits: ParseLimits
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Q]()
         require_owned_capture[Self.C]()
@@ -273,6 +275,7 @@ struct RpcStreamError[E: Movable & Deinitable, B: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.B]()
@@ -426,6 +429,7 @@ struct RpcStreamItem[C: Movable & Deinitable, T: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.T]()

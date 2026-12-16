@@ -45,6 +45,7 @@ struct _Recipe[
     var run: Self.F
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 
@@ -67,6 +68,7 @@ struct _TrackingCall[E: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[AtomReadContext]()
         require_owned_capture[Self.E]()
@@ -91,6 +93,7 @@ struct _Call[
     var owner: SharedErasedLease
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 
@@ -148,6 +151,7 @@ struct AtomProgram[
         self._on_capacity = on_capacity
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -462,6 +466,7 @@ struct _Next[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 
@@ -526,6 +531,7 @@ struct _ErrorMapCell[
     var mapper: SharedSlot[Self.M]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -596,6 +602,7 @@ struct _MapErrorAdmission[
     var construction: EffectConstruction[Self.F, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -645,6 +652,7 @@ struct _MapErrorRun[
     var construction: EffectConstruction[Self.F, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.E]()
@@ -915,6 +923,7 @@ struct AtomProgramContext[E: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -1062,6 +1071,7 @@ struct _BodyRun[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.F]()
 

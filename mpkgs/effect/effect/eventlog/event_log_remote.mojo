@@ -96,6 +96,7 @@ struct ReplicaBatch(Movable, UnsafeAuditedCapture):
         return Self(source^, stream^, after, entries^, maximum)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaId]()
         require_owned_capture[JournalStream]()
@@ -186,6 +187,7 @@ struct ReplicaImportPermit(Movable, UnsafeAuditedCapture):
     var _stream: JournalStream
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaId]()
         require_owned_capture[JournalStream]()
@@ -251,6 +253,7 @@ struct ReplicaExport(Movable, UnsafeAuditedCapture):
     var _arm: Variant[_ExportBatch, _Truncated, _Ahead]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaBatch]()
 
@@ -315,6 +318,7 @@ struct ReplicaExportError[J: Movable & Deinitable](
     var _arm: Variant[_JournalError[Self.J], _InvalidRead, _InvalidBatch]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.J]()
 
@@ -351,6 +355,7 @@ struct _ExportState[R: HasMemory & HasEventJournal, T: Movable & Deinitable](
     var construction: EffectConstruction[Self.T, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaId]()
         require_owned_capture[JournalStream]()
@@ -712,6 +717,7 @@ struct ReplicaImport(Movable, UnsafeAuditedCapture):
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EventId]()
 
@@ -809,6 +815,7 @@ struct ReplicaImportError[J: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.J]()
         require_owned_capture[EventId]()
@@ -847,6 +854,7 @@ struct _ImportInput[R: HasMemory & HasEventJournal, T: Movable & Deinitable](
     var construction: EffectConstruction[Self.T, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaBatch]()
         require_owned_capture[EffectConstruction[Self.T, Self.R]]()
@@ -862,6 +870,7 @@ struct _ImportRun[R: HasMemory & HasEventJournal, T: Movable & Deinitable](
     var cursor: JournalCursor
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ImportInput[Self.R, Self.T]]()
 
@@ -1112,6 +1121,7 @@ struct ReplicaSync(Movable, UnsafeAuditedCapture):
     var _arm: Variant[_Applied, _PendingImport, _CursorConflict]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaImport]()
 
@@ -1183,6 +1193,7 @@ struct ReplicaSyncError[J: Movable & Deinitable, C: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.J]()
         require_owned_capture[Self.C]()
@@ -1237,6 +1248,7 @@ struct _SyncInput[
     var construction: EffectConstruction[Self.T, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaBatch]()
         require_owned_capture[ReplicaImportPermit]()
@@ -1285,6 +1297,7 @@ struct _Ack[
     var count: UInt
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_SyncInput[Self.R, Self.T]]()
 
@@ -1405,6 +1418,7 @@ struct ReplicaConflict(Movable, UnsafeAuditedCapture):
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EventId]()
 
@@ -1489,6 +1503,7 @@ struct _ConflictInput(Movable, UnsafeAuditedCapture):
     var conflict: ReplicaConflict
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaBatch]()
         require_owned_capture[ReplicaConflict]()

@@ -45,6 +45,7 @@ struct SingletonError[
     var _arm: Self.Arms
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.B]()
         require_owned_capture[Self.S]()
@@ -112,6 +113,7 @@ struct SingletonOutcome[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _arm: Variant[_Ran[Self.A], _Busy]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
 

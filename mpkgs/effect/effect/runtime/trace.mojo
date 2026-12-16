@@ -17,6 +17,7 @@ struct Annotations(Movable, UnsafeAuditedCapture):
     var values: Dict[String, String]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # This is a transient caller-native description. SharedAnnotations
         # snapshots its keys and values into the selected physical region.
@@ -59,6 +60,7 @@ struct SharedAnnotations(Movable, UnsafeAuditedCapture, Writable):
     var _merged: Optional[SharedSlot[_AnnotationMerge]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # Closed recursive owner graph: merge cells contain only two immutable
         # SharedAnnotations owners. No application parameter or borrow is hidden.

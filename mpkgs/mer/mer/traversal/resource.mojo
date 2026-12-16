@@ -178,6 +178,7 @@ struct MerResourceAttribute(
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -241,6 +242,7 @@ struct MerResourceRecord(
     var attributes: List[MerResourceAttribute]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         MerAclAce.audit_capture()
         MerResourceAttribute.audit_capture()
@@ -423,6 +425,7 @@ struct DefaultRootResource(
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -480,6 +483,7 @@ struct DefaultEffectRootResource[
     comptime Err = Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
         require_owned_capture[Self.E]()
@@ -534,6 +538,7 @@ struct DefaultRootFactory[
     comptime Err = Self.E
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.R]()
         require_owned_capture[Self.E]()

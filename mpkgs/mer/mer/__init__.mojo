@@ -236,6 +236,7 @@ from .i18n import (
     make_translator,
     negotiate_request_locale,
     resolve_request_locale_effect,
+    seo_locale_links,
     static_locale_bundle,
     validate_matchdict_locale,
 )

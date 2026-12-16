@@ -19,6 +19,7 @@ struct Node(Movable, UnsafeAuditedCapture):
     var version: UInt64
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -34,6 +35,7 @@ struct Graph(Movable, UnsafeAuditedCapture):
     var memory: Optional[PreparedMemory]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

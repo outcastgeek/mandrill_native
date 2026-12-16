@@ -62,6 +62,7 @@ struct _DeferredCall[S: TraversalSource](Movable, UnsafeAuditedCapture):
     var construction: EffectConstruction[Self.S.E, Self.S.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.S.Ticket]()
@@ -74,6 +75,7 @@ struct _CompletionCapture(Movable, UnsafeAuditedCapture):
     var stamp: SharedSlot[_CompletionStamp]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SharedSlot[_TraversalOrder]]()
         require_owned_capture[SharedSlot[_CompletionStamp]]()
@@ -243,6 +245,7 @@ struct _LaunchAdmission[
     var _completion: _CompletionCapture
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.S.A]()

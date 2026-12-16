@@ -70,6 +70,7 @@ struct RpcStreamProtocolError[E: Movable & Deinitable, B: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.B]()
@@ -191,6 +192,7 @@ struct _Primary[E: Movable & Deinitable, B: Movable & Deinitable](
     var memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         RpcStreamProtocolError[Self.E, Self.B].audit_capture()
 
@@ -209,6 +211,7 @@ struct _CloseCapture[E: Movable & Deinitable, B: Movable & Deinitable](
     var primary: Optional[SharedSlot[_Primary[Self.E, Self.B]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         RpcStreamProtocolError[Self.E, Self.B].audit_capture()
 
@@ -321,6 +324,7 @@ struct _Registered[
     var on_memory: def(MemoryError) thin -> RpcStreamServerError[Self.E, Self.B]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             RpcStreamHandler[Self.Q, Self.C, Self.T, Self.E, Self.R]
@@ -345,6 +349,7 @@ struct _Entry[
     ) thin -> Effect[NoneType, RpcStreamProtocolError[Self.E, Self.B], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcOperationSpec]()
         require_owned_capture[Self.E]()
@@ -405,6 +410,7 @@ struct RpcStreamProtocol[
     var _memory: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.B]()
@@ -627,6 +633,7 @@ struct _Serve[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         RpcStreamProtocol[Self.E, Self.B, Self.R, Self.S].audit_capture()
 

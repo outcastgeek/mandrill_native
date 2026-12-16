@@ -33,6 +33,7 @@ struct _OwnedIterator[
     var iterator: Self.Items.IteratorOwnedType
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.Items.IteratorOwnedType.Element == Self.A
@@ -62,6 +63,7 @@ struct _Each[
     var body: def(Self.C, var Self.A) thin -> Durable[NoneType, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.A]()

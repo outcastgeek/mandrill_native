@@ -50,6 +50,7 @@ struct _KeyRecipe[K: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var admitted: Optional[EntryKey[Self.K]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -62,6 +63,7 @@ struct LookupKey[K: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var maintenance: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -196,6 +198,7 @@ struct ObservationReservation[E: Movable & Deinitable](
     var notification: Optional[CacheRegistration]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -209,6 +212,7 @@ struct SelectedCacheEntry[
     var reservation: ObservationReservation[Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -570,6 +574,7 @@ struct _GetCapture[
     var key: LookupKey[Self.K]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -596,6 +601,7 @@ struct GetOperation[
     var forwarded: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.Value]()
@@ -945,6 +951,7 @@ struct TryGetOperation[
     var interrupted: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.Value]()

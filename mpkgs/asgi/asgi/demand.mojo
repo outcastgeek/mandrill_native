@@ -107,6 +107,7 @@ struct AsgiRustDemand(
     var min_bridge_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -294,6 +295,7 @@ struct AsgiMojoDemand(
     var min_cleanup_slots: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

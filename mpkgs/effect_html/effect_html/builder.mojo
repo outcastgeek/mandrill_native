@@ -80,6 +80,7 @@ struct NoncedScriptSrcNode[
     var async_: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         comptime assert (
@@ -141,6 +142,7 @@ struct ScriptJsonDataNode[
     var json: StringSpan[Self.json_origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Attrs]()
         comptime assert (
@@ -193,6 +195,7 @@ struct CspNonceMetaNode[nonce_origin: ImmOrigin](
     var nonce: StringSpan[Self.nonce_origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == CspNonceMetaNode[ImmStaticOrigin]
@@ -229,6 +232,7 @@ struct HtmlBuilder[
     var _csrf_field_name: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self

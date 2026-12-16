@@ -51,6 +51,7 @@ struct DurableClockError[EE: Movable & Deinitable, CE: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.EE]()
         require_owned_capture[Self.CE]()

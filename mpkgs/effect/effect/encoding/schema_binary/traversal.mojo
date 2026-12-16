@@ -40,6 +40,7 @@ struct _Control(Movable, UnsafeAuditedCapture):
     var node: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SchemaAst]()
         require_owned_capture[JsonValue]()

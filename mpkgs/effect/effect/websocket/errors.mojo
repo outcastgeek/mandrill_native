@@ -129,6 +129,7 @@ struct WebSocketTransportError(Movable, UnsafeAuditedCapture, Writable):
     var _arm: Variant[Defect, MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -210,6 +211,7 @@ struct WebSocketError(Movable, UnsafeAuditedCapture, Writable):
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

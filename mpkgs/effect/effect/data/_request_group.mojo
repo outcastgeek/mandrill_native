@@ -46,6 +46,7 @@ struct _RequestGroup[
     var slot: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             _PublishingLoader[Self.Q, Self.A, Self.E, Self.R]

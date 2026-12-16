@@ -76,6 +76,7 @@ struct HtmlRenderer[Node: HtmlNode](
     var status_code: UInt16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

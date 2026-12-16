@@ -76,6 +76,7 @@ struct RpcStreamReader[
     var closed: SharedSlot[Atomic[Int]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         require_owned_capture[Self.C]()
@@ -241,6 +242,7 @@ struct _Open[
     var construction: EffectConstruction[RpcStreamError[Self.E, Self.B], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             RpcStreamOperation[Self.Q, Self.C, Self.T, Self.E]
@@ -1037,6 +1039,7 @@ struct _ReaderCleanup[Error: Movable & Deinitable](
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Error]()
 

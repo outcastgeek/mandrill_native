@@ -243,6 +243,7 @@ struct MerStaticViewSpec(
     var use_vite_rodata: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

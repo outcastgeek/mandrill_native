@@ -107,6 +107,7 @@ struct DummyResource(
     var _has_parent: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: Recursive `children: List[Self]` owns every descendant by value;
         # auditing leaf payload types once prevents compile-time infinite recursion.

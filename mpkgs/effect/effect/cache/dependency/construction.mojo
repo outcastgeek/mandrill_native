@@ -52,6 +52,7 @@ struct _Finish[D: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
 
@@ -111,6 +112,7 @@ struct _WrappedLoad[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
         require_owned_capture[Self.D]()
@@ -152,6 +154,7 @@ struct _Facade[D: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var maximum: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
 

@@ -70,6 +70,7 @@ struct _PreparedUser[
     var owner: Self.Load
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
 
@@ -116,6 +117,7 @@ struct _LoadCapture[
     var values: Optional[PreparedSharedValuePool[Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
         require_owned_capture[Self.K]()
@@ -152,6 +154,7 @@ struct _LoadOperation[
     var done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Capture.audit_capture()
         require_owned_capture[Self.R]()
@@ -295,6 +298,7 @@ struct _Load[
     var controls: PreparedMemory
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
         require_owned_capture[Self.K]()
@@ -358,6 +362,7 @@ struct _PreparedAdapter[
     var load: _Load[Self.K, Self.D, Self.A, Self.E, Self.R, Self.Load]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Load]()
 
@@ -381,6 +386,7 @@ struct _FacadeCapture[
     var equal: DependencyEqual[Self.D]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.D]()
         require_owned_capture[Self.A]()
@@ -412,6 +418,7 @@ struct PreparedDependencyCache[
     var equal: DependencyEqual[Self.D]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.D]()

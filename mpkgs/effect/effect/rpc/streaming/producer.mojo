@@ -38,6 +38,7 @@ struct RpcProduced[C: Movable & Deinitable, T: Movable & Deinitable](
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.T]()
@@ -82,6 +83,7 @@ struct RpcStreamProducer[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.T]()
@@ -152,6 +154,7 @@ struct _Finite[C: Movable & Deinitable, T: Movable & Deinitable](
         self.exhausted = exhausted^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.T]()
@@ -168,6 +171,7 @@ struct _FiniteFactory[
     var construction: EffectConstruction[Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         _Finite[Self.C, Self.T].audit_capture()
 

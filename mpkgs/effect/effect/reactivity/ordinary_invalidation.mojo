@@ -69,6 +69,7 @@ struct InvalidationRegistry(Movable, UnsafeAuditedCapture):
     var _operations: InvalidationOperations
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[PreparedInvalidationRegistry]()
         require_owned_capture[PreparedMemory]()

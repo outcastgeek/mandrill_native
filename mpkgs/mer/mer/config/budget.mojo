@@ -262,6 +262,7 @@ struct MerBudgetError(
     var detail: StaticString
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -508,6 +509,7 @@ struct MerBudgetProof[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -665,6 +667,7 @@ struct MerSlotLayout(
     var cache_slot_bytes: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -780,6 +783,7 @@ struct MerSegmentPlan(
     var process_alloc_ctrl_alignment: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1763,6 +1767,7 @@ struct MerSegmentLeakEntry(
     var refusals: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

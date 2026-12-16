@@ -13,6 +13,7 @@ struct DependencyValue[A: Movable & Deinitable, D: Movable & Deinitable](
     var dependencies: SharedSlot[PreparedValues[Self.D]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.A]()
         require_owned_capture[Self.D]()

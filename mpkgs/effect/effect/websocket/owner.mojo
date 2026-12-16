@@ -26,6 +26,7 @@ struct SocketHandle[S: WebSocket](UnsafeAuditedCapture, WebSocket):
     var _arm: Variant[ArcPointer[Self.S], SharedSlot[Self.S]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.S]()
         # Both closed arms own exactly S: std ArcPointer or its admitted slot.
@@ -143,6 +144,7 @@ struct OwnedWebSocket[S: WebSocket](Movable, UnsafeAuditedCapture):
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         check_websocket[Self.S]()
         require_owned_capture[Self.S]()

@@ -252,6 +252,7 @@ struct RustWakeSlot(Movable, UnsafeAuditedCapture):
     var wake_fn: Optional[FfiWakeFn]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

@@ -42,6 +42,7 @@ struct ReplicaTransferError[P: Movable & Deinitable](
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SchemaIssue]()
         require_owned_capture[Self.P]()
@@ -102,6 +103,7 @@ struct ProtectedReplicaExport(Movable, UnsafeAuditedCapture):
     var _arm: Variant[_Payload, _Boundary[1], _Boundary[2]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProtectedReplicaPayload]()
 
@@ -147,6 +149,7 @@ struct _BatchInput(Movable, UnsafeAuditedCapture):
         self.batch = batch^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaBatch]()
 
@@ -162,6 +165,7 @@ struct _Seal[P: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[ReplicaTransferError[Self.P], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.P]()
         require_owned_capture[ReplicaBatch]()
@@ -267,6 +271,7 @@ struct ProtectedReplicaTransfer(Movable, UnsafeAuditedCapture):
     var policy: ParsePolicy
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaBatch]()
 
@@ -348,6 +353,7 @@ struct ProtectedReplicaExportError[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaExportError[Self.J]]()
         require_owned_capture[ReplicaTransferError[Self.P]]()
@@ -513,6 +519,7 @@ struct _PayloadInput(Movable, UnsafeAuditedCapture):
         self.payload = payload^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ProtectedReplicaPayload]()
 
@@ -526,6 +533,7 @@ struct _Open[P: Movable & Deinitable, R: HasMemory](
     var construction: EffectConstruction[ReplicaTransferError[Self.P], Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaBatch]()
         require_owned_capture[
@@ -683,6 +691,7 @@ struct ProtectedReplicaImportError[
     ]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[ReplicaTransferError[Self.P]]()
         require_owned_capture[ReplicaSyncError[Self.J, Self.C]]()

@@ -108,6 +108,7 @@ struct _MerMigrationSqlEnv(
     var tokio_rt: SharedTokioRuntime
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -149,6 +150,7 @@ struct MerSqlRuntime(Movable, UnsafeAuditedCapture):
     var client: SqlClient
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

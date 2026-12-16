@@ -38,6 +38,7 @@ struct OrderedSet[K: RegistryKey](Movable, Sized, UnsafeAuditedCapture):
     var _pool: Optional[SlotPool[PreparedValues[Self.K]]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
 
@@ -120,6 +121,7 @@ struct MapEntry[V: Movable & Deinitable, K: RegistryKey = AtomId](
     var value: Self.V
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.V]()
@@ -134,6 +136,7 @@ struct AtomMap[V: Movable & Deinitable, K: RegistryKey = AtomId](
     var _values: CacheList[MapEntry[Self.V, Self.K]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.V]()

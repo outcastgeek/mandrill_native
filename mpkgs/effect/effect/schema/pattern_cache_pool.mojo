@@ -37,6 +37,7 @@ struct PreparedPatternCaches[C: Movable & Deinitable](
     var _pool: SlotPool[Self.C]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 

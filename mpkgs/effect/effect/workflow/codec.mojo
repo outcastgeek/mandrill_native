@@ -64,6 +64,7 @@ struct WorkflowCodecError(Movable, UnsafeAuditedCapture):
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[SchemaIssue]()
 

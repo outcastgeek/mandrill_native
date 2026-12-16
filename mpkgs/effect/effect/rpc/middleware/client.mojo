@@ -37,6 +37,7 @@ struct RpcClientMiddlewareError[
         self._arm = arm^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
         require_owned_capture[Self.B]()
@@ -130,6 +131,7 @@ struct _Callback[
     ) thin -> Effect[Self.O, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.I]()
         require_owned_capture[Self.O]()
@@ -327,6 +329,7 @@ struct _Run[
     var phase: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Recipe]()
         # Each attached operation borrows only this canonical pending node's

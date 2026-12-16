@@ -62,6 +62,7 @@ struct InProcessRpcChannel[
     var _environment: Optional[SharedEnvironment[Self.HandlerR]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[
             RpcUnaryServer[Self.Q, Self.A, Self.E, Self.HandlerR]
@@ -295,6 +296,7 @@ struct InProcessRpcProtocolChannel[
     var _environment: Optional[SharedEnvironment[Self.HandlerR]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcProtocol[Self.E, Self.HandlerR]]()
         require_owned_capture[SharedEnvironment[Self.HandlerR]]()
@@ -407,6 +409,7 @@ struct _PendingBytes(Movable, UnsafeAuditedCapture):
     var bytes: Optional[EncodingBytes]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[EncodingBytes]()
 
@@ -430,6 +433,7 @@ struct _ServerFactory[
     var bytes: SharedSlot[_PendingBytes]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcUnaryServer[Self.Q, Self.A, Self.E, Self.R]]()
 
@@ -464,6 +468,7 @@ struct _ProtocolFactory[E: Movable & Deinitable, R: HasMemory & Deinitable](
     var bytes: SharedSlot[_PendingBytes]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcProtocol[Self.E, Self.R]]()
 
@@ -506,6 +511,7 @@ struct _SameCapture[
     var channel: EffectConstruction[Self.Error, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[_ServerFactory[Self.Q, Self.A, Self.E, Self.R]]()
 

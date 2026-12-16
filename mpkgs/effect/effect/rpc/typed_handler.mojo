@@ -29,6 +29,7 @@ struct RpcHandler[
     ) thin -> Effect[Self.A, Self.E, Self.R]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[RpcOperation[Self.Q, Self.A, Self.E]]()
         # The thunk is paired only with its checked concrete F owner below.

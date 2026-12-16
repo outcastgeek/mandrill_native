@@ -12,6 +12,7 @@ struct _SuccessorCell[N: Description](Movable, UnsafeAuditedCapture):
     var description: Optional[Self.N]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.N]()
 
@@ -33,6 +34,7 @@ struct _SuccessorOperation[N: Description](
         self.cell = cell^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.N.Operation.A == Self.A
@@ -108,6 +110,7 @@ struct ReservedDescription[
     var description: Self.N
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Operation.audit_capture()
 

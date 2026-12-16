@@ -190,6 +190,7 @@ struct _Publication[T: Movable & Deinitable](
     var value: PreparedTxValue[Self.T]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -204,6 +205,7 @@ struct _State[T: Movable & Deinitable](Movable, TxValue, UnsafeAuditedCapture):
     var retained: _Values[_Publication[Self.T]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -220,6 +222,7 @@ struct TxPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _overflow: TxPubSubOverflow
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -415,6 +418,7 @@ struct TxPubSubSubscription[T: Movable & Deinitable](
     var _unsafe_sequence: SharedSlot[_Sequence]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 
@@ -507,6 +511,7 @@ struct _PubSubNext[T: Movable & Deinitable](
     var _done: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_tx_value[Self.T]()
 

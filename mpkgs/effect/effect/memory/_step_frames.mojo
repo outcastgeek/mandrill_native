@@ -8,9 +8,11 @@ struct _PreparedStepFrames(Movable, UnsafeAuditedCapture):
     var _second: Optional[UninitializedSlot]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass  # Empty exclusive physical owners only.
 
+    @inline(.always)
     def __init__(
         out self,
         var first: UninitializedSlot,
@@ -19,6 +21,7 @@ struct _PreparedStepFrames(Movable, UnsafeAuditedCapture):
         self._first = first^
         self._second = second^
 
+    @inline(.always)
     def take[
         T: Movable & Deinitable
     ](mut self) raises MemoryError -> Optional[Reservation[T]]:

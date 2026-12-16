@@ -65,6 +65,7 @@ struct MerViewOptions(
     var phash: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

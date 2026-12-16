@@ -23,6 +23,7 @@ struct RegionAllocation(Movable, Sized, UnsafeAuditedCapture):
     var _retained: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # SAFETY: checked construction pairs an initialized byte owner with its
         # retained selected region. Neither field carries an application borrow.

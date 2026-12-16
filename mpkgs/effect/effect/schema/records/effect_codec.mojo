@@ -118,6 +118,7 @@ struct PreparedEffectRecordCodec[
         return self.splitter.value()(value^)
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.T]()
         require_owned_capture[Self.F]()
@@ -326,6 +327,7 @@ struct _DecodeRoot[C: RecordCodecDescription](Movable, UnsafeAuditedCapture):
         return self.codec^, self.input^, self.context^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.C.Encoded]()
@@ -423,6 +425,7 @@ struct _RunDecode[C: RecordCodecDescription](Movable, UnsafeAuditedCapture):
     var construction: EffectConstruction[Self.C.Error, Self.C.DecodeEnv]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 
@@ -500,6 +503,7 @@ struct _EncodeReady[C: RecordCodecDescription](Movable, UnsafeAuditedCapture):
         return self.handle^, self.values^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.C.F.PreparedValues]()
@@ -520,6 +524,7 @@ struct _EncodeRoot[C: RecordCodecDescription, direction: Int](
         return self.codec^, self.input^, self.context^, self.writer^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.C.A]()
@@ -662,6 +667,7 @@ struct _RunEncode[C: RecordCodecDescription, direction: Int](
     var construction: EffectConstruction[Self.C.Error, Self.C.EncodeEnv]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 
@@ -675,6 +681,7 @@ struct _FinishEncode[C: RecordCodecDescription, direction: Int](
     var construction: EffectConstruction[Self.C.Error, Self.C.EncodeEnv]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
 

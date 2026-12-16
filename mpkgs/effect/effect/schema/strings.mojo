@@ -33,6 +33,7 @@ struct SchemaString(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[EncodingBytes]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         # The only retained state is checked immutable UTF-8 in an owning R cell.
         pass

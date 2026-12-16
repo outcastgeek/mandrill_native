@@ -45,6 +45,7 @@ struct _DomainElement[
     var encode_issue: SharedSlot[Self.EMap]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.C]()
         require_owned_capture[Self.DMap]()
@@ -114,6 +115,7 @@ struct DomainCollectionCodec[
     var owner: SharedSlot[_Data[Self.Element, Self.R, Self.F]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         Self.Element.audit_capture()
 

@@ -41,6 +41,7 @@ struct FileRangeRequest[MaxHeaders: Int = 8](
     var validators: ResourceValidators
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -90,6 +91,7 @@ struct _SendFileRangeOp[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 
@@ -148,6 +150,7 @@ struct _FileRangeCapture[Err: Movable & Deinitable, MaxHeaders: Int](
     var native_error: def(AsgiError) thin -> Self.Err
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Err]()
 

@@ -212,6 +212,7 @@ struct StaticHstsPolicy[
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -237,6 +238,7 @@ struct StaticCorsPolicy[
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -262,6 +264,7 @@ struct StaticCspDirective[
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -286,6 +289,7 @@ struct StaticCsp[
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -327,6 +331,7 @@ struct StaticMethodOverride[HeaderName: StaticString](
     """
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -350,6 +355,7 @@ struct _WebRuntimeOwner(Movable, UnsafeAuditedCapture):
     var handle: c_size_t
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -368,6 +374,7 @@ struct WebRuntimeHandle(Movable, UnsafeAuditedCapture):
     var _owner: SharedSlot[_WebRuntimeOwner]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -428,6 +435,7 @@ struct WebHeaderEntry(Copyable, Movable, UnsafeAuditedCapture):
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -445,6 +453,7 @@ struct WebCspSourceConfig(Copyable, Movable, UnsafeAuditedCapture):
     var value: String
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -490,6 +499,7 @@ struct WebCspDirectiveConfig(Copyable, Movable, UnsafeAuditedCapture):
     var sources: List[WebCspSourceConfig]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -559,6 +569,7 @@ struct WebSecurityConfig(Copyable, Movable, UnsafeAuditedCapture):
     var auth_admission: WebAuthAdmissionConfig
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -784,6 +795,7 @@ struct WebAsgiHook(Copyable, Movable, UnsafeAuditedCapture):
     var config: WebSecurityConfig
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -1161,6 +1173,7 @@ struct ForwardedInfo(Copyable, Movable, UnsafeAuditedCapture):
     var has_authority: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

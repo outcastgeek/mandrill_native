@@ -241,6 +241,7 @@ struct StaticAttr[Name: StaticString, origin: ImmOrigin](
     var value: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == StaticAttr[Self.Name, ImmStaticOrigin]
@@ -324,6 +325,7 @@ struct DatastarPrefixedAttr[
     var value: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self
@@ -390,6 +392,7 @@ struct StaticBoolAttr[Name: StaticString](
     var enabled: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -447,6 +450,7 @@ struct OptionalAttr[Name: StaticString, origin: ImmOrigin](
     var value: Optional[StringSpan[Self.origin]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == OptionalAttr[Self.Name, ImmStaticOrigin]
@@ -533,6 +537,7 @@ struct IntAttr[Name: StaticString](
     var value: Int
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 
@@ -596,6 +601,7 @@ struct WritableAttr[Name: StaticString, V: Writable & Movable & Deinitable](
     var value: Self.V
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.V]()
 
@@ -681,6 +687,7 @@ struct UrlAttr[Name: StaticString, origin: ImmOrigin](
     var url: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == UrlAttr[Self.Name, ImmStaticOrigin]
@@ -741,6 +748,7 @@ struct ClassAttr[origin: ImmOrigin](
     var classes: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == ClassAttr[ImmStaticOrigin]
@@ -794,6 +802,7 @@ struct StyleAttr[origin: ImmOrigin](
     var css: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == StyleAttr[ImmStaticOrigin]
@@ -850,6 +859,7 @@ struct DatastarEventAttr[Event: StaticString, origin: ImmOrigin](
     var expr: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == DatastarEventAttr[Self.Event, ImmStaticOrigin]
@@ -915,6 +925,7 @@ struct DynamicAttr[origin: ImmOrigin](
     var value: StringSpan[Self.origin]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == DynamicAttr[ImmStaticOrigin]
@@ -1018,6 +1029,7 @@ struct AttrEntry[origin: ImmOrigin](
     var enabled: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == AttrEntry[ImmStaticOrigin]
@@ -1051,6 +1063,7 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
     var _overflowed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self == AttrBag[ImmStaticOrigin, Self.Cap]
@@ -1269,6 +1282,61 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
                     )
 
 
+struct _NoAttrs(Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
+    """Zero-byte empty `HtmlAttr` avoiding `Tuple[]` overhead on attribute-less elements.
+    """
+
+    comptime MAX_EVENT_SLOTS = 0
+
+    @inline(.always)
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    @inline(.always)
+    def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        pass
+
+    @inline(.always)
+    def emit_class_parts[
+        o: MutOrigin
+    ](self, mut sink: HtmlSink[o], mut has_any: Bool):
+        pass
+
+    @inline(.always)
+    def emit_style_parts[
+        o: MutOrigin
+    ](
+        self,
+        mut sink: HtmlSink[o],
+        mut has_any: Bool,
+        mut last_semicolon: Bool,
+    ):
+        pass
+
+    @inline(.always)
+    def collect_event_suffixes[
+        MaxEvents: Int
+    ](self, mut names: _EventNameSet[MaxEvents]):
+        pass
+
+    @inline(.always)
+    def emit_event_parts[
+        o: MutOrigin
+    ](
+        self,
+        event_suffix: Span[mut=False, UInt8, _],
+        mut sink: HtmlSink[o],
+        mut has_any: Bool,
+        mut last_semicolon: Bool,
+    ):
+        pass
+
+
 struct AttrMerge[First: HtmlAttr, Second: HtmlAttr](
     HtmlAttr, UnsafeAuditedCapture
 ):
@@ -1283,24 +1351,29 @@ struct AttrMerge[First: HtmlAttr, Second: HtmlAttr](
     var second: Self.Second
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.First]()
         require_owned_capture[Self.Second]()
 
+    @inline(.always)
     def __init__(out self, var first: Self.First, var second: Self.Second):
         self.first = first^
         self.second = second^
 
+    @inline(.always)
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
         self.first.emit_direct(sink)
         self.second.emit_direct(sink)
 
+    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         self.first.emit_class_parts(sink, has_any)
         self.second.emit_class_parts(sink, has_any)
 
+    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1312,12 +1385,14 @@ struct AttrMerge[First: HtmlAttr, Second: HtmlAttr](
         self.first.emit_style_parts(sink, has_any, last_semicolon)
         self.second.emit_style_parts(sink, has_any, last_semicolon)
 
+    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
         self.first.collect_event_suffixes(names)
         self.second.collect_event_suffixes(names)
 
+    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1333,12 +1408,78 @@ struct AttrMerge[First: HtmlAttr, Second: HtmlAttr](
         )
 
 
+@inline(.always)
 def merge_attrs[
     First: HtmlAttr, Second: HtmlAttr
 ](var first: First, var second: Second) -> AttrMerge[First, Second]:
     """Compose two `HtmlAttr` values with full class/style/Datastar event merging.
     """
     return AttrMerge[First, Second](first^, second^)
+
+
+def _emit_html_attr_body[
+    A: HtmlAttr, origin: MutOrigin
+](attrs: A, mut sink: HtmlSink[origin]):
+    if not sink.is_emitting():
+        return
+
+    attrs.emit_direct(sink)
+    if sink.has_error():
+        return
+
+    var has_class = False
+    attrs.emit_class_parts(sink, has_class)
+    if sink.has_error():
+        return
+    if has_class:
+        sink.write_byte(UInt8(ord('"')))
+
+    var has_style = False
+    var style_semi = False
+    attrs.emit_style_parts(sink, has_style, style_semi)
+    if sink.has_error():
+        return
+    if has_style:
+        sink.write_byte(UInt8(ord('"')))
+
+    comptime max_events = A.MAX_EVENT_SLOTS
+    comptime if max_events > 0:
+        var event_names = _EventNameSet[max_events]()
+        attrs.collect_event_suffixes(event_names)
+        if event_names.invalid_name:
+            sink.set_error(HtmlError.invalid_attribute_name())
+            return
+        if event_names.overflowed:
+            sink.set_error(
+                HtmlError.memory(
+                    MemoryError(
+                        MemoryError.CapacityExceeded,
+                        max_events + 1,
+                        max_events,
+                    )
+                )
+            )
+            return
+        for e_idx in range(event_names.count):
+            var suffix = event_names.span_at(e_idx)
+            var has_ev = False
+            var ev_semi = False
+            attrs.emit_event_parts(suffix, sink, has_ev, ev_semi)
+            if sink.has_error():
+                return
+            if has_ev:
+                sink.write_byte(UInt8(ord('"')))
+
+
+@inline(.always)
+def emit_html_attr[
+    A: HtmlAttr, origin: MutOrigin
+](attrs: A, mut sink: HtmlSink[origin]):
+    """Emit a single `HtmlAttr` (including `AttrMerge` trees) with full class/style/event merging.
+    """
+    comptime if A == _NoAttrs:
+        return
+    _emit_html_attr_body(attrs, sink)
 
 
 # ---------------------------------------------------------------------------
@@ -1370,6 +1511,7 @@ def _tuple_max_event_slots[Attrs: __TupleLike & Movable & Deinitable]() -> Int:
     return total
 
 
+@inline(.always)
 def emit_attrs_tuple[
     Attrs: __TupleLike & Movable & Deinitable, origin: MutOrigin
 ](attrs: Attrs, mut sink: HtmlSink[origin]):

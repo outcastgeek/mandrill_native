@@ -50,6 +50,7 @@ struct NativeBatchTransform[
     var _interrupted: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         comptime assert (
             Self.Op.E == FailureReason[Self.Error]

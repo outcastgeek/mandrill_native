@@ -76,6 +76,7 @@ struct InvalidationCallbacks[
     var commit: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> None
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -170,6 +171,7 @@ struct Retirement[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var notification: Optional[CacheRegistration]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.E]()
 
@@ -330,6 +332,7 @@ struct RetirementWork[
     var wake_failure: Optional[MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -490,6 +493,7 @@ struct InvalidationOperation[
     var completed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.Value]()
@@ -708,6 +712,7 @@ struct ShutdownOperation[
     var scope_owned: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.Value]()
@@ -920,6 +925,7 @@ struct CacheShutdownFinalizer[
         self.operation = operation^
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.Value]()
@@ -963,6 +969,7 @@ struct SetOperation[
     var completed: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.Value]()
@@ -1406,6 +1413,7 @@ struct CacheShutdownDriver[
     var settled: Bool
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -1473,6 +1481,7 @@ struct _KeyInvalidationCapture[
     var key: LookupKey[Self.K]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -1605,6 +1614,7 @@ struct _MatchingCapture[
     var callbacks: InvalidationCallbacks[Self.K, Self.A, Self.E]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -1683,6 +1693,7 @@ struct _SharedInvalidation[K: Movable & Deinitable, E: Movable & Deinitable](
     var key: SharedSlot[Self.K]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.E]()
@@ -1713,6 +1724,7 @@ struct _SharedInvalidationCapture[
     var key: SharedSlot[Self.K]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -1793,6 +1805,7 @@ struct _SetInput[K: Movable & Deinitable, A: Movable & Deinitable](
     var pending: Optional[Tuple[Self.K, Self.A]]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()
@@ -1806,6 +1819,7 @@ struct _SetCapture[
     var input: Variant[SharedSlot[_SetInput[Self.K, Self.A]], MemoryError]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.K]()
         require_owned_capture[Self.A]()

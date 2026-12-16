@@ -51,6 +51,7 @@ struct IdentityError(
     var http_status: UInt16
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         pass
 

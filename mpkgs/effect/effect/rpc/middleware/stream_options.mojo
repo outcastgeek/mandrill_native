@@ -24,6 +24,7 @@ struct RpcServiceMiddlewareStreamOptions[
     var accepted: SharedSlot[Self.Session]
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.H]()
         require_owned_capture[Self.Session]()
@@ -69,6 +70,7 @@ struct RpcProtocolGroup[
     var streaming: Self.Streaming
 
     @staticmethod
+    @inline(.always)
     def audit_capture():
         require_owned_capture[Self.Unary]()
         require_owned_capture[Self.Streaming]()
