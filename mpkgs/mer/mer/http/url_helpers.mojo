@@ -15,9 +15,12 @@ from ..config.actions import (
     PathList,
     PathSegment,
     PathSegmentSpec,
+    PushPath,
+    static_str_eq,
 )
 from ..config.configurator import MerConfigSpec
 from ..config.introspector import (
+    active_route_full_pattern,
     has_active_static_view,
     verify_route_url_captures,
 )
@@ -200,15 +203,83 @@ struct ParamKeyList[*Ps: RouteParamSpec](
         return _param_keys_from_pack[0, *Self.Ps]()
 
 
-def assert_valid_route_params[
+def pattern_has_capture[
+    Pattern: StaticString, CaptureKey: StaticString
+]() -> Bool:
+    """Return True at compile time iff `Pattern` declares `{CaptureKey}` or `{CaptureKey:...}` (exact segment match).
+    """
+    var raw = Pattern.as_bytes()
+    var target = CaptureKey.as_bytes()
+    var n = len(raw)
+    var tn = len(target)
+    if tn == 0:
+        return False
+    var i = 0
+    while i < n:
+        var b = raw[i]
+        if b == UInt8(ord("{")):
+            var name_start = i + 1
+            var j = name_start
+            var depth = 1
+            var colon_idx = -1
+            while j < n and depth > 0:
+                var cb = raw[j]
+                if cb == UInt8(ord("\\")) and j + 1 < n:
+                    j += 2
+                    continue
+                if cb == UInt8(ord("{")):
+                    depth += 1
+                elif cb == UInt8(ord("}")):
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif cb == UInt8(ord(":")) and depth == 1 and colon_idx < 0:
+                    colon_idx = j
+                j += 1
+            if depth == 0:
+                var name_end = colon_idx if colon_idx >= 0 else j
+                if (name_end - name_start) == tn:
+                    var same = True
+                    for k in range(tn):
+                        if raw[name_start + k] != target[k]:
+                            same = False
+                            break
+                    if same:
+                        return True
+            i = j + 1 if j < n else n
+            continue
+        if b == UInt8(ord("*")):
+            break
+        i += 1
+    return False
+
+
+def route_has_capture[
     Cfg: MerConfigSpec,
     RouteName: StaticString,
-    *Ps: RouteParamSpec,
-]():
-    """Fail compilation if `RouteName` is unregistered, misses a required capture, or supplies an undeclared key.
+    CaptureKey: StaticString,
+]() -> Bool:
+    """Return True at compile time iff active route `RouteName` declares `{CaptureKey}` or `{CaptureKey:...}`.
     """
+    comptime pat = active_route_full_pattern[Cfg.ActionsType, RouteName]()
+    return pattern_has_capture[pat, CaptureKey]()
+
+
+def param_pack_has_key[Key: StaticString, *Ps: RouteParamSpec]() -> Bool:
+    """Return True at compile time iff any parameter in `*Ps` carries `Key`."""
+    comptime for i in range(len(Ps)):
+        comptime if static_str_eq(Ps[i].Key, Key):
+            return True
+    return False
+
+
+def _assert_valid_route_path_list[
+    Cfg: MerConfigSpec,
+    RouteName: StaticString,
+    Provided: PathList,
+]():
     comptime status = verify_route_url_captures[
-        Cfg.ActionsType, RouteName, ParamKeyList[*Ps]
+        Cfg.ActionsType, RouteName, Provided
     ]()
     comptime assert (
         status != 1
@@ -221,6 +292,37 @@ def assert_valid_route_params[
         "ReverseUrlError: route supplied a capture parameter not declared by"
         " the route"
     )
+
+
+def assert_valid_route_params[
+    Cfg: MerConfigSpec,
+    RouteName: StaticString,
+    *Ps: RouteParamSpec,
+]():
+    """Fail compilation if `RouteName` is unregistered, misses a required capture, or supplies an undeclared key.
+    """
+    _assert_valid_route_path_list[Cfg, RouteName, ParamKeyList[*Ps]]()
+
+
+def assert_valid_route_params_with_pregenerated[
+    Cfg: MerConfigSpec,
+    RouteName: StaticString,
+    PregenKey: StaticString,
+    *Ps: RouteParamSpec,
+]():
+    """Validate route parameters allowing Pyramid `IRoutePregenerator` auto-fill of `PregenKey`.
+
+    If active route `RouteName` declares `{PregenKey}` and `*Ps` does not supply `PregenKey`,
+    validates with `PregenKey` injected; otherwise validates `*Ps` verbatim.
+    """
+    comptime if route_has_capture[
+        Cfg, RouteName, PregenKey
+    ]() and not param_pack_has_key[PregenKey, *Ps]():
+        _assert_valid_route_path_list[
+            Cfg, RouteName, PushPath[ParamKeyList[*Ps], PregenKey]
+        ]()
+    else:
+        _assert_valid_route_path_list[Cfg, RouteName, ParamKeyList[*Ps]]()
 
 
 def assert_valid_static_view[
@@ -717,6 +819,41 @@ def url_build_pattern_path_infallible(
         out += StringSpan(unsafe_from_utf8=raw[lit_start:i])
 
     return url_append_elements_query_anchor(out, elements, query, anchor)
+
+
+def replace_leading_locale_segment(
+    path: StringSpan, new_locale: StringSpan
+) -> String:
+    """Replace the leading path segment in `path` with `new_locale`, preserving `/rest...`, `?query`, and `#fragment`.
+
+    Examples:
+    - `replace_leading_locale_segment("/fr-CA/menu", "en-US")` -> `"/en-US/menu"`
+    - `replace_leading_locale_segment("/fr-CA", "en-US")` -> `"/en-US"`
+    - `replace_leading_locale_segment("/", "en-US")` -> `"/en-US"`
+    - `replace_leading_locale_segment("/fr-CA/pickup?tab=1", "en-US")` -> `"/en-US/pickup?tab=1"`
+    """
+    var raw = path.as_bytes()
+    var n = len(raw)
+    var start = 0
+    while start < n and raw[start] == UInt8(ord("/")):
+        start += 1
+    var seg_end = start
+    while (
+        seg_end < n
+        and raw[seg_end] != UInt8(ord("/"))
+        and raw[seg_end] != UInt8(ord("?"))
+        and raw[seg_end] != UInt8(ord("#"))
+    ):
+        seg_end += 1
+    var loc_bytes = new_locale.as_bytes()
+    var rest_len = n - seg_end
+    var out = String(capacity_bytes=1 + len(loc_bytes) + rest_len)
+    out += "/"
+    if len(loc_bytes) > 0:
+        out += new_locale
+    if rest_len > 0:
+        out += StringSpan(unsafe_from_utf8=raw[seg_end:n])
+    return out^
 
 
 def _split_vroot_path_str(raw_path: String) -> List[String]:

@@ -19,6 +19,7 @@ from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from asgi import (
     AsgiBytes,
     AsgiError,
+    CAsgiSlice,
     HTTP_DONE,
     HTTP_STREAMING,
     HTTP_UNSTARTED,
@@ -78,15 +79,28 @@ def start_html_stream[
     var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
+    content_language: StaticString = StaticString(""),
+    vary: StaticString = StaticString(""),
 ) -> Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]:
-    """Commit `200 text/html; charset=utf-8` + `cache-control: no-cache` on a linear `HttpResponseHandle`.
+    """Commit `200 text/html; charset=utf-8` + `cache-control: no-cache` (plus optional static
+    `content-language` and `vary` headers) on a linear `HttpResponseHandle`.
     """
-    var headers = HeaderBuf[2]()
+    var headers = HeaderBuf[4]()
     _ = headers.push_static["content-type", "text/html; charset=utf-8"]()
     _ = headers.push_static["cache-control", "no-cache"]()
+    if len(content_language.as_bytes()) > 0:
+        _ = headers.push_raw(
+            CAsgiSlice.from_static("content-language"),
+            CAsgiSlice.from_static(content_language),
+        )
+    if len(vary.as_bytes()) > 0:
+        _ = headers.push_raw(
+            CAsgiSlice.from_static("vary"),
+            CAsgiSlice.from_static(vary),
+        )
     return rebind_var[
         Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]
-    ](handle^.start[200, False, E, R, 2](construction, native_error, headers))
+    ](handle^.start[200, False, E, R, 4](construction, native_error, headers))
 
 
 def send_html_chunk[

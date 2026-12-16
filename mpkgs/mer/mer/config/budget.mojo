@@ -1754,7 +1754,8 @@ def validate_web_demand(
 struct MerSegmentLeakEntry(
     Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
 ):
-    """Per-segment zero-leak telemetry snapshot captured during `MerServer` teardown."""
+    """Per-segment zero-leak telemetry snapshot captured during `MerServer` teardown.
+    """
 
     var name: StaticString
     var active_slots: Int
@@ -1781,13 +1782,24 @@ def _segment_leak_entry(
 def collect_mer_segment_leaks[
     Extensions: UInt32
 ](segs: MerSegments[Extensions]) -> List[MerSegmentLeakEntry]:
-    """Collect per-segment zero-leak telemetry across all carved application segments."""
+    """Collect per-segment zero-leak telemetry across all carved application segments.
+    """
     var entries = List[MerSegmentLeakEntry]()
-    entries.append(_segment_leak_entry(StaticString("asgi_rust"), segs.asgi_rust_mem))
-    entries.append(_segment_leak_entry(StaticString("asgi_driver"), segs.asgi_driver_mem))
-    entries.append(_segment_leak_entry(StaticString("asgi_payload"), segs.asgi_payload_mem))
-    entries.append(_segment_leak_entry(StaticString("asgi_cleanup"), segs.asgi_cleanup_mem))
-    entries.append(_segment_leak_entry(StaticString("control"), segs.control_mem))
+    entries.append(
+        _segment_leak_entry(StaticString("asgi_rust"), segs.asgi_rust_mem)
+    )
+    entries.append(
+        _segment_leak_entry(StaticString("asgi_driver"), segs.asgi_driver_mem)
+    )
+    entries.append(
+        _segment_leak_entry(StaticString("asgi_payload"), segs.asgi_payload_mem)
+    )
+    entries.append(
+        _segment_leak_entry(StaticString("asgi_cleanup"), segs.asgi_cleanup_mem)
+    )
+    entries.append(
+        _segment_leak_entry(StaticString("control"), segs.control_mem)
+    )
     comptime if ext_needs_tracing_seg(Extensions):
         entries.append(
             _segment_leak_entry(

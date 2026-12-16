@@ -759,26 +759,20 @@ struct MerResponse(Movable, UnsafeAuditedCapture):
             if self.headers[i].name_equals(name):
                 return self.headers[i].value.copy()
         var nb = name.as_bytes()
-        if (
-            self.location.byte_length() > 0
-            and ascii_lower_eq(nb, "location")
-        ):
+        if self.location.byte_length() > 0 and ascii_lower_eq(nb, "location"):
             return self.location.copy()
-        if (
-            self.content_type.byte_length() > 0
-            and ascii_lower_eq(nb, "content-type")
+        if self.content_type.byte_length() > 0 and ascii_lower_eq(
+            nb, "content-type"
         ):
             return self.content_type.copy()
-        if (
-            self.cache_control.byte_length() > 0
-            and ascii_lower_eq(nb, "cache-control")
+        if self.cache_control.byte_length() > 0 and ascii_lower_eq(
+            nb, "cache-control"
         ):
             return self.cache_control.copy()
         if self.etag.byte_length() > 0 and ascii_lower_eq(nb, "etag"):
             return self.etag.copy()
-        if (
-            self.last_modified.byte_length() > 0
-            and ascii_lower_eq(nb, "last-modified")
+        if self.last_modified.byte_length() > 0 and ascii_lower_eq(
+            nb, "last-modified"
         ):
             return self.last_modified.copy()
         if self.vary.byte_length() > 0 and ascii_lower_eq(nb, "vary"):

@@ -31,7 +31,7 @@ from effect import (
     modify_synchronized_ref,
 )
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
-from ._http_util import ascii_lower_byte, ascii_lower_utf8
+from ._http_util import ascii_lower_byte, ascii_lower_eq_spans, ascii_lower_utf8
 from .errors import WebError
 
 
@@ -442,11 +442,40 @@ struct CultureSet(Copyable, Movable, UnsafeAuditedCapture):
         self._entries = copy._entries.copy()
         self._fallback = copy._fallback.copy()
 
-    def contains(self, culture: CultureId) -> Bool:
+    def _find_entry_index(self, culture: CultureId) -> Int:
         for i in range(len(self._entries)):
             if self._entries[i].culture == culture:
+                return i
+        return -1
+
+    def contains(self, culture: CultureId) -> Bool:
+        return self._find_entry_index(culture) >= 0
+
+    def contains_tag_ci(self, tag: StringSpan) -> Bool:
+        """Return True when `tag` matches a supported BCP 47 culture tag (ASCII case-insensitive, zero allocations).
+        """
+        var raw = tag.as_bytes()
+        if not is_valid_bcp47_bytes(raw):
+            return False
+        for i in range(len(self._entries)):
+            if ascii_lower_eq_spans(
+                self._entries[i].culture.value.as_bytes(), raw
+            ):
                 return True
         return False
+
+    def canonical_tag(self, tag: StringSpan) -> Optional[String]:
+        """Return the registered canonical `CultureId` string for `tag` (ASCII case-insensitive), or `None` if unsupported.
+        """
+        var raw = tag.as_bytes()
+        if not is_valid_bcp47_bytes(raw):
+            return None
+        for i in range(len(self._entries)):
+            if ascii_lower_eq_spans(
+                self._entries[i].culture.value.as_bytes(), raw
+            ):
+                return self._entries[i].culture.as_str()
+        return None
 
     def fallback(self) -> CultureId:
         return self._fallback.copy()
@@ -548,6 +577,45 @@ struct TemplateArg(Copyable, Movable, UnsafeAuditedCapture):
         self.value = copy.value.copy()
 
 
+struct CountingWriter[W: Writer, o: MutOrigin](Movable, Writer):
+    """Zero-allocation `Writer` wrapper counting UTF-8 bytes forwarded to `W`.
+    """
+
+    var _inner: Pointer[Self.W, Self.o]
+    var bytes_written: Int
+
+    def __init__(out self, inner: Pointer[Self.W, Self.o]):
+        self._inner = inner
+        self.bytes_written = 0
+
+    def write_string(mut self, text: StringSpan):
+        self.bytes_written += len(text.as_bytes())
+        self._inner[].write_string(text)
+
+
+trait TemplateArgLookup:
+    """Zero-allocation placeholder argument resolver streaming values directly into a `Writer`.
+    """
+
+    def write_arg[W: Writer](self, name: StringSpan, mut out: W) -> Bool:
+        ...
+
+
+struct _ListArgLookup[o: ImmOrigin](TemplateArgLookup):
+    var _args: Pointer[List[TemplateArg], Self.o]
+
+    def __init__(out self, args: Pointer[List[TemplateArg], Self.o]):
+        self._args = args
+
+    def write_arg[W: Writer](self, name: StringSpan, mut out: W) -> Bool:
+        ref args = self._args[]
+        for a_idx in range(len(args)):
+            if args[a_idx].name == name:
+                out.write_string(StringSpan(args[a_idx].value))
+                return True
+        return False
+
+
 struct Template(Copyable, Movable, UnsafeAuditedCapture):
     """Validated `{arg}` message template checked against `MessageContract` & `CatalogLimits`.
     """
@@ -614,18 +682,28 @@ struct Template(Copyable, Movable, UnsafeAuditedCapture):
                 i += 1
         return Self(text^)
 
-    def render_static(self, max_rendered_bytes: Int) raises WebError -> String:
-        """Render a zero-argument template without allocating a `List[TemplateArg]`.
+    def render_static_into[
+        W: Writer
+    ](self, max_rendered_bytes: Int, mut out: W) raises WebError:
+        """Stream a zero-argument template directly into `out` with zero heap allocations.
+
+        Pre-validates syntax and byte limits so failures raise without emitting partial output.
         """
+        if max_rendered_bytes < 0:
+            raise WebError.response_limit(max_rendered_bytes, 0)
         var b = self.raw.as_bytes()
         var n = len(b)
-        var out = String(capacity_bytes=n)
+        var total_bytes = 0
         var i = 0
         while i < n:
             var c = b[i]
             if c == UInt8(ord("{")):
                 if i + 1 < n and b[i + 1] == UInt8(ord("{")):
-                    out += "{"
+                    if 1 > max_rendered_bytes - total_bytes:
+                        raise WebError.response_limit(
+                            max_rendered_bytes, total_bytes + 1
+                        )
+                    total_bytes += 1
                     i += 2
                 else:
                     raise WebError.localization(
@@ -633,7 +711,11 @@ struct Template(Copyable, Movable, UnsafeAuditedCapture):
                     )
             elif c == UInt8(ord("}")):
                 if i + 1 < n and b[i + 1] == UInt8(ord("}")):
-                    out += "}"
+                    if 1 > max_rendered_bytes - total_bytes:
+                        raise WebError.response_limit(
+                            max_rendered_bytes, total_bytes + 1
+                        )
+                    total_bytes += 1
                     i += 2
                 else:
                     raise WebError.localization(
@@ -647,50 +729,83 @@ struct Template(Copyable, Movable, UnsafeAuditedCapture):
                     and b[i] != UInt8(ord("}"))
                 ):
                     i += 1
-                out += StringSpan(unsafe_from_utf8=b[run_start:i])
-            if len(out.as_bytes()) > max_rendered_bytes:
-                raise WebError.response_limit(
-                    max_rendered_bytes, len(out.as_bytes())
-                )
-        return out^
+                var chunk_len = i - run_start
+                if chunk_len > max_rendered_bytes - total_bytes:
+                    raise WebError.response_limit(
+                        max_rendered_bytes, total_bytes + chunk_len
+                    )
+                total_bytes += chunk_len
 
-    def render(
-        self, args: List[TemplateArg], max_rendered_bytes: Int
-    ) raises WebError -> String:
+        i = 0
+        while i < n:
+            var c = b[i]
+            if c == UInt8(ord("{")):
+                out.write_string(StringSpan("{"))
+                i += 2
+            elif c == UInt8(ord("}")):
+                out.write_string(StringSpan("}"))
+                i += 2
+            else:
+                var run_start = i
+                while (
+                    i < n
+                    and b[i] != UInt8(ord("{"))
+                    and b[i] != UInt8(ord("}"))
+                ):
+                    i += 1
+                out.write_string(StringSpan(unsafe_from_utf8=b[run_start:i]))
+
+    def render_into_lookup[
+        W: Writer, L: TemplateArgLookup
+    ](self, lookup: L, max_rendered_bytes: Int, mut out: W) raises WebError:
+        """Stream a parameterized template directly into `out` via `TemplateArgLookup` and `CountingWriter`.
+        """
+        if max_rendered_bytes < 0:
+            raise WebError.response_limit(max_rendered_bytes, 0)
+        var cw = CountingWriter(Pointer(to=out))
         var b = self.raw.as_bytes()
         var n = len(b)
-        var out = String(capacity_bytes=n)
         var i = 0
         while i < n:
             var c = b[i]
             if c == UInt8(ord("{")):
                 if i + 1 < n and b[i + 1] == UInt8(ord("{")):
-                    out += "{"
+                    if 1 > max_rendered_bytes - cw.bytes_written:
+                        raise WebError.response_limit(
+                            max_rendered_bytes, cw.bytes_written + 1
+                        )
+                    cw.write_string(StringSpan("{"))
                     i += 2
                 else:
                     var start = i + 1
                     var end = start
                     while end < n and b[end] != UInt8(ord("}")):
+                        if b[end] == UInt8(ord("{")):
+                            raise WebError.localization(
+                                String("nested '{' inside template placeholder")
+                            )
                         end += 1
-                    var ph_span = Span[UInt8, _](
-                        unsafe_ptr=b.unsafe_ptr().unsafe_offset(start),
-                        length=end - start,
-                    )
-                    var ph_name = StringSpan(unsafe_from_utf8=ph_span)
-                    var found = False
-                    for a_idx in range(len(args)):
-                        if args[a_idx].name == ph_name:
-                            out += args[a_idx].value
-                            found = True
-                            break
-                    if not found:
+                    if end >= n or end == start:
+                        raise WebError.localization(
+                            String("unclosed or empty template placeholder")
+                        )
+                    var ph_name = StringSpan(unsafe_from_utf8=b[start:end])
+                    if not lookup.write_arg(ph_name, cw):
                         raise WebError.localization(
                             String("missing required template argument")
+                        )
+                    if cw.bytes_written > max_rendered_bytes:
+                        raise WebError.response_limit(
+                            max_rendered_bytes, cw.bytes_written
                         )
                     i = end + 1
             elif c == UInt8(ord("}")):
                 if i + 1 < n and b[i + 1] == UInt8(ord("}")):
-                    out += "}"
+                    if 1 > max_rendered_bytes - cw.bytes_written:
+                        raise WebError.response_limit(
+                            max_rendered_bytes, cw.bytes_written + 1
+                        )
+                    cw.write_string(StringSpan("}"))
                     i += 2
                 else:
                     raise WebError.localization(
@@ -704,11 +819,35 @@ struct Template(Copyable, Movable, UnsafeAuditedCapture):
                     and b[i] != UInt8(ord("}"))
                 ):
                     i += 1
-                out += StringSpan(unsafe_from_utf8=b[run_start:i])
-            if len(out.as_bytes()) > max_rendered_bytes:
-                raise WebError.response_limit(
-                    max_rendered_bytes, len(out.as_bytes())
-                )
+                var chunk_len = i - run_start
+                if chunk_len > max_rendered_bytes - cw.bytes_written:
+                    raise WebError.response_limit(
+                        max_rendered_bytes, cw.bytes_written + chunk_len
+                    )
+                cw.write_string(StringSpan(unsafe_from_utf8=b[run_start:i]))
+
+    def render_into[
+        W: Writer
+    ](
+        self, args: List[TemplateArg], max_rendered_bytes: Int, mut out: W
+    ) raises WebError:
+        """Stream a parameterized template directly into `out` via `CountingWriter`.
+        """
+        var lookup = _ListArgLookup(Pointer(to=args))
+        self.render_into_lookup(lookup, max_rendered_bytes, out)
+
+    def render_static(self, max_rendered_bytes: Int) raises WebError -> String:
+        """Render a zero-argument template without allocating a `List[TemplateArg]`.
+        """
+        var out = String(capacity_bytes=len(self.raw.as_bytes()))
+        self.render_static_into(max_rendered_bytes, out)
+        return out^
+
+    def render(
+        self, args: List[TemplateArg], max_rendered_bytes: Int
+    ) raises WebError -> String:
+        var out = String(capacity_bytes=len(self.raw.as_bytes()))
+        self.render_into(args, max_rendered_bytes, out)
         return out^
 
 
@@ -767,18 +906,31 @@ struct CatalogGeneration(Copyable, Movable, UnsafeAuditedCapture):
         self.limits = copy.limits
         self.entries = copy.entries.copy()
 
-    def lookup_template(
+    def lookup_entry_index(
         self, culture: CultureId, key: StringSpan
-    ) raises WebError -> Optional[Template]:
-        var chain = self.cultures.precedence(culture)
+    ) raises WebError -> Int:
+        """Return the matching entry index for `(culture, key)` along the fallback chain without allocating.
+        """
+        var c_entry = self.cultures._find_entry_index(culture)
+        if c_entry < 0:
+            raise WebError.localization(String("unsupported culture"))
+        ref chain = self.cultures._entries[c_entry].precedence
         for c_idx in range(len(chain)):
             for e_idx in range(len(self.entries)):
                 if (
                     self.entries[e_idx].culture == chain[c_idx]
                     and self.entries[e_idx].key == key
                 ):
-                    return self.entries[e_idx].template.copy()
-        return None
+                    return e_idx
+        return -1
+
+    def lookup_template(
+        self, culture: CultureId, key: StringSpan
+    ) raises WebError -> Optional[Template]:
+        var e_idx = self.lookup_entry_index(culture, key)
+        if e_idx < 0:
+            return None
+        return self.entries[e_idx].template.copy()
 
 
 struct _CatalogMetadata(Movable, UnsafeAuditedCapture):
@@ -883,17 +1035,6 @@ def _validate_generation(
 
 def _read_catalog_generation(gen: CatalogGeneration) -> UInt64:
     return gen.generation
-
-
-struct _CatalogLookupHit(Movable):
-    var tmpl: Optional[Template]
-    var max_rendered_bytes: Int
-
-    def __init__(
-        out self, var tmpl: Optional[Template], max_rendered_bytes: Int
-    ):
-        self.tmpl = tmpl^
-        self.max_rendered_bytes = max_rendered_bytes
 
 
 def _on_catalog_mem(err: MemoryError) -> WebError:
@@ -1045,40 +1186,130 @@ struct PinnedCatalog(Movable, UnsafeAuditedCapture):
         """
         return "Accept-Language"
 
-    def _lookup_with_limit(
-        self, key: StringSpan
-    ) raises WebError -> _CatalogLookupHit:
+    def format_static_into[
+        W: Writer
+    ](self, key: StringSpan, mut out: W) raises WebError:
+        """Stream a zero-argument localized message directly into `out` without copying `Template` or allocating.
+        """
+        var out_ptr = Pointer(to=out)
+
         def inspect(
             gen: CatalogGeneration,
-        ) {self, key} -> Outcome[_CatalogLookupHit, WebError]:
+        ) {self, key, out_ptr} -> Outcome[NoneType, WebError]:
             try:
-                var tmpl_opt = gen.lookup_template(self.culture, key)
-                return Outcome[_CatalogLookupHit, WebError].success(
-                    _CatalogLookupHit(tmpl_opt^, gen.limits.max_rendered_bytes)
+                var e_idx = gen.lookup_entry_index(self.culture, key)
+                if e_idx < 0:
+                    return Outcome[NoneType, WebError].failure(
+                        WebError.localization(
+                            String("missing localized message key")
+                        )
+                    )
+                gen.entries[e_idx].template.render_static_into(
+                    gen.limits.max_rendered_bytes, out_ptr[]
                 )
+                return Outcome[NoneType, WebError].success(None)
             except web_err:
-                return Outcome[_CatalogLookupHit, WebError].failure(web_err^)
+                return Outcome[NoneType, WebError].failure(web_err^)
 
         var outcome = self._snapshot.with_now(inspect)
-        return outcome^.take()
+        _ = outcome^.take()
+
+    def format_into_lookup[
+        W: Writer, L: TemplateArgLookup
+    ](self, key: StringSpan, lookup: L, mut out: W) raises WebError:
+        """Stream a parameterized localized message directly into `out` via `TemplateArgLookup` without copying `Template`.
+        """
+        var out_ptr = Pointer(to=out)
+        var lookup_ptr = Pointer(to=lookup)
+
+        def inspect(
+            gen: CatalogGeneration,
+        ) {self, key, lookup_ptr, out_ptr} -> Outcome[NoneType, WebError]:
+            try:
+                var e_idx = gen.lookup_entry_index(self.culture, key)
+                if e_idx < 0:
+                    return Outcome[NoneType, WebError].failure(
+                        WebError.localization(
+                            String("missing localized message key")
+                        )
+                    )
+                gen.entries[e_idx].template.render_into_lookup(
+                    lookup_ptr[], gen.limits.max_rendered_bytes, out_ptr[]
+                )
+                return Outcome[NoneType, WebError].success(None)
+            except web_err:
+                return Outcome[NoneType, WebError].failure(web_err^)
+
+        var outcome = self._snapshot.with_now(inspect)
+        _ = outcome^.take()
+
+    def format_into[
+        W: Writer
+    ](
+        self,
+        key: StringSpan,
+        args: List[TemplateArg],
+        mut out: W,
+    ) raises WebError:
+        """Stream a parameterized localized message directly into `out` without copying `Template`.
+        """
+        var lookup = _ListArgLookup(Pointer(to=args))
+        self.format_into_lookup(key, lookup, out)
 
     def format_static(self, key: StringSpan) raises WebError -> String:
         """Format a zero-argument localized message without allocating `List[TemplateArg]`.
         """
-        var hit = self._lookup_with_limit(key)
-        guard case .some(tmpl) = hit.tmpl^ else:
-            raise WebError.localization(String("missing localized message key"))
-        return tmpl.render_static(hit.max_rendered_bytes)
+
+        def inspect(
+            gen: CatalogGeneration,
+        ) {self, key} -> Outcome[String, WebError]:
+            try:
+                var e_idx = gen.lookup_entry_index(self.culture, key)
+                if e_idx < 0:
+                    return Outcome[String, WebError].failure(
+                        WebError.localization(
+                            String("missing localized message key")
+                        )
+                    )
+                return Outcome[String, WebError].success(
+                    gen.entries[e_idx].template.render_static(
+                        gen.limits.max_rendered_bytes
+                    )
+                )
+            except web_err:
+                return Outcome[String, WebError].failure(web_err^)
+
+        var outcome = self._snapshot.with_now(inspect)
+        return outcome^.take()
 
     def format(
         self,
         key: StringSpan,
         args: List[TemplateArg] = List[TemplateArg](),
     ) raises WebError -> String:
-        var hit = self._lookup_with_limit(key)
-        guard case .some(tmpl) = hit.tmpl^ else:
-            raise WebError.localization(String("missing localized message key"))
-        return tmpl.render(args, hit.max_rendered_bytes)
+        var args_ptr = Pointer(to=args)
+
+        def inspect(
+            gen: CatalogGeneration,
+        ) {self, key, args_ptr} -> Outcome[String, WebError]:
+            try:
+                var e_idx = gen.lookup_entry_index(self.culture, key)
+                if e_idx < 0:
+                    return Outcome[String, WebError].failure(
+                        WebError.localization(
+                            String("missing localized message key")
+                        )
+                    )
+                return Outcome[String, WebError].success(
+                    gen.entries[e_idx].template.render(
+                        args_ptr[], gen.limits.max_rendered_bytes
+                    )
+                )
+            except web_err:
+                return Outcome[String, WebError].failure(web_err^)
+
+        var outcome = self._snapshot.with_now(inspect)
+        return outcome^.take()
 
 
 struct CatalogRuntime(Movable, UnsafeAuditedCapture):
@@ -1285,6 +1516,16 @@ struct CatalogRuntime(Movable, UnsafeAuditedCapture):
             )
         _ = retired^
         return next_gen
+
+    def contains_culture_tag(self, tag: StringSpan) -> Bool:
+        """Return True when `tag` matches a supported BCP 47 culture tag in this catalog (ASCII case-insensitive).
+        """
+        return self._meta.value().cultures.contains_tag_ci(tag)
+
+    def canonical_culture_tag(self, tag: StringSpan) -> Optional[String]:
+        """Return the registered canonical `CultureId` string for `tag` in this catalog, or `None` if unsupported.
+        """
+        return self._meta.value().cultures.canonical_tag(tag)
 
     def pin(self, culture: CultureId) raises WebError -> PinnedCatalog:
         if not self._meta.value().cultures.contains(culture):

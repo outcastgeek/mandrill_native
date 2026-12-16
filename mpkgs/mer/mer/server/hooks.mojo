@@ -115,9 +115,7 @@ struct MerAppInitContext[Ext: UInt32](Movable):
 
     def cache_allocator(
         ref self,
-    ) -> ref[self] RegionAllocator where (
-        Self.Ext & MER_CACHE_SEG_MASK
-    ) != 0:
+    ) -> ref[self] RegionAllocator where (Self.Ext & MER_CACHE_SEG_MASK) != 0:
         """Borrow `MerCacheSeg` `RegionAllocator` (requires a cache-segment extension).
         """
         return Pointer[RegionAllocator, origin_of(self)](
@@ -173,7 +171,9 @@ struct MerTeardownReport(Copyable, Movable, UnsafeAuditedCapture):
         native_aws_lc_allocation_calls: UInt64,
         aws_lc_status: StaticString,
         var otel_report: Optional[MerOtelDrainReport] = None,
-        var segment_leaks: List[MerSegmentLeakEntry] = List[MerSegmentLeakEntry](),
+        var segment_leaks: List[MerSegmentLeakEntry] = List[
+            MerSegmentLeakEntry
+        ](),
     ):
         self.active_segments = active_segments
         self.leaked_bytes = leaked_bytes
@@ -218,10 +218,11 @@ def noop_on_ready(addr: BoundAddress):
     _ = addr
 
 
-def noop_on_ready_with_env[R: HasMemory & Deinitable](
-    addr: BoundAddress, mut env: R
-):
-    """Default no-op env-aware readiness callback invoked right after `OnStartupEffect`."""
+def noop_on_ready_with_env[
+    R: HasMemory & Deinitable
+](addr: BoundAddress, mut env: R):
+    """Default no-op env-aware readiness callback invoked right after `OnStartupEffect`.
+    """
     _ = addr
     _ = env
 
@@ -259,11 +260,7 @@ def _touch_init_app_state[
     Ext: UInt32,
     E: Movable & Deinitable,
     AppState: Movable & Deinitable,
-](
-    init_fn: def(
-        MerAppInitContext[Ext]
-    ) thin raises MerError[E] -> AppState
-):
+](init_fn: def(MerAppInitContext[Ext]) thin raises MerError[E] -> AppState):
     """Force compile-time specialization of `InitAppState` at `make_server` / `MerServer` construction.
     """
     _ = init_fn
@@ -372,7 +369,9 @@ def _announce_mer_ready[
     OnShutdownEffect: def(mut R) thin -> Effect[
         NoneType, MerError[E], R
     ] = noop_shutdown_effect[E, R],
-    OnReadyWithEnv: def(BoundAddress, mut R) thin -> None = noop_on_ready_with_env[R],
+    OnReadyWithEnv: def(
+        BoundAddress, mut R
+    ) thin -> None = noop_on_ready_with_env[R],
 ](addr: BoundAddress, var ignored: NoneType, mut env: R) -> Effect[
     NoneType, MerError[E], R
 ]:
@@ -422,7 +421,9 @@ def _use_mer_host[
     OnShutdownEffect: def(mut R) thin -> Effect[
         NoneType, MerError[E], R
     ] = noop_shutdown_effect[E, R],
-    OnReadyWithEnv: def(BoundAddress, mut R) thin -> None = noop_on_ready_with_env[R],
+    OnReadyWithEnv: def(
+        BoundAddress, mut R
+    ) thin -> None = noop_on_ready_with_env[R],
 ](
     host: AsgiHost,
     construction: EffectConstruction[MerError[E], R],
@@ -447,7 +448,9 @@ def _use_mer_host[
         .flat_map_with_storage[
             BoundAddress,
             NoneType,
-            _announce_mer_ready[E, R, OnReady, OnShutdownEffect, OnReadyWithEnv],
+            _announce_mer_ready[
+                E, R, OnReady, OnShutdownEffect, OnReadyWithEnv
+            ],
         ](construction, host.address())
     )
 

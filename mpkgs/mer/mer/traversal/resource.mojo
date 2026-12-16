@@ -141,7 +141,7 @@ trait MerSyncCallableRootFactory:
 
     @staticmethod
     def traverse_request(
-        mut req: MerRequest[Self.Env]
+        mut req: MerRequest[Self.Env],
     ) raises MerError[NoneType]:
         ...
 
@@ -159,7 +159,7 @@ trait MerEffectCallableRootFactory:
 
     @staticmethod
     def traverse_request(
-        var req: MerRequest[Self.Env]
+        var req: MerRequest[Self.Env],
     ) -> Effect[MerRequest[Self.Env], MerError[Self.Err], Self.Env]:
         ...
 

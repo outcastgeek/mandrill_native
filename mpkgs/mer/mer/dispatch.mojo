@@ -513,9 +513,7 @@ def _has_any_active_view_csrf[Actions: ActionList]() -> Bool:
                 comptime req_csrf = (
                     (flat[i].Flags & ACT_FLAG_REQUIRE_CSRF) != UInt32(0)
                     or default_csrf
-                ) and (
-                    (flat[i].Flags & ACT_FLAG_EXEMPT_CSRF) == UInt32(0)
-                )
+                ) and ((flat[i].Flags & ACT_FLAG_EXEMPT_CSRF) == UInt32(0))
                 comptime if req_csrf:
                     return True
     return False
@@ -596,9 +594,7 @@ def _active_view_permission[Cfg: MerConfigSpec](view_id: Int) -> String:
             comptime if resolved.is_active(i):
                 if cur_id == view_id:
                     comptime perm = flat[i].Permission
-                    comptime if len(
-                        perm.as_bytes()
-                    ) > 0 and not static_str_eq(
+                    comptime if len(perm.as_bytes()) > 0 and not static_str_eq(
                         perm, NO_PERMISSION_REQUIRED
                     ):
                         return String(perm)
@@ -1166,7 +1162,9 @@ def _traverse_sync_made_root[
     var cap: _RootTraverseCap[R],
     var root_res: Res,
     mut env: R,
-) -> Effect[MerResponse, MerError[E], R]:
+) -> Effect[
+    MerResponse, MerError[E], R
+]:
     _ = env
     var owned_req, max_render_bytes, subs = cap^.into_parts()
     var maybe_path: Optional[String]
@@ -1226,7 +1224,9 @@ def _traverse_effect_made_root[
     var cap: _RootTraverseCap[R],
     var root_res: Res,
     mut env: R,
-) -> Effect[MerResponse, MerError[E], R]:
+) -> Effect[
+    MerResponse, MerError[E], R
+]:
     _ = env
     var owned_req, max_render_bytes, subs = cap^.into_parts()
     var maybe_path: Optional[String]
@@ -1462,9 +1462,9 @@ def _dispatch_via_async_root_factory[
                             owned_req = _clone_request_for_traversal(req)
                             c = owned_req.effect_construction[E]()
                         except mem_err:
-                            return Effect[
-                                MerResponse, MerError[E], R
-                            ].refused(mem_err^, _mer_on_memory[E])
+                            return Effect[MerResponse, MerError[E], R].refused(
+                                mem_err^, _mer_on_memory[E]
+                            )
                         var factory = FactoryTarget()
                         var root_eff_raw = factory.make_root(
                             rebind[MerRequest[FactoryTarget.Env]](owned_req)

@@ -15,6 +15,7 @@ from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from .sink import (
     HtmlError,
     HtmlSink,
+    _eq_ascii_ci,
     is_valid_html_attr,
     is_valid_html_attr_bytes,
 )
@@ -547,6 +548,92 @@ struct IntAttr[Name: StaticString](
         sink.write_static['="']()
         sink.write_int(self.value)
         sink.write_byte(UInt8(ord('"')))
+
+    def emit_class_parts[
+        o: MutOrigin
+    ](self, mut sink: HtmlSink[o], mut has_any: Bool):
+        pass
+
+    def emit_style_parts[
+        o: MutOrigin
+    ](
+        self,
+        mut sink: HtmlSink[o],
+        mut has_any: Bool,
+        mut last_semicolon: Bool,
+    ):
+        pass
+
+    def collect_event_suffixes[
+        MaxEvents: Int
+    ](self, mut names: _EventNameSet[MaxEvents]):
+        pass
+
+    def emit_event_parts[
+        o: MutOrigin
+    ](
+        self,
+        event_suffix: Span[mut=False, UInt8, _],
+        mut sink: HtmlSink[o],
+        mut has_any: Bool,
+        mut last_semicolon: Bool,
+    ):
+        pass
+
+
+struct WritableAttr[Name: StaticString, V: Writable & Movable & Deinitable](
+    HtmlAttr, UnsafeAuditedCapture
+):
+    """Compile-time validated attribute streaming any `Writable` value directly into `HtmlSink`.
+
+    Escapes attribute values (`& < > \" '`, `\\r` -> `&#13;`, rejects `\\0`) with
+    atomic checkpoint/rollback on sticky `HtmlError` and zero intermediate `String`
+    allocations. Rejects mergeable `class`, `style`, and `data-on:*` at compile time.
+    """
+
+    comptime MAX_EVENT_SLOTS = 0
+
+    var value: Self.V
+
+    @staticmethod
+    def audit_capture():
+        require_owned_capture[Self.V]()
+
+    def __init__(out self, var value: Self.V):
+        comptime assert is_valid_html_attr(Self.Name), (
+            "Invalid HTML attribute name (empty, control/space, or HTML"
+            " delimiter)"
+        )
+        comptime assert not _eq_ascii_ci(
+            Self.Name, "class"
+        ), "WritableAttr does not support mergeable 'class'; use cls(...)"
+        comptime assert not _eq_ascii_ci(
+            Self.Name, "style"
+        ), "WritableAttr does not support mergeable 'style'; use style(...)"
+        comptime assert not _starts_with_data_on(Self.Name), (
+            "WritableAttr does not support mergeable 'data-on:*'; use"
+            " datastar_event(...)"
+        )
+        self.value = value^
+
+    def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
+        var mark = sink.checkpoint()
+        sink.write_byte(UInt8(0x20))
+        sink.write_static[Self.Name]()
+        sink.write_static['="']()
+        if sink.has_error():
+            sink.rollback(mark)
+            return
+        var w = sink.attr_escaped_writer()
+        self.value.write_to(w)
+        if sink.has_error():
+            sink.rollback(mark)
+            return
+        sink.write_byte(UInt8(ord('"')))
+        if sink.has_error():
+            sink.rollback(mark)
 
     def emit_class_parts[
         o: MutOrigin
@@ -1368,6 +1455,14 @@ def attr[
     o: ImmOrigin, //, Name: StaticString
 ](value: StringSpan[o]) -> StaticAttr[Name, o]:
     return StaticAttr[Name, o](value)
+
+
+def attr_w[
+    Name: StaticString, V: Writable & Movable & Deinitable
+](var val: V) -> WritableAttr[Name, V]:
+    """Emit `<Name>="..."` by streaming any `Writable` directly into `HtmlSink` (zero heap allocation).
+    """
+    return WritableAttr[Name, V](val^)
 
 
 def bool_attr[Name: StaticString](enabled: Bool = True) -> StaticBoolAttr[Name]:

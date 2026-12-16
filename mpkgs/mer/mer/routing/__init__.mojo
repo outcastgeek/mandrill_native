@@ -37,6 +37,13 @@ from .url_dispatch import (
     mount_asgi_table,
     route_not_allowed_error,
 )
+from ..http import (
+    assert_valid_route_params_with_pregenerated,
+    param_pack_has_key,
+    pattern_has_capture,
+    replace_leading_locale_segment,
+    route_has_capture,
+)
 from .reverse_url import (
     MerBoundUrls,
     MerRoutes,

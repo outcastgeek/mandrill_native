@@ -847,6 +847,23 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
         """
         self.write_escaped_bytes(value.as_bytes())
 
+    @inline(.always)
+    def escaped_writer(
+        mut self,
+    ) -> HtmlEscapedWriter[origin_of(self), Self.origin]:
+        """Borrow this sink as a zero-allocation `Writer` escaping HTML text."""
+        return HtmlEscapedWriter[origin_of(self), Self.origin](Pointer(to=self))
+
+    @inline(.always)
+    def attr_escaped_writer(
+        mut self,
+    ) -> HtmlAttrEscapedWriter[origin_of(self), Self.origin]:
+        """Borrow this sink as a zero-allocation `Writer` escaping HTML attribute values.
+        """
+        return HtmlAttrEscapedWriter[origin_of(self), Self.origin](
+            Pointer(to=self)
+        )
+
     def write_sanitized_url(mut self, url: StringSpan):
         """Sanitize navigation/resource URL values in a single pass.
 
@@ -953,3 +970,56 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
             self.write_bytes(raw[run_start:n])
             if self._error:
                 self._len = mark
+
+
+# ---------------------------------------------------------------------------
+# 6. Zero-allocation HTML-escaping `Writer` adapters over `HtmlSink`
+# ---------------------------------------------------------------------------
+
+
+struct HtmlEscapedWriter[
+    sink_origin: MutOrigin,
+    buf_origin: MutOrigin,
+](Movable, Writer):
+    """Zero-allocation `Writer` delegating directly to `HtmlSink.write_escaped_text`.
+    """
+
+    var _sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin]
+
+    def __init__(
+        out self,
+        sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin],
+    ):
+        self._sink = sink
+
+    @inline(.always)
+    def write_bytes(mut self, bytes: Span[mut=False, UInt8, _]):
+        self._sink[].write_escaped_bytes(bytes)
+
+    @inline(.always)
+    def write_string(mut self, text: StringSpan):
+        self._sink[].write_escaped_text(text)
+
+
+struct HtmlAttrEscapedWriter[
+    sink_origin: MutOrigin,
+    buf_origin: MutOrigin,
+](Movable, Writer):
+    """Zero-allocation `Writer` delegating directly to `HtmlSink.write_escaped_attr`.
+    """
+
+    var _sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin]
+
+    def __init__(
+        out self,
+        sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin],
+    ):
+        self._sink = sink
+
+    @inline(.always)
+    def write_bytes(mut self, bytes: Span[mut=False, UInt8, _]):
+        self._sink[].write_escaped_bytes(bytes)
+
+    @inline(.always)
+    def write_string(mut self, text: StringSpan):
+        self._sink[].write_escaped_attr(text)

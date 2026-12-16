@@ -1,5 +1,6 @@
 """Pyramid-style locale negotiation (`LocaleNegotiator`, `DefaultLocaleNegotiator`,
-`FixedLocaleNegotiator`, and `negotiate_request_locale`) for `@mpkgs/mer`.
+`MatchdictLocaleNegotiator`, `FixedLocaleNegotiator`, and `negotiate_request_locale`)
+for `@mpkgs/mer`.
 
 Delegates 100% of request locale resolution, RFC 9110 `Accept-Language` quality-factor
 matching, cookie/query override extraction, and RFC 5646 / BCP 47 tag validation directly to
@@ -30,6 +31,7 @@ from ..http import MerError, MerRequest
 # Authoritative Query & Cookie Override Keys Matching `effect_server_web.i18n`
 # ---------------------------------------------------------------------------
 
+comptime DEFAULT_LOCALE_PARAM_KEY: StaticString = StaticString("lang")
 comptime DEFAULT_LOCALE_QUERY_KEY: StaticString = StaticString("lang")
 comptime DEFAULT_LOCALE_COOKIE_KEY: StaticString = StaticString("lang")
 
@@ -207,11 +209,25 @@ def negotiate_request_locale[
 ) raises MerError[NoneType] -> ResolvedLocale:
     """Resolve and pin a request-scoped `ResolvedLocale` from `catalog`.
 
-    On live ASGI requests, delegates directly to `effect_server_web.resolve_request_locale`
-    (`?query_key=` -> `cookie_key` cookie -> `Accept-Language` -> `default_locale` / catalog fallback).
-    On `DummyRequest` tests, executes the identical chain over `query_param_value`,
-    `cookie_header_value`, and `catalog.pin_from_accept_language` (`LocalePreferences`).
+    Inspects `req.matchdict(DEFAULT_LOCALE_PARAM_KEY)` first when it matches a supported
+    culture in `catalog` (`catalog.contains_culture_tag`), then falls back to
+    `effect_server_web.resolve_request_locale` (`?query_key=` -> `cookie_key` cookie ->
+    `Accept-Language` -> `default_locale` / catalog fallback).
     """
+    var md_opt = req.matchdict(DEFAULT_LOCALE_PARAM_KEY)
+    if case .some(ref md_lang) = md_opt:
+        if md_lang.byte_length() > 0 and catalog.contains_culture_tag(
+            StringSpan(md_lang)
+        ):
+            try:
+                var pinned = catalog.pin_from_accept_language(
+                    StringSpan(md_lang)
+                )
+                var lang_tag = pinned.content_language_header()
+                return ResolvedLocale(pinned^, lang_tag^, False)
+            except web_err:
+                raise MerError[NoneType].from_web(web_err)
+
     if case .some(sc) = req.scope():
         if len(default_locale.as_bytes()) == 0 or _has_live_locale_signal(
             req, query_key, cookie_key
@@ -504,7 +520,281 @@ struct DefaultLocaleNegotiator(LocaleNegotiator, Movable, UnsafeAuditedCapture):
 
 
 # ---------------------------------------------------------------------------
-# 4. `FixedLocaleNegotiator` (Testing & Single-Locale Applications)
+# 4. `MatchdictLocaleNegotiator` (Authentic Pyramid `/{lang}` Route-Prefix ILocaleNegotiator)
+# ---------------------------------------------------------------------------
+
+
+struct MatchdictLocaleNegotiator(
+    LocaleNegotiator, Movable, UnsafeAuditedCapture
+):
+    """Pyramid `ILocaleNegotiator` designed for `Configurator.set_locale_negotiator[MatchdictLocaleNegotiator]()`
+    paired with `.route_prefix_context["/{lang}"](...)` or `.include["site", "/{lang}"](...)`.
+
+    Resolution precedence:
+    1. `req.matchdict(self.param_name)` (validated BCP 47, checked against `_catalog` / `_cultures` when bound)
+    2. `req.locale_name` (Pyramid `request._LOCALE_`, if non-empty & valid BCP 47)
+    3. Optional `self.query_key` (only if non-empty) -> `self.cookie_key` -> `Accept-Language` -> `self.default_locale`.
+    """
+
+    var default_locale: String
+    var param_name: StaticString
+    var query_key: StaticString
+    var cookie_key: StaticString
+    var _cultures: Optional[CultureSet]
+    var _catalog: Optional[CatalogRuntime]
+
+    @staticmethod
+    def audit_capture():
+        CultureSet.audit_capture()
+        CatalogRuntime.audit_capture()
+
+    def __init__(
+        out self,
+        default_locale: String = String("en-US"),
+        param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
+        query_key: StaticString = StaticString(""),
+        cookie_key: StaticString = DEFAULT_LOCALE_COOKIE_KEY,
+        var cultures: Optional[CultureSet] = None,
+        var catalog: Optional[CatalogRuntime] = None,
+    ):
+        self.default_locale = default_locale.copy()
+        self.param_name = param_name
+        self.query_key = query_key
+        self.cookie_key = cookie_key
+        self._cultures = cultures^
+        self._catalog = catalog^
+
+    @staticmethod
+    def from_static[
+        DefaultTag: StaticString
+    ](
+        param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
+        query_key: StaticString = StaticString(""),
+        cookie_key: StaticString = DEFAULT_LOCALE_COOKIE_KEY,
+    ) -> Self:
+        """Construct a compile-time BCP 47 validated `MatchdictLocaleNegotiator` (`is_valid_bcp47_tag`).
+        """
+        comptime assert is_valid_bcp47_tag(DefaultTag), (
+            "MatchdictLocaleNegotiator default_locale must be a valid RFC 5646"
+            " / BCP 47 tag"
+        )
+        return Self(
+            String(DefaultTag),
+            param_name=param_name,
+            query_key=query_key,
+            cookie_key=cookie_key,
+        )
+
+    @staticmethod
+    def with_cultures(
+        var cultures: CultureSet,
+        param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
+        query_key: StaticString = StaticString(""),
+        cookie_key: StaticString = DEFAULT_LOCALE_COOKIE_KEY,
+    ) -> Self:
+        """Construct a `MatchdictLocaleNegotiator` backed by a validated `effect_server_web.CultureSet`.
+        """
+        var fallback = cultures.fallback().as_str()
+        return Self(
+            fallback,
+            param_name=param_name,
+            query_key=query_key,
+            cookie_key=cookie_key,
+            cultures=cultures^,
+        )
+
+    @staticmethod
+    def with_catalog(
+        var catalog: CatalogRuntime,
+        default_locale: String,
+        param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
+        query_key: StaticString = StaticString(""),
+        cookie_key: StaticString = DEFAULT_LOCALE_COOKIE_KEY,
+    ) -> Self:
+        """Construct a `MatchdictLocaleNegotiator` backed directly by a hot-reloadable `CatalogRuntime`.
+        """
+        return Self(
+            default_locale,
+            param_name=param_name,
+            query_key=query_key,
+            cookie_key=cookie_key,
+            catalog=catalog^,
+        )
+
+    def try_clone(self) raises MemoryError -> Self:
+        var cloned_cultures: Optional[CultureSet] = None
+        if case .some(ref cs) = self._cultures:
+            cloned_cultures = cs.copy()
+        var cloned_catalog: Optional[CatalogRuntime] = None
+        if case .some(ref cat) = self._catalog:
+            cloned_catalog = cat.try_clone()
+        return Self(
+            self.default_locale,
+            param_name=self.param_name,
+            query_key=self.query_key,
+            cookie_key=self.cookie_key,
+            cultures=cloned_cultures^,
+            catalog=cloned_catalog^,
+        )
+
+    def resolve_locale[
+        R: HasMemory & Deinitable
+    ](self, req: MerRequest[R], catalog: CatalogRuntime) raises MerError[
+        NoneType
+    ] -> ResolvedLocale:
+        """Pin `catalog` using `matchdict[param_name]` -> `req.locale_name` -> optional query
+        -> cookie -> `Accept-Language` -> `default_locale`.
+        """
+        if len(self.param_name.as_bytes()) > 0:
+            var md_opt = req.matchdict(self.param_name)
+            if case .some(ref md_val) = md_opt:
+                if md_val.byte_length() > 0 and catalog.contains_culture_tag(
+                    StringSpan(md_val)
+                ):
+                    try:
+                        var pinned = catalog.pin_from_accept_language(
+                            StringSpan(md_val)
+                        )
+                        var lang_tag = pinned.content_language_header()
+                        return ResolvedLocale(pinned^, lang_tag^, False)
+                    except web_err:
+                        raise MerError[NoneType].from_web(web_err)
+
+        if req.locale_name.byte_length() > 0 and is_valid_bcp47_bytes(
+            req.locale_name.as_bytes()
+        ):
+            try:
+                var pinned = catalog.pin_from_accept_language(
+                    StringSpan(req.locale_name)
+                )
+                var lang_tag = pinned.content_language_header()
+                return ResolvedLocale(pinned^, lang_tag^, False)
+            except web_err:
+                raise MerError[NoneType].from_web(web_err)
+
+        var candidate, from_query = _extract_request_locale_candidate(
+            req, self.query_key, self.cookie_key
+        )
+        if candidate.byte_length() == 0:
+            candidate = self.default_locale.copy()
+        try:
+            var pinned = catalog.pin_from_accept_language(StringSpan(candidate))
+            var lang_tag = pinned.content_language_header()
+            return ResolvedLocale(pinned^, lang_tag^, from_query)
+        except web_err:
+            raise MerError[NoneType].from_web(web_err)
+
+    def negotiate[
+        R: HasMemory & Deinitable
+    ](self, req: MerRequest[R]) -> String:
+        """Negotiate the canonical BCP 47 locale tag for `req` from matchdict -> `req.locale_name`
+        -> optional query -> cookie -> `Accept-Language` -> `self.default_locale`.
+        """
+        # 1. URL prefix route capture (`matchdict[param_name]`).
+        if len(self.param_name.as_bytes()) > 0:
+            var md_opt = req.matchdict(self.param_name)
+            if case .some(ref md_val) = md_opt:
+                if md_val.byte_length() > 0 and is_valid_bcp47_bytes(
+                    md_val.as_bytes()
+                ):
+                    if case .some(ref cat) = self._catalog:
+                        if cat.contains_culture_tag(StringSpan(md_val)):
+                            var canon_opt = cat.canonical_culture_tag(
+                                StringSpan(md_val)
+                            )
+                            if case .some(var canon) = canon_opt^:
+                                return canon^
+                            return md_val.copy()
+                    elif case .some(ref cs) = self._cultures:
+                        if cs.contains_tag_ci(StringSpan(md_val)):
+                            var canon_opt = cs.canonical_tag(StringSpan(md_val))
+                            if case .some(var canon) = canon_opt^:
+                                return canon^
+                            return md_val.copy()
+                    else:
+                        return md_val.copy()
+
+        # 2. Explicit Pyramid `request._LOCALE_` (`req.locale_name`).
+        if req.locale_name.byte_length() > 0 and is_valid_bcp47_bytes(
+            req.locale_name.as_bytes()
+        ):
+            if case .some(ref cat) = self._catalog:
+                var canon_opt = cat.canonical_culture_tag(
+                    StringSpan(req.locale_name)
+                )
+                if case .some(var canon) = canon_opt^:
+                    return canon^
+                try:
+                    var pinned = cat.pin_from_accept_language(
+                        StringSpan(req.locale_name)
+                    )
+                    return pinned.content_language_header()
+                except:
+                    return req.locale_name.copy()
+            elif case .some(ref cs) = self._cultures:
+                var matched = LocalePreferences.negotiate(
+                    StringSpan(req.locale_name), cs
+                )
+                return matched.as_str()
+            else:
+                return req.locale_name.copy()
+
+        # 3. Optional query -> cookie -> Accept-Language -> default_locale.
+        if case .some(ref cat) = self._catalog:
+            var candidate, from_query = _extract_request_locale_candidate(
+                req, self.query_key, self.cookie_key
+            )
+            _ = from_query
+            if candidate.byte_length() == 0:
+                candidate = self.default_locale.copy()
+            try:
+                var pinned = cat.pin_from_accept_language(StringSpan(candidate))
+                return pinned.content_language_header()
+            except:
+                return self.default_locale.copy()
+
+        if case .some(ref cs) = self._cultures:
+            var candidate, from_query = _extract_request_locale_candidate(
+                req, self.query_key, self.cookie_key
+            )
+            _ = from_query
+            if candidate.byte_length() == 0:
+                candidate = self.default_locale.copy()
+            var matched = LocalePreferences.negotiate(StringSpan(candidate), cs)
+            return matched.as_str()
+
+        if len(self.query_key.as_bytes()) > 0:
+            var qs = req.query_string()
+            if qs.byte_length() > 0:
+                var q_val = query_param_value(StringSpan(qs), self.query_key)
+                if q_val.byte_length() > 0 and is_valid_bcp47_bytes(
+                    q_val.as_bytes()
+                ):
+                    return q_val^
+
+        if len(self.cookie_key.as_bytes()) > 0:
+            var ck_opt = req.header("cookie")
+            if case .some(ref ck) = ck_opt:
+                if ck.byte_length() > 0:
+                    var c_val = cookie_header_value(
+                        StringSpan(ck), self.cookie_key
+                    )
+                    if c_val.byte_length() > 0 and is_valid_bcp47_bytes(
+                        c_val.as_bytes()
+                    ):
+                        return c_val^
+
+        var al_opt = req.header("accept-language")
+        if case .some(ref al) = al_opt:
+            var best = _select_best_bcp47_from_accept_language(al)
+            if case .some(var winner) = best^:
+                return winner^
+
+        return self.default_locale.copy()
+
+
+# ---------------------------------------------------------------------------
+# 5. `FixedLocaleNegotiator` (Testing & Single-Locale Applications)
 # ---------------------------------------------------------------------------
 
 

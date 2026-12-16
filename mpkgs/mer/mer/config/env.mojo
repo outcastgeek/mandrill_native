@@ -131,12 +131,12 @@ struct MerServices[
     """
 
     comptime TracingAllocField: Movable & Deinitable = (
-        RegionAllocator if (Self.Extensions & MER_EXT_TRACING) != 0 else NoneType
+        RegionAllocator if (Self.Extensions & MER_EXT_TRACING)
+        != 0 else NoneType
     )
     comptime TracingBackendField: Movable & Deinitable = (
-        RustTracingBackend if (
-            Self.Extensions & MER_EXT_TRACING
-        ) != 0 else NoneType
+        RustTracingBackend if (Self.Extensions & MER_EXT_TRACING)
+        != 0 else NoneType
     )
     comptime OtelAllocField: Movable & Deinitable = (
         RegionAllocator if (Self.Extensions & MER_EXT_OTEL) != 0 else NoneType
@@ -145,17 +145,16 @@ struct MerServices[
         OtelBackend if (Self.Extensions & MER_EXT_OTEL) != 0 else NoneType
     )
     comptime TracerSvcField: Movable & Deinitable = (
-        Tracer[OtelTracingAdapter] if (
-            Self.Extensions & MER_EXT_OTEL
-        ) != 0 else NoneType
+        Tracer[OtelTracingAdapter] if (Self.Extensions & MER_EXT_OTEL)
+        != 0 else NoneType
     )
     comptime LoggerSvcField: Movable & Deinitable = (
-        Logger[OtelLoggingAdapter] if (
-            Self.Extensions & MER_EXT_OTEL
-        ) != 0 else NoneType
+        Logger[OtelLoggingAdapter] if (Self.Extensions & MER_EXT_OTEL)
+        != 0 else NoneType
     )
     comptime OtelRecorderField: Movable & Deinitable = (
-        OtelMetricRecorder if (Self.Extensions & MER_EXT_OTEL) != 0 else NoneType
+        OtelMetricRecorder if (Self.Extensions & MER_EXT_OTEL)
+        != 0 else NoneType
     )
     comptime SqlAllocField: Movable & Deinitable = (
         RegionAllocator if (Self.Extensions & MER_EXT_SQL) != 0 else NoneType
@@ -167,67 +166,56 @@ struct MerServices[
         SqlClient if (Self.Extensions & MER_EXT_SQL) != 0 else NoneType
     )
     comptime IdentityAllocField: Movable & Deinitable = (
-        RegionAllocator if (
-            Self.Extensions & MER_EXT_IDENTITY
-        ) != 0 else NoneType
+        RegionAllocator if (Self.Extensions & MER_EXT_IDENTITY)
+        != 0 else NoneType
     )
     comptime IdentityHandleField: Movable & Deinitable = (
         IdentityHandle[Self.IdCaps, Self.IdPolicies] if (
             Self.Extensions & MER_EXT_IDENTITY
-        ) != 0 else NoneType
+        )
+        != 0 else NoneType
     )
     comptime WebRtField: Movable & Deinitable = (
-        WebRuntimeHandle if (
-            Self.Extensions & MER_EXT_WEB_SECURITY
-        ) != 0 else NoneType
+        WebRuntimeHandle if (Self.Extensions & MER_EXT_WEB_SECURITY)
+        != 0 else NoneType
     )
     comptime PromHostField: Movable & Deinitable = (
-        PrometheusHost if (
-            Self.Extensions & MER_EXT_PROMETHEUS
-        ) != 0 else NoneType
+        PrometheusHost if (Self.Extensions & MER_EXT_PROMETHEUS)
+        != 0 else NoneType
     )
     comptime CacheAllocField: Movable & Deinitable = (
-        RegionAllocator if (
-            Self.Extensions & MER_CACHE_SEG_MASK
-        ) != 0 else NoneType
+        RegionAllocator if (Self.Extensions & MER_CACHE_SEG_MASK)
+        != 0 else NoneType
     )
     comptime OutputCacheField: Movable & Deinitable = (
-        OutputCache if (
-            Self.Extensions & MER_EXT_OUTPUT_CACHE
-        ) != 0 else NoneType
+        OutputCache if (Self.Extensions & MER_EXT_OUTPUT_CACHE)
+        != 0 else NoneType
     )
     comptime CatalogField: Movable & Deinitable = (
         CatalogRuntime if (Self.Extensions & MER_EXT_LOCALE) != 0 else NoneType
     )
     comptime AvailabilityField: Movable & Deinitable = (
-        PreparedAvailability if (
-            Self.Extensions & MER_EXT_AVAILABILITY
-        ) != 0 else NoneType
+        PreparedAvailability if (Self.Extensions & MER_EXT_AVAILABILITY)
+        != 0 else NoneType
     )
     comptime RateLimiterField: Movable & Deinitable = (
-        RateLimiter if (
-            Self.Extensions & MER_EXT_RATE_LIMIT
-        ) != 0 else NoneType
+        RateLimiter if (Self.Extensions & MER_EXT_RATE_LIMIT) != 0 else NoneType
     )
     comptime TrackerField: Movable & Deinitable = (
-        OperationTracker if (
-            Self.Extensions & MER_EXT_DASHBOARD
-        ) != 0 else NoneType
+        OperationTracker if (Self.Extensions & MER_EXT_DASHBOARD)
+        != 0 else NoneType
     )
     comptime SamplerField: Movable & Deinitable = (
-        RuntimeSampler if (
-            Self.Extensions & MER_EXT_DASHBOARD
-        ) != 0 else NoneType
+        RuntimeSampler if (Self.Extensions & MER_EXT_DASHBOARD)
+        != 0 else NoneType
     )
     comptime DashboardField: Movable & Deinitable = (
-        ProtectedDashboard if (
-            Self.Extensions & MER_EXT_DASHBOARD
-        ) != 0 else NoneType
+        ProtectedDashboard if (Self.Extensions & MER_EXT_DASHBOARD)
+        != 0 else NoneType
     )
     comptime TasksField: Movable & Deinitable = (
-        MAXCPUProvider[Self.TaskWidth] if (
-            Self.Extensions & MER_EXT_MAX_TASKS
-        ) != 0 else NoneType
+        MAXCPUProvider[Self.TaskWidth] if (Self.Extensions & MER_EXT_MAX_TASKS)
+        != 0 else NoneType
     )
 
     # Core unconditional fields (present for every Mer application)

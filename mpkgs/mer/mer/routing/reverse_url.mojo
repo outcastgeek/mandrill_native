@@ -42,7 +42,10 @@ from ..http import (
     QueryParam,
     RouteParamSpec,
     assert_valid_route_params,
+    assert_valid_route_params_with_pregenerated,
     assert_valid_static_view,
+    param_pack_has_key,
+    route_has_capture,
     url_build_pattern_path_infallible,
     url_join_static_path,
     url_join_static_path_comptime,
@@ -68,6 +71,7 @@ comptime UrlCaptures4[
 ] = PushPath[PushPath[PushPath[PushPath[EmptyPath, K0], K1], K2], K3]
 
 comptime _HEX_UPPER: StaticString = StaticString("0123456789ABCDEF")
+comptime _PREGEN_LOCALE_KEY: StaticString = StaticString("lang")
 
 
 struct MerUrlParam(
@@ -715,6 +719,11 @@ struct MerBoundUrls[
     def __init__(out self, req: Pointer[MerRequest[Self.R], Self.o]):
         self._req = req
 
+    def _pregenerated_locale_value(self) -> String:
+        if self._req[].locale_name.byte_length() > 0:
+            return self._req[].locale_name.copy()
+        return self._req[].matchdict_or(_PREGEN_LOCALE_KEY, String(""))
+
     def route_path[
         RouteName: StaticString,
         *Ps: RouteParamSpec,
@@ -726,11 +735,20 @@ struct MerBoundUrls[
         query: List[QueryParam] = List[QueryParam](),
         anchor: StringSpan = StaticString(""),
     ) raises MerError[E] -> String:
-        """Compile-time-checked Pyramid `route_path` delegating live encoding to `AsgiRouteTable.build_path`.
+        """Compile-time-checked Pyramid `route_path` delegating live encoding to `AsgiRouteTable.build_path`,
+        with Pyramid `IRoutePregenerator` auto-fill of `lang` from request locale/matchdict when omitted.
         """
-        assert_valid_route_params[Self.Cfg, RouteName, *Ps]()
-        var keys = List[String](capacity=len(Ps))
-        var values = List[String](capacity=len(Ps))
+        assert_valid_route_params_with_pregenerated[
+            Self.Cfg, RouteName, _PREGEN_LOCALE_KEY, *Ps
+        ]()
+        comptime needs_lang = route_has_capture[
+            Self.Cfg, RouteName, _PREGEN_LOCALE_KEY
+        ]() and not param_pack_has_key[_PREGEN_LOCALE_KEY, *Ps]()
+        var keys = List[String](capacity=len(Ps) + (1 if needs_lang else 0))
+        var values = List[String](capacity=len(Ps) + (1 if needs_lang else 0))
+        comptime if needs_lang:
+            keys.append(String(_PREGEN_LOCALE_KEY))
+            values.append(self._pregenerated_locale_value())
         comptime for i in range(len(Ps)):
             keys.append(String(Ps[i].Key))
             values.append(params[i].param_value_string())
@@ -753,11 +771,19 @@ struct MerBoundUrls[
         port: Int = 0,
         app_url: StringSpan = StaticString(""),
     ) raises MerError[E] -> String:
-        """Compile-time-checked Pyramid `route_url` with origin override support.
+        """Compile-time-checked Pyramid `route_url` with origin override and `lang` pregenerator support.
         """
-        assert_valid_route_params[Self.Cfg, RouteName, *Ps]()
-        var keys = List[String](capacity=len(Ps))
-        var values = List[String](capacity=len(Ps))
+        assert_valid_route_params_with_pregenerated[
+            Self.Cfg, RouteName, _PREGEN_LOCALE_KEY, *Ps
+        ]()
+        comptime needs_lang = route_has_capture[
+            Self.Cfg, RouteName, _PREGEN_LOCALE_KEY
+        ]() and not param_pack_has_key[_PREGEN_LOCALE_KEY, *Ps]()
+        var keys = List[String](capacity=len(Ps) + (1 if needs_lang else 0))
+        var values = List[String](capacity=len(Ps) + (1 if needs_lang else 0))
+        comptime if needs_lang:
+            keys.append(String(_PREGEN_LOCALE_KEY))
+            values.append(self._pregenerated_locale_value())
         comptime for i in range(len(Ps)):
             keys.append(String(Ps[i].Key))
             values.append(params[i].param_value_string())
@@ -909,11 +935,20 @@ struct MerBoundUrls[
         query: List[QueryParam] = List[QueryParam](),
         anchor: StringSpan = StaticString(""),
     ) raises MerError[E] -> MerResponse:
-        """Build a compile-time-checked HTTP redirect `MerResponse` targeting `RouteName`.
+        """Build a compile-time-checked HTTP redirect `MerResponse` targeting `RouteName`
+        (auto-filling `lang` from request locale/matchdict when omitted).
         """
-        assert_valid_route_params[Self.Cfg, RouteName, *Ps]()
-        var keys = List[String](capacity=len(Ps))
-        var values = List[String](capacity=len(Ps))
+        assert_valid_route_params_with_pregenerated[
+            Self.Cfg, RouteName, _PREGEN_LOCALE_KEY, *Ps
+        ]()
+        comptime needs_lang = route_has_capture[
+            Self.Cfg, RouteName, _PREGEN_LOCALE_KEY
+        ]() and not param_pack_has_key[_PREGEN_LOCALE_KEY, *Ps]()
+        var keys = List[String](capacity=len(Ps) + (1 if needs_lang else 0))
+        var values = List[String](capacity=len(Ps) + (1 if needs_lang else 0))
+        comptime if needs_lang:
+            keys.append(String(_PREGEN_LOCALE_KEY))
+            values.append(self._pregenerated_locale_value())
         comptime for i in range(len(Ps)):
             keys.append(String(Ps[i].Key))
             values.append(params[i].param_value_string())
@@ -933,11 +968,20 @@ struct MerBoundUrls[
         query: List[QueryParam] = List[QueryParam](),
         anchor: StringSpan = StaticString(""),
     ) raises MerError[E] -> MerResponse:
-        """Build a compile-time-checked HTTP 303 See Other redirect `MerResponse` targeting `RouteName`.
+        """Build a compile-time-checked HTTP 303 See Other redirect `MerResponse` targeting `RouteName`
+        (auto-filling `lang` from request locale/matchdict when omitted).
         """
-        assert_valid_route_params[Self.Cfg, RouteName, *Ps]()
-        var keys = List[String](capacity=len(Ps))
-        var values = List[String](capacity=len(Ps))
+        assert_valid_route_params_with_pregenerated[
+            Self.Cfg, RouteName, _PREGEN_LOCALE_KEY, *Ps
+        ]()
+        comptime needs_lang = route_has_capture[
+            Self.Cfg, RouteName, _PREGEN_LOCALE_KEY
+        ]() and not param_pack_has_key[_PREGEN_LOCALE_KEY, *Ps]()
+        var keys = List[String](capacity=len(Ps) + (1 if needs_lang else 0))
+        var values = List[String](capacity=len(Ps) + (1 if needs_lang else 0))
+        comptime if needs_lang:
+            keys.append(String(_PREGEN_LOCALE_KEY))
+            values.append(self._pregenerated_locale_value())
         comptime for i in range(len(Ps)):
             keys.append(String(Ps[i].Key))
             values.append(params[i].param_value_string())

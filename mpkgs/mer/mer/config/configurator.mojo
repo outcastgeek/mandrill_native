@@ -104,9 +104,7 @@ trait MerConfigSpec:
 comptime MergedAppState[
     Left: Movable & Deinitable,
     Right: Movable & Deinitable,
-]: Movable & Deinitable = (
-    Right if Left == NoneType else Left
-)
+]: Movable & Deinitable = (Right if Left == NoneType else Left)
 
 
 def validate_committed_config[Actions: ActionList, Extensions: UInt32]():

@@ -1170,6 +1170,8 @@ def stream_html_suspense[
     plan: SuspenseStreamPlan,
     page: PageNode,
     var boundaries: PreparedValues[SuspenseBoundary[E, R]],
+    content_language: StaticString = StaticString(""),
+    vary: StaticString = StaticString(""),
 ) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
     """Strictly server-side concurrent out-of-order HTML streaming from ONE complete `page` tree.
 
@@ -1198,7 +1200,11 @@ def stream_html_suspense[
             ),
         )
     return start_html_stream[E, R](
-        handle^, construction, native_error
+        handle^,
+        construction,
+        native_error,
+        content_language=content_language,
+        vary=vary,
     ).flat_map_once_with_storage[
         _AfterStartSuspenseCap[E, R],
         HttpResponseHandle[HTTP_DONE, False, True],

@@ -57,6 +57,7 @@ from effect import (
     SharedSlot,
 )
 from effect.core.capture import UnsafeAuditedCapture
+from effect.encoding.owned import EncodingBytes
 from asgi import (
     ASGI_PENDING,
     ASGI_PROTOCOL_HTTP1,
@@ -114,6 +115,7 @@ from effect_server_web import (
     CSP_SRC_SELF,
     CatalogLimits,
     CatalogRuntime,
+    CountingWriter,
     CultureId,
     CultureParentEdge,
     CultureSet,
@@ -121,6 +123,9 @@ from effect_server_web import (
     DependentReadThrough,
     FiniteOutputPolicy,
     I18nJsonPolicy,
+    I18nCatalog,
+    I18nSchema,
+    static_locale_bundle,
     LiveProbe,
     LocalePreferences,
     MAINT_DRAINING,
@@ -145,6 +150,7 @@ from effect_server_web import (
     RateLimiter,
     RawCatalogMessage,
     ReadThrough,
+    ResolvedLocale,
     Retain,
     RetryAfter,
     RuntimeSampler,
@@ -159,7 +165,9 @@ from effect_server_web import (
     StaticFiniteOutputPolicy,
     StaticHstsPolicy,
     StaticMethodOverride,
+    Template,
     TemplateArg,
+    TemplateArgLookup,
     ViteAssetPolicy,
     WEB_ERR_CONFIGURATION,
     WEB_ERR_DEFECT,
@@ -167,6 +175,7 @@ from effect_server_web import (
     WEB_ERR_MEMORY,
     WEB_ERR_METADATA,
     WEB_ERR_REJECTED,
+    WEB_ERR_RESPONSE_LIMIT,
     WEB_HEX_NONCE_BYTES,
     WebAsgiHook,
     WebAuthAdmissionConfig,
@@ -249,6 +258,57 @@ struct _ControlSeg:
 
 struct _SiblingSeg:
     pass
+
+
+struct _TestOrderArgLookup[o: ImmOrigin](TemplateArgLookup):
+    """Zero-allocation stack `TemplateArgLookup` formatting both `StringSpan` and `Int`.
+    """
+
+    var customer: StringSpan[Self.o]
+    var count: Int
+
+    def __init__(out self, customer: StringSpan[Self.o], count: Int):
+        self.customer = customer
+        self.count = count
+
+    def write_arg[W: Writer](self, name: StringSpan, mut out: W) -> Bool:
+        if name == "name":
+            out.write_string(self.customer)
+            return True
+        if name == "count":
+            out.write(self.count)
+            return True
+        return False
+
+
+struct _TestI18nSchema(I18nSchema):
+    comptime LOCALE_COUNT: Int = 2
+
+    @staticmethod
+    def has_key(key: StaticString) -> Bool:
+        return key == "welcome" or key == "order_summary" or key == "banner"
+
+    @staticmethod
+    def arg_count(key: StaticString) -> Int:
+        if key == "welcome":
+            return 1
+        if key == "order_summary":
+            return 2
+        return 0
+
+    @staticmethod
+    def has_arg(key: StaticString, arg: StaticString) -> Bool:
+        if key == "welcome":
+            return arg == "name"
+        if key == "order_summary":
+            return arg == "name" or arg == "count"
+        return False
+
+    @staticmethod
+    def locale_at(index: Int) -> StaticString:
+        if index == 0:
+            return "en-us"
+        return "fr-ca"
 
 
 # ---------------------------------------------------------------------------
@@ -2246,6 +2306,17 @@ def main() raises:
     )
     assert_equal(neg_pick, id_fr_ca)
 
+    # CultureSet case-insensitive validation and canonicalization
+    assert_true(cset.contains_tag_ci(StringSpan("FR-ca")))
+    assert_true(cset.contains_tag_ci(StringSpan("en-US")))
+    assert_false(cset.contains_tag_ci(StringSpan("de-DE")))
+    assert_false(cset.contains_tag_ci(StringSpan("en--US")))
+    assert_false(cset.contains_tag_ci(StringSpan("")))
+    var cset_canon_fr = cset.canonical_tag(StringSpan("FR-ca"))
+    assert_true(Bool(cset_canon_fr))
+    assert_equal(cset_canon_fr.take(), String("fr-ca"))
+    assert_false(Bool(cset.canonical_tag(StringSpan("es-MX"))))
+
     var limits = CatalogLimits.create(16, 256, 512)
     var contracts = List[MessageContract]()
     var welcome_args = List[String]()
@@ -2262,9 +2333,271 @@ def main() raises:
         )
     )
     var catalog = CatalogRuntime.create(
-        control_mem, cset^, limits, contracts^, msgs_v1, 4, 4
+        control_mem, cset.copy(), limits, contracts^, msgs_v1, 4, 4
     )
     assert_equal(catalog.current_generation(), UInt64(1))
+
+    # CatalogRuntime case-insensitive culture validation & canonicalization
+    assert_true(catalog.contains_culture_tag(StringSpan("EN-us")))
+    assert_true(catalog.contains_culture_tag(StringSpan("Fr-Ca")))
+    assert_false(catalog.contains_culture_tag(StringSpan("ja-JP")))
+    assert_false(catalog.contains_culture_tag(StringSpan("bad--tag")))
+    var rt_canon_en = catalog.canonical_culture_tag(StringSpan("EN-US"))
+    assert_true(Bool(rt_canon_en))
+    assert_equal(rt_canon_en.take(), String("en-us"))
+    var rt_canon_fr = catalog.canonical_culture_tag(StringSpan("fr-CA"))
+    assert_true(Bool(rt_canon_fr))
+    assert_equal(rt_canon_fr.take(), String("fr-ca"))
+    assert_false(Bool(catalog.canonical_culture_tag(StringSpan("de"))))
+
+    # Phase H1-B: compile-time `I18nSchema`, pure-Mojo `I18nCatalog` + `StaticLocaleBundle`, `CountingWriter`, zero-alloc streaming
+    comptime PURE_CAT = (
+        I18nCatalog()
+        .locale["en-US"]()
+        .locale["fr", parent="en-US"]()
+        .locale["fr-CA", parent="fr"]()
+        .msg["banner"]()
+        .msg["welcome", "name"]()
+        .include(I18nCatalog().msg["order_summary", "name", "count"]())
+    )
+    comptime PureCatType = type_of(PURE_CAT)
+    comptime assert PureCatType.LOCALE_COUNT == 3
+    comptime assert PureCatType.has_key("banner")
+    comptime assert PureCatType.has_key("order_summary")
+    comptime assert not PureCatType.has_key("unknown")
+    comptime assert PureCatType.arg_count("banner") == 0
+    comptime assert PureCatType.arg_count("welcome") == 1
+    comptime assert PureCatType.arg_count("order_summary") == 2
+    comptime assert PureCatType.has_arg("order_summary", "name")
+    comptime assert PureCatType.has_arg("order_summary", "count")
+    comptime assert not PureCatType.has_arg("welcome", "count")
+    comptime assert PureCatType.locale_at(0) == StaticString("en-US")
+    comptime assert PureCatType.locale_at(1) == StaticString("fr")
+    comptime assert PureCatType.locale_at(2) == StaticString("fr-CA")
+    comptime assert PureCatType.key["banner"]() == StaticString("banner")
+    comptime PURE_BUNDLE = (
+        static_locale_bundle(PURE_CAT)
+        .add["en-US", "banner", "Cafe {{Open}}"]()
+        .add["en-US", "welcome", "Hello {name}"]()
+        .include(
+            static_locale_bundle(PURE_CAT)
+            .add["fr", "banner", "Cafe Ouvert"]()
+            .add["fr-CA", "welcome", "Allo {name}"]()
+        )
+    )
+    comptime assert PURE_BUNDLE.ENTRY_COUNT == 4
+    var pure_cs = PURE_CAT.culture_set()
+    var pure_contracts = PURE_CAT.contracts()
+    var pure_raw = PURE_BUNDLE.to_raw_messages()
+    assert_equal(len(pure_contracts), 3)
+    assert_equal(len(pure_raw), 4)
+    assert_true(pure_cs.contains_tag_ci(StringSpan("fr-ca")))
+    assert_true(PURE_BUNDLE.has_locale_entries(StringSpan("fr-ca")))
+    assert_false(PURE_BUNDLE.has_locale_entries(StringSpan("de")))
+    var pure_cat_eff = PURE_BUNDLE.load_catalog_effect[
+        WebError, _PureWebEnv, _id_web_error
+    ](pure_c, CatalogLimits.create(16, 256, 256), 2, 2)
+    var pure_cat_exit = run_effect_exit(
+        pure_cat_eff^,
+        _PureWebEnv(control_mem.try_clone(), asgi_rt.try_clone()),
+    )
+    assert_true(pure_cat_exit.is_success())
+    var loaded_cat: CatalogRuntime
+    try:
+        loaded_cat = pure_cat_exit^.take()
+    except reason:
+        _ = reason^
+        raise Error("expected load_catalog_effect to succeed")
+    var loaded_pin = loaded_cat.pin_from_accept_language(StringSpan("fr-CA"))
+    assert_equal(
+        loaded_pin.format_static(StringSpan("banner")), String("Cafe Ouvert")
+    )
+    _ = loaded_pin^
+    _ = loaded_cat^
+    var encoded_fr_eff = PURE_BUNDLE.encode_locale_json_effect[
+        WebError, _PureWebEnv, _id_web_error
+    ](pure_c, StringSpan("fr"), 1024)
+    var encoded_fr_exit = run_effect_exit(
+        encoded_fr_eff^,
+        _PureWebEnv(control_mem.try_clone(), asgi_rt.try_clone()),
+    )
+    assert_true(encoded_fr_exit.is_success())
+    var encoded_fr: EncodingBytes
+    try:
+        encoded_fr = encoded_fr_exit^.take()
+    except reason:
+        _ = reason^
+        raise Error("expected encode_locale_json_effect to succeed")
+    assert_equal(
+        String(StringSpan(unsafe_from_utf8=encoded_fr.as_slice())),
+        String('{"banner":"Cafe Ouvert"}'),
+    )
+    _ = encoded_fr^
+    _ = pure_raw^
+    _ = pure_contracts^
+    _ = pure_cs^
+
+    comptime assert _TestI18nSchema.LOCALE_COUNT == 2
+    comptime assert _TestI18nSchema.has_key("welcome")
+    comptime assert _TestI18nSchema.has_key("order_summary")
+    comptime assert not _TestI18nSchema.has_key("unknown")
+    comptime assert _TestI18nSchema.arg_count("banner") == 0
+    comptime assert _TestI18nSchema.arg_count("welcome") == 1
+    comptime assert _TestI18nSchema.arg_count("order_summary") == 2
+    comptime assert _TestI18nSchema.has_arg("order_summary", "name")
+    comptime assert _TestI18nSchema.has_arg("order_summary", "count")
+    comptime assert not _TestI18nSchema.has_arg("welcome", "count")
+    comptime assert _TestI18nSchema.locale_at(0) == StaticString("en-us")
+    comptime assert _TestI18nSchema.locale_at(1) == StaticString("fr-ca")
+
+    var cw_buf = String()
+    var cw = CountingWriter(Pointer(to=cw_buf))
+    cw.write_string(StringSpan("order #"))
+    cw.write(42)
+    assert_equal(cw_buf, String("order #42"))
+    assert_equal(cw.bytes_written, 9)
+
+    var stream_limits = CatalogLimits.create(16, 256, 24)
+    var stream_contracts = List[MessageContract]()
+    stream_contracts.append(MessageContract(String("banner")))
+    var order_args = List[String]()
+    order_args.append(String("name"))
+    order_args.append(String("count"))
+    stream_contracts.append(
+        MessageContract(String("order_summary"), order_args^)
+    )
+
+    var stream_msgs = List[RawCatalogMessage]()
+    stream_msgs.append(
+        RawCatalogMessage(
+            id_en.copy(), String("banner"), String("Cafe {{Open}}")
+        )
+    )
+    stream_msgs.append(
+        RawCatalogMessage(
+            id_fr.copy(), String("banner"), String("Cafe {{Ouvert}}")
+        )
+    )
+    stream_msgs.append(
+        RawCatalogMessage(
+            id_en.copy(),
+            String("order_summary"),
+            String("{name}: {count} items"),
+        )
+    )
+    stream_msgs.append(
+        RawCatalogMessage(
+            id_fr.copy(),
+            String("order_summary"),
+            String("{name}: {count} cafes"),
+        )
+    )
+    var stream_catalog = CatalogRuntime.create(
+        control_mem, cset^, stream_limits, stream_contracts^, stream_msgs, 2, 2
+    )
+    var pinned_stream = stream_catalog.pin(id_fr_ca)
+
+    # PinnedCatalog.format_static_into (handles {{ / }} escapes without copying Template)
+    var static_out = String()
+    pinned_stream.format_static_into(StringSpan("banner"), static_out)
+    assert_equal(static_out, String("Cafe {Ouvert}"))
+
+    # PinnedCatalog.format_into with List[TemplateArg]
+    var list_out = String()
+    var list_args = List[TemplateArg]()
+    list_args.append(TemplateArg(String("name"), String("Ada")))
+    list_args.append(TemplateArg(String("count"), String("3")))
+    pinned_stream.format_into(StringSpan("order_summary"), list_args, list_out)
+    assert_equal(list_out, String("Ada: 3 cafes"))
+
+    # PinnedCatalog.format_into_lookup with zero-alloc custom TemplateArgLookup (StringSpan + Int)
+    var lookup_out = String()
+    var order_lookup = _TestOrderArgLookup(StringSpan("Linus"), 12)
+    pinned_stream.format_into_lookup(
+        StringSpan("order_summary"), order_lookup, lookup_out
+    )
+    assert_equal(lookup_out, String("Linus: 12 cafes"))
+
+    # max_rendered_bytes enforcement (24-byte limit exceeded by argument expansion -> WEB_ERR_RESPONSE_LIMIT)
+    var overflow_out = String()
+    var overflow_lookup = _TestOrderArgLookup(
+        StringSpan("Alexandria-Long-Name"), 9999
+    )
+    var hit_limit_err = False
+    try:
+        pinned_stream.format_into_lookup(
+            StringSpan("order_summary"), overflow_lookup, overflow_out
+        )
+    except err:
+        assert_equal(err.kind, WEB_ERR_RESPONSE_LIMIT)
+        assert_equal(err.maximum_bytes, 24)
+        assert_true(err.observed_bytes > 24)
+        hit_limit_err = True
+    assert_true(hit_limit_err)
+
+    # Template.render_static_into pre-validates limit and syntax without emitting partial output
+    var direct_tmpl = Template(String("Hello {{world}}"))
+    var direct_out = String()
+    var static_limit_err = False
+    try:
+        direct_tmpl.render_static_into(5, direct_out)
+    except err:
+        assert_equal(err.kind, WEB_ERR_RESPONSE_LIMIT)
+        assert_equal(err.maximum_bytes, 5)
+        static_limit_err = True
+    assert_true(static_limit_err)
+    assert_equal(direct_out, String(""))
+
+    var stray_tmpl = Template(String("Bad } brace"))
+    var stray_out = String()
+    var stray_err = False
+    try:
+        stray_tmpl.render_static_into(64, stray_out)
+    except err:
+        assert_equal(err.kind, WEB_ERR_LOCALIZATION)
+        stray_err = True
+    assert_true(stray_err)
+    assert_equal(stray_out, String(""))
+
+    # ResolvedLocale streaming: success, missing-key fallback, and WEB_ERR_RESPONSE_LIMIT propagation
+    var resolved_stream = ResolvedLocale(
+        pinned_stream.try_clone(), String("fr-ca"), False
+    )
+    var res_static = String()
+    resolved_stream.format_static_into(StringSpan("banner"), res_static)
+    assert_equal(res_static, String("Cafe {Ouvert}"))
+    var res_miss = String()
+    resolved_stream.format_static_into(StringSpan("missing.key"), res_miss)
+    assert_equal(res_miss, String("missing.key"))
+    var res_list = String()
+    resolved_stream.format_into(
+        StringSpan("order_summary"), list_args, res_list
+    )
+    assert_equal(res_list, String("Ada: 3 cafes"))
+    var res_lookup = String()
+    resolved_stream.format_into_lookup(
+        StringSpan("order_summary"), order_lookup, res_lookup
+    )
+    assert_equal(res_lookup, String("Linus: 12 cafes"))
+    var res_lookup_miss = String()
+    resolved_stream.format_into_lookup(
+        StringSpan("missing.order"), order_lookup, res_lookup_miss
+    )
+    assert_equal(res_lookup_miss, String("missing.order"))
+    var res_limit_propagated = False
+    var res_overflow = String()
+    try:
+        resolved_stream.format_into_lookup(
+            StringSpan("order_summary"), overflow_lookup, res_overflow
+        )
+    except err:
+        assert_equal(err.kind, WEB_ERR_RESPONSE_LIMIT)
+        res_limit_propagated = True
+    assert_true(res_limit_propagated)
+
+    _ = resolved_stream^
+    _ = pinned_stream^
+    _ = stream_catalog^
 
     # Failed hot-reload with unknown placeholder preserves gen 1!
     var bad_reload_msgs = List[RawCatalogMessage]()

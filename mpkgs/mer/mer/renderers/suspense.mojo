@@ -574,6 +574,8 @@ def stream_concurrent_suspense_response[
     plan: SuspenseStreamPlan,
     page: Node,
     var boundaries: PreparedValues[SuspenseBoundary[MerError[E], R]],
+    content_language: StaticString = StaticString(""),
+    vary: StaticString = StaticString(""),
 ) -> Effect[MerResponse, MerError[E], R]:
     """Stream N concurrent out-of-order HTML5 Suspense boundaries over linear `HttpResponseHandle`,
     delegating 100% directly to `effect_html.asgi.stream_html_suspense` and returning
@@ -609,6 +611,8 @@ def stream_concurrent_suspense_response[
         plan,
         page,
         boundaries^,
+        content_language=content_language,
+        vary=vary,
     ).map_with_storage[
         Int, MerResponse, _retire_done_to_committed
     ](

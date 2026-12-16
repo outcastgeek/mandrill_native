@@ -19,6 +19,7 @@ from effect_server_web import (
     EmbeddedLocaleBundle,
     EmbeddedLocaleJson,
     I18nJsonPolicy,
+    I18nSchema,
     LocalePreferences,
     MessageContract,
     PinnedCatalog,
@@ -26,6 +27,8 @@ from effect_server_web import (
     ResolvedLocale,
     StaticCultureId,
     TemplateArg,
+    TemplateArgLookup,
+    ascii_lower_eq,
     is_valid_bcp47_bytes,
     is_valid_bcp47_tag,
     resolve_request_locale,
@@ -33,8 +36,10 @@ from effect_server_web import (
 from ..http import MerError, MerRequest, MerResponse
 from .negotiator import (
     DEFAULT_LOCALE_COOKIE_KEY,
+    DEFAULT_LOCALE_PARAM_KEY,
     DEFAULT_LOCALE_QUERY_KEY,
     LocaleNegotiator,
+    MatchdictLocaleNegotiator,
     negotiate_request_locale,
 )
 
@@ -159,6 +164,11 @@ struct MerLocalizer(Movable, UnsafeAuditedCapture):
         """Return the resolved canonical BCP 47 locale tag for this request."""
         return self._locale_name.copy()
 
+    def locale_name_span(ref self) -> StringSpan[origin_of(self._locale_name)]:
+        """Borrow the resolved canonical BCP 47 locale tag zero-copy without heap allocation.
+        """
+        return StringSpan(self._locale_name)
+
     def from_query(self) -> Bool:
         """Return `True` when the locale was selected via an explicit query override (`?lang=`).
         """
@@ -199,6 +209,35 @@ struct MerLocalizer(Movable, UnsafeAuditedCapture):
     # -----------------------------------------------------------------------
     # Translation & Pluralization APIs (Delegated to `effect_server_web`)
     # -----------------------------------------------------------------------
+
+    def format_static_into[W: Writer](self, key: StaticString, mut out: W):
+        """Stream a zero-argument localized message directly into `out` with zero heap allocation.
+
+        Falls back to writing `key` verbatim when no catalog is pinned or lookup fails.
+        """
+        if case .some(ref resolved) = self._resolved:
+            try:
+                resolved.format_static_into(StringSpan(key), out)
+                return
+            except:
+                out.write_string(StringSpan(key))
+                return
+        out.write_string(StringSpan(key))
+
+    def format_into_lookup[
+        W: Writer, L: TemplateArgLookup
+    ](self, key: StaticString, lookup: L, mut out: W):
+        """Stream a parameterized localized message directly into `out` via `TemplateArgLookup`
+        with zero heap allocation (falls back to writing `key` on error or missing catalog).
+        """
+        if case .some(ref resolved) = self._resolved:
+            try:
+                resolved.format_into_lookup(StringSpan(key), lookup, out)
+                return
+            except:
+                out.write_string(StringSpan(key))
+                return
+        out.write_string(StringSpan(key))
 
     def translate(self, key: StaticString) -> String:
         """Look up a zero-argument localized message key (falls back to `key` if missing).
@@ -406,3 +445,107 @@ def make_localizer_with_negotiator[
         return MerLocalizer.from_catalog(catalog, chosen)
     except:
         return MerLocalizer.fallback(chosen)
+
+
+def make_localizer_from_matchdict_checked[
+    R: HasMemory & Deinitable
+](
+    req: MerRequest[R],
+    catalog: CatalogRuntime,
+    default_locale: StaticString,
+    param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
+    query_key: StaticString = StaticString(""),
+    cookie_key: StaticString = DEFAULT_LOCALE_COOKIE_KEY,
+) raises MerError[NoneType] -> MerLocalizer:
+    """Resolve `req`'s locale via `MatchdictLocaleNegotiator` (`matchdict[param_name]` ->
+    `req.locale_name` -> optional query -> cookie -> `Accept-Language` -> `default_locale`)
+    and pin a `MerLocalizer`, propagating `WebError`.
+    """
+    var neg = MatchdictLocaleNegotiator(
+        String(default_locale),
+        param_name=param_name,
+        query_key=query_key,
+        cookie_key=cookie_key,
+    )
+    var resolved = neg.resolve_locale(req, catalog)
+    return MerLocalizer(resolved^)
+
+
+def make_localizer_from_matchdict[
+    R: HasMemory & Deinitable
+](
+    req: MerRequest[R],
+    catalog: CatalogRuntime,
+    default_locale: StaticString,
+    param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
+    query_key: StaticString = StaticString(""),
+    cookie_key: StaticString = DEFAULT_LOCALE_COOKIE_KEY,
+) -> MerLocalizer:
+    """Resolve `req`'s locale via `MatchdictLocaleNegotiator` and return a pinned `MerLocalizer`
+    (gracefully falling back when catalog pinning is refused).
+    """
+    try:
+        return make_localizer_from_matchdict_checked(
+            req,
+            catalog,
+            default_locale,
+            param_name=param_name,
+            query_key=query_key,
+            cookie_key=cookie_key,
+        )
+    except:
+        if len(param_name.as_bytes()) > 0:
+            var md_opt = req.matchdict(param_name)
+            if case .some(ref md_val) = md_opt:
+                if md_val.byte_length() > 0 and is_valid_bcp47_bytes(
+                    md_val.as_bytes()
+                ):
+                    return MerLocalizer.fallback(md_val)
+        var fallback_name = (
+            req.locale_name.copy() if req.locale_name.byte_length()
+            > 0 else String(default_locale)
+        )
+        return MerLocalizer.fallback(fallback_name)
+
+
+# ---------------------------------------------------------------------------
+# 3. Compile-Time Schema BCP 47 Locale Helpers (Zero Heap Allocation)
+# ---------------------------------------------------------------------------
+
+
+def canonicalize_schema_locale[
+    Schema: I18nSchema
+](tag: StringSpan) -> Optional[StaticString]:
+    """Case-insensitively match `tag` against `Schema`'s compiled locales (zero heap allocation),
+    returning the exact canonical casing declared by `Schema` (e.g. `"fr-CA"`, `"en-US"`).
+    """
+    var raw = tag.as_bytes()
+    if len(raw) == 0:
+        return None
+    comptime for i in range(Schema.LOCALE_COUNT):
+        comptime candidate = Schema.locale_at(i)
+        if ascii_lower_eq(raw, candidate):
+            return candidate
+    return None
+
+
+def is_schema_locale[Schema: I18nSchema](tag: StringSpan) -> Bool:
+    """Return True iff `tag` matches a compiled locale in `Schema` (ASCII case-insensitive, zero allocation).
+    """
+    return Bool(canonicalize_schema_locale[Schema](tag))
+
+
+def validate_matchdict_locale[
+    Schema: I18nSchema, R: HasMemory & Deinitable
+](
+    req: MerRequest[R],
+    param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
+) -> Optional[StaticString]:
+    """Read `req.matchdict(param_name)` and canonicalize against `Schema` (`None` if absent or unknown).
+    """
+    if len(param_name.as_bytes()) == 0:
+        return None
+    var md_opt = req.matchdict(param_name)
+    if case .some(ref raw_lang) = md_opt:
+        return canonicalize_schema_locale[Schema](StringSpan(raw_lang))
+    return None

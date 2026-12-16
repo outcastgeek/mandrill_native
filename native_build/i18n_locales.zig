@@ -7,8 +7,12 @@
 //!   3. Embeds both the parsed `(lang, key, template)` catalog table AND the raw `.json` files
 //!      verbatim in `.rodata` C storage (`embedded_i18n_locales.c`, zero runtime JSON parsing,
 //!      zero heap allocations, zero disk I/O).
-//!   4. Generates `i18n_keys.mojo` with compile-time checked `i18n_key["..."]()` so typos fail
-//!      at `comptime`.
+//!   4. Parses `{arg}` placeholders (matching `effect_server_web.Template.parse`), rejecting
+//!      malformed braces and cross-locale placeholder mismatches at Zig build time.
+//!
+//! Pure data embedder only: NEVER generates `.mojo` source files. Compile-time i18n schemas,
+//! BCP-47 culture graphs, and `MessageContract` lists are declared directly in pure Mojo via
+//! `effect_server_web.I18nCatalog` (`I18nSchema`).
 const std = @import("std");
 
 pub const Options = struct {
@@ -16,8 +20,6 @@ pub const Options = struct {
     locales_dir: []const u8 = "locales",
     /// Exported C symbol prefix consumed by `effect_server_web.EmbeddedLocaleBundle[Prefix]`.
     symbol_prefix: []const u8 = "effect_web_i18n",
-    /// Generated Mojo key-validation module filename inside `mojo_include_dir`.
-    keys_module_name: []const u8 = "i18n_keys.mojo",
 };
 
 pub const EmbeddedI18nLocales = struct {
@@ -25,10 +27,6 @@ pub const EmbeddedI18nLocales = struct {
     c_source: std.Build.LazyPath,
     /// Pre-compiled cached `.o` object file of `c_source` (link directly to skip re-parsing C byte arrays).
     object_file: std.Build.LazyPath,
-    /// Directory containing generated `i18n_keys.mojo` (pass to `mojo build -I`).
-    mojo_include_dir: std.Build.LazyPath,
-    /// Direct path to generated `i18n_keys.mojo` for explicit file-input tracking.
-    keys_mojo: std.Build.LazyPath,
     /// Optional failure step when `locales/` is missing or contains invalid translation JSON.
     fail_step: ?*std.Build.Step = null,
 };
@@ -54,6 +52,103 @@ const CatalogRow = struct {
     key: []const u8,
     template: []const u8,
 };
+
+const KeySchema = struct {
+    key: []const u8,
+    first_file: []const u8,
+    args: []const []const u8,
+};
+
+const PlaceholderError = error{
+    NestedOpenBrace,
+    UnclosedOrEmptyPlaceholder,
+    UnmatchedCloseBrace,
+    InvalidPlaceholderName,
+};
+
+fn isValidPlaceholderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\'' or c == '\\' or c == '{' or c == '}') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Extract sorted unique `{arg}` placeholders using exact `effect_server_web.Template.parse` rules.
+fn extractTemplatePlaceholders(alloc: std.mem.Allocator, text: []const u8) PlaceholderError![]const []const u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '{') {
+            if (i + 1 < text.len and text[i + 1] == '{') {
+                i += 2;
+                continue;
+            }
+            const start = i + 1;
+            var end = start;
+            while (end < text.len and text[end] != '}') : (end += 1) {
+                if (text[end] == '{') {
+                    return error.NestedOpenBrace;
+                }
+            }
+            if (end >= text.len or end == start) {
+                return error.UnclosedOrEmptyPlaceholder;
+            }
+            const name = text[start..end];
+            if (!isValidPlaceholderName(name)) {
+                return error.InvalidPlaceholderName;
+            }
+            appendUniqueString(alloc, &args, name);
+            i = end + 1;
+        } else if (c == '}') {
+            if (i + 1 < text.len and text[i + 1] == '}') {
+                i += 2;
+                continue;
+            }
+            return error.UnmatchedCloseBrace;
+        } else {
+            i += 1;
+        }
+    }
+    std.mem.sort([]const u8, args.items, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+    return args.items;
+}
+
+fn placeholdersEqual(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
+fn formatPlaceholderList(alloc: std.mem.Allocator, args: []const []const u8) []const u8 {
+    if (args.len == 0) return "[]";
+    var buf: std.ArrayList(u8) = .empty;
+    buf.append(alloc, '[') catch @panic("OOM");
+    for (args, 0..) |arg, idx| {
+        if (idx > 0) buf.appendSlice(alloc, ", ") catch @panic("OOM");
+        buf.append(alloc, '{') catch @panic("OOM");
+        buf.appendSlice(alloc, arg) catch @panic("OOM");
+        buf.append(alloc, '}') catch @panic("OOM");
+    }
+    buf.append(alloc, ']') catch @panic("OOM");
+    return buf.items;
+}
+
+fn findKeySchema(schemas: []const KeySchema, key: []const u8) ?*const KeySchema {
+    for (schemas) |*s| {
+        if (std.mem.eql(u8, s.key, key)) return s;
+    }
+    return null;
+}
 
 pub fn addEmbeddedI18nLocales(b: *std.Build, options: Options) EmbeddedI18nLocales {
     const alloc = b.allocator;
@@ -94,7 +189,7 @@ pub fn addEmbeddedI18nLocales(b: *std.Build, options: Options) EmbeddedI18nLocal
 
     var locale_files: std.ArrayList(LocaleFile) = .empty;
     var rows: std.ArrayList(CatalogRow) = .empty;
-    var unique_keys: std.ArrayList([]const u8) = .empty;
+    var key_schemas: std.ArrayList(KeySchema) = .empty;
 
     for (filenames.items, 0..) |fname, idx| {
         const lang = fname[0 .. fname.len - ".json".len];
@@ -170,31 +265,60 @@ pub fn addEmbeddedI18nLocales(b: *std.Build, options: Options) EmbeddedI18nLocal
                     b.fmt("Locale file '{s}' key '{s}' must map to a JSON string value", .{ disk_rel, k }),
                 );
             }
+            const parsed_args = extractTemplatePlaceholders(alloc, val.string) catch |err| {
+                const detail = switch (err) {
+                    error.NestedOpenBrace => "nested '{' inside template placeholder",
+                    error.UnclosedOrEmptyPlaceholder => "unclosed or empty '{}' template placeholder",
+                    error.UnmatchedCloseBrace => "unmatched '}' in message template",
+                    error.InvalidPlaceholderName => "invalid placeholder identifier characters",
+                };
+                return makeFailure(
+                    b,
+                    files,
+                    options,
+                    b.fmt("Locale file '{s}' key '{s}' has invalid template: {s}", .{ disk_rel, k, detail }),
+                );
+            };
+
+            if (findKeySchema(key_schemas.items, k)) |existing| {
+                if (!placeholdersEqual(existing.args, parsed_args)) {
+                    return makeFailure(
+                        b,
+                        files,
+                        options,
+                        b.fmt(
+                            "Locale placeholder mismatch for key '{s}': '{s}' defines {s} but '{s}' defines {s}",
+                            .{
+                                k,
+                                existing.first_file,
+                                formatPlaceholderList(alloc, existing.args),
+                                disk_rel,
+                                formatPlaceholderList(alloc, parsed_args),
+                            },
+                        ),
+                    );
+                }
+            } else {
+                key_schemas.append(alloc, .{
+                    .key = k,
+                    .first_file = disk_rel,
+                    .args = parsed_args,
+                }) catch @panic("OOM");
+            }
+
             rows.append(alloc, .{
                 .lang = lang,
                 .key = k,
                 .template = val.string,
             }) catch @panic("OOM");
-            appendUniqueString(alloc, &unique_keys, k);
         }
     }
 
-    std.mem.sort([]const u8, unique_keys.items, {}, struct {
-        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-            return std.mem.lessThan(u8, lhs, rhs);
-        }
-    }.lessThan);
-
     const c_text = generateCSource(b, options.symbol_prefix, locale_files.items, rows.items);
-    const mojo_text = generateKeysMojo(b, unique_keys.items);
-
     const c_source = files.add("embedded_i18n_locales.c", c_text);
-    const keys_mojo = files.add(options.keys_module_name, mojo_text);
     return .{
         .c_source = c_source,
         .object_file = compileEmbeddedCObject(b, c_source, "embedded_i18n_locales.o"),
-        .mojo_include_dir = files.getDirectory(),
-        .keys_mojo = keys_mojo,
         .fail_step = null,
     };
 }
@@ -207,12 +331,9 @@ fn makeFailure(
 ) EmbeddedI18nLocales {
     const fail = b.addFail(msg);
     const stub_c = files.add("embedded_i18n_locales.c", stubCSource(b, options.symbol_prefix));
-    const stub_mojo = files.add(options.keys_module_name, stubKeysMojo());
     return .{
         .c_source = stub_c,
         .object_file = compileEmbeddedCObject(b, stub_c, "embedded_i18n_locales.o"),
-        .mojo_include_dir = files.getDirectory(),
-        .keys_mojo = stub_mojo,
         .fail_step = &fail.step,
     };
 }
@@ -409,39 +530,6 @@ fn generateCSource(
     return out.items;
 }
 
-fn generateKeysMojo(b: *std.Build, keys: []const []const u8) []const u8 {
-    const alloc = b.allocator;
-    var out: std.ArrayList(u8) = .empty;
-    out.appendSlice(alloc,
-        \\"""Auto-generated compile-time i18n message key manifest (from `locales/*.json`)."""
-        \\
-        \\
-        \\def i18n_key[key: StaticString]() -> StaticString:
-        \\    """Compile-time validated translation key present in embedded `locales/*.json`."""
-        \\
-    ) catch @panic("OOM");
-
-    if (keys.len == 0) {
-        out.appendSlice(alloc,
-            \\    comptime assert False, "Embedded locales/*.json contains no message keys"
-            \\    return ""
-            \\
-        ) catch @panic("OOM");
-        return out.items;
-    }
-
-    for (keys, 0..) |k, i| {
-        const kw = if (i == 0) "comptime if" else "elif";
-        out.appendSlice(alloc, b.fmt("    {s} key == \"{s}\":\n        return \"{s}\"\n", .{ kw, k, k })) catch @panic("OOM");
-    }
-    out.appendSlice(alloc,
-        \\    else:
-        \\        comptime assert False, "Translation key not found in embedded locales/*.json"
-        \\
-    ) catch @panic("OOM");
-    return out.items;
-}
-
 fn stubCSource(b: *std.Build, prefix: []const u8) []const u8 {
     return b.fmt(
         \\#include <stddef.h>
@@ -457,14 +545,40 @@ fn stubCSource(b: *std.Build, prefix: []const u8) []const u8 {
     , .{ prefix, prefix, prefix });
 }
 
-fn stubKeysMojo() []const u8 {
-    return
-    \\"""Placeholder i18n keys generated when locales/*.json failed to load."""
-    \\
-    \\
-    \\def i18n_key[key: StaticString]() -> StaticString:
-    \\    comptime assert False, "Embedded locales/*.json missing or invalid"
-    \\    return ""
-    \\
-    ;
+test "extractTemplatePlaceholders parses unique sorted placeholders and escapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const empty = try extractTemplatePlaceholders(a, "Hello {{world}}!");
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+
+    const single = try extractTemplatePlaceholders(a, "Pickup Counter for {user}");
+    try std.testing.expectEqual(@as(usize, 1), single.len);
+    try std.testing.expectEqualStrings("user", single[0]);
+
+    const multi = try extractTemplatePlaceholders(a, "{b} and {a} and again {b} with {{escaped}}");
+    try std.testing.expectEqual(@as(usize, 2), multi.len);
+    try std.testing.expectEqualStrings("a", multi[0]);
+    try std.testing.expectEqualStrings("b", multi[1]);
+}
+
+test "extractTemplatePlaceholders rejects malformed templates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.UnclosedOrEmptyPlaceholder, extractTemplatePlaceholders(a, "Hi {user"));
+    try std.testing.expectError(error.UnclosedOrEmptyPlaceholder, extractTemplatePlaceholders(a, "Hi {}"));
+    try std.testing.expectError(error.UnmatchedCloseBrace, extractTemplatePlaceholders(a, "Hi user}"));
+    try std.testing.expectError(error.NestedOpenBrace, extractTemplatePlaceholders(a, "Hi {a{b}}"));
+    try std.testing.expectError(error.InvalidPlaceholderName, extractTemplatePlaceholders(a, "Hi {bad name}"));
+}
+
+test "placeholdersEqual detects cross-locale placeholder drift" {
+    const en = [_][]const u8{ "count", "user" };
+    const fr_ok = [_][]const u8{ "count", "user" };
+    const fr_bad = [_][]const u8{ "count", "utilisateur" };
+    try std.testing.expect(placeholdersEqual(&en, &fr_ok));
+    try std.testing.expect(!placeholdersEqual(&en, &fr_bad));
 }

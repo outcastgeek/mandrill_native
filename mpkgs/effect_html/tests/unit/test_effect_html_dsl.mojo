@@ -12,23 +12,30 @@ from effect import (
     RegionKey,
     SealedPlan,
 )
+from effect.core.capture import require_owned_capture
 from effect_html import (
     HTML_CAP_ALL,
     HTML_CAP_DATASTAR,
+    HtmlAttrEscapedWriter,
     HtmlBuilder,
+    HtmlEscapedWriter,
     HtmlNode,
     HtmlPipe,
     HtmlSink,
     HtmlWrapper,
     HtmlWriter,
     NodeWrapper,
+    PrefixedWritableAttr,
     Tag,
     VoidTag,
     Wrap,
+    WritableAttr,
     a,
     aria,
+    aria_w,
     article,
     aside,
+    attr_w,
     block,
     blockquote,
     body,
@@ -39,6 +46,7 @@ from effect_html import (
     code,
     data,
     data_nonempty,
+    data_w,
     div,
     document,
     each,
@@ -158,6 +166,26 @@ struct _WritableBadge(Copyable, Movable, Writable):
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write(self.label, ":", self.count)
+
+
+@fieldwise_init
+struct _MoveOnlyWritable(Movable, Writable):
+    var prefix: StaticString
+    var code: Int
+    var note: StaticString
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.prefix, "#", self.code, " ", self.note)
+
+
+@fieldwise_init
+struct _ChunkedSpanWritable[origin: ImmOrigin](Movable, Writable):
+    var head: StaticString
+    var tail: StringSpan[Self.origin]
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.head)
+        writer.write(self.tail)
 
 
 struct _LayoutShell[Body: HtmlNode](HtmlNode):
@@ -1448,6 +1476,335 @@ def test_ergonomic_loops_and_conditionals() raises:
     _ = sealed^
 
 
+def test_escaped_writers_and_writable_attrs() raises:
+    var sealed, mem, alloc = _make_html_region()
+
+    # Capture audit accepts owned Writable payloads inside WritableAttr / PrefixedWritableAttr
+    require_owned_capture[WritableAttr["title", _WritableBadge]]()
+    require_owned_capture[
+        PrefixedWritableAttr["aria-", "label", _WritableBadge]
+    ]()
+    require_owned_capture[PrefixedWritableAttr["data-", "count", Int]]()
+
+    var nul_bytes: Array[UInt8, 7] = [
+        UInt8(ord("a")),
+        UInt8(ord("b")),
+        UInt8(ord("c")),
+        UInt8(0),
+        UInt8(ord("d")),
+        UInt8(ord("e")),
+        UInt8(ord("f")),
+    ]
+    var nul_span = StringSpan(unsafe_from_utf8=Span(nul_bytes))
+
+    # 1. HtmlSink.escaped_writer(): XSS escaping, NUL rollback, budget overflow sticky refusal
+    var text_buf = alloc.allocate_bytes(256, 1)
+    var text_sink = HtmlSink(text_buf.mutable_span())
+    var ew: HtmlEscapedWriter[
+        origin_of(text_sink), _
+    ] = text_sink.escaped_writer()
+    ew.write(
+        "Hi & <script>\"'!\r",
+        Int(42),
+        " ",
+        _WritableBadge(StaticString("<a&b>"), 7),
+    )
+    assert_false(text_sink.has_error())
+    assert_equal(
+        String(text_sink.written_str()),
+        "Hi &amp; &lt;script&gt;&quot;&#x27;!&#13;42 &lt;a&amp;b&gt;:7",
+    )
+
+    # NUL byte rejection + rollback + sticky refusal on escaped_writer()
+    var nul_text_buf = alloc.allocate_bytes(64, 1)
+    var nul_text_sink = HtmlSink(nul_text_buf.mutable_span())
+    nul_text_sink.write_static["safe:"]()
+    var nul_text_mark = nul_text_sink.checkpoint()
+    var nul_ew = nul_text_sink.escaped_writer()
+    nul_ew.write(nul_span)
+    nul_ew.write("ignored-after-error")
+    assert_true(nul_text_sink.has_error())
+    assert_equal(nul_text_sink.written_len(), nul_text_mark)
+    assert_equal(String(nul_text_sink.written_str()), "safe:")
+    var saw_ew_nul = False
+    try:
+        _ = nul_text_sink.finish()
+    except err:
+        saw_ew_nul = err.is_null_byte()
+    assert_true(saw_ew_nul)
+
+    # Budget overflow sticky refusal + rollback on escaped_writer()
+    var small_text_buf = alloc.allocate_bytes(8, 1)
+    var small_text_sink = HtmlSink(small_text_buf.mutable_span())
+    small_text_sink.write_static["ok:"]()
+    var small_text_mark = small_text_sink.checkpoint()
+    var small_ew = small_text_sink.escaped_writer()
+    small_ew.write("123<>")
+    small_ew.write("x")
+    assert_true(small_text_sink.has_error())
+    assert_equal(small_text_sink.written_len(), small_text_mark)
+    assert_equal(String(small_text_sink.written_str()), "ok:")
+    var saw_ew_mem = False
+    try:
+        _ = small_text_sink.finish()
+    except err:
+        saw_ew_mem = err.is_memory()
+    assert_true(saw_ew_mem)
+
+    _ = text_sink^
+    _ = text_buf^
+    _ = nul_text_sink^
+    _ = nul_text_buf^
+    _ = small_text_sink^
+    _ = small_text_buf^
+    assert_equal(mem.usage().active, 0)
+
+    # 2. HtmlSink.attr_escaped_writer(): XSS escaping, NUL rollback, budget overflow sticky refusal
+    var attr_buf = alloc.allocate_bytes(256, 1)
+    var attr_sink = HtmlSink(attr_buf.mutable_span())
+    var aew: HtmlAttrEscapedWriter[
+        origin_of(attr_sink), _
+    ] = attr_sink.attr_escaped_writer()
+    aew.write("& < > \" ' \r", _WritableBadge(StaticString("k'\"<v>"), 3))
+    assert_false(attr_sink.has_error())
+    assert_equal(
+        String(attr_sink.written_str()),
+        "&amp; &lt; &gt; &quot; &#x27; &#13;k&#x27;&quot;&lt;v&gt;:3",
+    )
+
+    var nul_attr_buf = alloc.allocate_bytes(64, 1)
+    var nul_attr_sink = HtmlSink(nul_attr_buf.mutable_span())
+    nul_attr_sink.write_static["ok="]()
+    var nul_attr_mark = nul_attr_sink.checkpoint()
+    var nul_aew = nul_attr_sink.attr_escaped_writer()
+    nul_aew.write(nul_span)
+    nul_aew.write("sticky")
+    assert_true(nul_attr_sink.has_error())
+    assert_equal(nul_attr_sink.written_len(), nul_attr_mark)
+    assert_equal(String(nul_attr_sink.written_str()), "ok=")
+    var saw_aew_nul = False
+    try:
+        _ = nul_attr_sink.finish()
+    except err:
+        saw_aew_nul = err.is_null_byte()
+    assert_true(saw_aew_nul)
+
+    var small_attr_buf = alloc.allocate_bytes(8, 1)
+    var small_attr_sink = HtmlSink(small_attr_buf.mutable_span())
+    small_attr_sink.write_static["ok="]()
+    var small_attr_mark = small_attr_sink.checkpoint()
+    var small_aew = small_attr_sink.attr_escaped_writer()
+    small_aew.write("a\"'<>")
+    small_aew.write("z")
+    assert_true(small_attr_sink.has_error())
+    assert_equal(small_attr_sink.written_len(), small_attr_mark)
+    assert_equal(String(small_attr_sink.written_str()), "ok=")
+    var saw_aew_mem = False
+    try:
+        _ = small_attr_sink.finish()
+    except err:
+        saw_aew_mem = err.is_memory()
+    assert_true(saw_aew_mem)
+
+    _ = attr_sink^
+    _ = attr_buf^
+    _ = nul_attr_sink^
+    _ = nul_attr_buf^
+    _ = small_attr_sink^
+    _ = small_attr_buf^
+    assert_equal(mem.usage().active, 0)
+
+    # 3. attr_w, aria_w, data_w positive rendering, XSS escaping, move-only Writable, when_attr
+    var btn = button(
+        attr_w["title"](
+            _MoveOnlyWritable(StaticString("Tip"), 5, StaticString("<&\"'ok>"))
+        ),
+        aria_w["label"](_WritableBadge(StaticString("Close & <\"'modal>"), 9)),
+        data_w["count"](Int(42)),
+        data_w["note"](String("A&B<C>'D\"E")),
+        when_attr(True, data_w["active"](Int(1))),
+        when_attr(False, data_w["skipped"](Int(99))),
+        cls="btn",
+    )["Go"]
+    assert_equal(
+        _render_regional(btn, alloc, mem),
+        (
+            '<button title="Tip#5 &lt;&amp;&quot;&#x27;ok&gt;"'
+            ' aria-label="Close &amp; &lt;&quot;&#x27;modal&gt;:9"'
+            ' data-count="42" data-note="A&amp;B&lt;C&gt;&#x27;D&quot;E"'
+            ' data-active="1" class="btn">Go</button>'
+        ),
+    )
+
+    # 4. Multi-chunk Writable NUL rejection rolls back the ENTIRE attribute (prefix + earlier chunks)
+    var rb_buf = alloc.allocate_bytes(128, 1)
+    var rb_sink = HtmlSink(rb_buf.mutable_span())
+    rb_sink.write_static["anchor"]()
+    var rb_mark = rb_sink.checkpoint()
+    var bad_attr = attr_w["title"](
+        _ChunkedSpanWritable(StaticString("part1-"), nul_span)
+    )
+    bad_attr.emit_direct(rb_sink)
+    assert_true(rb_sink.has_error())
+    assert_equal(rb_sink.written_len(), rb_mark)
+    assert_equal(String(rb_sink.written_str()), "anchor")
+    var saw_attr_nul = False
+    try:
+        _ = rb_sink.finish()
+    except err:
+        saw_attr_nul = err.is_null_byte()
+    assert_true(saw_attr_nul)
+    # Subsequent emit_direct respects sticky error without modifying sink
+    attr_w["id"](StaticString("after")).emit_direct(rb_sink)
+    assert_equal(rb_sink.written_len(), rb_mark)
+
+    rb_sink.rollback_and_clear(rb_mark)
+    var bad_aria = aria_w["label"](
+        _ChunkedSpanWritable(StaticString("part1-"), nul_span)
+    )
+    bad_aria.emit_direct(rb_sink)
+    assert_true(rb_sink.has_error())
+    assert_equal(rb_sink.written_len(), rb_mark)
+    assert_equal(String(rb_sink.written_str()), "anchor")
+    var saw_aria_nul = False
+    try:
+        _ = rb_sink.finish()
+    except err:
+        saw_aria_nul = err.is_null_byte()
+    assert_true(saw_aria_nul)
+
+    rb_sink.rollback_and_clear(rb_mark)
+    var bad_data = data_w["payload"](
+        _ChunkedSpanWritable(StaticString("part1-"), nul_span)
+    )
+    bad_data.emit_direct(rb_sink)
+    assert_true(rb_sink.has_error())
+    assert_equal(rb_sink.written_len(), rb_mark)
+    assert_equal(String(rb_sink.written_str()), "anchor")
+    var saw_data_nul = False
+    try:
+        _ = rb_sink.finish()
+    except err:
+        saw_data_nul = err.is_null_byte()
+    assert_true(saw_data_nul)
+
+    # 5. Budget overflow on attr_w / aria_w / data_w rolls back the ENTIRE attribute (including closing quote!)
+    # "anchor" (6) + ' title="ok-xy' (13) = 19 bytes -> 1 byte short of closing '"'
+    var tight_attr_buf = alloc.allocate_bytes(19, 1)
+    var tight_attr_sink = HtmlSink(tight_attr_buf.mutable_span())
+    tight_attr_sink.write_static["anchor"]()
+    var tight_attr_mark = tight_attr_sink.checkpoint()
+    attr_w["title"](
+        _ChunkedSpanWritable(StaticString("ok-"), StringSpan("xy"))
+    ).emit_direct(tight_attr_sink)
+    assert_true(tight_attr_sink.has_error())
+    assert_equal(tight_attr_sink.written_len(), tight_attr_mark)
+    assert_equal(String(tight_attr_sink.written_str()), "anchor")
+    # Sticky refusal: even a tiny attribute after overflow does nothing
+    attr_w["a"](StaticString("b")).emit_direct(tight_attr_sink)
+    assert_equal(tight_attr_sink.written_len(), tight_attr_mark)
+    var saw_tight_attr_mem = False
+    try:
+        _ = tight_attr_sink.finish()
+    except err:
+        saw_tight_attr_mem = err.is_memory()
+    assert_true(saw_tight_attr_mem)
+
+    # "anchor" (6) + ' aria-x="ok-xy' (14) = 20 bytes -> 1 byte short of closing '"'
+    var tight_pref_buf = alloc.allocate_bytes(20, 1)
+    var tight_pref_sink = HtmlSink(tight_pref_buf.mutable_span())
+    tight_pref_sink.write_static["anchor"]()
+    var tight_pref_mark = tight_pref_sink.checkpoint()
+    aria_w["x"](
+        _ChunkedSpanWritable(StaticString("ok-"), StringSpan("xy"))
+    ).emit_direct(tight_pref_sink)
+    assert_true(tight_pref_sink.has_error())
+    assert_equal(tight_pref_sink.written_len(), tight_pref_mark)
+    assert_equal(String(tight_pref_sink.written_str()), "anchor")
+    data_w["y"](StaticString("1")).emit_direct(tight_pref_sink)
+    assert_equal(tight_pref_sink.written_len(), tight_pref_mark)
+    var saw_tight_pref_mem = False
+    try:
+        _ = tight_pref_sink.finish()
+    except err:
+        saw_tight_pref_mem = err.is_memory()
+    assert_true(saw_tight_pref_mem)
+
+    _ = rb_sink^
+    _ = rb_buf^
+    _ = tight_attr_sink^
+    _ = tight_attr_buf^
+    _ = tight_pref_sink^
+    _ = tight_pref_buf^
+    assert_equal(mem.usage().active, 0)
+
+    # 6. End-to-end regional render refusals (NUL + budget overflow) leave 0 leaked regional bytes
+    var saw_e2e_attr_nul = False
+    try:
+        _ = render_to_allocation(
+            div(
+                attr_w["title"](
+                    _ChunkedSpanWritable(StaticString("ok-"), nul_span)
+                )
+            )["x"],
+            alloc,
+            _HTML_SLOT_BYTES,
+        )
+    except err:
+        saw_e2e_attr_nul = err.is_null_byte()
+    assert_true(saw_e2e_attr_nul)
+    assert_equal(mem.usage().active, 0)
+
+    var saw_e2e_aria_nul = False
+    try:
+        _ = render_to_allocation(
+            div(
+                aria_w["label"](
+                    _ChunkedSpanWritable(StaticString("ok-"), nul_span)
+                )
+            )["x"],
+            alloc,
+            _HTML_SLOT_BYTES,
+        )
+    except err:
+        saw_e2e_aria_nul = err.is_null_byte()
+    assert_true(saw_e2e_aria_nul)
+    assert_equal(mem.usage().active, 0)
+
+    var saw_e2e_data_nul = False
+    try:
+        _ = render_to_allocation(
+            div(
+                data_w["info"](
+                    _ChunkedSpanWritable(StaticString("ok-"), nul_span)
+                )
+            )["x"],
+            alloc,
+            _HTML_SLOT_BYTES,
+        )
+    except err:
+        saw_e2e_data_nul = err.is_null_byte()
+    assert_true(saw_e2e_data_nul)
+    assert_equal(mem.usage().active, 0)
+
+    var saw_e2e_overflow = False
+    try:
+        _ = render_to_allocation(
+            div(
+                attr_w["title"](StaticString("longer-than-budget")),
+                aria_w["label"](StaticString("also-long")),
+                data_w["count"](Int(12345)),
+            )["x"],
+            alloc,
+            12,
+        )
+    except err:
+        saw_e2e_overflow = err.is_memory()
+    assert_true(saw_e2e_overflow)
+    assert_equal(mem.usage().active, 0)
+    _ = sealed^
+
+
 def main() raises:
     test_all_html5_tags_and_void_tags()
     test_custom_elements_ui_sdk()
@@ -1460,4 +1817,5 @@ def main() raises:
     test_single_tree_split_rendering()
     test_composable_html_pipe()
     test_ergonomic_loops_and_conditionals()
-    print("PASS: test_effect_html_dsl (11/11 DSL suites, 0 leaked bytes)")
+    test_escaped_writers_and_writable_attrs()
+    print("PASS: test_effect_html_dsl (12/12 DSL suites, 0 leaked bytes)")

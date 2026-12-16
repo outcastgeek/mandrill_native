@@ -308,7 +308,9 @@ trait MerCallableSecurityPolicy:
     ](
         mut req: MerRequest[Self.Env],
         permission: String,
-    ) -> Effect[MerPermissionResult, MerError[E], Self.Env]:
+    ) -> Effect[
+        MerPermissionResult, MerError[E], Self.Env
+    ]:
         ...
 
 

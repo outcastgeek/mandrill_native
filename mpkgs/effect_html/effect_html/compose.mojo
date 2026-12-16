@@ -5,8 +5,8 @@ Provides:
 - `RefNode` / `ref_node` (origin-tracked immutable borrow of any `HtmlNode`)
 - `WhenMulti` / `WhenGate` / `when` (`when(cond)[...]` and `when(cond, node)`)
 - `FragMulti` / `FragBuilder` / `frag` (`frag[...]`)
-- `PrefixedStaticAttr`, `OptionalPrefixedAttr`, `OptionalUrlAttr`, `ConditionalAttr`
-  plus `nonempty_attr`, `nonempty_url_attr`, `data`, `data_nonempty`, `aria`, `when_attr`
+- `PrefixedStaticAttr`, `PrefixedWritableAttr`, `OptionalPrefixedAttr`, `OptionalUrlAttr`, `ConditionalAttr`
+  plus `nonempty_attr`, `nonempty_url_attr`, `data`, `data_w`, `data_nonempty`, `aria`, `aria_w`, `when_attr`
 - `OpenableTag`, `HtmlWriter`, `OpenTagScope` (`with w.open(ul(cls="...")): ...`)
 - `BlockNode` / `block` and `EachBlockNode` / `each_block` / `each` (capturing closures over `HtmlWriter`)
 """
@@ -418,6 +418,91 @@ struct PrefixedStaticAttr[
                 )
 
 
+struct PrefixedWritableAttr[
+    Prefix: StaticString,
+    Suffix: StaticString,
+    V: Writable & Movable & Deinitable,
+](HtmlAttr, UnsafeAuditedCapture):
+    """Compile-time validated prefixed attribute (`data-<Suffix>`, `aria-<Suffix>`) streaming any `Writable` value.
+
+    Escapes attribute values (`& < > \" '`, `\\r` -> `&#13;`, rejects `\\0`) with
+    atomic checkpoint/rollback on sticky `HtmlError` and zero intermediate `String`
+    allocations. Rejects mergeable `data-on:*` at compile time.
+    """
+
+    comptime MAX_EVENT_SLOTS = 0
+
+    var value: Self.V
+
+    @staticmethod
+    def audit_capture():
+        require_owned_capture[Self.V]()
+
+    def __init__(out self, var value: Self.V):
+        comptime assert is_valid_html_attr(
+            Self.Prefix
+        ), "Invalid HTML attribute prefix"
+        comptime assert is_valid_html_attr(
+            Self.Suffix
+        ), "Invalid HTML attribute suffix"
+        comptime assert not _is_prefixed_data_on(Self.Prefix, Self.Suffix), (
+            "PrefixedWritableAttr does not support mergeable 'data-on:*'; use"
+            " datastar_event(...)"
+        )
+        self.value = value^
+
+    def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if not sink.is_emitting():
+            return
+        var mark = sink.checkpoint()
+        sink.write_byte(UInt8(0x20))
+        sink.write_static[Self.Prefix]()
+        sink.write_static[Self.Suffix]()
+        sink.write_static['="']()
+        if sink.has_error():
+            sink.rollback(mark)
+            return
+        var w = sink.attr_escaped_writer()
+        self.value.write_to(w)
+        if sink.has_error():
+            sink.rollback(mark)
+            return
+        sink.write_byte(UInt8(ord('"')))
+        if sink.has_error():
+            sink.rollback(mark)
+
+    def emit_class_parts[
+        o: MutOrigin
+    ](self, mut sink: HtmlSink[o], mut has_any: Bool):
+        pass
+
+    def emit_style_parts[
+        o: MutOrigin
+    ](
+        self,
+        mut sink: HtmlSink[o],
+        mut has_any: Bool,
+        mut last_semicolon: Bool,
+    ):
+        pass
+
+    def collect_event_suffixes[
+        MaxEvents: Int
+    ](self, mut names: _EventNameSet[MaxEvents]):
+        pass
+
+    def emit_event_parts[
+        o: MutOrigin
+    ](
+        self,
+        event_suffix: Span[mut=False, UInt8, _],
+        mut sink: HtmlSink[o],
+        mut has_any: Bool,
+        mut last_semicolon: Bool,
+    ):
+        pass
+
+
 struct OptionalPrefixedAttr[
     Prefix: StaticString, Suffix: StaticString, origin: ImmOrigin
 ](Copyable, HtmlAttr, Movable, UnsafeAuditedCapture):
@@ -652,6 +737,14 @@ def data[
     return PrefixedStaticAttr["data-", Suffix, o](val)
 
 
+def data_w[
+    Suffix: StaticString, V: Writable & Movable & Deinitable
+](var val: V) -> PrefixedWritableAttr["data-", Suffix, V]:
+    """Emit `data-<Suffix>="..."` by streaming any `Writable` directly into `HtmlSink` (zero heap allocation).
+    """
+    return PrefixedWritableAttr["data-", Suffix, V](val^)
+
+
 def data_nonempty[
     o: ImmOrigin, //, Suffix: StaticString
 ](val: StringSpan[o]) -> OptionalPrefixedAttr["data-", Suffix, o]:
@@ -667,6 +760,14 @@ def aria[
     """Emit `aria-<Suffix>="..."` with comptime suffix validation and zero heap allocation.
     """
     return PrefixedStaticAttr["aria-", Suffix, o](val)
+
+
+def aria_w[
+    Suffix: StaticString, V: Writable & Movable & Deinitable
+](var val: V) -> PrefixedWritableAttr["aria-", Suffix, V]:
+    """Emit `aria-<Suffix>="..."` by streaming any `Writable` directly into `HtmlSink` (zero heap allocation).
+    """
+    return PrefixedWritableAttr["aria-", Suffix, V](val^)
 
 
 def when_attr[A: HtmlAttr](cond: Bool, var attr: A) -> ConditionalAttr[A]:
