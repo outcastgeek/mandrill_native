@@ -10,7 +10,7 @@ from effect_otel import (
     OTEL_SIGNAL_TRACES,
 )
 from effect_sql import SqlConnectOptions
-from mer import BoundAddress, MerTeardownReport, make_server
+from mer import BoundAddress, MerTeardownReport, make_asgi_app, make_server
 from ..budget import (
     CAFE_MAX_RESPONSE_HEADERS,
     MB,
@@ -28,7 +28,7 @@ from ..env import (
     init_cafe_state,
 )
 from ..wiring import (
-    CAFE_MER_CFG,
+    CafeAppCfg,
     CafeError,
     build_cafe_identity_hook,
     build_cafe_web_security_config,
@@ -191,7 +191,7 @@ def run_cafe_app() raises:
     """Verify compile-time proofs, build `MerServer` over all 11+1 segments, and serve until OS signal.
     """
     verify_cafe_mer_config()
-    verify_cafe_default_limits[CAFE_MER_CFG, CafeError]()
+    verify_cafe_default_limits[CafeAppCfg(), CafeError]()
 
     var cli = parse_cafe_cli()
     if cli.memory_mb <= 0 or cli.memory_mb > Int.max // MB:
@@ -216,8 +216,8 @@ def run_cafe_app() raises:
         sync_auth_token=String(""),
     )
 
-    var app = CAFE_MER_CFG.make_asgi_app[CafeError]()
-    var limits = build_cafe_server_limits[CAFE_MER_CFG, CafeError](
+    var app = make_asgi_app[CafeError](CafeAppCfg())
+    var limits = build_cafe_server_limits[CafeAppCfg(), CafeError](
         cli.memory_mb * MB,
         effective_db_path,
         cli.metrics_port,

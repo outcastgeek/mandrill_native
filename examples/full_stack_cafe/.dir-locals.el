@@ -2,7 +2,7 @@
   . ((chief/mojo-sdk-workspace-root . "../..")
      (chief/mojo-include-directories
       . ("examples"
-         "examples/full_stack_cafe/zig-out/generated"
+         "zig-out/generated/cafe"
          "mpkgs/mer"
          "mpkgs/effect_server_web"
          "mpkgs/effect_server_identity"

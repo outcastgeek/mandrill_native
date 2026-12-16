@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     const mojo = b.option([]const u8, "mojo", "Mojo compiler executable") orelse "mojo";
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
-    const mojo_threads = native_build.mojo.resolveMojoThreads(b, "4");
+    const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
 
     // 0. Zig-cached Vite build step (`zig build assets`): skips `bun install && bun run build`
     //    when `client/package.json`, lockfiles, `vite.config.*`, and `client/assets/**` are unchanged.

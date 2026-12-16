@@ -12,7 +12,14 @@ with zero circular dependencies.
 """
 
 from std.collections.string.string_span import get_static_string
-from mer import Configurator, GET, HEAD, POST, active_static_view_prefix
+from mer import (
+    Configurator,
+    GET,
+    HEAD,
+    MerConfigSpec,
+    POST,
+    active_static_view_prefix,
+)
 
 # ---------------------------------------------------------------------------
 # 1. Modular Include & Context Route Prefixes
@@ -96,7 +103,23 @@ comptime CAFE_ROUTE_CFG = (
     .commit()
 )
 
-comptime CafeRouteCfg = type_of(CAFE_ROUTE_CFG)
+comptime _CafeRouteCfgInner = type_of(CAFE_ROUTE_CFG)
+
+
+struct CafeRouteCfg(Copyable, ImplicitlyCopyable, MerConfigSpec, Movable):
+    """Nominal `MerConfigSpec` wrapper around `CAFE_ROUTE_CFG` preventing recursive symbol mangling.
+    """
+
+    comptime ActionsType = _CafeRouteCfgInner.ActionsType
+    comptime ExtensionsMask: UInt32 = _CafeRouteCfgInner.ExtensionsMask
+    comptime IdentityCapsMask: UInt32 = _CafeRouteCfgInner.IdentityCapsMask
+    comptime IdentityPoliciesMask: UInt32 = (
+        _CafeRouteCfgInner.IdentityPoliciesMask
+    )
+    comptime TaskWidthValue: Int = _CafeRouteCfgInner.TaskWidthValue
+    comptime AppStateType = _CafeRouteCfgInner.AppStateType
+
+
 comptime CAFE_ROUTES = CAFE_ROUTE_CFG.routes()
 
 comptime CAFE_STATIC_VIEW_PREFIX: StaticString = active_static_view_prefix[

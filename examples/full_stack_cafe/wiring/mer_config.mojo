@@ -12,6 +12,7 @@ from mer import (
     GET,
     HEAD,
     MatchdictLocaleNegotiator,
+    MerConfigSpec,
     POST,
     TWEEN_EXCVIEW,
     TWEEN_INGRESS,
@@ -246,7 +247,27 @@ comptime CAFE_MER_CFG = (
     .commit()
 )
 
-comptime CafeMerConfigType = type_of(CAFE_MER_CFG)
+comptime _CafeMerCfgInner = type_of(CAFE_MER_CFG)
+
+
+struct CafeAppCfg(Copyable, ImplicitlyCopyable, MerConfigSpec, Movable):
+    """Nominal `MerConfigSpec` wrapper preventing recursive `ActionAppend` symbol bloat.
+    """
+
+    comptime ActionsType = _CafeMerCfgInner.ActionsType
+    comptime ExtensionsMask: UInt32 = _CafeMerCfgInner.ExtensionsMask
+    comptime IdentityCapsMask: UInt32 = _CafeMerCfgInner.IdentityCapsMask
+    comptime IdentityPoliciesMask: UInt32 = (
+        _CafeMerCfgInner.IdentityPoliciesMask
+    )
+    comptime TaskWidthValue: Int = _CafeMerCfgInner.TaskWidthValue
+    comptime AppStateType = _CafeMerCfgInner.AppStateType
+
+    def __init__(out self):
+        pass
+
+
+comptime CafeMerConfigType = CafeAppCfg
 
 
 # ---------------------------------------------------------------------------

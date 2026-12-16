@@ -4,7 +4,7 @@ Declares the 3-level BCP-47 fallback DAG (`fr-CA -> fr -> en-US`) and every user
 UI message key + `{placeholder}` contract across all 6 page domains with zero Zig codegen.
 """
 
-from mer import I18nCatalog
+from mer import I18nCatalog, I18nSchema
 
 # ---------------------------------------------------------------------------
 # 1. Theme, Navbar, Footer, Bag Drawer & Drink Customizer (`THEME_I18N`)
@@ -289,4 +289,27 @@ comptime CAFE_I18N = (
     .include(PICKUP_I18N)
     .include(DASHBOARD_I18N)
 )
-comptime CafeI18n = type_of(CAFE_I18N)
+comptime _CafeI18nInner = type_of(CAFE_I18N)
+
+
+struct CafeI18n(Copyable, I18nSchema, ImplicitlyCopyable, Movable):
+    """Nominal `I18nSchema` wrapper around `CAFE_I18N` preventing 219-deep recursive symbol mangling.
+    """
+
+    comptime LOCALE_COUNT: Int = _CafeI18nInner.LOCALE_COUNT
+
+    @staticmethod
+    def has_key(key: StaticString) -> Bool:
+        return _CafeI18nInner.has_key(key)
+
+    @staticmethod
+    def arg_count(key: StaticString) -> Int:
+        return _CafeI18nInner.arg_count(key)
+
+    @staticmethod
+    def has_arg(key: StaticString, arg: StaticString) -> Bool:
+        return _CafeI18nInner.has_arg(key, arg)
+
+    @staticmethod
+    def locale_at(index: Int) -> StaticString:
+        return _CafeI18nInner.locale_at(index)

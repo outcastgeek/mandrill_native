@@ -2,7 +2,7 @@
   . ((chief/mojo-sdk-workspace-root . "../..")
      (chief/mojo-include-directories
       . ("examples/mer_traversal_cms"
-         "examples/mer_traversal_cms/zig-out/generated"
+         "zig-out/generated/mer_cms"
          "mpkgs/mer"
          "mpkgs/effect_server_web"
          "mpkgs/effect_server_identity"

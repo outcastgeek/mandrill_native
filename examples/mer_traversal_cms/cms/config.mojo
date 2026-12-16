@@ -7,6 +7,7 @@ from mer import (
     GET,
     MER_EXT_SQL,
     MER_EXT_WEB_SECURITY,
+    MerConfigSpec,
     MerEffectCallableRootFactory,
     MerRenderer,
     MerSecurityPolicy,
@@ -187,6 +188,23 @@ comptime CMS_CFG = (
     .add_forbidden_view[cms_forbidden_view, renderer="html"]()
     .commit()
 )
+
+comptime _CmsCfgInner = type_of(CMS_CFG)
+
+
+struct CmsAppCfg(Copyable, ImplicitlyCopyable, MerConfigSpec, Movable):
+    """Nominal `MerConfigSpec` wrapper preventing recursive `ActionAppend` symbol bloat.
+    """
+
+    comptime ActionsType = _CmsCfgInner.ActionsType
+    comptime ExtensionsMask: UInt32 = _CmsCfgInner.ExtensionsMask
+    comptime IdentityCapsMask: UInt32 = _CmsCfgInner.IdentityCapsMask
+    comptime IdentityPoliciesMask: UInt32 = _CmsCfgInner.IdentityPoliciesMask
+    comptime TaskWidthValue: Int = _CmsCfgInner.TaskWidthValue
+    comptime AppStateType = _CmsCfgInner.AppStateType
+
+    def __init__(out self):
+        pass
 
 
 def verify_cms_compile_time_config():

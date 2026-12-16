@@ -8,68 +8,16 @@ const native_build = @import("native_build");
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const mojo = b.option([]const u8, "mojo", "Mojo compiler executable") orelse "mojo";
-    const use_dist_bundle = b.option(
-        bool,
-        "use-dist-bundle",
-        "Reuse ../../dist/lib/debug/libmer_runtime_test_bundle.a built by root `pixi run package` (Debug only)",
-    ) orelse false;
-    const reuse_dist_bundle = use_dist_bundle and optimize == .debug;
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
-    const mojo_threads = native_build.mojo.resolveMojoThreads(b, "4");
+    const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
 
-    // 1. Shared deduplicated 6-crate Rust staticlib bundle matching `mpkgs/mer/build.zig`
-    //    (reuses `../../dist/lib/debug/libmer_runtime_test_bundle.a` when `-Duse-dist-bundle=true`
-    //    in Debug mode to avoid rebuilding the same archive across subprojects).
-    const rust = native_build.rust;
-    const local_bundle: ?rust.Library = if (reuse_dist_bundle) null else blk: {
-        const support_dir = b.dependency("native_build", .{}).path(".");
-        const rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, support_dir);
-        break :blk rust.addBundle(rust_ctx, .{
-            .name = "mer-runtime-test-bundle",
-            .lockfile = "../../mpkgs/effect_server_web/rust/Cargo.lock",
-            .crates = &.{
-                .{
-                    .package = "asgi-server-core",
-                    .crate_name = "asgi_server",
-                    .path = "../../mpkgs/asgi/rust",
-                    .features = &.{"otel"},
-                },
-                .{
-                    .package = "effect-tracing-mojo-bridge",
-                    .crate_name = "effect_tracing_bridge",
-                    .path = "../../mpkgs/effect_tracing/rust",
-                },
-                .{
-                    .package = "effect-otel-mojo-bridge",
-                    .crate_name = "effect_otel_bridge",
-                    .path = "../../mpkgs/effect_otel/rust",
-                    .features = &.{"server"},
-                },
-                .{
-                    .package = "effect-sql-mojo-bridge",
-                    .crate_name = "effect_sql_bridge",
-                    .path = "../../mpkgs/effect_sql/rust",
-                },
-                .{
-                    .package = "effect-server-identity-mojo-bridge",
-                    .crate_name = "effect_server_identity_bridge",
-                    .path = "../../mpkgs/effect_server_identity/rust",
-                },
-                .{
-                    .package = "effect-server-web-mojo-bridge",
-                    .crate_name = "effect_server_web_bridge",
-                    .path = "../../mpkgs/effect_server_web/rust",
-                    .features = &.{ "identity", "otel", "sqlx-turso", "prometheus" },
-                },
-            },
-            .cargo_args = &.{"--offline"},
-        });
-    };
-    const bundle_archive: std.Build.LazyPath = if (local_bundle) |lb|
-        lb.archive
-    else
-        b.graph.cwdRelativePath(absolutePath(b, "../../dist/lib/debug/libmer_runtime_test_bundle.a"));
+    // 1. Reuse the single canonical 6-crate Rust staticlib bundle installed into `../../dist/lib/{debug,release}/`
+    //    by root `build.zig` (incrementally rebuilt only when Rust sources change).
+    const opt_dir = if (optimize == .debug) "debug" else "release";
+    const bundle_archive = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}/libmer_runtime_test_bundle.a", .{opt_dir})),
+    );
 
     // 2. Compile `main.mojo` importing all 9 precompiled `.mojoc` packages.
     const dist_mojo_dir = absolutePath(b, "../../dist/mojo");
@@ -119,11 +67,6 @@ pub fn build(b: *std.Build) void {
 
     const check_step = b.step("check", "Compile Mojo mer_hello object without linking");
     check_step.dependOn(&mojo_cmd.step);
-
-    const bundle_step = b.step("rust-bundle", "Build the shared 6-crate Rust staticlib bundle");
-    if (local_bundle) |lb| {
-        bundle_step.dependOn(&lb.build.step);
-    }
 }
 
 fn absolutePath(b: *std.Build, path: []const u8) []const u8 {

@@ -13,7 +13,7 @@ from effect_html import (
     when,
 )
 from effect_server_web import WebHtmlContext
-from mer import SeoLocaleLinksNode
+from mer import seo_locale_links
 from vite_manifest import asset_url
 from ...i18n import CafeI18n
 from ...routes import CAFE_ROUTES
@@ -75,9 +75,7 @@ struct CafeHeadNode[
             either(has_nonce, sec.csp_nonce_meta(), meta(property="csp-nonce")),
             title[self.title],
             when(has_seo)[
-                SeoLocaleLinksNode[
-                    CafeI18n, Self.orig_origin, Self.path_origin
-                ](
+                seo_locale_links[CafeI18n](
                     self.origin,
                     self.current_path,
                     self.ctx.locale.copy(),
